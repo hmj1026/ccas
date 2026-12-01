@@ -282,69 +282,22 @@ async def list_pipeline_runs(
     status: str | PipelineRunStatus | None = None,
     page: int = 1,
     page_size: int = 20,
-) -> ServiceProjection[PipelineRunsPageSnapshot]:
+) -> PipelineRunsPageSnapshot:
     """Fetch paginated pipeline runs for REST compatibility."""
     rows, total = await list_pipeline_runs_query(
         session, status=status, page=page, page_size=page_size
     )
     snapshots = [_to_run_snapshot(row) for row in rows]
-    rest_metadata = {
-        "raw_summaries": [
-            {
-                "id": s.id,
-                "job_id": s.job_id,
-                "status": s.status,
-                "triggered_by": s.triggered_by,
-                "params": s.params,
-                "current_stage": s.current_stage,
-                "current_stage_processed": s.current_stage_processed,
-                "current_stage_total": s.current_stage_total,
-                "stage_summary": s.stage_summary,
-                "error_message": s.error_message,
-                "started_at": s.started_at,
-                "completed_at": s.completed_at,
-                "created_at": s.created_at,
-                "updated_at": s.updated_at,
-            }
-            for s in snapshots
-        ],
-        "total": total,
-    }
-    return ServiceProjection(
-        payload=PipelineRunsPageSnapshot(runs=snapshots, total=total),
-        rest_metadata=rest_metadata,
-    )
+    return PipelineRunsPageSnapshot(runs=snapshots, total=total)
 
 
 async def get_pipeline_run(
     session: AsyncSession,
     run_id: str,
-) -> ServiceProjection[PipelineRunSnapshot]:
+) -> PipelineRunSnapshot:
     """Fetch single pipeline run by ID for REST compatibility."""
     run = await get_pipeline_run_by_id(session, run_id)
     if run is None:
         raise AgentQueryError(QueryErrorKind.PIPELINE_RUN_NOT_FOUND, id=run_id)
 
-    snapshot = _to_run_snapshot(run)
-    rest_metadata = {
-        "raw_summary": {
-            "id": snapshot.id,
-            "job_id": snapshot.job_id,
-            "status": snapshot.status,
-            "triggered_by": snapshot.triggered_by,
-            "params": snapshot.params,
-            "current_stage": snapshot.current_stage,
-            "current_stage_processed": snapshot.current_stage_processed,
-            "current_stage_total": snapshot.current_stage_total,
-            "stage_summary": snapshot.stage_summary,
-            "error_message": snapshot.error_message,
-            "started_at": snapshot.started_at,
-            "completed_at": snapshot.completed_at,
-            "created_at": snapshot.created_at,
-            "updated_at": snapshot.updated_at,
-        }
-    }
-    return ServiceProjection(
-        payload=snapshot,
-        rest_metadata=rest_metadata,
-    )
+    return _to_run_snapshot(run)

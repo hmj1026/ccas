@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select
+from sqlalchemy import JSON, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.api.routers import pipeline as pipeline_module
@@ -235,6 +235,32 @@ async def test_pipeline_run_detail_shape(client: AsyncClient, db_session: AsyncS
     ]
     assert body["error_message"] == "boom"
     assert body["triggered_by"] == "api"
+
+    listing = await client.get("/api/pipeline/runs", headers=auth_headers())
+    assert listing.status_code == 200
+    assert listing.json()["data"] == [body]
+
+
+@pytest.mark.asyncio
+async def test_run_reads_default_to_empty_stage_summary_for_legacy_row(
+    client: AsyncClient, db_session: AsyncSession
+):
+    run = _make_run("legacy-1", status=PipelineRunStatus.SUCCEEDED)
+    db_session.add(run)
+    await db_session.flush()
+    await db_session.execute(
+        update(PipelineRun)
+        .where(PipelineRun.id == run.id)
+        .values(stage_summary=JSON.NULL)
+    )
+    await db_session.commit()
+    db_session.expire_all()
+
+    detail = await client.get("/api/pipeline/runs/legacy-1", headers=auth_headers())
+    listing = await client.get("/api/pipeline/runs", headers=auth_headers())
+    assert detail.status_code == listing.status_code == 200
+    assert detail.json()["data"]["stage_summary"] == []
+    assert listing.json()["data"] == [detail.json()["data"]]
 
 
 @pytest.mark.asyncio
