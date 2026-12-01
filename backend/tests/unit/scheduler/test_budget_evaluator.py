@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+from ccas.messaging import TelegramRejectedError
 from ccas.outbox import Outbox
 from ccas.scheduler.budget_evaluator import (
     _current_year_month,
@@ -358,7 +359,7 @@ async def test_does_not_raise_when_telegram_disabled(
 
 
 async def test_swallows_telegram_send_errors(session: AsyncSession):
-    mock_send = AsyncMock(side_effect=RuntimeError("boom"))
+    mock_send = AsyncMock(side_effect=TelegramRejectedError("boom"))
     today, period = _today_period()
     await _seed_bill_with_txns(session, period_ym=period, txns=[(9000, "餐飲")])
 
@@ -383,7 +384,7 @@ async def test_swallows_telegram_send_errors(session: AsyncSession):
 
 async def test_send_failure_leaves_notified_false_and_reattempts(session: AsyncSession):
     """推播失敗 → notified 留 False → 下次重跑會補推（不再永久跳過）。"""
-    mock_send = AsyncMock(side_effect=RuntimeError("boom"))
+    mock_send = AsyncMock(side_effect=TelegramRejectedError("boom"))
     today, period = _today_period()
     bill = await _seed_bill_with_txns(session, period_ym=period, txns=[(9000, "餐飲")])
 

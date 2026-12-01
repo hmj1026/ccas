@@ -1,22 +1,4 @@
-"""通知投遞（Notification delivery）。
-
-所有 Telegram 通知（新帳單通知、付款提醒、預算告警、解析失敗通知）共用同一條
-投遞規則，集中在 :class:`Outbox`：
-
-1. Telegram 未設定 → 不認領，回 ``SKIPPED_UNCONFIGURED``（設定補上後下次補送）。
-2. 先認領（:class:`Claim` ``acquire``），搶不到 → ``ALREADY_DELIVERED``。
-3. 發送；成功 → ``confirm`` 並回 ``SENT``，認領保留，不再重送。
-4. 發送失敗 → ``release`` 認領讓下次執行重試，回 ``FAILED``。認領或釋放本身
-   失敗時記錄例外（釋放失敗的事件需人工確認），不中斷呼叫端批次。
-
-認領紀錄由 ledger adapter 決定（``Claim`` seam 的三個 adapter）：
-
-- :class:`PaymentReminderClaim`：``payment_reminders`` (bill_id, reminder_type)
-  唯一鍵；新帳單通知與付款提醒共用。
-- :class:`BudgetAlertsClaim`：``budget_alerts.notified``；一則訊息涵蓋多筆告警。
-- :class:`ParseFailureClaim`：``staged_attachments.failure_notified_at``；
-  一則訊息涵蓋多份解析失敗的帳單附件。
-"""
+"""Persist notification claims before sending and confirm delivery afterwards."""
 
 from __future__ import annotations
 
@@ -27,11 +9,12 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
-from sqlalchemy import CursorResult, delete, update
+from sqlalchemy import CursorResult, delete, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.sql import ColumnElement
 
-from ccas.messaging import send_message
-from ccas.storage.models import BudgetAlert, PaymentReminder, StagedAttachment
+from ccas.messaging import TelegramRejectedError, send_message
+from ccas.storage.models import Bill, BudgetAlert, PaymentReminder, StagedAttachment
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -48,6 +31,7 @@ class DeliveryStatus(StrEnum):
     SENT = "sent"
     ALREADY_DELIVERED = "already_delivered"
     FAILED = "failed"
+    UNCONFIRMED = "unconfirmed"
     SKIPPED_UNCONFIGURED = "skipped_unconfigured"
 
 
@@ -55,6 +39,10 @@ class DeliveryStatus(StrEnum):
 class DeliveryOutcome:
     status: DeliveryStatus
     error: Exception | None = None
+
+
+class UnconfirmedClaimError(RuntimeError):
+    """A prior attempt holds the event pending confirmation."""
 
 
 class Claim(Protocol):
@@ -111,6 +99,8 @@ class Outbox:
             return DeliveryOutcome(DeliveryStatus.SKIPPED_UNCONFIGURED)
         try:
             acquired = await claim.acquire(self._session)
+        except UnconfirmedClaimError:
+            return DeliveryOutcome(DeliveryStatus.UNCONFIRMED)
         except Exception as exc:
             # 尚未認領成功，無需釋放；清掉失敗的交易即可。
             await self._session.rollback()
@@ -119,11 +109,24 @@ class Outbox:
         if not acquired:
             return DeliveryOutcome(DeliveryStatus.ALREADY_DELIVERED)
         try:
-            await self._transport(render())
+            message = render()
         except Exception as exc:
             await self._release(claim)
             return DeliveryOutcome(DeliveryStatus.FAILED, exc)
-        await self._confirm(claim)
+        try:
+            await self._transport(message)
+        except TelegramRejectedError as exc:
+            await self._release(claim)
+            return DeliveryOutcome(DeliveryStatus.FAILED, exc)
+        except Exception:
+            logger.warning("通知投遞結果未確認，需人工查核: %r", claim)
+            return DeliveryOutcome(DeliveryStatus.UNCONFIRMED)
+        try:
+            await claim.confirm(self._session)
+        except Exception:
+            await self._session.rollback()
+            logger.error("通知送出後確認提交失敗，需人工查核: %r", claim)
+            return DeliveryOutcome(DeliveryStatus.UNCONFIRMED)
         return DeliveryOutcome(DeliveryStatus.SENT)
 
     async def _release(self, claim: Claim) -> None:
@@ -135,14 +138,6 @@ class Outbox:
                 "釋放通知認領失敗，該事件將不會自動重送，需人工確認: %r", claim
             )
 
-    async def _confirm(self, claim: Claim) -> None:
-        try:
-            await claim.confirm(self._session)
-        except Exception:
-            # 訊息已送達，結果仍是 SENT；確認失敗只影響是否被判定為待補送。
-            await self._session.rollback()
-            logger.exception("通知已送出但確認投遞失敗: %r", claim)
-
 
 @dataclass(frozen=True)
 class _TelegramTransport:
@@ -152,7 +147,9 @@ class _TelegramTransport:
     chat_id: str
 
     async def __call__(self, text: str) -> object:
-        return await send_message(self.token, self.chat_id, text)
+        return await send_message(
+            self.token, self.chat_id, text, require_confirmation=True
+        )
 
 
 @dataclass(frozen=True)
@@ -165,12 +162,30 @@ class PaymentReminderClaim:
     async def acquire(self, session: AsyncSession) -> bool:
         stmt = (
             sqlite_insert(PaymentReminder)
-            .values(bill_id=self.bill_id, reminder_type=self.reminder_type)
+            .values(
+                bill_id=self.bill_id,
+                reminder_type=self.reminder_type,
+                delivery_claimed_at=datetime.now(UTC),
+            )
             .on_conflict_do_nothing(index_elements=["bill_id", "reminder_type"])
         )
         result = cast(CursorResult[Any], await session.execute(stmt))
+        if not result.rowcount:
+            pending = await session.scalar(
+                select(PaymentReminder.delivery_claimed_at).where(*self._key())
+            )
+            await session.commit()
+            if pending is not None:
+                raise UnconfirmedClaimError
+            return False
         await session.commit()
-        return result.rowcount > 0
+        return True
+
+    def _key(self) -> tuple[ColumnElement[bool], ColumnElement[bool]]:
+        return (
+            PaymentReminder.bill_id == self.bill_id,
+            PaymentReminder.reminder_type == self.reminder_type,
+        )
 
     async def release(self, session: AsyncSession) -> None:
         await session.execute(
@@ -182,30 +197,67 @@ class PaymentReminderClaim:
         await session.commit()
 
     async def confirm(self, session: AsyncSession) -> None:
-        return None
+        await session.execute(
+            update(PaymentReminder)
+            .where(*self._key())
+            .values(delivery_claimed_at=None, sent_at=datetime.now(UTC))
+        )
+        if self.reminder_type == "new_bill":
+            await session.execute(
+                update(Bill).where(Bill.id == self.bill_id).values(is_notified=True)
+            )
+        await session.commit()
 
 
-@dataclass(frozen=True)
+@dataclass
 class BudgetAlertsClaim:
-    """以 ``budget_alerts.notified`` 認領；一則訊息涵蓋多筆告警。
+    """Claim each still-eligible budget alert in the aggregate."""
 
-    告警列在投遞前已 commit（``notified=False``），故 ``acquire`` 不是原子操作：
-    前提是預算評估只由單一 APScheduler 行程執行。若改為多個 worker 並行評估，
-    須改為原子認領，否則可能重複發送。
-    """
-
-    alerts: Sequence[BudgetAlert]
+    alerts: Sequence[BudgetAlert] = field(repr=False)
+    claimed_ids: list[int] = field(default_factory=list)
 
     async def acquire(self, session: AsyncSession) -> bool:
-        return any(not alert.notified for alert in self.alerts)
+        ids = [alert.id for alert in self.alerts]
+        result = await session.execute(
+            update(BudgetAlert)
+            .where(
+                BudgetAlert.id.in_(ids),
+                BudgetAlert.notified.is_(False),
+                BudgetAlert.delivery_claimed_at.is_(None),
+            )
+            .values(delivery_claimed_at=datetime.now(UTC))
+            .returning(BudgetAlert.id)
+        )
+        self.claimed_ids = sorted(result.scalars().all())
+        pending = None
+        if not self.claimed_ids:
+            pending = await session.scalar(
+                select(BudgetAlert.id)
+                .where(
+                    BudgetAlert.id.in_(ids),
+                    BudgetAlert.delivery_claimed_at.is_not(None),
+                )
+                .limit(1)
+            )
+        await session.commit()
+        if pending is not None:
+            raise UnconfirmedClaimError
+        return bool(self.claimed_ids)
 
     async def release(self, session: AsyncSession) -> None:
-        # notified 維持 False → 下次評估補送。
-        return None
+        await session.execute(
+            update(BudgetAlert)
+            .where(BudgetAlert.id.in_(self.claimed_ids))
+            .values(delivery_claimed_at=None)
+        )
+        await session.commit()
 
     async def confirm(self, session: AsyncSession) -> None:
-        for alert in self.alerts:
-            alert.notified = True
+        await session.execute(
+            update(BudgetAlert)
+            .where(BudgetAlert.id.in_(self.claimed_ids))
+            .values(notified=True, delivery_claimed_at=None)
+        )
         await session.commit()
 
 
@@ -228,14 +280,27 @@ class ParseFailureClaim:
             .where(
                 StagedAttachment.id.in_(self.attachment_ids),
                 StagedAttachment.failure_notified_at.is_(None),
+                StagedAttachment.failure_delivery_claimed_at.is_(None),
             )
-            .values(failure_notified_at=datetime.now(UTC))
+            .values(failure_delivery_claimed_at=datetime.now(UTC))
             .returning(StagedAttachment.id)
             .execution_options(synchronize_session=False)
         )
         result = await session.execute(stmt)
         self.claimed_ids = sorted(result.scalars().all())
+        pending = None
+        if not self.claimed_ids:
+            pending = await session.scalar(
+                select(StagedAttachment.id)
+                .where(
+                    StagedAttachment.id.in_(self.attachment_ids),
+                    StagedAttachment.failure_delivery_claimed_at.is_not(None),
+                )
+                .limit(1)
+            )
         await session.commit()
+        if pending is not None:
+            raise UnconfirmedClaimError
         return bool(self.claimed_ids)
 
     async def release(self, session: AsyncSession) -> None:
@@ -244,10 +309,17 @@ class ParseFailureClaim:
         await session.execute(
             update(StagedAttachment)
             .where(StagedAttachment.id.in_(self.claimed_ids))
-            .values(failure_notified_at=None)
+            .values(failure_delivery_claimed_at=None)
             .execution_options(synchronize_session=False)
         )
         await session.commit()
 
     async def confirm(self, session: AsyncSession) -> None:
-        return None
+        await session.execute(
+            update(StagedAttachment)
+            .where(StagedAttachment.id.in_(self.claimed_ids))
+            .values(
+                failure_delivery_claimed_at=None, failure_notified_at=datetime.now(UTC)
+            )
+        )
+        await session.commit()

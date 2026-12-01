@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from ccas.bot.job import NEW_BILL_REMINDER_TYPE, run_notify_job
+from ccas.messaging import TelegramRejectedError
 from ccas.outbox import Outbox
 from ccas.storage.models import Base, Bill, PaymentReminder
 
@@ -106,7 +107,9 @@ class TestNotifyIdempotency:
     async def test_send_failure_releases_claim_for_retry(self, session: AsyncSession):
         """發送失敗必須釋放 claim，下次執行要補送剛好一次。"""
         bill_id = await _seed_bill(session)
-        mock_send = AsyncMock(side_effect=[RuntimeError("telegram down"), {"ok": True}])
+        mock_send = AsyncMock(
+            side_effect=[TelegramRejectedError("telegram down"), {"ok": True}]
+        )
 
         outbox = Outbox(session, mock_send)
         first = await run_notify_job(session, outbox=outbox)

@@ -131,9 +131,11 @@ async def evaluate_budgets(
         thresholds: list[int] = sorted({budget.alert_threshold_percent, 100})
         for tier in thresholds:
             existing_alert = existing_map.get((budget.id, tier))
-            # 已完成（notified=True）才算已通知 → 跳過。notified=False 代表
-            # 「已建立但推播未成功」，需重用該 row 補推（不重複建立）。
-            if existing_alert is not None and existing_alert.notified:
+            # 已確認投遞與結果未確認的告警均略過。
+            if existing_alert is not None and (
+                existing_alert.notified
+                or existing_alert.delivery_claimed_at is not None
+            ):
                 continue
             if not assessment.reaches(tier):
                 continue
@@ -163,9 +165,13 @@ async def evaluate_budgets(
     if outbox is None:
         outbox = Outbox.from_settings(get_settings(), session)
     alerts = [alert for _budget, alert in triggered]
+    claim = BudgetAlertsClaim(alerts)
+    by_id = {alert.id: (budget, alert) for budget, alert in triggered}
     outcome = await outbox.deliver(
-        BudgetAlertsClaim(alerts),
-        lambda: _format_aggregated_message(period, triggered),
+        claim,
+        lambda: _format_aggregated_message(
+            period, [by_id[i] for i in claim.claimed_ids]
+        ),
     )
     match outcome.status:
         case DeliveryStatus.SENT:
@@ -175,7 +181,7 @@ async def evaluate_budgets(
                 "Telegram disabled; %d budget alert(s) recorded without push",
                 len(alerts),
             )
-        case DeliveryStatus.FAILED:
+        case DeliveryStatus.FAILED | DeliveryStatus.UNCONFIRMED:
             # notified 留 False，alert rows 已持久化，下次重跑會補推。
             logger.warning("Failed to send budget alert message: %s", outcome.error)
         case DeliveryStatus.ALREADY_DELIVERED:
