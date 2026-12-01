@@ -19,7 +19,7 @@ scope_ref 驗證規則：
 from __future__ import annotations
 
 from datetime import UTC, date, datetime
-from typing import Any, cast, get_args
+from typing import cast, get_args
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import delete, select
@@ -35,9 +35,8 @@ from ccas.api.schemas import (
     BudgetScopeLiteral,
     BudgetUpdateRequest,
 )
-from ccas.budget_assessment import assess_budgets
-from ccas.services.budgets import budget_status
-from ccas.services.schemas import BudgetStatus
+from ccas.budget_assessment import BudgetAssessmentResult, assess_budgets
+from ccas.services.budgets import BudgetRead, budget_status
 from ccas.storage.database import get_db_session
 from ccas.storage.models import (
     BankConfig,
@@ -50,36 +49,15 @@ from ccas.storage.models import (
 router = APIRouter(prefix="/api/budgets", tags=["budgets"], route_class=AgentQueryRoute)
 
 
-def _agent_budget_to_item(
-    b: BudgetStatus,
-    rest_metadata: dict[str, Any],
-) -> BudgetItem:
-    meta = rest_metadata.get(str(b.id), {})
-    created_at = meta.get("created_at")
-    updated_at = meta.get("updated_at")
-
-    current_period: BudgetCurrentPeriod | None = None
-    if b.current_period is not None:
-        current_period = BudgetCurrentPeriod(
-            budget_id=b.id,
-            period_year_month=b.current_period.period_year_month,
-            amount_ntd=int(b.current_period.amount.value),
-            current_amount_ntd=int(b.current_period.current_amount.value),
-            percent=b.current_period.percent,
-            threshold_breached=b.current_period.threshold_breached,
-            alert_threshold_percent=b.current_period.alert_threshold_percent,
-        )
-
-    return BudgetItem(
-        id=b.id,
-        scope=_scope_str(b.scope),
-        scope_ref=b.scope_ref,
-        amount_ntd=int(b.amount.value),
-        alert_threshold_percent=b.alert_threshold_percent,
-        enabled=b.enabled,
-        created_at=created_at,
-        updated_at=updated_at,
-        current_period=current_period,
+def _current_period_item(assessment: BudgetAssessmentResult) -> BudgetCurrentPeriod:
+    return BudgetCurrentPeriod(
+        budget_id=assessment.budget_id,
+        period_year_month=assessment.period_year_month,
+        amount_ntd=assessment.amount_ntd,
+        current_amount_ntd=assessment.spent_amount_ntd,
+        percent=assessment.percent,
+        threshold_breached=assessment.threshold_breached,
+        alert_threshold_percent=assessment.alert_threshold_percent,
     )
 
 
@@ -95,9 +73,7 @@ def _scope_str(scope: BudgetScope | str) -> BudgetScopeLiteral:
     return cast(BudgetScopeLiteral, val)
 
 
-def _to_item(
-    b: Budget, current_period: BudgetCurrentPeriod | None = None
-) -> BudgetItem:
+def _to_item(b: BudgetRead) -> BudgetItem:
     return BudgetItem(
         id=b.id,
         scope=_scope_str(b.scope),
@@ -107,7 +83,11 @@ def _to_item(
         enabled=b.enabled,
         created_at=b.created_at,
         updated_at=b.updated_at,
-        current_period=current_period,
+        current_period=(
+            _current_period_item(b.current_period)
+            if b.current_period is not None
+            else None
+        ),
     )
 
 
@@ -159,12 +139,7 @@ async def list_budgets(
         include_current_period=include_current_period,
     )
 
-    return ApiResponse(
-        data=[
-            _agent_budget_to_item(b, projection.rest_metadata)
-            for b in projection.payload.data
-        ]
-    )
+    return ApiResponse(data=[_to_item(b) for b in projection.rest_items])
 
 
 @router.post(
@@ -189,7 +164,7 @@ async def create_budget(
     session.add(b)
     await session.commit()
     await session.refresh(b)
-    return ApiResponse(data=_to_item(b))
+    return ApiResponse(data=_to_item(BudgetRead.from_budget(b)))
 
 
 @router.put("/{budget_id}", response_model=ApiResponse[BudgetItem])
@@ -221,7 +196,7 @@ async def update_budget(
 
     await session.commit()
     await session.refresh(b)
-    return ApiResponse(data=_to_item(b))
+    return ApiResponse(data=_to_item(BudgetRead.from_budget(b)))
 
 
 @router.delete("/{budget_id}", response_model=ApiResponse[dict[str, int]])
@@ -323,14 +298,4 @@ async def get_current_period(
 
     period = _current_year_month()
     assessment = (await assess_budgets(session, [b], period))[b.id]
-    return ApiResponse(
-        data=BudgetCurrentPeriod(
-            budget_id=assessment.budget_id,
-            period_year_month=assessment.period_year_month,
-            amount_ntd=assessment.amount_ntd,
-            current_amount_ntd=assessment.spent_amount_ntd,
-            percent=assessment.percent,
-            threshold_breached=assessment.threshold_breached,
-            alert_threshold_percent=assessment.alert_threshold_percent,
-        )
-    )
+    return ApiResponse(data=_current_period_item(assessment))
