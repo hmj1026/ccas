@@ -15,7 +15,6 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
 
-from sqlalchemy import inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.config import get_settings
@@ -29,6 +28,7 @@ from ccas.parser.result import (
     finalize_parse_result,
     is_parse_result_acceptable,
 )
+from ccas.shared.attachment_persistence import persist_attachment_batch
 from ccas.shared.pipeline_types import PipelineOptions
 from ccas.shared.progress import NoopProgressReporter, ProgressReporter
 from ccas.storage.models import Bill, StagedAttachment, StagedAttachmentStatus
@@ -597,81 +597,42 @@ class ParserIntake:
                 session, bank_code
             )
 
-        processed = 0
-        for attachment in attachments:
-            # A rollback for an earlier item expires every object in the
-            # session; reload this one before reading it (see decryptor.job).
-            if inspect(attachment).expired:
-                await session.refresh(attachment)
-            label = f"{attachment.bank_code}/{attachment.original_filename}"
-            counts_before = (
-                summary.parsed_count,
-                summary.skipped_count,
-                summary.failed_count,
-                len(summary.errors),
+        async def process(attachment: StagedAttachment) -> ParseSummary:
+            item = ParseSummary()
+            await self.process_one(
+                session,
+                attachment,
+                item,
+                active_version_cache.get(attachment.bank_code),
+                force=force,
             )
-            try:
-                await self.process_one(
-                    session,
-                    attachment,
-                    summary,
-                    active_version_cache.get(attachment.bank_code),
-                    force=force,
-                )
-                # Per-item commit: a mid-batch crash must not lose already-processed
-                # rows (and must not desync disk vs DB).
-                await session.commit()
-            except Exception as exc:
-                # Roll back only this item's uncommitted changes, count it as a
-                # failure (undoing this item's partial counts), persist
-                # parse_failed, then continue with the next attachment.
-                await session.rollback()
-                (
-                    summary.parsed_count,
-                    summary.skipped_count,
-                    summary.failed_count,
-                    errors_before,
-                ) = counts_before
-                del summary.errors[errors_before:]
-                error_msg = (
-                    f"parse persistence failed ({label}): {type(exc).__name__}: {exc}"
-                )
-                summary.failed_count += 1
-                summary.errors.append(error_msg)
-                logger.exception(
-                    "parse item failed unexpectedly (%s); rolled back, continuing",
-                    label,
-                )
-                try:
-                    # Setting attributes on the expired object is safe (only
-                    # reads lazy-load); the flush writes by primary key.
-                    await self.persistence.set_status(
-                        session,
-                        attachment,
-                        status=StagedAttachmentStatus.PARSE_FAILED,
-                        error_reason=error_msg,
-                    )
-                    await session.commit()
-                except Exception:
-                    await session.rollback()
-                    logger.exception(
-                        "failed to persist parse_failed status (%s); continuing",
-                        label,
-                    )
-            finally:
-                processed += 1
-                # Progress reporting is pure UI and non-business-critical: a
-                # reporter failure must not abort the loop or roll back the
-                # already-committed item. Swallow-with-log is deliberate here
-                # (logged, so not a silent failure).
-                try:
-                    await reporter.stage_item_done("parse", processed=processed)
-                except Exception:
-                    logger.warning(
-                        "parse progress reporting failed (processed=%d); continuing",
-                        processed,
-                        exc_info=True,
-                    )
+            return item
+
+        async def record_failure(attachment: StagedAttachment, message: str) -> None:
+            await self.persistence.set_status(
+                session,
+                attachment,
+                status=StagedAttachmentStatus.PARSE_FAILED,
+                error_reason=message,
+            )
+
+        def accept(item: ParseSummary) -> None:
+            summary.parsed_count += item.parsed_count
+            summary.skipped_count += item.skipped_count
+            summary.failed_count += item.failed_count
+            summary.errors.extend(item.errors)
+
+        persistence_failures = await persist_attachment_batch(
+            session,
+            attachments,
+            "parse",
+            reporter,
+            process=process,
+            record_failure=record_failure,
+            accept=accept,
+            errors=summary.errors,
+        )
+        summary.failed_count += persistence_failures
 
         logger.info(
             "Parsing 完成：%d 解析, %d 略過, %d 失敗",
