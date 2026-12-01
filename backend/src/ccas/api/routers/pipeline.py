@@ -4,7 +4,6 @@
 """
 
 import logging
-from typing import Any, cast
 
 from fastapi import APIRouter, Depends, Response
 from fastapi.responses import JSONResponse
@@ -19,9 +18,7 @@ from ccas.api.schemas import (
     PaginatedResponse,
     PaginationMeta,
     PipelineRunDetail,
-    PipelineRunStatusLiteral,
     PipelineRunSummary,
-    PipelineStageEntry,
     PipelineTriggerData,
     PipelineTriggerRequest,
 )
@@ -43,7 +40,6 @@ from ccas.services.pipeline import (
 from ccas.services.schemas import PipelineStatus
 from ccas.storage.database import get_db_session
 from ccas.storage.models import (
-    PipelineRun,
     PipelineRunStatus,
 )
 
@@ -100,50 +96,6 @@ async def trigger_pipeline(
     )
 
 
-def _stage_entries(raw: list[dict[str, Any]] | None) -> list[PipelineStageEntry]:
-    return [PipelineStageEntry.model_validate(item) for item in (raw or [])]
-
-
-def _raw_summary_to_item(raw: dict[str, Any]) -> PipelineRunSummary:
-    status = cast(PipelineRunStatusLiteral, raw["status"])
-    return PipelineRunSummary(
-        id=raw["id"],
-        job_id=raw["job_id"],
-        status=status,
-        triggered_by=raw["triggered_by"],
-        params=raw["params"],
-        current_stage=raw["current_stage"],
-        current_stage_processed=raw["current_stage_processed"],
-        current_stage_total=raw["current_stage_total"],
-        stage_summary=_stage_entries(raw.get("stage_summary")),
-        error_message=raw["error_message"],
-        started_at=raw["started_at"],
-        completed_at=raw["completed_at"],
-        created_at=raw["created_at"],
-        updated_at=raw["updated_at"],
-    )
-
-
-def _run_summary(row: PipelineRun) -> PipelineRunSummary:
-    status = cast(PipelineRunStatusLiteral, row.status)
-    return PipelineRunSummary(
-        id=row.id,
-        job_id=row.job_id,
-        status=status,
-        triggered_by=row.triggered_by,
-        params=row.params,
-        current_stage=row.current_stage,
-        current_stage_processed=row.current_stage_processed,
-        current_stage_total=row.current_stage_total,
-        stage_summary=_stage_entries(row.stage_summary),
-        error_message=row.error_message,
-        started_at=row.started_at,
-        completed_at=row.completed_at,
-        created_at=row.created_at,
-        updated_at=row.updated_at,
-    )
-
-
 @router.get("/status", response_model=ApiResponse[PipelineStatus])
 async def get_pipeline_status(
     session: AsyncSession = Depends(get_db_session),
@@ -168,18 +120,20 @@ async def list_pipeline_runs(
     回應採統一 ``PaginatedResponse`` 信封。為向下相容仍保留 ``X-Total-Count``
     header（未過濾的總筆數）。page < 1 或 page_size 超出 1-100 回 422。
     """
-    projection = await service_list_pipeline_runs(
+    page = await service_list_pipeline_runs(
         session,
         status=status,
         page=pagination.page,
         page_size=pagination.page_size,
     )
 
-    total = projection.rest_metadata["total"]
-    raw_summaries = projection.rest_metadata["raw_summaries"]
+    total = page.total
     response.headers["X-Total-Count"] = str(total)
     return PaginatedResponse(
-        data=[_raw_summary_to_item(r) for r in raw_summaries],
+        data=[
+            PipelineRunSummary.model_validate(run, from_attributes=True)
+            for run in page.runs
+        ],
         pagination=PaginationMeta(
             page=pagination.page,
             page_size=pagination.page_size,
@@ -197,8 +151,5 @@ async def get_pipeline_run(
     session: AsyncSession = Depends(get_db_session),
 ) -> ApiResponse[PipelineRunDetail]:
     """取得單筆 pipeline 執行紀錄詳情。"""
-    projection = await service_get_pipeline_run(session, run_id)
-
-    raw = projection.rest_metadata["raw_summary"]
-    summary = _raw_summary_to_item(raw)
-    return ApiResponse(data=PipelineRunDetail.model_validate(summary.model_dump()))
+    run = await service_get_pipeline_run(session, run_id)
+    return ApiResponse(data=PipelineRunDetail.model_validate(run, from_attributes=True))
