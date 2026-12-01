@@ -4,7 +4,8 @@ import os
 from datetime import datetime
 from unittest.mock import MagicMock, patch
 
-from sqlalchemy import select
+import pikepdf
+from sqlalchemy import inspect, select
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
@@ -14,6 +15,7 @@ from sqlalchemy.ext.asyncio import (
 from ccas.decryptor.decrypt import DecryptionError, DecryptResult
 from ccas.decryptor.job import run_decryption_job
 from ccas.ingestor.staging import resolve_staged_path
+from ccas.pipeline.options import PipelineOptions
 from ccas.storage.models import Base, StagedAttachment
 from tests.integration.conftest import fail_first_commit
 
@@ -357,3 +359,87 @@ class TestCommitFailure:
             assert statuses == {"att-1": "decrypt_failed", "att-2": "decrypted"}
 
         await engine.dispose()
+
+    @patch("ccas.decryptor.job.asyncio.to_thread")
+    @patch("ccas.decryptor.job.get_settings")
+    async def test_refresh_failure_does_not_break_following_attachments(
+        self, mock_get_settings, mock_to_thread, monkeypatch
+    ):
+        """rollback expires every ORM object; the next attachment must still run."""
+        engine, session_factory = await _create_test_session()
+        async with session_factory() as session:
+            session.add(
+                _make_attachment("CTBC", "msg-1", "att-1", staged_path="/tmp/1.pdf")
+            )
+            session.add(
+                _make_attachment("CTBC", "msg-2", "att-2", staged_path="/tmp/2.pdf")
+            )
+            session.add(
+                _make_attachment("CTBC", "msg-3", "att-3", staged_path="/tmp/3.pdf")
+            )
+            await session.commit()
+
+            mock_settings = MagicMock()
+            mock_settings.get_pdf_password.return_value = "pw"
+            mock_settings.staging_dir = TEST_STAGING_DIR
+            mock_get_settings.return_value = mock_settings
+
+            async def fake_to_thread(fn, *args):
+                return DecryptResult(needed_decryption=True)
+
+            mock_to_thread.side_effect = fake_to_thread
+
+            fail_first_commit(monkeypatch, session)
+            refresh = session.refresh
+
+            async def fail_second_attachment(instance, *args, **kwargs):
+                if inspect(instance).identity == (2,):
+                    raise RuntimeError("injected refresh failure")
+                await refresh(instance, *args, **kwargs)
+
+            monkeypatch.setattr(session, "refresh", fail_second_attachment)
+            summary = await run_decryption_job(session)
+
+            assert summary.failed_count == 2
+            assert summary.decrypted_count == 1
+            rows = await session.execute(
+                select(StagedAttachment.gmail_attachment_id, StagedAttachment.status)
+            )
+            statuses = {att_id: status for att_id, status in rows.all()}
+            assert statuses == {
+                "att-1": "decrypt_failed",
+                "att-2": "staged",
+                "att-3": "decrypted",
+            }
+
+        await engine.dispose()
+
+    @patch("ccas.decryptor.job.get_settings")
+    async def test_force_retry_passes_through_pdf_after_commit_failure(
+        self, mock_get_settings, tmp_path, monkeypatch
+    ):
+        path = tmp_path / "statement.pdf"
+        with pikepdf.Pdf.new() as pdf:
+            pdf.add_blank_page()
+            pdf.save(path, encryption=pikepdf.Encryption(owner="owner", user="pw"))
+        mock_get_settings.return_value.staging_dir = tmp_path
+        mock_get_settings.return_value.get_pdf_password.return_value = "pw"
+        engine, session_factory = await _create_test_session()
+        try:
+            async with session_factory() as session:
+                session.add(
+                    _make_attachment("CTBC", "msg", "att", staged_path=path.name)
+                )
+                await session.commit()
+                fail_first_commit(monkeypatch, session)
+                first = await run_decryption_job(session)
+                assert (first.decrypted_count, first.failed_count) == (0, 1)
+                with pikepdf.Pdf.open(path) as pdf:
+                    assert not pdf.is_encrypted
+                second = await run_decryption_job(session, PipelineOptions(force=True))
+                assert (second.passthrough_count, second.failed_count) == (1, 0)
+                assert (
+                    await session.scalar(select(StagedAttachment.status)) == "decrypted"
+                )
+        finally:
+            await engine.dispose()
