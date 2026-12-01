@@ -257,6 +257,28 @@ class TestBudgetAlertsClaim:
         notified = (await session.execute(select(BudgetAlert.notified))).scalars()
         assert list(notified) == [False, False]
 
+    async def test_confirm_failure_holds_budget_alerts_on_next_run(
+        self, session: AsyncSession
+    ):
+        alerts = await self._seed_alerts(session, notified=False)
+        transport = FakeTransport()
+
+        class BrokenConfirm(BudgetAlertsClaim):
+            async def confirm(self, session: AsyncSession) -> None:
+                raise RuntimeError("commit failed")
+
+        first = await Outbox(session, transport).deliver(
+            BrokenConfirm(alerts), lambda: "budget"
+        )
+        candidates = list((await session.scalars(select(BudgetAlert))).all())
+        second = await Outbox(session, transport).deliver(
+            BudgetAlertsClaim(candidates), lambda: "repeat"
+        )
+
+        assert first.status is second.status is DeliveryStatus.UNCONFIRMED
+        assert transport.sent == ["budget"]
+        assert all(not alert.notified for alert in candidates)
+
     async def test_all_notified_is_already_delivered(self, session: AsyncSession):
         alerts = await self._seed_alerts(session, notified=True)
         transport = FakeTransport()
@@ -332,3 +354,22 @@ class TestParseFailureClaim:
         )
         assert outcome.status is DeliveryStatus.ALREADY_DELIVERED
         assert transport.sent == []
+
+
+async def test_ambiguous_send_retains_claim_across_runs(session: AsyncSession):
+    bill_id = await _seed_bill(session)
+    attempts = []
+
+    async def time_out(message: str) -> None:
+        attempts.append(message)
+        raise TimeoutError("no response")
+
+    first = await Outbox(session, time_out).deliver(
+        PaymentReminderClaim(bill_id, "1day"), lambda: "first"
+    )
+    second = await Outbox(session, time_out).deliver(
+        PaymentReminderClaim(bill_id, "1day"), lambda: "second"
+    )
+
+    assert attempts == ["first"]
+    assert first.status.value == second.status.value == "unconfirmed"

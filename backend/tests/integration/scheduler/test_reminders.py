@@ -11,6 +11,7 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ccas.messaging import TelegramRejectedError
 from ccas.outbox import Outbox
 from ccas.scheduler.reminders import send_payment_reminders
 from ccas.storage.models import BankConfig, Bill, PaymentReminder
@@ -40,7 +41,7 @@ class TestClaimBeforeSend:
         bill = await _seed_bill(db_session, due_date=today + timedelta(days=3))
 
         # 第一次：send 失敗 → 不留下 claim
-        failing = AsyncMock(side_effect=RuntimeError("telegram down"))
+        failing = AsyncMock(side_effect=TelegramRejectedError("telegram down"))
         result1 = await send_payment_reminders(
             db_session, today=today, outbox=Outbox(db_session, failing)
         )
@@ -67,7 +68,9 @@ class TestClaimBeforeSend:
         second = await _seed_bill(
             db_session, bank_code="ESUN", due_date=today + timedelta(days=3)
         )
-        transport = AsyncMock(side_effect=[RuntimeError("telegram down"), None])
+        transport = AsyncMock(
+            side_effect=[TelegramRejectedError("telegram down"), None]
+        )
 
         result = await send_payment_reminders(
             db_session, today=today, outbox=Outbox(db_session, transport)

@@ -93,16 +93,18 @@ async def send_payment_reminders(
 
     for days_ahead, reminder_type in [(3, "3day"), (1, "1day")]:
         target_date = today + timedelta(days=days_ahead)
-        bills = await _fetch_unpaid_bills_due_on(session, target_date)
+        bills = [
+            (bill.id, bill.bank_code, bill.total_amount, bill.due_date)
+            for bill in await _fetch_unpaid_bills_due_on(session, target_date)
+        ]
 
-        for bill in bills:
-            bill_id = bill.id
-            bank_name = bank_names.get(bill.bank_code, bill.bank_code)
+        for bill_id, bank_code, amount, due_date in bills:
+            bank_name = bank_names.get(bank_code, bank_code)
             render = partial(
                 render_due_reminder,
                 bank_name,
-                bill.total_amount,
-                bill.due_date,
+                amount,
+                due_date,
                 bill_id,
                 days_ahead,
             )
@@ -120,7 +122,7 @@ async def send_payment_reminders(
                     )
                 case DeliveryStatus.ALREADY_DELIVERED:
                     skipped += 1
-                case DeliveryStatus.FAILED:
+                case DeliveryStatus.FAILED | DeliveryStatus.UNCONFIRMED:
                     logger.error(
                         "Failed to send %s reminder for bill #%d: %s",
                         reminder_type,

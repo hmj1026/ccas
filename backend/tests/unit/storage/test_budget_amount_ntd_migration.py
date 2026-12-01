@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 from alembic.config import Config
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import create_engine, inspect, text
 
 from alembic import command
 
@@ -102,3 +102,50 @@ def test_budget_amount_ntd_rename_up_down_up(
     command.upgrade(cfg, "head")
     assert "amount_ntd" in _columns(db_path, "budgets")
     assert "current_amount_ntd" in _columns(db_path, "budget_alerts")
+
+
+def test_notification_claims_migrate_existing_attachment(
+    alembic_scratch: tuple[Config, Path],
+) -> None:
+    cfg, db_path = alembic_scratch
+    command.upgrade(cfg, "a8c3f1d7e520")
+    engine = create_engine(f"sqlite:///{db_path}")
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text("""
+                INSERT INTO staged_attachments
+                (bank_code, gmail_message_id, gmail_attachment_id, message_date,
+                 original_filename, status, created_at, failure_notified_at)
+                VALUES ('CTBC', 'm', 'a', CURRENT_TIMESTAMP, 'bill.pdf',
+                        'parse_failed', CURRENT_TIMESTAMP, '2026-05-01')
+            """)
+            )
+        command.upgrade(cfg, "076d4249c6f3")
+        with engine.begin() as conn:
+            assert conn.execute(
+                text("""
+                SELECT failure_notified_at, failure_delivery_claimed_at
+                FROM staged_attachments
+            """)
+            ).one() == ("2026-05-01", None)
+            conn.execute(
+                text("""
+                UPDATE staged_attachments
+                SET failure_delivery_claimed_at = CURRENT_TIMESTAMP
+            """)
+            )
+        with pytest.raises(RuntimeError, match="outstanding notification claims"):
+            command.downgrade(cfg, "a8c3f1d7e520")
+        with engine.begin() as conn:
+            conn.execute(
+                text("""
+                UPDATE staged_attachments SET failure_delivery_claimed_at = NULL
+            """)
+            )
+        command.downgrade(cfg, "a8c3f1d7e520")
+        assert "failure_delivery_claimed_at" not in _columns(
+            db_path, "staged_attachments"
+        )
+    finally:
+        engine.dispose()

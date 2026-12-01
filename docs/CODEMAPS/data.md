@@ -75,11 +75,12 @@ bank_code (str, UQ), bank_name, gmail_filter, pdf_password_rule?, active_parser_
 | staged_path | str? | 相對 STAGING_DIR 路徑 |
 | status | str | staged/decrypted/decrypt_failed/parsed/parse_skipped/parse_failed/manual_review_needed/failed/fetch_expired |
 | error_reason | str? | |
-| failure_notified_at | datetime? | 解析失敗通知的認領紀錄（`ParseFailureClaim`）；非空代表已通知 |
+| failure_notified_at | datetime? | 解析失敗通知的送達確認 |
+| failure_delivery_claimed_at | datetime? | 發送前的認領，保留供查核 |
 | **UQ** | (gmail_message_id, gmail_part_id) | |
 
 ### payment_reminders
-bill_id (FK), reminder_type, sent_at | **UQ** (bill_id, reminder_type)
+bill_id (FK), reminder_type, sent_at, delivery_claimed_at? | **UQ** (bill_id, reminder_type)
 
 ### reminder_settings  *(每張 bill 可選擇覆寫預設提醒策略)*
 | Column | Type | Notes |
@@ -195,3 +196,4 @@ PipelineRun (no FK，獨立紀錄)
 | 7f3ae66246a3 | Add bank_login_credentials |
 | d4e7f2a1b9c3 | Add bills parse metadata (`parse_method`, `parse_confidence`, `needs_review`, `review_reasons`) |
 | a8c3f1d7e520 | Add staged_attachments.failure_notified_at（既有 parse_failed 回填為已通知） |
+| 076d4249c6f3 | Persist unconfirmed notification claims on reminders, alerts and attachments |

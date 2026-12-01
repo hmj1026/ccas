@@ -8,6 +8,7 @@ from collections.abc import Generator
 import pytest
 
 from ccas.config import get_settings
+from ccas.messaging import TelegramRejectedError
 
 
 @pytest.fixture(autouse=True)
@@ -36,5 +37,5 @@ class FakeTransport:
     async def __call__(self, text: str) -> None:
         if self._fail_times > 0:
             self._fail_times -= 1
-            raise RuntimeError("telegram down")
+            raise TelegramRejectedError("telegram down")
         self.sent.append(text)

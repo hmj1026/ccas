@@ -11,6 +11,7 @@ import pytest
 
 from ccas.messaging import (
     ParseFailureLine,
+    TelegramRejectedError,
     render_due_reminder,
     render_new_bill_notification,
     render_parse_failure_notification,
@@ -219,3 +220,22 @@ class TestRenderParseFailureNotification:
         assert "…及其他 5 份" in result
         assert "25 份" in result
         assert len(result) < 4096
+
+
+@pytest.mark.parametrize(
+    ("status", "error"),
+    [(429, TelegramRejectedError), (503, RuntimeError)],
+)
+async def test_confirmation_mode_sends_only_once(status, error):
+    transport = _MockTransport([status, 200])
+    async with httpx.AsyncClient(transport=transport) as client:
+        with pytest.raises(error) as result:
+            await send_message(
+                "test",
+                "chat",
+                "message",
+                http_client=client,
+                require_confirmation=True,
+            )
+    assert type(result.value) is error
+    assert transport.call_count == 1

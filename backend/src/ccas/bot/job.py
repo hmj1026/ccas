@@ -143,10 +143,8 @@ async def _notify_new_bill(
         case DeliveryStatus.SENT:
             summary.sent_count += 1
             logger.info("通知成功: bill #%d (%s/%s)", bill_id, bill_code, bill_month)
-            await _mark_notified(session, bill_id)
         case DeliveryStatus.ALREADY_DELIVERED:
-            # 認領已存在：先前已送出但 is_notified 更新遺失，或先前釋放認領失敗
-            # （已由 Outbox 記錄）。不再發送，補上旗標讓帳單不再被重複掃描。
+            # 舊版已投遞紀錄可能缺少帳單旗標，沿用既有補寫行為。
             logger.info(
                 "通知 claim 已存在，跳過: bill #%d (%s/%s)",
                 bill_id,
@@ -154,7 +152,7 @@ async def _notify_new_bill(
                 bill_month,
             )
             await _mark_notified(session, bill_id)
-        case DeliveryStatus.FAILED:
+        case DeliveryStatus.FAILED | DeliveryStatus.UNCONFIRMED:
             _record_failure(summary, f"bill #{bill_id}", outcome.error)
         case DeliveryStatus.SKIPPED_UNCONFIGURED:
             pass  # run_notify_job 已在未設定時提早返回。
@@ -189,6 +187,7 @@ async def _fetch_unnotified_parse_failures(
         .where(
             StagedAttachment.status == StagedAttachmentStatus.PARSE_FAILED,
             StagedAttachment.failure_notified_at.is_(None),
+            StagedAttachment.failure_delivery_claimed_at.is_(None),
         )
         .order_by(StagedAttachment.id)
     )
@@ -222,7 +221,7 @@ async def _notify_parse_failures(
         case DeliveryStatus.SENT:
             summary.sent_count += 1
             logger.info("解析失敗通知成功: %d 份附件", len(claim.claimed_ids))
-        case DeliveryStatus.FAILED:
+        case DeliveryStatus.FAILED | DeliveryStatus.UNCONFIRMED:
             _record_failure(summary, "parse failures", outcome.error)
         case DeliveryStatus.ALREADY_DELIVERED | DeliveryStatus.SKIPPED_UNCONFIGURED:
             pass  # 已由其他執行認領，或 Telegram 未設定（已提早返回）。

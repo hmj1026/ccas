@@ -246,12 +246,14 @@ class StagedAttachment(Base):
         Text, server_default="attachment", nullable=False
     )
     error_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
-    # 解析失敗通知的認領紀錄（見 ccas.outbox.ParseFailureClaim）：非空代表該附件
-    # 的解析失敗已通知（或正由某次投遞認領），parser 重試仍失敗時不重送。
+    # 有值代表解析失敗通知已確認投遞。
     failure_notified_at: Mapped[datetime | None] = mapped_column(
         DateTime, nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    failure_delivery_claimed_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True
+    )
 
 
 class PaymentReminder(Base):
@@ -273,6 +275,9 @@ class PaymentReminder(Base):
     )
     reminder_type: Mapped[str] = mapped_column(Text, nullable=False)
     sent_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    delivery_claimed_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True
+    )
 
 
 class ReminderChannel(StrEnum):
@@ -669,5 +674,8 @@ class BudgetAlert(Base):
     # 視為已完成。
     notified: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("0")
+    )
+    delivery_claimed_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True
     )
     acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

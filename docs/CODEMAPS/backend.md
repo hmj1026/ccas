@@ -174,7 +174,7 @@ source tree and the central as-built document for exact current boundaries.
 | `classifier` | `job.py`, `engine.py`, `rules.py` | Manual override, user rules, keyword fallback and batch persistence |
 | `pipeline` | `orchestrator.py`, `options.py`, `progress.py`, `worker.py`, `submission.py` | Stage orchestration, shared submission lifecycle/RQ adapter, CLI entry point and run progress |
 | `bot` | `job.py`, `handlers.py` | Notify stage (new bills, parse failures) and bot commands |
-| `outbox.py` | `Outbox`, `PaymentReminderClaim`, `BudgetAlertsClaim`, `ParseFailureClaim` | Notification delivery: claim before send, release on failure, skip when Telegram unset |
+| `outbox.py` | `Outbox`, `PaymentReminderClaim`, `BudgetAlertsClaim`, `ParseFailureClaim` | Notification delivery: persist claim before send, release on explicit rejection, hold unconfirmed outcomes for review |
 | `scheduler` | `__main__.py`, `jobs.py`, `reminders.py`, `budget_evaluator.py` | Daily pipeline, reminders, budget evaluation and heartbeat |
 | `storage` | `models.py`, `database.py`, `queries.py`, `secrets.py` | ORM models, async sessions, queries and encrypted secrets |
 | `budget_assessment` | `budget_assessment.py` | 帳單月份批次預算評估、顯示百分比、精確整數閾值判斷；由查詢與排程共用 |
