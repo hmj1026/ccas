@@ -15,6 +15,7 @@ import pdfplumber
 import pdfplumber.page
 
 from ccas.parser.base import BankParser, ParseError
+from ccas.parser.dates import ROC_OFFSET, parse_mmdd, parse_slash_date
 from ccas.parser.refund_utils import REFUND_LINE_PREFIXES, is_refund_merchant
 from ccas.parser.registry import registry
 from ccas.parser.result import ParseResult, TransactionItem
@@ -46,7 +47,7 @@ _ZERO_BALANCE_MARKER = "無需繳款"
 
 # -- ROC date support --
 
-_ROC_OFFSET = 1911
+_ROC_OFFSET = ROC_OFFSET
 _RE_ROC_DUE_DATE = re.compile(
     r"繳[費款]截止日[：:]\s*(\d{2,3})[/-](\d{1,2})[/-](\d{1,2})"
 )
@@ -58,7 +59,6 @@ _RE_ROC_BILLING_MONTH = re.compile(r"(\d{2,3})\s*年\s*(\d{1,2})\s*月")
 # synthetic fixture used 交易日/金額, which we also keep for back-compat).
 _TRANSACTION_HEADER_KEYWORDS_LEGACY = ("交易日", "金額")
 _TRANSACTION_HEADER_KEYWORDS_REAL = ("入帳", "臺幣金額")
-_RE_DATE_MMDD = re.compile(r"^(\d{2})/(\d{2})$")
 
 # Real-PDF transaction line: MM/DD MM/DD [optional 4-digit card] merchant amount
 # e.g. "02/18 02/24 4300 悠遊卡自動加值─台北捷 500"
@@ -111,47 +111,13 @@ def _is_refund_row(raw_line: str, merchant: str, amount: int) -> bool:
 
 
 def _parse_date(raw: str, billing_year: int, billing_month_num: int = 0) -> date | None:
-    """Parse a date string in various formats (YYYY/MM/DD, MM/DD, ROC YYY/MM/DD).
-
-    When ``billing_month_num`` is provided and a 2-part MM/DD month exceeds it,
-    the year is shifted back by one to handle cross-year billing cycles (e.g. a
-    December transaction on a January statement belongs to the previous year).
-    """
-    parts = raw.split("/")
-    if len(parts) != 3 and len(parts) != 2:
-        return None
-
-    try:
-        if len(parts) == 2:
-            # MM/DD format
-            mm = int(parts[0])
-            cross_year = billing_month_num > 0 and mm > billing_month_num
-            year = billing_year - 1 if cross_year else billing_year
-            return date(year, mm, int(parts[1]))
-        year_part = int(parts[0])
-        month = int(parts[1])
-        day = int(parts[2])
-        if year_part < 200:
-            # ROC year
-            year_part += _ROC_OFFSET
-        return date(year_part, month, day)
-    except (ValueError, IndexError):
-        return None
+    """Parse ``YYYY/MM/DD``, ROC ``YYY/MM/DD`` or ``M/D``; see ccas.parser.dates."""
+    return parse_slash_date(raw, billing_year, billing_month_num)
 
 
 def _parse_mmdd(raw: str, year: int, billing_month_num: int = 0) -> date | None:
-    """Parse an 'MM/DD' string into a Python date using the given year.
-
-    Shifts the year back by one when ``billing_month_num`` is set and the parsed
-    month exceeds it (cross-year billing cycle).
-    """
-    match = _RE_DATE_MMDD.match(raw)
-    if not match:
-        return None
-    mm = int(match.group(1))
-    cross_year = billing_month_num > 0 and mm > billing_month_num
-    resolved_year = year - 1 if cross_year else year
-    return date(resolved_year, mm, int(match.group(2)))
+    """Parse a zero-padded ``MM/DD``; see ccas.parser.dates.parse_mmdd."""
+    return parse_mmdd(raw, year, billing_month_num)
 
 
 class SinopacV1Parser(BankParser):
