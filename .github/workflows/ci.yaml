@@ -124,6 +124,28 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen --all-extras
 
+      # Issue #108: on Intel AMX/AVX-512 hosts the locked onnxruntime decodes
+      # every fixture to the same text. Informational only: measure which
+      # onnxruntime versions decode correctly there, then restore the lock.
+      - name: Probe onnxruntime versions on AMX hosts (issue 108)
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          if ! grep -qw amx_tile /proc/cpuinfo; then
+            echo "No AMX on this host; probe skipped."
+            exit 0
+          fi
+          lscpu | grep -E '^Model name:' || true
+          for version in 1.23.2 1.22.1 1.20.1; do
+            echo "=== onnxruntime ${version} ==="
+            if ! uv pip install --quiet "onnxruntime==${version}"; then
+              echo "install failed"
+              continue
+            fi
+            uv run --no-sync python scripts/eval_captcha.py | grep -E '^(Accepted|Accuracy|PASS|FAIL)'
+          done
+          uv sync --frozen --all-extras
+
       - name: Evaluate FUBON CAPTCHA fixtures
         env:
           OMP_NUM_THREADS: "1"
