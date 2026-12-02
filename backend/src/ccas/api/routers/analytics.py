@@ -11,9 +11,9 @@ from ccas.api.schemas import (
     CategoryWithCompareItem,
     TrendItem,
 )
-from ccas.constants import DEFAULT_CATEGORY
+from ccas.services.category_spending import category_totals, category_totals_by_month
 from ccas.storage.database import get_db_session
-from ccas.storage.models import Bill, Transaction
+from ccas.storage.models import Bill
 from ccas.storage.queries import fetch_bank_names
 
 
@@ -81,19 +81,6 @@ async def get_trend(
     return ApiResponse(data=data)
 
 
-def _category_totals_stmt():
-    """Aggregate transaction totals grouped by category (uncategorized fallback)."""
-    return (
-        select(
-            func.coalesce(Transaction.category, DEFAULT_CATEGORY),
-            func.coalesce(func.sum(Transaction.amount), 0),
-        )
-        .join(Bill, Transaction.bill_id == Bill.id)
-        .group_by(func.coalesce(Transaction.category, DEFAULT_CATEGORY))
-        .order_by(func.sum(Transaction.amount).desc())
-    )
-
-
 @router.get("/categories", response_model=ApiResponse[list[CategoryItem]])
 async def get_categories(
     month: str | None = Query(
@@ -105,10 +92,11 @@ async def get_categories(
     session: AsyncSession = Depends(get_db_session),
 ):
     """取得類別分布；月對月比較請改用 ``/categories/compare``。"""
-    stmt = _apply_month_year_filter(_category_totals_stmt(), month, year)
-    rows = (await session.execute(stmt)).all()
+    totals = await category_totals(session, month=month, year=year)
     return ApiResponse(
-        data=[CategoryItem(category=row[0], total=int(row[1])) for row in rows]
+        data=[
+            CategoryItem(category=category, total=total) for category, total in totals
+        ]
     )
 
 
@@ -124,27 +112,11 @@ async def get_categories_compare(
     session: AsyncSession = Depends(get_db_session),
 ):
     """取得指定月份類別分布，附前一個月的金額與變化百分比。"""
-    # 單一查詢同時取本月與前一月（GROUP BY billing_month, category），
-    # 再於 Python 端分桶，取代原本兩次 round-trip（R30）。
+    # 單一查詢同時取本月與前一月，再於 Python 端分桶（R30）。
     prev_month = _previous_month(month)
-    stmt = (
-        select(
-            Bill.billing_month,
-            func.coalesce(Transaction.category, DEFAULT_CATEGORY),
-            func.coalesce(func.sum(Transaction.amount), 0),
-        )
-        .join(Bill, Transaction.bill_id == Bill.id)
-        .where(Bill.billing_month.in_([month, prev_month]))
-        .group_by(
-            Bill.billing_month,
-            func.coalesce(Transaction.category, DEFAULT_CATEGORY),
-        )
-    )
-    cur_by_cat: dict[str, int] = {}
-    prev_by_cat: dict[str, int] = {}
-    for billing_month, cat, total in (await session.execute(stmt)).all():
-        bucket = cur_by_cat if billing_month == month else prev_by_cat
-        bucket[cat] = int(total)
+    by_month = await category_totals_by_month(session, [month, prev_month])
+    cur_by_cat = by_month.get(month, {})
+    prev_by_cat = by_month.get(prev_month, {})
 
     # Iterate over the UNION of current + previous category keys (not just
     # current-month buckets). A category present last month but absent this
@@ -169,9 +141,9 @@ async def get_categories_compare(
                 change_percent=change_pct,
             )
         )
-    # Preserve descending-by-current-total ordering (previous-only categories
-    # with total=0 sort to the bottom).
-    items.sort(key=lambda item: item.total, reverse=True)
+    # Descending by current total (previous-only categories with total=0 sort
+    # to the bottom); ties break by category name for a stable order.
+    items.sort(key=lambda item: (-item.total, item.category))
     return ApiResponse(data=items)
 
 
