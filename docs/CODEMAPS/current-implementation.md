@@ -171,6 +171,14 @@ Agent payload 與原生金額的 `rest_items`。網頁 adapter 直接映射完�
 metadata。Agent 只序列化安全 `payload`，不包含 PDF 路徑或可用性；付款更新
 不在 commit 後新增 Agent 專用的卡號或月份驗證。
 
+消費類別統計由 `services/category_spending.py` 決定：依帳單月份歸期、未分類歸入預設
+消費類別、退款以負數相抵為交易淨額。網頁 `/api/analytics/categories`、
+`/categories/compare` 與 Telegram `/category` 只是呈現層 adapter。銀行應繳總額
+（趨勢、銀行比較）仍以 `Bill.total_amount` 加總，屬於不同指標。
+
+付款提醒的有效設定、到期判定與總覽頁橫幅由 `services/payment_reminders.py` 決定，
+每日排程與 `/api/reminders/*` 共用。
+
 Agent surfaces 共用 `ccas.services` 的安全投影；REST 提供 `/api/bills/payment-due` 與 `/api/pipeline/status`，CLI/MCP 僅允許唯讀查詢。loopback Streamable HTTP MCP 只接受與 REST 相同來源的 Bearer API token，不接受儀表板 session cookie。Agent response DTO 的 datetime 在 JSON serialization boundary 統一輸出 UTC RFC3339 `Z`；`AGENT_WRITE_ENABLED` 預設為 false，且目前不會暴露任何寫入工具。MCP 的 resources／prompts 與 tools 走同一組 service 投影，同樣唯讀；RFC 9728 protected resource metadata 一律不發布，舊 issuer 設定忽略並在非空時輸出固定棄用警告。現行 `2026-07-28` HTTP 協定為逐請求無 session；中斷後重建 SDK transport 並重新帶 Bearer（見 [`mcp-installation.md`](../mcp-installation.md)）。
 
 REST／MCP／CLI 的 Agent 查詢錯誤共用 `services/query_errors.py`：錯誤只能以封閉的 `QueryErrorKind` 建立，對外訊息由範本產生（唯一參數是 1–12 位數的呼叫端識別），`public_query_error()` 僅公開 code、message 與必要的 needs_human；非預期例外經 `public_unexpected_error()` 投影（REST 僅套用在 Agent 查詢路由的 `AgentQueryRoute`）。月份 query DTO 與 prompts 共用有效 ASCII `YYYY-MM` 驗證。`budget_status(month=...)`／CLI `budget-status --month` 增加指定帳單月份的 assessment，以目前設定（budget_basis=current_settings）評估帳單月份消費；current_period 仍獨立表示本月，未指定 month 時不輸出 assessment。REST 本月預算契約保持相容。

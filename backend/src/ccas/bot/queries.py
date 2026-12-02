@@ -7,12 +7,12 @@
 from collections.abc import Sequence
 from datetime import date, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from ccas.constants import DEFAULT_CATEGORY
-from ccas.storage.models import BankConfig, Bill, Transaction
+from ccas.services.category_spending import category_totals
+from ccas.storage.models import BankConfig, Bill
 
 
 async def fetch_bills_by_month(
@@ -98,28 +98,19 @@ async def fetch_bill_by_id(
 async def fetch_category_summary(
     session: AsyncSession,
     billing_month: str,
-) -> Sequence[tuple[str, int]]:
-    """查詢指定月份依分類彙總的消費金額。
+) -> list[tuple[str, int]]:
+    """查詢指定帳單月份依消費類別彙總的交易淨額。
+
+    規則與網頁類別分布相同（見 :mod:`ccas.services.category_spending`）。
 
     Args:
         session: 非同步 DB Session。
         billing_month: 帳單月份（YYYY-MM）。
 
     Returns:
-        ``(category, total_amount)`` tuple 清單，依金額降冪排列。
+        ``(category, total_amount)`` tuple 清單，依金額降冪排列，同額依類別名稱。
     """
-    stmt = (
-        select(
-            func.coalesce(Transaction.category, DEFAULT_CATEGORY),
-            func.sum(Transaction.amount),
-        )
-        .join(Bill, Transaction.bill_id == Bill.id)
-        .where(Bill.billing_month == billing_month)
-        .group_by(func.coalesce(Transaction.category, DEFAULT_CATEGORY))
-        .order_by(func.sum(Transaction.amount).desc())
-    )
-    result = await session.execute(stmt)
-    return result.all()  # type: ignore[return-value]
+    return await category_totals(session, month=billing_month)
 
 
 async def fetch_bank_names(
