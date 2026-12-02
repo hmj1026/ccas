@@ -125,8 +125,9 @@ jobs:
         run: uv sync --frozen --all-extras
 
       # Issue #108: on Intel AMX/AVX-512 hosts the locked onnxruntime decodes
-      # every fixture to the same text. Informational only: measure which
-      # onnxruntime versions decode correctly there, then restore the lock.
+      # every fixture to the same text (1.23.2 fails too). Informational only:
+      # measure which onnxruntime versions decode correctly there, then
+      # restore the lock.
       - name: Probe onnxruntime versions on AMX hosts (issue 108)
         continue-on-error: true
         run: |
@@ -136,13 +137,14 @@ jobs:
             exit 0
           fi
           lscpu | grep -E '^Model name:' || true
-          for version in 1.23.2 1.22.1 1.20.1; do
+          for version in 1.22.1 1.21.1 1.20.1 1.19.2; do
             echo "=== onnxruntime ${version} ==="
             if ! uv pip install --quiet "onnxruntime==${version}"; then
               echo "install failed"
               continue
             fi
-            uv run --no-sync python scripts/eval_captcha.py | grep -E '^(Accepted|Accuracy|PASS|FAIL)'
+            # The runner shell is `bash -e`; a FAIL verdict must not end the loop.
+            uv run --no-sync python scripts/eval_captcha.py | grep -E '^(Accepted|Accuracy|PASS|FAIL)' || true
           done
           uv sync --frozen --all-extras
 
