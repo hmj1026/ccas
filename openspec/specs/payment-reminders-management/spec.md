@@ -19,12 +19,12 @@ TBD - created by archiving change bills-management-and-insights. Update Purpose 
 
 ### Requirement: PUT /api/reminders/{bill_id}/settings 更新提醒
 
-系統 SHALL 提供 `PUT /api/reminders/{bill_id}/settings` 端點 body `{enabled?, days_before?, channel?}`，partial update 對應 PaymentReminder。`channel` enum SHALL 含 `telegram`、`ui_banner`、`both`、`none`。
+系統 SHALL 提供 `PUT /api/reminders/{bill_id}/settings` 端點 body `{enabled?, days_before?, channel?}`，partial upsert 該帳單在 `reminder_settings` 的設定列。`days_before` SHALL 為 0 到 30 之間整數的陣列（0 代表到期當天）。`channel` enum SHALL 含 `telegram`、`ui_banner`、`both`、`none`。
 
 #### Scenario: 啟用 reminder
 
-- **WHEN** body `{enabled: true, days_before: 3, channel: "telegram"}`
-- **THEN** 系統 SHALL UPDATE 對應 reminder、回 200
+- **WHEN** body `{enabled: true, days_before: [3], channel: "telegram"}`
+- **THEN** 系統 SHALL upsert 對應設定、回 200
 
 #### Scenario: 不存在的 bill 回 404
 
@@ -33,8 +33,8 @@ TBD - created by archiving change bills-management-and-insights. Update Purpose 
 
 #### Scenario: 422 invalid days_before
 
-- **WHEN** body `{days_before: -5}`
-- **THEN** SHALL 回 422、錯誤訊息「days_before 必須為非負整數」
+- **WHEN** body `{days_before: [-5]}` 或 `{days_before: [31]}`
+- **THEN** SHALL 回 422
 
 #### Scenario: 422 invalid channel
 
@@ -43,22 +43,32 @@ TBD - created by archiving change bills-management-and-insights. Update Purpose 
 
 ### Requirement: POST /api/reminders/{bill_id}/test 立即測試發送
 
-系統 SHALL 提供 `POST /api/reminders/{bill_id}/test` 端點，立即推送一次提醒到該 reminder 設定的 channel（不影響真實 schedule、不寫入歷史）。回 `{sent: bool, channel: str, error?: str}`。
+系統 SHALL 提供 `POST /api/reminders/{bill_id}/test` 端點，依該帳單設定的 channel 立即測試一次（不影響真實排程、不寫入 `payment_reminders` 寄送紀錄）。回 `{sent: bool, channel: str, detail: str}`。
 
 #### Scenario: 測試 telegram 推送
 
-- **WHEN** reminder.channel="telegram"、Telegram bot 已連線、使用者點「測試發送」
-- **THEN** 系統 SHALL 推一則測試訊息到設定的 chat_id、回 `{sent: true, channel: "telegram"}`、訊息內容明示「[測試] 帳單提醒：...」
+- **WHEN** channel="telegram"、Telegram bot 已設定、使用者點「測試發送」
+- **THEN** 系統 SHALL 推一則測試訊息到設定的 chat_id、回 `sent: true`、訊息內容以「[測試] 」開頭
 
-#### Scenario: telegram disabled 時錯誤訊息明確
+#### Scenario: telegram 未設定時錯誤訊息明確
 
-- **WHEN** reminder.channel="telegram"、Telegram token 未設定
-- **THEN** SHALL 回 `{sent: false, channel: "telegram", error: "Telegram bot 未設定，請在 .env 加入 TELEGRAM_BOT_TOKEN"}`
+- **WHEN** channel="telegram"、Telegram token 或 chat id 未設定
+- **THEN** SHALL 回 `sent: false`，`detail` 說明 Telegram 未設定
 
 #### Scenario: ui_banner 測試只觸發 ui 端
 
-- **WHEN** reminder.channel="ui_banner"、使用者點測試
-- **THEN** SHALL 寫入暫時 ui_banner 紀錄（10 分鐘 TTL）、回 `{sent: true, channel: "ui_banner"}`、前端 dashboard 載入時可見「[測試] ...」banner
+- **WHEN** channel="ui_banner"、使用者點測試
+- **THEN** SHALL 寫入 `kind="test"`、10 分鐘 TTL 的橫幅紀錄、回 `sent: true`，且 SHALL NOT 推 Telegram；dashboard 載入時可見「[測試] ...」橫幅
+
+#### Scenario: both 同時測試兩個管道
+
+- **WHEN** channel="both"、使用者點測試
+- **THEN** SHALL 寫入測試橫幅並推 Telegram 測試訊息
+
+#### Scenario: none 不做任何事
+
+- **WHEN** channel="none"、使用者點測試
+- **THEN** SHALL 回 `sent: false`，不推 Telegram、不寫入橫幅
 
 ### Requirement: /settings/reminders 前端頁面
 
@@ -91,19 +101,25 @@ TBD - created by archiving change bills-management-and-insights. Update Purpose 
 
 ### Requirement: scheduler 提醒推送依設定執行
 
-既有 scheduler payment reminder job SHALL 依 `PaymentReminder` 各筆設定執行：`enabled=false` 跳過、`days_before` 決定提前天數、`channel` 決定推送目的地（telegram / ui_banner / both）。`channel="none"` 等同 `enabled=false`。
+每日付款提醒排程 SHALL 依各帳單 `reminder_settings` 設定執行（無設定列時採預設：啟用、`[3, 1]`、`telegram`）：`enabled=false` 跳過、`days_before` 決定提前天數、`channel` 決定推送目的地（telegram / ui_banner / both）。`channel="none"` 等同 `enabled=false`。到期日為估算值的帳單，SHALL 以 `[今日+d, 今日+d+3]` 放寬比對。
 
 #### Scenario: enabled=false 不推送
 
-- **WHEN** scheduler 跑 payment reminder job、某 reminder enabled=false
-- **THEN** SHALL 不對該 bill 推送任何訊息、log INFO 紀錄已跳過
+- **WHEN** 排程執行、某帳單設定 enabled=false 或 channel="none"
+- **THEN** SHALL 不對該帳單推送任何訊息或寫入橫幅、log INFO 紀錄已跳過
 
 #### Scenario: channel=both 同時推 Telegram + ui_banner
 
-- **WHEN** scheduler 命中某 reminder.channel="both"
-- **THEN** SHALL 同時推 Telegram 訊息與寫入 ui_banner 紀錄；任一失敗不阻斷另一
+- **WHEN** 排程命中某帳單 channel="both"
+- **THEN** SHALL 同時推 Telegram 訊息與寫入橫幅紀錄；任一失敗不阻斷另一
 
 #### Scenario: ui_banner 紀錄寫入 dashboard 可見資料源
 
-- **WHEN** scheduler 推 ui_banner 提醒
-- **THEN** SHALL 寫入既有或新 banner 表（如重用 `budget_alerts` 或新建 `ui_banners` 表）、TTL 1 天、`/api/overview` SHALL 回應含未來 N 天到期 reminder banner 資料給前端
+- **WHEN** 排程推 ui_banner 提醒
+- **THEN** SHALL 寫入 `reminder_banners`（`(bill_id, kind)` 唯一、TTL 1 天），且 `GET /api/overview` 的 `reminder_banners` SHALL 回傳未過期且帳單未繳的橫幅
+
+#### Scenario: Telegram 未設定時橫幅照常寫入
+
+- **WHEN** Telegram token 或 chat id 未設定、某帳單 channel="ui_banner" 或 "both"
+- **THEN** SHALL 略過 Telegram 並照常寫入橫幅
+
