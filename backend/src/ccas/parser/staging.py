@@ -6,6 +6,7 @@
 
 from collections.abc import Sequence
 
+from sqlalchemy import delete as sa_delete
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,6 +17,8 @@ from ccas.storage.models import (
     BankConfig,
     Bill,
     PaymentReminder,
+    ReminderBanner,
+    ReminderSetting,
     StagedAttachment,
     StagedAttachmentStatus,
     Transaction,
@@ -103,7 +106,8 @@ async def delete_existing_bill(
     """刪除指定銀行月份的既有帳單及關聯資料。
 
     用於 force 模式：先刪除舊帳單再重新解析。
-    刪除順序：PaymentReminder -> Bill (cascade Transaction)。
+    刪除順序：PaymentReminder / ReminderSetting / ReminderBanner -> Bill
+    (cascade Transaction)。
 
     Args:
         session: 非同步 DB Session。
@@ -123,11 +127,10 @@ async def delete_existing_bill(
     if bill is None:
         return False
 
-    # Delete associated payment reminders first (no cascade on FK)
-    reminder_stmt = select(PaymentReminder).where(PaymentReminder.bill_id == bill.id)
-    reminder_result = await session.execute(reminder_stmt)
-    for reminder in reminder_result.scalars().all():
-        await session.delete(reminder)
+    # 先刪除參照該帳單的提醒資料（FK 無 cascade）：寄送紀錄、設定與橫幅。
+    # 重建後的帳單會取得新 id，舊設定無法沿用（TODO #103：重建時保留設定）。
+    for model in (PaymentReminder, ReminderSetting, ReminderBanner):
+        await session.execute(sa_delete(model).where(model.bill_id == bill.id))
 
     # Delete bill (cascade deletes transactions)
     await session.delete(bill)

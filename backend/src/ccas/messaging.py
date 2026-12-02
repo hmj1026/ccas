@@ -166,7 +166,12 @@ def render_due_reminder(
     Returns:
         提醒訊息文字。
     """
-    urgency = "明天到期" if days_until_due <= 1 else f"{days_until_due} 天後到期"
+    if days_until_due <= 0:
+        urgency = "今天到期"
+    elif days_until_due == 1:
+        urgency = "明天到期"
+    else:
+        urgency = f"{days_until_due} 天後到期"
     return (
         f"繳費提醒\n\n"
         f"銀行：{bank_name}\n"

@@ -1,11 +1,12 @@
 """Overview API 測試。"""
 
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 from httpx import AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ccas.storage.models import Bill
+from ccas.storage.models import Bill, ReminderBanner
 from tests.integration.conftest import auth_headers, make_ctbc_bank_config
 
 
@@ -105,3 +106,46 @@ async def test_overview_rejects_bad_month_pattern(client: AsyncClient):
     """R31：month 不符 YYYY-MM 樣式回 422。"""
     response = await client.get("/api/overview?month=2026-13", headers=auth_headers())
     assert response.status_code == 422
+
+
+async def test_overview_reminder_banners_only_active_unpaid(
+    client: AsyncClient, db_session: AsyncSession
+):
+    """reminder_banners 只回未過期且帳單未繳的付款提醒橫幅。"""
+    await _seed_data(db_session, "2026-03")
+    unpaid = (
+        await db_session.execute(select(Bill).where(Bill.is_paid.is_(False)))
+    ).scalar_one()
+    paid = (
+        await db_session.execute(select(Bill).where(Bill.is_paid.is_(True)))
+    ).scalar_one()
+    now = datetime.now(UTC)
+    db_session.add_all(
+        [
+            ReminderBanner(
+                bill_id=unpaid.id, kind="3day", expires_at=now + timedelta(hours=5)
+            ),
+            ReminderBanner(
+                bill_id=unpaid.id, kind="test", expires_at=now + timedelta(minutes=5)
+            ),
+            ReminderBanner(
+                bill_id=unpaid.id, kind="1day", expires_at=now - timedelta(minutes=1)
+            ),
+            ReminderBanner(
+                bill_id=paid.id, kind="3day", expires_at=now + timedelta(hours=5)
+            ),
+        ]
+    )
+    await db_session.commit()
+
+    response = await client.get("/api/overview", headers=auth_headers())
+    assert response.status_code == 200
+    banners = response.json()["data"]["reminder_banners"]
+    assert [(b["bill_id"], b["kind"], b["is_test"]) for b in banners] == [
+        (unpaid.id, "3day", False),
+        (unpaid.id, "test", True),
+    ]
+    assert banners[0]["bank_name"] == "中國信託"
+    assert banners[0]["total_amount"] == 10000
+    assert banners[0]["days_before"] == 3
+    assert banners[1]["days_before"] is None

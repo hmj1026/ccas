@@ -6,7 +6,13 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ccas.api.schemas import ApiResponse, OverviewData, UpcomingBillItem
+from ccas.api.schemas import (
+    ApiResponse,
+    OverviewData,
+    ReminderBannerItem,
+    UpcomingBillItem,
+)
+from ccas.services.payment_reminders import active_banners
 from ccas.storage.database import get_db_session
 from ccas.storage.models import Bill
 from ccas.storage.queries import fetch_bank_names
@@ -96,6 +102,19 @@ async def get_overview(
                 is_paid=b.is_paid,
             )
             for b in upcoming_bills
+        ],
+        reminder_banners=[
+            ReminderBannerItem(
+                bill_id=banner.bill_id,
+                bank_code=banner.bank_code,
+                bank_name=bank_names.get(banner.bank_code),
+                total_amount=banner.total_amount,
+                due_date=banner.due_date,
+                kind=banner.kind,
+                days_before=banner.days_before,
+                is_test=banner.is_test,
+            )
+            for banner in await active_banners(session)
         ],
     )
     return ApiResponse(data=data)

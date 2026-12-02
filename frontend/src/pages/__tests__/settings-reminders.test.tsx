@@ -122,6 +122,55 @@ describe('SettingsRemindersPage', () => {
     })
   })
 
+  it('offers a disable channel option -> PUT none', async () => {
+    mockedGet.mockResolvedValue({
+      success: true,
+      data: [sampleItem],
+      message: '',
+    })
+    mockedPut.mockResolvedValue({
+      success: true,
+      data: { ...sampleItem, channel: 'none', has_setting: true },
+      message: '',
+    })
+
+    renderPage()
+    await userEvent.click(await screen.findByLabelText('通知管道'))
+    const listbox = await screen.findByRole('listbox')
+    await userEvent.click(within(listbox).getByRole('option', { name: '停用' }))
+    await waitFor(() => {
+      expect(mockedPut).toHaveBeenCalledWith(
+        '/api/reminders/1/settings',
+        { channel: 'none' },
+      )
+    })
+  })
+
+  it('keeps due-day 0 and drops values above 30 on blur', async () => {
+    mockedGet.mockResolvedValue({
+      success: true,
+      data: [sampleItem],
+      message: '',
+    })
+    mockedPut.mockResolvedValue({
+      success: true,
+      data: { ...sampleItem, days_before: [5, 0], has_setting: true },
+      message: '',
+    })
+
+    renderPage()
+    const input = await screen.findByDisplayValue('3,1')
+    await userEvent.clear(input)
+    await userEvent.type(input, '5,0,31')
+    await userEvent.tab() // blur
+    await waitFor(() => {
+      expect(mockedPut).toHaveBeenCalledWith(
+        '/api/reminders/1/settings',
+        { days_before: [5, 0] },
+      )
+    })
+  })
+
   it('test push button shows detail on success', async () => {
     mockedGet.mockResolvedValue({
       success: true,
