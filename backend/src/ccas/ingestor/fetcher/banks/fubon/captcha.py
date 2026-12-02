@@ -60,10 +60,6 @@ def _configure_ort_single_threaded() -> None:
             opts.intra_op_num_threads = 1
             opts.inter_op_num_threads = 1
             opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-            # Issue #108: some CI host CPUs decode every image to the same text.
-            # Fused kernels are the suspect; the model is tiny, so plain kernels
-            # cost little.
-            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
             orig_init(self, path_or_bytes, sess_options=opts, **kwargs)
 
         ort.InferenceSession.__init__ = _single_threaded_init  # type: ignore[assignment]
