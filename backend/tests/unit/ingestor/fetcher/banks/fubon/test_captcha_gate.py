@@ -234,3 +234,23 @@ def test_configure_ort_single_threaded_modifies_sess_options(monkeypatch) -> Non
 
     # Test idempotency (should not re-wrap if _ORT_CONFIGURED is True)
     captcha._configure_ort_single_threaded()
+
+
+def test_configure_ort_disables_graph_optimizations(monkeypatch) -> None:
+    # Issue #108: on some CI host CPUs every fixture decodes to the same text,
+    # which points at a faulty fused kernel. Plain kernels must be used.
+    import onnxruntime as ort
+
+    recorded: list[ort.SessionOptions] = []
+
+    def mock_init(self, path_or_bytes, sess_options=None, **kwargs):
+        recorded.append(sess_options)
+
+    monkeypatch.setattr(captcha, "_ORT_CONFIGURED", False)
+    monkeypatch.setattr(ort.InferenceSession, "__init__", mock_init)
+
+    captcha._configure_ort_single_threaded()
+    ort.InferenceSession(b"dummy")  # type: ignore[call-arg]
+
+    expected = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    assert recorded[0].graph_optimization_level == expected
