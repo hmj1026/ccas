@@ -353,6 +353,25 @@ echo "Backup saved to backups/"
 
 ## Telegram 告警
 
+### 查核投遞結果未確認的通知
+
+在升級前先停止 worker、scheduler、bot 與正在執行的 pipeline CLI，備份 SQLite，再執行 Alembic 升級。升級後使用同版行程重新啟動。
+
+從投遞日誌取得帳單 ID 和提醒類型，或取得告警／附件 ID。以唯讀方式查看對應記錄。
+
+| 事件 | 待查核欄位 | 識別方式 |
+|---|---|---|
+| 新帳單與付款提醒 | `payment_reminders.delivery_claimed_at` | `bill_id` 和 `reminder_type` |
+| 預算告警 | `budget_alerts.delivery_claimed_at` | 告警 ID |
+| 解析失敗通知 | `staged_attachments.failure_delivery_claimed_at` | 附件 ID |
+
+停止投遞行程後才處理資料，並在同一交易處理同一則合併通知的全部 ID。保留無法確認的認領。
+
+- 確認已送達時，填寫既有送達欄位，並將對應認領時間改為 NULL。付款提醒寫入 `sent_at`，新帳單同時設定 `bills.is_notified=true`。告警設定 `notified=true`，解析失敗通知寫入 `failure_notified_at`。
+- 確認未送達且要讓排程重試時，刪除該筆待查核的付款提醒認領，或清空告警／附件的認領時間。條件需包含上表識別欄位及認領時間非空。下一次仍符合發送條件才會補送。
+- 降版前查核所有未確認認領。欄位仍有值時，migration 會拒絕降版，避免舊行程重送。
+
+
 CCAS Telegram Bot 傳送的通知類型：
 
 | 告警類型 | 觸發條件 | 範例訊息 |

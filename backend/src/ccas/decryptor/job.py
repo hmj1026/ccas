@@ -9,7 +9,6 @@ import asyncio
 import logging
 from dataclasses import dataclass, field
 
-from sqlalchemy import inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.config import get_settings
@@ -18,6 +17,7 @@ from ccas.decryptor.password import resolve_passwords
 from ccas.decryptor.staging import fetch_pending_attachments, update_attachment_status
 from ccas.errors import DecryptError
 from ccas.ingestor.staging import resolve_staged_path
+from ccas.shared.attachment_persistence import persist_attachment_batch
 from ccas.shared.pipeline_types import PipelineOptions
 from ccas.shared.progress import NoopProgressReporter, ProgressReporter
 from ccas.storage.models import StagedAttachment, StagedAttachmentStatus
@@ -194,88 +194,54 @@ async def run_decryption_job(
         except DecryptError as exc:
             password_cache[bank_code] = exc
 
-    processed = 0
-    for attachment in attachments:
-        # A rollback for an earlier item expires every object in the session;
-        # reload this one before reading it (a lazy-load here would raise
-        # MissingGreenlet and abort the batch). The label is captured now
-        # because this item's own rollback expires it again.
-        if inspect(attachment).expired:
-            await session.refresh(attachment)
+    async def process(attachment: StagedAttachment) -> DecryptionSummary:
+        item = DecryptionSummary()
         label = f"{attachment.bank_code}/{attachment.original_filename}"
-        counts_before = (
-            summary.decrypted_count,
-            summary.passthrough_count,
-            summary.failed_count,
-            len(summary.errors),
+        cached = password_cache[attachment.bank_code]
+        if isinstance(cached, DecryptError):
+            # Pre-resolution failed for this bank: record the failure once
+            # per attachment and skip decryption (no double-counting — the
+            # per-item path is never entered for this attachment).
+            error_msg = f"密碼解析失敗 ({label}): {cached}"
+            item.failed_count += 1
+            item.errors.append(error_msg)
+            logger.error(error_msg)
+            await update_attachment_status(
+                session,
+                attachment,
+                status=StagedAttachmentStatus.DECRYPT_FAILED,
+                error_reason=str(cached),
+            )
+        else:
+            await _process_attachment(attachment, session, item, cached)
+        return item
+
+    async def record_failure(attachment: StagedAttachment, message: str) -> None:
+        await update_attachment_status(
+            session,
+            attachment,
+            status=StagedAttachmentStatus.DECRYPT_FAILED,
+            error_reason=message,
         )
-        try:
-            cached = password_cache[attachment.bank_code]
-            if isinstance(cached, DecryptError):
-                # Pre-resolution failed for this bank: record the failure once
-                # per attachment and skip decryption (no double-counting — the
-                # per-item path is never entered for this attachment).
-                error_msg = f"密碼解析失敗 ({label}): {cached}"
-                summary.failed_count += 1
-                summary.errors.append(error_msg)
-                logger.error(error_msg)
-                await update_attachment_status(
-                    session,
-                    attachment,
-                    status=StagedAttachmentStatus.DECRYPT_FAILED,
-                    error_reason=str(cached),
-                )
-            else:
-                await _process_attachment(attachment, session, summary, cached)
-            # Per-item commit: a mid-batch crash must not lose already-processed
-            # rows (and must not desync disk vs DB).
-            await session.commit()
-        except Exception as exc:
-            # Roll back only this item's uncommitted changes, count it as a
-            # failure (undoing this item's partial counts), persist
-            # decrypt_failed, then continue with the next attachment.
-            await session.rollback()
-            (
-                summary.decrypted_count,
-                summary.passthrough_count,
-                summary.failed_count,
-                errors_before,
-            ) = counts_before
-            del summary.errors[errors_before:]
-            error_msg = (
-                f"decrypt persistence failed ({label}): {type(exc).__name__}: {exc}"
-            )
-            summary.failed_count += 1
-            summary.errors.append(error_msg)
-            logger.exception(
-                "decrypt item failed unexpectedly (%s); rolled back, continuing",
-                label,
-            )
-            try:
-                # Setting attributes on the expired object is safe (only reads
-                # lazy-load); the flush writes by primary key.
-                await update_attachment_status(
-                    session,
-                    attachment,
-                    status=StagedAttachmentStatus.DECRYPT_FAILED,
-                    error_reason=error_msg,
-                )
-                await session.commit()
-            except Exception:
-                await session.rollback()
-                logger.exception(
-                    "failed to persist decrypt_failed status (%s); continuing", label
-                )
-        finally:
-            processed += 1
-            try:
-                await reporter.stage_item_done("decrypt", processed=processed)
-            except Exception:
-                logger.warning(
-                    "decrypt progress reporting failed (processed=%d); continuing",
-                    processed,
-                    exc_info=True,
-                )
+
+    def accept(item: DecryptionSummary) -> None:
+        summary.decrypted_count += item.decrypted_count
+        summary.passthrough_count += item.passthrough_count
+        summary.skipped_count += item.skipped_count
+        summary.failed_count += item.failed_count
+        summary.errors.extend(item.errors)
+
+    persistence_failures = await persist_attachment_batch(
+        session,
+        attachments,
+        "decrypt",
+        reporter,
+        process=process,
+        record_failure=record_failure,
+        accept=accept,
+        errors=summary.errors,
+    )
+    summary.failed_count += persistence_failures
 
     logger.info(
         "Decryption 完成：%d 解密, %d 透通, %d 略過, %d 失敗",

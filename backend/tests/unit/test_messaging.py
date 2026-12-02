@@ -11,6 +11,7 @@ import pytest
 
 from ccas.messaging import (
     ParseFailureLine,
+    TelegramRejectedError,
     render_due_reminder,
     render_new_bill_notification,
     render_parse_failure_notification,
@@ -173,6 +174,17 @@ class TestRenderDueReminder:
         )
         assert "明天到期" in result
 
+    def test_due_day_reminder(self):
+        result = render_due_reminder(
+            "國泰世華",
+            total_amount=8000,
+            due_date=date(2026, 4, 10),
+            bill_id=7,
+            days_until_due=0,
+        )
+        assert "今天到期" in result
+        assert "明天到期" not in result
+
 
 class TestRenderParseFailureNotification:
     """解析失敗通知 rendering 測試（多份帳單附件合併為一則訊息）。"""
@@ -219,3 +231,22 @@ class TestRenderParseFailureNotification:
         assert "…及其他 5 份" in result
         assert "25 份" in result
         assert len(result) < 4096
+
+
+@pytest.mark.parametrize(
+    ("status", "error"),
+    [(429, TelegramRejectedError), (503, RuntimeError)],
+)
+async def test_confirmation_mode_sends_only_once(status, error):
+    transport = _MockTransport([status, 200])
+    async with httpx.AsyncClient(transport=transport) as client:
+        with pytest.raises(error) as result:
+            await send_message(
+                "test",
+                "chat",
+                "message",
+                http_client=client,
+                require_confirmation=True,
+            )
+    assert type(result.value) is error
+    assert transport.call_count == 1

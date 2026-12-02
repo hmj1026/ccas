@@ -246,12 +246,14 @@ class StagedAttachment(Base):
         Text, server_default="attachment", nullable=False
     )
     error_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
-    # 解析失敗通知的認領紀錄（見 ccas.outbox.ParseFailureClaim）：非空代表該附件
-    # 的解析失敗已通知（或正由某次投遞認領），parser 重試仍失敗時不重送。
+    # 有值代表解析失敗通知已確認投遞。
     failure_notified_at: Mapped[datetime | None] = mapped_column(
         DateTime, nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    failure_delivery_claimed_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True
+    )
 
 
 class PaymentReminder(Base):
@@ -273,19 +275,50 @@ class PaymentReminder(Base):
     )
     reminder_type: Mapped[str] = mapped_column(Text, nullable=False)
     sent_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    delivery_claimed_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True
+    )
 
 
 class ReminderChannel(StrEnum):
     """付款提醒通知管道（bills-management-and-insights §5）。
 
     telegram: 僅推 Telegram（沿用既有 ``send_payment_reminders`` 行為）
-    ui_banner: 僅顯示 UI banner（不推 Telegram，預留 future enhancement）
-    both: Telegram + UI banner 兩者都推
+    ui_banner: 僅寫入 dashboard 付款提醒橫幅（不推 Telegram）
+    both: Telegram + 橫幅兩者都做
+    none: 停用，等同 ``enabled=False``
     """
 
     TELEGRAM = "telegram"
     UI_BANNER = "ui_banner"
     BOTH = "both"
+    NONE = "none"
+
+
+class ReminderBanner(Base):
+    """Dashboard 付款提醒橫幅（payment-reminders-management）。
+
+    排程對 ``ui_banner`` / ``both`` 管道的提醒寫入一筆，``POST
+    /api/reminders/{bill_id}/test`` 以 ``kind="test"`` 寫入短效測試橫幅。
+    ``(bill_id, kind)`` 唯一；重寫時更新 ``expires_at``。過期或帳單已繳的
+    橫幅不顯示。
+    """
+
+    __tablename__ = "reminder_banners"
+    __table_args__ = (
+        UniqueConstraint("bill_id", "kind", name="uq_reminder_banner_bill_kind"),
+        Index("ix_reminder_banners_expires_at", "expires_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    bill_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("bills.id"), nullable=False
+    )
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=_utcnow, nullable=False
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
 
 
 class ReminderSetting(Base):
@@ -669,5 +702,8 @@ class BudgetAlert(Base):
     # 視為已完成。
     notified: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("0")
+    )
+    delivery_claimed_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True
     )
     acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

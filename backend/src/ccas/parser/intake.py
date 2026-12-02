@@ -15,7 +15,6 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
 
-from sqlalchemy import inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.config import get_settings
@@ -26,12 +25,14 @@ from ccas.parser.ocr import extract_text_from_pdf
 from ccas.parser.registry import ParserNotFoundError, registry
 from ccas.parser.result import (
     ParseResult,
+    StatementWriteOutcome,
     finalize_parse_result,
     is_parse_result_acceptable,
 )
+from ccas.shared.attachment_persistence import persist_attachment_batch
 from ccas.shared.pipeline_types import PipelineOptions
 from ccas.shared.progress import NoopProgressReporter, ProgressReporter
-from ccas.storage.models import Bill, StagedAttachment, StagedAttachmentStatus
+from ccas.storage.models import StagedAttachment, StagedAttachmentStatus
 
 logger = logging.getLogger(__name__)
 
@@ -239,17 +240,17 @@ class ParsePersistencePort(Protocol):
         self, session: AsyncSession, options: PipelineOptions | None = None
     ) -> Sequence[StagedAttachment]: ...
 
-    async def bill_exists(
-        self, session: AsyncSession, bank_code: str, billing_month: str
-    ) -> bool: ...
-
-    async def delete_bill(
-        self, session: AsyncSession, bank_code: str, billing_month: str
-    ) -> bool: ...
-
-    async def create_bill(
-        self, session: AsyncSession, result: ParseResult, *, file_path: str | None
-    ) -> Bill: ...
+    async def write_statement(
+        self,
+        session: AsyncSession,
+        attachment: StagedAttachment,
+        result: ParseResult,
+        *,
+        file_path: str | None,
+        force: bool,
+    ) -> StatementWriteOutcome:
+        """寫入解析完成的帳單（查重、略過或強制重建）並將附件標為已解析。"""
+        ...
 
     async def set_status(
         self,
@@ -514,39 +515,27 @@ class ParserIntake:
 
         parse_result = selected_result
 
-        # 去重複：檢查同銀行同月份帳單是否已存在
-        bill_exists = await self.persistence.bill_exists(
-            session, parse_result.bank_code, parse_result.billing_month
+        outcome = await self.persistence.write_statement(
+            session,
+            attachment,
+            parse_result,
+            file_path=str(staged_path),
+            force=force,
         )
-        if bill_exists and not force:
+        if outcome is StatementWriteOutcome.SKIPPED:
             summary.skipped_count += 1
             logger.info(
                 "帳單已存在，略過：%s/%s",
                 parse_result.bank_code,
                 parse_result.billing_month,
             )
-            await self.persistence.set_status(
-                session, attachment, status=StagedAttachmentStatus.PARSED
-            )
             return
-
-        if bill_exists and force:
+        if outcome is StatementWriteOutcome.REBUILT:
             logger.info(
-                "Force 模式：刪除舊帳單並重新解析 %s/%s",
+                "Force 模式：已刪除舊帳單並重新寫入 %s/%s",
                 parse_result.bank_code,
                 parse_result.billing_month,
             )
-            await self.persistence.delete_bill(
-                session, parse_result.bank_code, parse_result.billing_month
-            )
-
-        # 建立 Bill 與 Transaction 記錄
-        await self.persistence.create_bill(
-            session, parse_result, file_path=str(staged_path)
-        )
-        await self.persistence.set_status(
-            session, attachment, status=StagedAttachmentStatus.PARSED
-        )
 
         summary.parsed_count += 1
         logger.info(
@@ -597,81 +586,42 @@ class ParserIntake:
                 session, bank_code
             )
 
-        processed = 0
-        for attachment in attachments:
-            # A rollback for an earlier item expires every object in the
-            # session; reload this one before reading it (see decryptor.job).
-            if inspect(attachment).expired:
-                await session.refresh(attachment)
-            label = f"{attachment.bank_code}/{attachment.original_filename}"
-            counts_before = (
-                summary.parsed_count,
-                summary.skipped_count,
-                summary.failed_count,
-                len(summary.errors),
+        async def process(attachment: StagedAttachment) -> ParseSummary:
+            item = ParseSummary()
+            await self.process_one(
+                session,
+                attachment,
+                item,
+                active_version_cache.get(attachment.bank_code),
+                force=force,
             )
-            try:
-                await self.process_one(
-                    session,
-                    attachment,
-                    summary,
-                    active_version_cache.get(attachment.bank_code),
-                    force=force,
-                )
-                # Per-item commit: a mid-batch crash must not lose already-processed
-                # rows (and must not desync disk vs DB).
-                await session.commit()
-            except Exception as exc:
-                # Roll back only this item's uncommitted changes, count it as a
-                # failure (undoing this item's partial counts), persist
-                # parse_failed, then continue with the next attachment.
-                await session.rollback()
-                (
-                    summary.parsed_count,
-                    summary.skipped_count,
-                    summary.failed_count,
-                    errors_before,
-                ) = counts_before
-                del summary.errors[errors_before:]
-                error_msg = (
-                    f"parse persistence failed ({label}): {type(exc).__name__}: {exc}"
-                )
-                summary.failed_count += 1
-                summary.errors.append(error_msg)
-                logger.exception(
-                    "parse item failed unexpectedly (%s); rolled back, continuing",
-                    label,
-                )
-                try:
-                    # Setting attributes on the expired object is safe (only
-                    # reads lazy-load); the flush writes by primary key.
-                    await self.persistence.set_status(
-                        session,
-                        attachment,
-                        status=StagedAttachmentStatus.PARSE_FAILED,
-                        error_reason=error_msg,
-                    )
-                    await session.commit()
-                except Exception:
-                    await session.rollback()
-                    logger.exception(
-                        "failed to persist parse_failed status (%s); continuing",
-                        label,
-                    )
-            finally:
-                processed += 1
-                # Progress reporting is pure UI and non-business-critical: a
-                # reporter failure must not abort the loop or roll back the
-                # already-committed item. Swallow-with-log is deliberate here
-                # (logged, so not a silent failure).
-                try:
-                    await reporter.stage_item_done("parse", processed=processed)
-                except Exception:
-                    logger.warning(
-                        "parse progress reporting failed (processed=%d); continuing",
-                        processed,
-                        exc_info=True,
-                    )
+            return item
+
+        async def record_failure(attachment: StagedAttachment, message: str) -> None:
+            await self.persistence.set_status(
+                session,
+                attachment,
+                status=StagedAttachmentStatus.PARSE_FAILED,
+                error_reason=message,
+            )
+
+        def accept(item: ParseSummary) -> None:
+            summary.parsed_count += item.parsed_count
+            summary.skipped_count += item.skipped_count
+            summary.failed_count += item.failed_count
+            summary.errors.extend(item.errors)
+
+        persistence_failures = await persist_attachment_batch(
+            session,
+            attachments,
+            "parse",
+            reporter,
+            process=process,
+            record_failure=record_failure,
+            accept=accept,
+            errors=summary.errors,
+        )
+        summary.failed_count += persistence_failures
 
         logger.info(
             "Parsing 完成：%d 解析, %d 略過, %d 失敗",
@@ -694,28 +644,24 @@ class _DbBankConfigPort:
 
 
 class _DbParsePersistencePort:
-    """Production ``ParsePersistencePort``：轉發至 ``ccas.parser.staging``。"""
+    """Production ``ParsePersistencePort``：委派至 ``ccas.parser.staging``。"""
 
     async def fetch_parseable(
         self, session: AsyncSession, options: PipelineOptions | None = None
     ) -> Sequence[StagedAttachment]:
         return await staging.fetch_parseable_attachments(session, options)
 
-    async def bill_exists(
-        self, session: AsyncSession, bank_code: str, billing_month: str
-    ) -> bool:
-        return await staging.check_bill_exists(session, bank_code, billing_month)
-
-    async def delete_bill(
-        self, session: AsyncSession, bank_code: str, billing_month: str
-    ) -> bool:
-        return await staging.delete_existing_bill(session, bank_code, billing_month)
-
-    async def create_bill(
-        self, session: AsyncSession, result: ParseResult, *, file_path: str | None
-    ) -> Bill:
-        return await staging.create_bill_and_transactions(
-            session, result, file_path=file_path
+    async def write_statement(
+        self,
+        session: AsyncSession,
+        attachment: StagedAttachment,
+        result: ParseResult,
+        *,
+        file_path: str | None,
+        force: bool,
+    ) -> StatementWriteOutcome:
+        return await staging.write_parsed_statement(
+            session, attachment, result, file_path=file_path, force=force
         )
 
     async def set_status(

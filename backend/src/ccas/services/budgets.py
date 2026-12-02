@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import date
-from typing import Any, Literal
+from dataclasses import dataclass
+from datetime import date, datetime
+from typing import Literal
 
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,7 +22,43 @@ from ccas.services.schemas import (
     ServiceProjection,
 )
 from ccas.storage.agent_queries import list_budgets_query
-from ccas.storage.models import BudgetScope
+from ccas.storage.models import Budget, BudgetScope
+
+
+@dataclass(frozen=True)
+class BudgetRead:
+    """Native budget fields and the optional current-period assessment."""
+
+    id: int
+    scope: BudgetScope | str
+    scope_ref: str | None
+    amount_ntd: int
+    alert_threshold_percent: int
+    enabled: bool
+    created_at: datetime
+    updated_at: datetime
+    current_period: BudgetAssessmentResult | None
+
+    @classmethod
+    def from_budget(
+        cls, budget: Budget, current_period: BudgetAssessmentResult | None = None
+    ) -> BudgetRead:
+        return cls(
+            id=budget.id,
+            scope=budget.scope,
+            scope_ref=budget.scope_ref,
+            amount_ntd=budget.amount_ntd,
+            alert_threshold_percent=budget.alert_threshold_percent,
+            enabled=budget.enabled,
+            created_at=budget.created_at,
+            updated_at=budget.updated_at,
+            current_period=current_period,
+        )
+
+
+@dataclass(kw_only=True)
+class BudgetProjection(ServiceProjection[BudgetStatusResult]):
+    rest_items: tuple[BudgetRead, ...]
 
 
 async def budget_status(
@@ -32,7 +69,7 @@ async def budget_status(
     ) = None,
     include_current_period: bool = False,
     month: str | None = None,
-) -> ServiceProjection[BudgetStatusResult]:
+) -> BudgetProjection:
     """Fetch budget statuses with optional current period spending aggregation."""
     try:
         input_dto = BudgetStatusInput(
@@ -59,7 +96,7 @@ async def budget_status(
     )
 
     items: list[BudgetStatus] = []
-    rest_metadata: dict[str, Any] = {}
+    rest_items: list[BudgetRead] = []
 
     for b in budgets:
         if b.scope_ref and contains_sensitive_data(b.scope_ref):
@@ -110,18 +147,9 @@ async def budget_status(
             raise AgentQueryError(QueryErrorKind.MALFORMED_BUDGET_DATA) from exc
 
         items.append(status_item)
-        current_ntd = (
-            current_map[b.id].spent_amount_ntd
-            if input_dto.include_current_period
-            else None
-        )
-        rest_metadata[str(b.id)] = {
-            "created_at": b.created_at,
-            "updated_at": b.updated_at,
-            "current_amount_ntd": current_ntd,
-        }
+        rest_items.append(BudgetRead.from_budget(b, current_map.get(b.id)))
 
-    return ServiceProjection(
+    return BudgetProjection(
         payload=BudgetStatusResult(data=items),
-        rest_metadata=rest_metadata,
+        rest_items=tuple(rest_items),
     )

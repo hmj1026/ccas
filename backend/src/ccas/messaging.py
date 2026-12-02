@@ -26,12 +26,17 @@ _BASE_DELAY = 1.0  # seconds
 _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
 
+class TelegramRejectedError(RuntimeError):
+    """Telegram explicitly reported that the message was rejected."""
+
+
 async def send_message(
     bot_token: str,
     chat_id: str,
     text: str,
     *,
     max_retries: int = _MAX_RETRIES,
+    require_confirmation: bool = False,
     base_delay: float = _BASE_DELAY,
     http_client: httpx.AsyncClient | None = None,
 ) -> dict:
@@ -62,6 +67,17 @@ async def send_message(
 
         for attempt in range(max_retries + 1):
             response = await client.post(url, json=payload)
+
+            if require_confirmation:
+                body = response.json()
+                if isinstance(body, dict):
+                    if response.status_code == 200 and body.get("ok") is True:
+                        return body
+                    if 400 <= response.status_code < 500 and body.get("ok") is False:
+                        raise TelegramRejectedError(
+                            f"Telegram rejected: {response.status_code}"
+                        )
+                raise RuntimeError("Telegram delivery could not be confirmed")
 
             if response.status_code == 200:
                 return response.json()
@@ -150,7 +166,12 @@ def render_due_reminder(
     Returns:
         提醒訊息文字。
     """
-    urgency = "明天到期" if days_until_due <= 1 else f"{days_until_due} 天後到期"
+    if days_until_due <= 0:
+        urgency = "今天到期"
+    elif days_until_due == 1:
+        urgency = "明天到期"
+    else:
+        urgency = f"{days_until_due} 天後到期"
     return (
         f"繳費提醒\n\n"
         f"銀行：{bank_name}\n"

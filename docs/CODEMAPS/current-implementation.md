@@ -80,7 +80,7 @@ Scheduler 的固定工作為：每日 00:00 觸發 pipeline、每日 02:00 評�
 | decrypt | 取 `staged` 附件，依銀行解析 DB 密碼與 env fallback；未加密 PDF 直接透通 | `decrypted` | 單附件失敗記為 `decrypt_failed`；每銀行只解析一次密碼，逐項提交 | `decryptor/job.py`, `decrypt.py`, `password.py` |
 | parse | 取 `decrypted` 附件；依 bank code 與 active parser version 嘗試候選 parser；必要時使用 OCR | 建立 `Bill` 與 `Transaction`，附件成為 `parsed` | 單附件失敗記為 `parse_failed`；零額歷史帳單為 `parse_skipped`；單項提交；`force` 可刪除同銀行同月份舊 Bill 重建 | `parser/intake.py`, `parser/registry.py`, `parser/banks/*_vN.py` |
 | classify | 取未分類交易；保留手動覆寫；依 user rules 再走內建 keyword engine | 寫入 category；回傳 user/engine/default 統計 | 整批寫入為 all-or-nothing；flush/commit 失敗會 rollback 並使 stage 失敗 | `classifier/job.py`, `engine.py`, `user_rules.py` |
-| notify | 查詢 `is_notified=false` 的 Bill 與 `parse_failed` 且 `failure_notified_at` 為空的附件；經 `Outbox` 投遞（先認領再送，失敗釋放認領） | 成功後設 `Bill.is_notified=true`；解析失敗合併一則訊息並設 `failure_notified_at` | 缺 Telegram 設定時跳過且不認領；單筆失敗記錄並繼續，下次重試 | `bot/job.py`, `outbox.py` |
+| notify | 查詢 `is_notified=false` 的 Bill 與 `parse_failed` 且尚未確認或認領的附件；經 `Outbox` 持久認領後投遞 | 成功後設 `Bill.is_notified=true`；解析失敗合併一則訊息並設 `failure_notified_at` | 缺 Telegram 設定時跳過；明確拒絕可重試，結果未確認時保留認領供查核 | `bot/job.py`, `outbox.py` |
 
 每個 stage crash 都會被 `_run_stage()` 轉為 `StageSummary`，後續 stage 仍會執行。ingest/decrypt/parse 的已提交項目會保留；RQ job 若達到重試上限，worker 會把仍處於 `staged` 或 `decrypted` 的項目標為 `manual_review_needed`。
 
@@ -106,7 +106,7 @@ CLI 直接在同一個 async process 中呼叫 orchestrator，輸出 JSON summar
 
 ## 4. Parser 與來源擴充點
 
-Parser 對外只需要 `BankParser.can_parse()` 與 `BankParser.parse()`，回傳與 ORM 無關的 `ParseResult`。`parser/banks/__init__.py` 會自動探索符合 `{bank}_v{N}.py` 的模組並註冊至 registry，目前有 7 個 v1 parser：CTBC、E.SUN、Taishin、UBOT、Cathay、SinoPac、Fubon。
+Parser 對外只需要 `BankParser.can_parse()` 與 `BankParser.parse()`，回傳與 ORM 無關的 `ParseResult`。`parser/banks/__init__.py` 會自動探索符合 `{bank}_v{N}.py` 的模組並註冊至 registry，目前有 7 個 v1 parser：CTBC、E.SUN、Taishin、UBOT、Cathay、SinoPac、Fubon。各 parser 只辨識欄位與日期格式；省略年份的交易日／入帳日依帳單月份補年（晚於帳單月份即屬前一年）、民國年轉換與曆日有效性集中在 `parser/dates.py`。
 
 解析流程會先依 `bank_configs.active_parser_version` 排候選，再以 `can_parse()` 判斷格式，成功後才建立資料庫資料。每筆 PDF 的同步解析工作放入 thread，並受 `PDF_PARSE_TIMEOUT_SECONDS` 保護；逾時會標成 `parse_failed`，worker 可繼續下一筆。
 
@@ -170,6 +170,14 @@ Agent payload 與原生金額的 `rest_items`。網頁 adapter 直接映射完�
 `BillProjection.rest_items` 供網頁使用；列表與付款狀態更新共用映射，不再拼接
 metadata。Agent 只序列化安全 `payload`，不包含 PDF 路徑或可用性；付款更新
 不在 commit 後新增 Agent 專用的卡號或月份驗證。
+
+消費類別統計由 `services/category_spending.py` 決定：依帳單月份歸期、未分類歸入預設
+消費類別、退款以負數相抵為交易淨額。網頁 `/api/analytics/categories`、
+`/categories/compare` 與 Telegram `/category` 只是呈現層 adapter。銀行應繳總額
+（趨勢、銀行比較）仍以 `Bill.total_amount` 加總，屬於不同指標。
+
+付款提醒的有效設定、到期判定與總覽頁橫幅由 `services/payment_reminders.py` 決定，
+每日排程與 `/api/reminders/*` 共用。
 
 Agent surfaces 共用 `ccas.services` 的安全投影；REST 提供 `/api/bills/payment-due` 與 `/api/pipeline/status`，CLI/MCP 僅允許唯讀查詢。loopback Streamable HTTP MCP 只接受與 REST 相同來源的 Bearer API token，不接受儀表板 session cookie。Agent response DTO 的 datetime 在 JSON serialization boundary 統一輸出 UTC RFC3339 `Z`；`AGENT_WRITE_ENABLED` 預設為 false，且目前不會暴露任何寫入工具。MCP 的 resources／prompts 與 tools 走同一組 service 投影，同樣唯讀；RFC 9728 protected resource metadata 一律不發布，舊 issuer 設定忽略並在非空時輸出固定棄用警告。現行 `2026-07-28` HTTP 協定為逐請求無 session；中斷後重建 SDK transport 並重新帶 Bearer（見 [`mcp-installation.md`](../mcp-installation.md)）。
 

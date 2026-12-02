@@ -111,6 +111,19 @@ class UpcomingBillItem(BaseModel):
     is_paid: bool
 
 
+class ReminderBannerItem(BaseModel):
+    """Dashboard 付款提醒橫幅（未過期且帳單未繳）。"""
+
+    bill_id: int
+    bank_code: str
+    bank_name: str | None = None
+    total_amount: int
+    due_date: date
+    kind: str
+    days_before: int | None
+    is_test: bool
+
+
 class OverviewData(BaseModel):
     """Overview 摘要資料。"""
 
@@ -119,6 +132,7 @@ class OverviewData(BaseModel):
     total_paid: int
     total_unpaid: int
     upcoming_bills: list[UpcomingBillItem]
+    reminder_banners: list[ReminderBannerItem] = Field(default_factory=list)
 
 
 # -- Transactions --
@@ -619,7 +633,7 @@ class ClassificationRuleTestResponse(BaseModel):
 
 # -- bills-management-and-insights §5: Reminder settings ----------------------
 
-ReminderChannelLiteral = Literal["telegram", "ui_banner", "both"]
+ReminderChannelLiteral = Literal["telegram", "ui_banner", "both", "none"]
 
 
 class ReminderSettingItem(BaseModel):

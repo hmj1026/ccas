@@ -1,21 +1,24 @@
 """Parser 流程的 staging 資料存取層。
 
-提供查詢待解析附件、更新附件狀態、
-以及建立 Bill/Transaction 記錄的函式。
+提供查詢待解析附件、更新附件狀態、建立 Bill/Transaction 記錄，以及
+``write_parsed_statement``：解析完成後的查重、略過或強制重建與附件狀態更新。
 """
 
 from collections.abc import Sequence
 
+from sqlalchemy import delete as sa_delete
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ccas.parser.result import ParseResult
+from ccas.parser.result import ParseResult, StatementWriteOutcome
 from ccas.shared.filters import apply_pipeline_filters
 from ccas.shared.pipeline_types import PipelineOptions
 from ccas.storage.models import (
     BankConfig,
     Bill,
     PaymentReminder,
+    ReminderBanner,
+    ReminderSetting,
     StagedAttachment,
     StagedAttachmentStatus,
     Transaction,
@@ -103,7 +106,8 @@ async def delete_existing_bill(
     """刪除指定銀行月份的既有帳單及關聯資料。
 
     用於 force 模式：先刪除舊帳單再重新解析。
-    刪除順序：PaymentReminder -> Bill (cascade Transaction)。
+    刪除順序：PaymentReminder / ReminderSetting / ReminderBanner -> Bill
+    (cascade Transaction)。
 
     Args:
         session: 非同步 DB Session。
@@ -123,11 +127,10 @@ async def delete_existing_bill(
     if bill is None:
         return False
 
-    # Delete associated payment reminders first (no cascade on FK)
-    reminder_stmt = select(PaymentReminder).where(PaymentReminder.bill_id == bill.id)
-    reminder_result = await session.execute(reminder_stmt)
-    for reminder in reminder_result.scalars().all():
-        await session.delete(reminder)
+    # 先刪除參照該帳單的提醒資料（FK 無 cascade）：寄送紀錄、設定與橫幅。
+    # 重建後的帳單會取得新 id，舊設定無法沿用（TODO #103：重建時保留設定）。
+    for model in (PaymentReminder, ReminderSetting, ReminderBanner):
+        await session.execute(sa_delete(model).where(model.bill_id == bill.id))
 
     # Delete bill (cascade deletes transactions)
     await session.delete(bill)
@@ -202,3 +205,35 @@ async def update_attachment_status(
     attachment.status = status
     attachment.error_reason = error_reason
     await session.flush()
+
+
+async def write_parsed_statement(
+    session: AsyncSession,
+    attachment: StagedAttachment,
+    parse_result: ParseResult,
+    *,
+    file_path: str | None,
+    force: bool,
+) -> StatementWriteOutcome:
+    """寫入一份已通過解析判定的帳單，並將帳單附件標為已解析。
+
+    同銀行同帳單月份已有帳單時：非 force 略過寫入；force 先刪除舊帳單與其
+    提醒資料再重建。三種情況附件皆標為 ``parsed``。只 flush 不 commit，
+    提交或回滾由逐附件持久化（``ccas.shared.attachment_persistence``）負責。
+    """
+    bank_code = parse_result.bank_code
+    billing_month = parse_result.billing_month
+    exists = await check_bill_exists(session, bank_code, billing_month)
+    if exists and not force:
+        outcome = StatementWriteOutcome.SKIPPED
+    else:
+        if exists:
+            await delete_existing_bill(session, bank_code, billing_month)
+        await create_bill_and_transactions(session, parse_result, file_path=file_path)
+        outcome = (
+            StatementWriteOutcome.REBUILT if exists else StatementWriteOutcome.CREATED
+        )
+    await update_attachment_status(
+        session, attachment, status=StagedAttachmentStatus.PARSED
+    )
+    return outcome

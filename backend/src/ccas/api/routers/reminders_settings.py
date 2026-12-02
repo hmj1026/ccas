@@ -4,10 +4,11 @@ CRUD for ``reminder_settings`` 表 + 即時測試推送：
 
 - ``GET /api/reminders/settings``：列出所有未付帳單與其設定（無 row → 預設值）
 - ``PUT /api/reminders/{bill_id}/settings``：partial update；upsert 一筆 row
-- ``POST /api/reminders/{bill_id}/test``：依 channel 立即推送一次測試訊息
+- ``POST /api/reminders/{bill_id}/test``：依 channel 立即推送一次測試訊息或
+  寫入 10 分鐘的測試橫幅
 
-Settings row 缺席時採預設行為 ``enabled=true / days_before=[3,1] /
-channel=telegram``，與 change 前 ``send_payment_reminders`` 邏輯等價。
+預設值與 channel 語意由 :mod:`ccas.services.payment_reminders` 定義，與每日
+排程共用。
 """
 
 from __future__ import annotations
@@ -29,6 +30,14 @@ from ccas.api.schemas import (
 )
 from ccas.config import get_settings
 from ccas.messaging import render_due_reminder, send_message
+from ccas.services.payment_reminders import (
+    DEFAULT_CHANNEL,
+    DEFAULT_DAYS_BEFORE,
+    MAX_DAYS_BEFORE,
+    TEST_BANNER_KIND,
+    TEST_BANNER_TTL,
+    record_banner,
+)
 from ccas.storage.database import get_db_session
 from ccas.storage.models import (
     Bill,
@@ -41,9 +50,6 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/reminders", tags=["reminders"])
 
-DEFAULT_DAYS_BEFORE: list[int] = [3, 1]
-DEFAULT_CHANNEL: ReminderChannelLiteral = "telegram"
-
 
 # Add validator at request schema level via subclass — keep API import minimal.
 class _ValidatedUpdate(ReminderSettingUpdateRequest):
@@ -52,8 +58,10 @@ class _ValidatedUpdate(ReminderSettingUpdateRequest):
     def _validate_days(cls, v: list[int] | None) -> list[int] | None:
         if v is None:
             return None
-        if not all(isinstance(d, int) and d >= 1 for d in v):
-            raise ValueError("days_before 元素必須為正整數")
+        if not all(isinstance(d, int) and 0 <= d <= MAX_DAYS_BEFORE for d in v):
+            raise ValueError(
+                f"days_before 必須為 0 到 {MAX_DAYS_BEFORE} 之間的非負整數"
+            )
         return v
 
 
@@ -116,7 +124,7 @@ async def list_reminder_settings(
                     is_paid=bill.is_paid,
                     enabled=True,
                     days_before=list(DEFAULT_DAYS_BEFORE),
-                    channel=DEFAULT_CHANNEL,
+                    channel=_channel_str(DEFAULT_CHANNEL),
                     has_setting=False,
                 )
             )
@@ -153,7 +161,7 @@ async def update_reminder_setting(
             else list(DEFAULT_DAYS_BEFORE),
             channel=ReminderChannel(body.channel)
             if body.channel is not None
-            else ReminderChannel.TELEGRAM,
+            else DEFAULT_CHANNEL,
         )
         session.add(setting)
     else:
@@ -192,39 +200,53 @@ async def push_reminder_test(
     bill_id: int,
     session: AsyncSession = Depends(get_db_session),
 ) -> ApiResponse[ReminderTestResult]:
-    """立即推送一次測試提醒訊息。
+    """立即推送一次測試提醒。
 
-    ``ui_banner`` channel 不外送（前端 banner 由 unpaid bill 列表展示），
-    回 ``sent=false`` + detail 提示。``telegram`` / ``both`` 走 Telegram；
-    settings 不存在時走 telegram 預設。
+    ``telegram`` / ``both`` 直接送出 Telegram 測試訊息（不認領、不去重）；
+    ``ui_banner`` / ``both`` 寫入 10 分鐘的測試橫幅；``none`` 不做任何事。
+    settings 不存在時走預設管道。
     """
     bill = await _get_bill_or_404(session, bill_id)
     setting = await session.get(ReminderSetting, bill_id)
-    channel: ReminderChannelLiteral = (
-        _channel_str(setting.channel) if setting is not None else DEFAULT_CHANNEL
-    )
+    channel_str = _channel_str(setting.channel if setting else DEFAULT_CHANNEL)
+    channel = ReminderChannel(channel_str)
 
-    if channel == "ui_banner":
+    if channel is ReminderChannel.NONE:
         return ApiResponse(
             data=ReminderTestResult(
-                sent=False,
-                channel=channel,
-                detail="ui_banner 不外送，無需測試推播",
+                sent=False, channel=channel_str, detail="此帳單的付款提醒已停用"
             )
         )
 
+    details: list[str] = []
+    sent = False
+    if channel in (ReminderChannel.UI_BANNER, ReminderChannel.BOTH):
+        if bill.is_paid:
+            # 總覽頁不顯示已繳帳單的橫幅，寫入也看不到。
+            details.append("帳單已繳，總覽頁不顯示橫幅")
+        else:
+            await record_banner(session, bill.id, TEST_BANNER_KIND, ttl=TEST_BANNER_TTL)
+            sent = True
+            details.append("已寫入 10 分鐘測試橫幅")
+    if channel in (ReminderChannel.TELEGRAM, ReminderChannel.BOTH):
+        ok, detail = await _push_test_telegram(session, bill)
+        sent = sent or ok
+        details.append(detail)
+
+    return ApiResponse(
+        data=ReminderTestResult(
+            sent=sent, channel=channel_str, detail="；".join(details)
+        )
+    )
+
+
+async def _push_test_telegram(session: AsyncSession, bill: Bill) -> tuple[bool, str]:
     settings = get_settings()
     if (
         not settings.telegram_bot_token.get_secret_value()
         or not settings.telegram_chat_id
     ):
-        return ApiResponse(
-            data=ReminderTestResult(
-                sent=False,
-                channel=channel,
-                detail="TELEGRAM_BOT_TOKEN 或 TELEGRAM_CHAT_ID 未設定",
-            )
-        )
+        return False, "TELEGRAM_BOT_TOKEN 或 TELEGRAM_CHAT_ID 未設定"
 
     bank_names = await fetch_bank_names(session)
     bank_name = bank_names.get(bill.bank_code, bill.bank_code)
@@ -240,14 +262,5 @@ async def push_reminder_test(
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("Test reminder push failed: %s", exc)
-        return ApiResponse(
-            data=ReminderTestResult(
-                sent=False, channel=channel, detail=f"推播失敗：{exc}"
-            )
-        )
-
-    return ApiResponse(
-        data=ReminderTestResult(
-            sent=True, channel=channel, detail="已送出 Telegram 測試訊息"
-        )
-    )
+        return False, f"推播失敗：{exc}"
+    return True, "已送出 Telegram 測試訊息"

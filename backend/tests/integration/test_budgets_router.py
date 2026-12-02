@@ -306,6 +306,15 @@ class TestListWithCurrentPeriod:
         assert total_cp["percent"] == 80.0
         assert total_cp["threshold_breached"] is True
 
+        detail = await client.get(
+            f"/api/budgets/{total_b.id}/current-period", headers=auth_headers()
+        )
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["data"] == total_cp
+        assert by_id[total_b.id]["amount_ntd"] == 10000
+        assert by_id[total_b.id]["created_at"]
+        assert by_id[total_b.id]["updated_at"]
+
         assert by_id[cat_b.id]["current_period"]["current_amount_ntd"] == 3000
         assert by_id[bank_b.id]["current_period"]["current_amount_ntd"] == 8000
 

@@ -4,16 +4,25 @@
 5.7: 驗證同一帳單不會因同一提醒類型被重複通知。
 """
 
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ccas.messaging import TelegramRejectedError
 from ccas.outbox import Outbox
 from ccas.scheduler.reminders import send_payment_reminders
-from ccas.storage.models import BankConfig, Bill, PaymentReminder
+from ccas.services.payment_reminders import record_banner
+from ccas.storage.models import (
+    BankConfig,
+    Bill,
+    PaymentReminder,
+    ReminderBanner,
+    ReminderChannel,
+    ReminderSetting,
+)
 
 
 async def _reminder_count(session: AsyncSession, bill_id: int) -> int:
@@ -40,7 +49,7 @@ class TestClaimBeforeSend:
         bill = await _seed_bill(db_session, due_date=today + timedelta(days=3))
 
         # 第一次：send 失敗 → 不留下 claim
-        failing = AsyncMock(side_effect=RuntimeError("telegram down"))
+        failing = AsyncMock(side_effect=TelegramRejectedError("telegram down"))
         result1 = await send_payment_reminders(
             db_session, today=today, outbox=Outbox(db_session, failing)
         )
@@ -67,7 +76,9 @@ class TestClaimBeforeSend:
         second = await _seed_bill(
             db_session, bank_code="ESUN", due_date=today + timedelta(days=3)
         )
-        transport = AsyncMock(side_effect=[RuntimeError("telegram down"), None])
+        transport = AsyncMock(
+            side_effect=[TelegramRejectedError("telegram down"), None]
+        )
 
         result = await send_payment_reminders(
             db_session, today=today, outbox=Outbox(db_session, transport)
@@ -368,3 +379,324 @@ class TestEstimatedDueDateWidenedWindow:
 
         assert result["sent"] == 0
         mock_send.assert_not_called()
+
+
+async def _seed_setting(
+    session: AsyncSession,
+    bill: Bill,
+    *,
+    enabled: bool = True,
+    days_before: list[int] | None = None,
+    channel: ReminderChannel = ReminderChannel.TELEGRAM,
+) -> None:
+    session.add(
+        ReminderSetting(
+            bill_id=bill.id,
+            enabled=enabled,
+            days_before=[3, 1] if days_before is None else days_before,
+            channel=channel,
+        )
+    )
+    await session.flush()
+
+
+async def _banner_kinds(session: AsyncSession, bill_id: int) -> list[str]:
+    rows = await session.execute(
+        select(ReminderBanner.kind).where(ReminderBanner.bill_id == bill_id)
+    )
+    return sorted(rows.scalars().all())
+
+
+class TestRemindersFollowSettings:
+    """scheduler 提醒推送依設定執行（payment-reminders-management）。"""
+
+    @pytest.mark.asyncio
+    async def test_disabled_setting_sends_nothing(
+        self, db_session: AsyncSession
+    ) -> None:
+        today = date(2026, 3, 31)
+        await _seed_bank(db_session)
+        bill = await _seed_bill(db_session, due_date=today + timedelta(days=3))
+        await _seed_setting(db_session, bill, enabled=False)
+
+        transport = AsyncMock(return_value=None)
+        result = await send_payment_reminders(
+            db_session, today=today, outbox=Outbox(db_session, transport)
+        )
+
+        assert result["sent"] == 0
+        transport.assert_not_called()
+        assert await _banner_kinds(db_session, bill.id) == []
+
+    @pytest.mark.asyncio
+    async def test_none_channel_behaves_as_disabled(
+        self, db_session: AsyncSession
+    ) -> None:
+        today = date(2026, 3, 31)
+        await _seed_bank(db_session)
+        bill = await _seed_bill(db_session, due_date=today + timedelta(days=3))
+        await _seed_setting(db_session, bill, channel=ReminderChannel.NONE)
+
+        transport = AsyncMock(return_value=None)
+        result = await send_payment_reminders(
+            db_session, today=today, outbox=Outbox(db_session, transport)
+        )
+
+        assert result["sent"] == 0
+        transport.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_custom_days_before_replaces_defaults(
+        self, db_session: AsyncSession
+    ) -> None:
+        today = date(2026, 3, 31)
+        await _seed_bank(db_session)
+        await _seed_bank(db_session, "ESUN")
+        five = await _seed_bill(db_session, due_date=today + timedelta(days=5))
+        three = await _seed_bill(
+            db_session, bank_code="ESUN", due_date=today + timedelta(days=3)
+        )
+        await _seed_setting(db_session, five, days_before=[5])
+        await _seed_setting(db_session, three, days_before=[5])
+
+        transport = AsyncMock(return_value=None)
+        result = await send_payment_reminders(
+            db_session, today=today, outbox=Outbox(db_session, transport)
+        )
+
+        assert result["sent"] == 1
+        reminder = (
+            await db_session.execute(
+                select(PaymentReminder).where(PaymentReminder.bill_id == five.id)
+            )
+        ).scalar_one()
+        assert reminder.reminder_type == "5day"
+        assert await _reminder_count(db_session, three.id) == 0
+
+    @pytest.mark.asyncio
+    async def test_due_day_reminder_with_zero_days_before(
+        self, db_session: AsyncSession
+    ) -> None:
+        today = date(2026, 3, 31)
+        await _seed_bank(db_session)
+        bill = await _seed_bill(db_session, due_date=today)
+        await _seed_setting(db_session, bill, days_before=[0])
+
+        transport = AsyncMock(return_value=None)
+        result = await send_payment_reminders(
+            db_session, today=today, outbox=Outbox(db_session, transport)
+        )
+
+        assert result["sent"] == 1
+
+    @pytest.mark.asyncio
+    async def test_ui_banner_writes_banner_without_telegram(
+        self, db_session: AsyncSession
+    ) -> None:
+        today = date(2026, 3, 31)
+        await _seed_bank(db_session)
+        bill = await _seed_bill(db_session, due_date=today + timedelta(days=3))
+        await _seed_setting(db_session, bill, channel=ReminderChannel.UI_BANNER)
+
+        transport = AsyncMock(return_value=None)
+        result = await send_payment_reminders(
+            db_session, today=today, outbox=Outbox(db_session, transport)
+        )
+
+        transport.assert_not_called()
+        assert result["sent"] == 0
+        assert result["banners"] == 1
+        assert await _banner_kinds(db_session, bill.id) == ["3day"]
+        assert await _reminder_count(db_session, bill.id) == 0
+
+    @pytest.mark.asyncio
+    async def test_both_channel_sends_telegram_and_writes_banner(
+        self, db_session: AsyncSession
+    ) -> None:
+        today = date(2026, 3, 31)
+        await _seed_bank(db_session)
+        bill = await _seed_bill(db_session, due_date=today + timedelta(days=1))
+        await _seed_setting(db_session, bill, channel=ReminderChannel.BOTH)
+
+        transport = AsyncMock(return_value=None)
+        result = await send_payment_reminders(
+            db_session, today=today, outbox=Outbox(db_session, transport)
+        )
+
+        assert result["sent"] == 1
+        assert result["banners"] == 1
+        assert await _banner_kinds(db_session, bill.id) == ["1day"]
+
+    @pytest.mark.asyncio
+    async def test_both_channel_telegram_failure_still_writes_banner(
+        self, db_session: AsyncSession
+    ) -> None:
+        today = date(2026, 3, 31)
+        await _seed_bank(db_session)
+        bill = await _seed_bill(db_session, due_date=today + timedelta(days=3))
+        await _seed_setting(db_session, bill, channel=ReminderChannel.BOTH)
+
+        transport = AsyncMock(side_effect=TelegramRejectedError("telegram down"))
+        result = await send_payment_reminders(
+            db_session, today=today, outbox=Outbox(db_session, transport)
+        )
+
+        assert result["sent"] == 0
+        assert result["banners"] == 1
+        assert await _banner_kinds(db_session, bill.id) == ["3day"]
+
+    @pytest.mark.asyncio
+    async def test_unconfigured_telegram_still_writes_banners(
+        self, db_session: AsyncSession
+    ) -> None:
+        today = date(2026, 3, 31)
+        await _seed_bank(db_session)
+        bill = await _seed_bill(db_session, due_date=today + timedelta(days=3))
+        await _seed_setting(db_session, bill, channel=ReminderChannel.UI_BANNER)
+
+        result = await send_payment_reminders(
+            db_session, today=today, outbox=Outbox(db_session, None)
+        )
+
+        assert result["banners"] == 1
+        assert await _banner_kinds(db_session, bill.id) == ["3day"]
+
+    @pytest.mark.asyncio
+    async def test_rerun_does_not_duplicate_banner(
+        self, db_session: AsyncSession
+    ) -> None:
+        today = date(2026, 3, 31)
+        await _seed_bank(db_session)
+        bill = await _seed_bill(db_session, due_date=today + timedelta(days=3))
+        await _seed_setting(db_session, bill, channel=ReminderChannel.UI_BANNER)
+
+        outbox = Outbox(db_session, None)
+        await send_payment_reminders(db_session, today=today, outbox=outbox)
+        await send_payment_reminders(db_session, today=today, outbox=outbox)
+
+        assert await _banner_kinds(db_session, bill.id) == ["3day"]
+
+    @pytest.mark.asyncio
+    async def test_estimated_due_date_widened_for_custom_days(
+        self, db_session: AsyncSession
+    ) -> None:
+        today = date(2026, 3, 31)
+        await _seed_bank(db_session)
+        bill = await _seed_bill(
+            db_session,
+            due_date=today + timedelta(days=7),
+            due_date_estimated=True,
+        )
+        await _seed_setting(db_session, bill, days_before=[5])
+
+        transport = AsyncMock(return_value=None)
+        result = await send_payment_reminders(
+            db_session, today=today, outbox=Outbox(db_session, transport)
+        )
+
+        assert result["sent"] == 1
+
+    @pytest.mark.asyncio
+    async def test_corrupt_setting_skips_only_that_bill(
+        self, db_session: AsyncSession, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        today = date(2026, 3, 31)
+        await _seed_bank(db_session)
+        await _seed_bank(db_session, "ESUN")
+        broken = await _seed_bill(db_session, due_date=today + timedelta(days=3))
+        await _seed_bill(
+            db_session, bank_code="ESUN", due_date=today + timedelta(days=3)
+        )
+        await _seed_setting(db_session, broken)
+        await db_session.execute(
+            update(ReminderSetting)
+            .where(ReminderSetting.bill_id == broken.id)
+            .values(channel="email")
+        )
+        await db_session.commit()
+        db_session.expire_all()
+
+        transport = AsyncMock(return_value=None)
+        result = await send_payment_reminders(
+            db_session, today=today, outbox=Outbox(db_session, transport)
+        )
+
+        assert result["sent"] == 1
+        assert f"#{broken.id}" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_overlapping_estimated_windows_send_one_reminder(
+        self, db_session: AsyncSession
+    ) -> None:
+        """估算到期日同時落入多個提前天數的放寬窗時，只發最早的那則。"""
+        today = date(2026, 3, 31)
+        await _seed_bank(db_session)
+        bill = await _seed_bill(
+            db_session,
+            due_date=today + timedelta(days=4),
+            due_date_estimated=True,
+        )
+
+        transport = AsyncMock(return_value=None)
+        result = await send_payment_reminders(
+            db_session, today=today, outbox=Outbox(db_session, transport)
+        )
+
+        assert result["sent"] == 1
+        types = (
+            (
+                await db_session.execute(
+                    select(PaymentReminder.reminder_type).where(
+                        PaymentReminder.bill_id == bill.id
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert list(types) == ["3day"]
+
+    @pytest.mark.asyncio
+    async def test_run_purges_expired_banners(self, db_session: AsyncSession) -> None:
+        today = date(2026, 3, 31)
+        await _seed_bank(db_session)
+        bill = await _seed_bill(db_session, due_date=today + timedelta(days=10))
+        db_session.add(
+            ReminderBanner(
+                bill_id=bill.id,
+                kind="3day",
+                expires_at=datetime.now(UTC) - timedelta(minutes=1),
+            )
+        )
+        await db_session.commit()
+
+        await send_payment_reminders(
+            db_session, today=today, outbox=Outbox(db_session, None)
+        )
+
+        assert await _banner_kinds(db_session, bill.id) == []
+
+    @pytest.mark.asyncio
+    async def test_banner_refresh_keeps_first_created_at(
+        self, db_session: AsyncSession
+    ) -> None:
+        await _seed_bank(db_session)
+        bill_id = (await _seed_bill(db_session, due_date=date(2026, 4, 3))).id
+        first = datetime(2026, 3, 31, 1, tzinfo=UTC)
+        later = first + timedelta(hours=20)
+
+        await record_banner(
+            db_session, bill_id, "3day", ttl=timedelta(days=1), now=first
+        )
+        await record_banner(
+            db_session, bill_id, "3day", ttl=timedelta(days=1), now=later
+        )
+
+        db_session.expire_all()
+        banner = (
+            await db_session.execute(
+                select(ReminderBanner).where(ReminderBanner.bill_id == bill_id)
+            )
+        ).scalar_one()
+        assert banner.created_at.replace(tzinfo=UTC) == first
+        assert banner.expires_at.replace(tzinfo=UTC) == later + timedelta(days=1)

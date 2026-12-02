@@ -7,7 +7,7 @@ so the SQL actually executes (cascade deletes, flush-assigned PKs, etc.).
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 
 import pytest
 from sqlalchemy import func, select
@@ -15,12 +15,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from ccas.parser.result import ParseResult, TransactionItem
 from ccas.parser.staging import (
+    StatementWriteOutcome,
     check_bill_exists,
     create_bill_and_transactions,
     delete_existing_bill,
     fetch_parseable_attachments,
     get_bank_config,
     update_attachment_status,
+    write_parsed_statement,
 )
 from ccas.shared.pipeline_types import PipelineOptions
 from ccas.storage.models import (
@@ -28,6 +30,8 @@ from ccas.storage.models import (
     Base,
     Bill,
     PaymentReminder,
+    ReminderBanner,
+    ReminderSetting,
     StagedAttachment,
     StagedAttachmentStatus,
     Transaction,
@@ -207,6 +211,32 @@ class TestDeleteExistingBill:
             await db_session.scalar(select(func.count()).select_from(PaymentReminder))
         ) == 0
 
+    async def test_removes_reminder_settings_and_banners(self, db_session):
+        bill = Bill(
+            bank_code="CTBC",
+            billing_month="2026-03",
+            total_amount=100,
+            due_date=date(2026, 4, 15),
+        )
+        db_session.add(bill)
+        await db_session.flush()
+        db_session.add(ReminderSetting(bill_id=bill.id, days_before=[3]))
+        db_session.add(
+            ReminderBanner(
+                bill_id=bill.id,
+                kind="3day",
+                expires_at=datetime(2026, 4, 13, tzinfo=UTC),
+            )
+        )
+        await db_session.flush()
+
+        assert await delete_existing_bill(db_session, "CTBC", "2026-03") is True
+
+        for model in (Bill, ReminderSetting, ReminderBanner):
+            assert (
+                await db_session.scalar(select(func.count()).select_from(model))
+            ) == 0
+
     async def test_returns_false_when_bill_missing(self, db_session):
         assert await delete_existing_bill(db_session, "CTBC", "2099-12") is False
 
@@ -277,6 +307,106 @@ class TestCreateBillAndTransactions:
         assert bill.review_reasons == ["OCR 信心不足"]
         assert attachment.status == StagedAttachmentStatus.PARSED
         assert attachment.error_reason is None
+
+
+# -- write_parsed_statement --
+
+
+async def _seed_existing_bill(session: AsyncSession) -> Bill:
+    bill = Bill(
+        bank_code="CTBC",
+        billing_month="2026-03",
+        total_amount=1,
+        due_date=date(2026, 4, 15),
+    )
+    session.add(bill)
+    await session.flush()
+    session.add(
+        Transaction(
+            bill_id=bill.id, trans_date=date(2026, 3, 1), merchant="舊交易", amount=1
+        )
+    )
+    await session.flush()
+    return bill
+
+
+async def _bills_and_merchants(session: AsyncSession) -> tuple[int, list[str]]:
+    bills = await session.scalar(select(func.count()).select_from(Bill))
+    merchants = (
+        (await session.execute(select(Transaction.merchant).order_by(Transaction.id)))
+        .scalars()
+        .all()
+    )
+    return int(bills or 0), list(merchants)
+
+
+class TestWriteParsedStatement:
+    async def test_creates_bill_and_marks_attachment_parsed(self, db_session):
+        attachment = _make_attachment("decrypted")
+        db_session.add(attachment)
+        await db_session.flush()
+
+        outcome = await write_parsed_statement(
+            db_session,
+            attachment,
+            _make_parse_result(),
+            file_path="/tmp/CTBC/bill.pdf",
+            force=False,
+        )
+
+        assert outcome is StatementWriteOutcome.CREATED
+        assert await _bills_and_merchants(db_session) == (
+            1,
+            ["全聯福利中心", "AMAZON.COM"],
+        )
+        bill = (await db_session.execute(select(Bill))).scalar_one()
+        assert bill.file_path == "/tmp/CTBC/bill.pdf"
+        assert attachment.status == StagedAttachmentStatus.PARSED
+        assert attachment.error_reason is None
+
+    async def test_existing_bill_is_skipped_without_force(self, db_session):
+        await _seed_existing_bill(db_session)
+        attachment = _make_attachment("decrypted")
+        db_session.add(attachment)
+        await db_session.flush()
+
+        outcome = await write_parsed_statement(
+            db_session, attachment, _make_parse_result(), file_path=None, force=False
+        )
+
+        assert outcome is StatementWriteOutcome.SKIPPED
+        assert await _bills_and_merchants(db_session) == (1, ["舊交易"])
+        assert attachment.status == StagedAttachmentStatus.PARSED
+
+    async def test_force_rebuilds_existing_bill(self, db_session):
+        await _seed_existing_bill(db_session)
+        attachment = _make_attachment("parsed")
+        db_session.add(attachment)
+        await db_session.flush()
+
+        outcome = await write_parsed_statement(
+            db_session, attachment, _make_parse_result(), file_path=None, force=True
+        )
+
+        assert outcome is StatementWriteOutcome.REBUILT
+        assert await _bills_and_merchants(db_session) == (
+            1,
+            ["全聯福利中心", "AMAZON.COM"],
+        )
+        bill = (await db_session.execute(select(Bill))).scalar_one()
+        assert bill.total_amount == 12345
+        assert attachment.status == StagedAttachmentStatus.PARSED
+
+    async def test_force_without_existing_bill_creates(self, db_session):
+        attachment = _make_attachment("parse_failed")
+        db_session.add(attachment)
+        await db_session.flush()
+
+        outcome = await write_parsed_statement(
+            db_session, attachment, _make_parse_result(), file_path=None, force=True
+        )
+
+        assert outcome is StatementWriteOutcome.CREATED
 
 
 # -- update_attachment_status --

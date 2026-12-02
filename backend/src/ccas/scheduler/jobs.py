@@ -69,7 +69,10 @@ def run_payment_reminders_sync() -> dict[str, int]:
         logger.exception("Scheduler payment reminders failed")
         raise
     logger.info(
-        "Payment reminders: sent=%d, skipped=%d", result["sent"], result["skipped"]
+        "Payment reminders: sent=%d, skipped=%d, banners=%d",
+        result["sent"],
+        result["skipped"],
+        result.get("banners", 0),
     )
     return result
 

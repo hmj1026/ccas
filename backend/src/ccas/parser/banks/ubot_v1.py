@@ -17,6 +17,13 @@ import pdfplumber.page
 from pdfplumber.utils.exceptions import PdfminerException
 
 from ccas.parser.base import BankParser, ParseError
+from ccas.parser.dates import (
+    ROC_OFFSET,
+    parse_mmdd,
+    parse_mmdd_loose,
+    parse_slash_date,
+    to_ad_year,
+)
 from ccas.parser.registry import registry
 from ccas.parser.result import ParseResult, TransactionItem
 
@@ -48,7 +55,7 @@ _RE_TOTAL_AMOUNT = re.compile(
 
 # -- ROC date support --
 
-_ROC_OFFSET = 1911
+_ROC_OFFSET = ROC_OFFSET
 _RE_ROC_DUE_DATE = re.compile(
     r"繳[費款]截止日[：:]\s*(\d{2,3})[/-](\d{1,2})[/-](\d{1,2})"
 )
@@ -80,7 +87,6 @@ _RE_UBOT_TXN_REAL = re.compile(
 # -- Transaction patterns --
 
 _TRANSACTION_HEADER_KEYWORDS = ("交易日", "金額")
-_RE_DATE_MMDD = re.compile(r"^(\d{2})/(\d{2})$")
 
 _RE_TRANSACTION_LINE = re.compile(
     r"(\d{2,4}/\d{1,2}/\d{1,2})\s+"  # trans_date
@@ -125,57 +131,20 @@ def _is_cashback_row(raw_line: str, merchant: str, amount: int) -> bool:
 
 
 def _parse_date(raw: str, billing_year: int, billing_month_num: int = 0) -> date | None:
-    """Parse a date string in various formats (YYYY/MM/DD, MM/DD, ROC YYY/MM/DD).
-
-    When billing_month_num is provided and the parsed month exceeds it, the year
-    is shifted back by one to handle cross-year billing cycles (e.g. a December
-    transaction appearing in a March statement belongs to the previous year).
-    """
-    parts = raw.split("/")
-    if len(parts) != 3 and len(parts) != 2:
-        return None
-
-    try:
-        if len(parts) == 2:
-            mm = int(parts[0])
-            cross_year = billing_month_num > 0 and mm > billing_month_num
-            year = billing_year - 1 if cross_year else billing_year
-            return date(year, mm, int(parts[1]))
-        year_part = int(parts[0])
-        month = int(parts[1])
-        day = int(parts[2])
-        if year_part < 200:
-            year_part += _ROC_OFFSET
-        return date(year_part, month, day)
-    except (ValueError, IndexError):
-        return None
+    """Parse ``YYYY/MM/DD``, ROC ``YYY/MM/DD`` or ``M/D``; see ccas.parser.dates."""
+    return parse_slash_date(raw, billing_year, billing_month_num)
 
 
 def _parse_mmdd(raw: str, billing_year: int, billing_month_num: int = 0) -> date | None:
-    """Parse an 'MM/DD' string into a Python date using the given year."""
-    match = _RE_DATE_MMDD.match(raw)
-    if not match:
-        return None
-    mm = int(match.group(1))
-    cross_year = billing_month_num > 0 and mm > billing_month_num
-    year = billing_year - 1 if cross_year else billing_year
-    return date(year, mm, int(match.group(2)))
+    """Parse a zero-padded ``MM/DD``; see ccas.parser.dates.parse_mmdd."""
+    return parse_mmdd(raw, billing_year, billing_month_num)
 
 
 def _parse_mmdd_loose(
     raw: str, billing_year: int, billing_month_num: int = 0
 ) -> date | None:
-    """Parse an 'M/D' or 'MM/DD' string loosely (no zero-padding required)."""
-    parts = raw.split("/")
-    if len(parts) != 2:
-        return None
-    try:
-        mm = int(parts[0])
-        cross_year = billing_month_num > 0 and mm > billing_month_num
-        year = billing_year - 1 if cross_year else billing_year
-        return date(year, mm, int(parts[1]))
-    except (ValueError, IndexError):
-        return None
+    """Parse ``M/D`` or ``MM/DD`` loosely; see ccas.parser.dates."""
+    return parse_mmdd_loose(raw, billing_year, billing_month_num)
 
 
 class UbotV1Parser(BankParser):
@@ -275,7 +244,7 @@ class UbotV1Parser(BankParser):
         if month_match and close_match:
             month = int(month_match.group(1))
             roc_year = int(close_match.group(1))
-            ad_year = roc_year + _ROC_OFFSET if roc_year < 200 else roc_year
+            ad_year = to_ad_year(roc_year)
             return f"{ad_year}-{month:02d}"
 
         match = _RE_BILLING_MONTH.search(text)
@@ -295,7 +264,7 @@ class UbotV1Parser(BankParser):
             # opaque "找不到帳單月份" ParseError. group(1)=ROC year, group(2)=month.
             roc_year = int(close_match.group(1))
             month = int(close_match.group(2))
-            ad_year = roc_year + _ROC_OFFSET if roc_year < 200 else roc_year
+            ad_year = to_ad_year(roc_year)
             logger.warning(
                 "UBOT 帳單缺月份 marker，退化以結帳日月份推導帳單月份：%d-%02d",
                 ad_year,
@@ -313,7 +282,7 @@ class UbotV1Parser(BankParser):
         match = _RE_UBOT_DUE_REAL.search(text)
         if match:
             roc_year = int(match.group(1))
-            ad_year = roc_year + _ROC_OFFSET if roc_year < 200 else roc_year
+            ad_year = to_ad_year(roc_year)
             return date(ad_year, int(match.group(2)), int(match.group(3)))
 
         match = _RE_DUE_DATE.search(text)

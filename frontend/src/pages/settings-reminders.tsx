@@ -23,11 +23,14 @@ const CHANNEL_LABELS: Record<ReminderChannel, string> = {
   telegram: 'Telegram',
   ui_banner: 'UI Banner',
   both: 'Telegram + Banner',
+  none: '停用',
 }
+
+const MAX_DAYS_BEFORE = 30
 
 function formatDays(days: readonly number[]): string {
   if (days.length === 0) return '（無）'
-  return days.map((d) => `${d} 天`).join('、')
+  return days.map((d) => (d === 0 ? '到期當天' : `${d} 天`)).join('、')
 }
 
 function ReminderRow({
@@ -49,7 +52,7 @@ function ReminderRow({
     const parsed = daysInput
       .split(/[,\s]+/)
       .map((s) => Number.parseInt(s.trim(), 10))
-      .filter((n) => Number.isFinite(n) && n >= 1)
+      .filter((n) => Number.isFinite(n) && n >= 0 && n <= MAX_DAYS_BEFORE)
     onUpdate({ days_before: parsed })
   }
 
@@ -80,7 +83,9 @@ function ReminderRow({
 
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
         <label className="flex flex-col text-sm">
-          <span className="text-muted-foreground">提前天數（逗號分隔）</span>
+          <span className="text-muted-foreground">
+            提前天數（0–30，逗號分隔）
+          </span>
           <input
             type="text"
             className="rounded border border-input bg-background px-2 py-1"

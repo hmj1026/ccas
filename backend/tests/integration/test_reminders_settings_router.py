@@ -9,16 +9,39 @@ from datetime import date, timedelta
 from unittest.mock import AsyncMock, patch
 
 from httpx import AsyncClient
+from pydantic import SecretStr
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ccas.config import get_settings
 from ccas.storage.models import (
     BankConfig,
     Bill,
+    ReminderBanner,
     ReminderChannel,
     ReminderSetting,
 )
 from tests.integration.conftest import auth_headers
+
+
+def _telegram_configured():
+    settings = get_settings()
+    return patch.multiple(
+        settings,
+        telegram_bot_token=SecretStr("token"),
+        telegram_chat_id="chat",
+    )
+
+
+async def _seed_setting(
+    session: AsyncSession, bill: Bill, channel: ReminderChannel
+) -> None:
+    session.add(
+        ReminderSetting(
+            bill_id=bill.id, enabled=True, days_before=[3, 1], channel=channel
+        )
+    )
+    await session.commit()
 
 
 async def _seed_bill(
@@ -161,6 +184,30 @@ class TestUpdateReminderSetting:
         )
         assert resp.status_code == 422
 
+    async def test_422_days_before_above_30(
+        self, client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        bill = await _seed_bill(db_session)
+        resp = await client.put(
+            f"/api/reminders/{bill.id}/settings",
+            json={"days_before": [31]},
+            headers=auth_headers(),
+        )
+        assert resp.status_code == 422
+
+    async def test_accepts_due_day_and_none_channel(
+        self, client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        bill = await _seed_bill(db_session)
+        resp = await client.put(
+            f"/api/reminders/{bill.id}/settings",
+            json={"days_before": [0], "channel": "none"},
+            headers=auth_headers(),
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["data"]["days_before"] == [0]
+        assert resp.json()["data"]["channel"] == "none"
+
     async def test_unauthenticated(
         self, client: AsyncClient, db_session: AsyncSession
     ) -> None:
@@ -194,19 +241,11 @@ class TestPushReminderTest:
         _, _, text = mock_send.await_args.args
         assert text.startswith("[測試] ")
 
-    async def test_skips_send_for_ui_banner_channel(
+    async def test_ui_banner_channel_writes_short_lived_test_banner(
         self, client: AsyncClient, db_session: AsyncSession
     ) -> None:
         bill = await _seed_bill(db_session)
-        db_session.add(
-            ReminderSetting(
-                bill_id=bill.id,
-                enabled=True,
-                days_before=[3, 1],
-                channel=ReminderChannel.UI_BANNER,
-            )
-        )
-        await db_session.commit()
+        await _seed_setting(db_session, bill, ReminderChannel.UI_BANNER)
 
         with patch(
             "ccas.api.routers.reminders_settings.send_message",
@@ -218,6 +257,85 @@ class TestPushReminderTest:
             )
         assert resp.status_code == 200
         assert resp.json()["data"]["channel"] == "ui_banner"
+        assert resp.json()["data"]["sent"] is True
+        assert mock_send.await_count == 0
+        banner = (
+            await db_session.execute(
+                select(ReminderBanner).where(ReminderBanner.bill_id == bill.id)
+            )
+        ).scalar_one()
+        assert banner.kind == "test"
+        ttl = banner.expires_at - banner.created_at
+        assert timedelta(minutes=9) < ttl <= timedelta(minutes=10)
+
+    async def test_both_channel_pushes_telegram_and_writes_banner(
+        self, client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        bill = await _seed_bill(db_session)
+        await _seed_setting(db_session, bill, ReminderChannel.BOTH)
+
+        with (
+            _telegram_configured(),
+            patch(
+                "ccas.api.routers.reminders_settings.send_message",
+                new=AsyncMock(return_value=None),
+            ) as mock_send,
+        ):
+            resp = await client.post(
+                f"/api/reminders/{bill.id}/test",
+                headers=auth_headers(),
+            )
+        assert resp.status_code == 200
+        assert resp.json()["data"]["sent"] is True
+        assert mock_send.await_count == 1
+        kinds = (
+            (
+                await db_session.execute(
+                    select(ReminderBanner.kind).where(ReminderBanner.bill_id == bill.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert list(kinds) == ["test"]
+
+    async def test_paid_bill_gets_no_test_banner(
+        self, client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        bill = await _seed_bill(db_session)
+        bill.is_paid = True
+        await _seed_setting(db_session, bill, ReminderChannel.UI_BANNER)
+
+        resp = await client.post(
+            f"/api/reminders/{bill.id}/test",
+            headers=auth_headers(),
+        )
+        assert resp.status_code == 200
+        assert resp.json()["data"]["sent"] is False
+        assert "已繳" in resp.json()["data"]["detail"]
+        count = (
+            await db_session.execute(
+                select(ReminderBanner).where(ReminderBanner.bill_id == bill.id)
+            )
+        ).all()
+        assert count == []
+
+    async def test_none_channel_sends_nothing(
+        self, client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        bill = await _seed_bill(db_session)
+        await _seed_setting(db_session, bill, ReminderChannel.NONE)
+
+        with patch(
+            "ccas.api.routers.reminders_settings.send_message",
+            new=AsyncMock(return_value=None),
+        ) as mock_send:
+            resp = await client.post(
+                f"/api/reminders/{bill.id}/test",
+                headers=auth_headers(),
+            )
+        assert resp.status_code == 200
+        assert resp.json()["data"]["channel"] == "none"
         assert resp.json()["data"]["sent"] is False
         assert mock_send.await_count == 0
 
