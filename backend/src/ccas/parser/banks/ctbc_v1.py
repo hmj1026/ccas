@@ -18,6 +18,7 @@ import pdfplumber.page
 
 from ccas.parser.banks.ctbc.ocr_postprocess import normalize_ocr_merchant
 from ccas.parser.base import BankParser, ParseError
+from ccas.parser.dates import ROC_OFFSET, parse_mmdd
 from ccas.parser.ocr import extract_text_from_image, is_ocr_available
 from ccas.parser.refund_utils import is_refund_merchant, parse_amount_cell
 from ccas.parser.registry import registry
@@ -36,11 +37,10 @@ _RE_DUE_DATE = re.compile(r"繳費截止日[：:]\s*(\d{4})/(\d{2})/(\d{2})")
 _RE_TOTAL_AMOUNT = re.compile(r"本期應繳總額[：:]\s*NT\$\s*([\d,]+)")
 _RE_BILLING_MONTH = re.compile(r"帳單月份[：:]\s*(\d{4})年(\d{2})月")
 _TRANSACTION_HEADER_KEYWORDS = ("交易日", "金額")
-_RE_DATE_MMDD = re.compile(r"^(\d{2})/(\d{2})$")
 
 # -- ROC format (real CTBC PDFs) --
 
-_ROC_OFFSET = 1911
+_ROC_OFFSET = ROC_OFFSET
 _RE_BILLING_LINE_ROC = re.compile(r"^(\d{3})\s+(\d{2})\s+\d+\s*/\s*\d+", re.MULTILINE)
 _RE_ROC_DATE = re.compile(r"(\d{3})/(\d{2})/(\d{2})")
 _RE_DOLLAR_AMOUNT = re.compile(r"\$\s*([\d,]+)")
@@ -405,32 +405,8 @@ def _parse_transaction_row(
 
 
 def _parse_mmdd(raw: str, year: int, billing_month_num: int = 0) -> date | None:
-    """Parse an 'MM/DD' string into a Python date using the given year.
-
-    When ``billing_month_num`` (1-12) is provided and the parsed month
-    exceeds it, the transaction belongs to the prior calendar year (a
-    January bill listing December purchases), so the year is rolled back by
-    one — matching the fubon/ubot cross-year convention. ``0`` (default)
-    keeps the supplied ``year`` unchanged for backward compatibility.
-
-    Args:
-        raw: Date string in 'MM/DD' format.
-        year: Calendar year to use for the resulting date.
-        billing_month_num: Billing month (1-12) for cross-year correction.
-
-    Returns:
-        Parsed date, or None if the string does not match 'MM/DD'.
-    """
-    match = _RE_DATE_MMDD.match(raw)
-    if not match:
-        return None
-    mm = int(match.group(1))
-    cross_year = billing_month_num > 0 and mm > billing_month_num
-    resolved_year = year - 1 if cross_year else year
-    return date(resolved_year, mm, int(match.group(2)))
-
-
-# -- ROC format helpers (real CTBC PDFs) --
+    """Parse a zero-padded ``MM/DD``; see ccas.parser.dates.parse_mmdd."""
+    return parse_mmdd(raw, year, billing_month_num)
 
 
 def _extract_billing_month_roc(first_page_text: str) -> str | None:
