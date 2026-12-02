@@ -8,6 +8,7 @@ import re
 from dataclasses import dataclass, replace
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
+from enum import StrEnum
 from typing import Literal
 
 ParseMethod = Literal["rules", "ocr", "llm"]
@@ -203,3 +204,14 @@ def is_parse_result_acceptable(result: ParseResult) -> bool:
         and result.needs_review is False
         and not result.review_reasons
     )
+
+
+class StatementWriteOutcome(StrEnum):
+    """解析完成的帳單寫入結果。"""
+
+    CREATED = "created"
+    """沒有同銀行同帳單月份的既有帳單，已建立。"""
+    REBUILT = "rebuilt"
+    """force 模式下刪除既有帳單並重建。"""
+    SKIPPED = "skipped"
+    """已有同銀行同帳單月份的帳單，未寫入。"""

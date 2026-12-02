@@ -25,13 +25,14 @@ from ccas.parser.ocr import extract_text_from_pdf
 from ccas.parser.registry import ParserNotFoundError, registry
 from ccas.parser.result import (
     ParseResult,
+    StatementWriteOutcome,
     finalize_parse_result,
     is_parse_result_acceptable,
 )
 from ccas.shared.attachment_persistence import persist_attachment_batch
 from ccas.shared.pipeline_types import PipelineOptions
 from ccas.shared.progress import NoopProgressReporter, ProgressReporter
-from ccas.storage.models import Bill, StagedAttachment, StagedAttachmentStatus
+from ccas.storage.models import StagedAttachment, StagedAttachmentStatus
 
 logger = logging.getLogger(__name__)
 
@@ -239,17 +240,17 @@ class ParsePersistencePort(Protocol):
         self, session: AsyncSession, options: PipelineOptions | None = None
     ) -> Sequence[StagedAttachment]: ...
 
-    async def bill_exists(
-        self, session: AsyncSession, bank_code: str, billing_month: str
-    ) -> bool: ...
-
-    async def delete_bill(
-        self, session: AsyncSession, bank_code: str, billing_month: str
-    ) -> bool: ...
-
-    async def create_bill(
-        self, session: AsyncSession, result: ParseResult, *, file_path: str | None
-    ) -> Bill: ...
+    async def write_statement(
+        self,
+        session: AsyncSession,
+        attachment: StagedAttachment,
+        result: ParseResult,
+        *,
+        file_path: str | None,
+        force: bool,
+    ) -> StatementWriteOutcome:
+        """寫入解析完成的帳單（查重、略過或強制重建）並將附件標為已解析。"""
+        ...
 
     async def set_status(
         self,
@@ -514,39 +515,27 @@ class ParserIntake:
 
         parse_result = selected_result
 
-        # 去重複：檢查同銀行同月份帳單是否已存在
-        bill_exists = await self.persistence.bill_exists(
-            session, parse_result.bank_code, parse_result.billing_month
+        outcome = await self.persistence.write_statement(
+            session,
+            attachment,
+            parse_result,
+            file_path=str(staged_path),
+            force=force,
         )
-        if bill_exists and not force:
+        if outcome is StatementWriteOutcome.SKIPPED:
             summary.skipped_count += 1
             logger.info(
                 "帳單已存在，略過：%s/%s",
                 parse_result.bank_code,
                 parse_result.billing_month,
             )
-            await self.persistence.set_status(
-                session, attachment, status=StagedAttachmentStatus.PARSED
-            )
             return
-
-        if bill_exists and force:
+        if outcome is StatementWriteOutcome.REBUILT:
             logger.info(
-                "Force 模式：刪除舊帳單並重新解析 %s/%s",
+                "Force 模式：已刪除舊帳單並重新寫入 %s/%s",
                 parse_result.bank_code,
                 parse_result.billing_month,
             )
-            await self.persistence.delete_bill(
-                session, parse_result.bank_code, parse_result.billing_month
-            )
-
-        # 建立 Bill 與 Transaction 記錄
-        await self.persistence.create_bill(
-            session, parse_result, file_path=str(staged_path)
-        )
-        await self.persistence.set_status(
-            session, attachment, status=StagedAttachmentStatus.PARSED
-        )
 
         summary.parsed_count += 1
         logger.info(
@@ -655,28 +644,24 @@ class _DbBankConfigPort:
 
 
 class _DbParsePersistencePort:
-    """Production ``ParsePersistencePort``：轉發至 ``ccas.parser.staging``。"""
+    """Production ``ParsePersistencePort``：委派至 ``ccas.parser.staging``。"""
 
     async def fetch_parseable(
         self, session: AsyncSession, options: PipelineOptions | None = None
     ) -> Sequence[StagedAttachment]:
         return await staging.fetch_parseable_attachments(session, options)
 
-    async def bill_exists(
-        self, session: AsyncSession, bank_code: str, billing_month: str
-    ) -> bool:
-        return await staging.check_bill_exists(session, bank_code, billing_month)
-
-    async def delete_bill(
-        self, session: AsyncSession, bank_code: str, billing_month: str
-    ) -> bool:
-        return await staging.delete_existing_bill(session, bank_code, billing_month)
-
-    async def create_bill(
-        self, session: AsyncSession, result: ParseResult, *, file_path: str | None
-    ) -> Bill:
-        return await staging.create_bill_and_transactions(
-            session, result, file_path=file_path
+    async def write_statement(
+        self,
+        session: AsyncSession,
+        attachment: StagedAttachment,
+        result: ParseResult,
+        *,
+        file_path: str | None,
+        force: bool,
+    ) -> StatementWriteOutcome:
+        return await staging.write_parsed_statement(
+            session, attachment, result, file_path=file_path, force=force
         )
 
     async def set_status(
