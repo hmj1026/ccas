@@ -14,7 +14,7 @@ import logging
 import threading
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -22,7 +22,7 @@ import pytest
 from ccas.parser.base import BankParser, ParseError
 from ccas.parser.intake import OcrFallbackResult, ParserIntake, ParseSummary
 from ccas.parser.registry import _ParserRegistry
-from ccas.parser.result import ParseResult, TransactionItem
+from ccas.parser.result import ParseResult, StatementWriteOutcome, TransactionItem
 from ccas.storage.models import StagedAttachmentStatus
 from ccas.storage.paths import resolve_staged_path
 
@@ -158,41 +158,45 @@ class InMemoryBankConfigPort:
         return self.versions.get(bank_code)
 
 
-class InMemoryParsePersistencePort:
-    """記憶體內的 ParsePersistencePort 假件，記錄呼叫供測試斷言。"""
+class StatementWrite(NamedTuple):
+    result: ParseResult
+    file_path: str | None
+    force: bool
 
-    def __init__(self, attachments: list | None = None) -> None:
+
+class InMemoryParsePersistencePort:
+    """記憶體內的 ParsePersistencePort 假件。
+
+    帳單寫入規則（查重、略過、強制重建）由 ``staging.write_parsed_statement``
+    負責並以 SQLite 測試；這裡只回傳預先指定的寫入結果，讓 intake 測試專注
+    於「寫入結果 → 統計與日誌」的對應。
+    """
+
+    def __init__(
+        self,
+        attachments: list | None = None,
+        *,
+        outcome: StatementWriteOutcome = StatementWriteOutcome.CREATED,
+    ) -> None:
         self.attachments = list(attachments or [])
-        self.existing_bills: set[tuple[str, str]] = set()
-        self.created: list[tuple[ParseResult, str | None]] = []
-        self.deleted: list[tuple[str, str]] = []
+        self.outcome = outcome
+        self.writes: list[StatementWrite] = []
         self.status_calls: list[tuple[Any, StagedAttachmentStatus, str | None]] = []
-        self.fail_create = False
 
     async def fetch_parseable(self, session: Any, options: Any = None) -> list:
         return self.attachments
 
-    async def bill_exists(
-        self, session: Any, bank_code: str, billing_month: str
-    ) -> bool:
-        return (bank_code, billing_month) in self.existing_bills
-
-    async def delete_bill(
-        self, session: Any, bank_code: str, billing_month: str
-    ) -> bool:
-        existed = (bank_code, billing_month) in self.existing_bills
-        self.existing_bills.discard((bank_code, billing_month))
-        self.deleted.append((bank_code, billing_month))
-        return existed
-
-    async def create_bill(
-        self, session: Any, result: ParseResult, *, file_path: str | None
-    ) -> Any:
-        if self.fail_create:
-            raise RuntimeError("create_bill boom")
-        self.created.append((result, file_path))
-        self.existing_bills.add((result.bank_code, result.billing_month))
-        return MagicMock()
+    async def write_statement(
+        self,
+        session: Any,
+        attachment: Any,
+        result: ParseResult,
+        *,
+        file_path: str | None,
+        force: bool,
+    ) -> StatementWriteOutcome:
+        self.writes.append(StatementWrite(result, file_path, force))
+        return self.outcome
 
     async def set_status(
         self,
@@ -297,7 +301,7 @@ class TestProcessOneFailures:
         await intake.process_one(AsyncMock(), attachment, summary, "v2")
 
         assert summary.parsed_count == 1
-        assert persist.created[-1][0].bank_code == "CTBC"
+        assert persist.writes[-1].result.bank_code == "CTBC"
 
 
 # -- process_one: parse-result branches --
@@ -344,7 +348,7 @@ class TestProcessOneParseOutcomes:
         await intake.process_one(AsyncMock(), _make_attachment(), ParseSummary(), None)
 
         assert calls == []
-        assert persist.created
+        assert persist.writes
 
     async def test_low_confidence_rules_result_reaches_ocr(self) -> None:
         low = _make_parse_result()
@@ -367,7 +371,7 @@ class TestProcessOneParseOutcomes:
         await intake.process_one(AsyncMock(), _make_attachment(), ParseSummary(), None)
 
         assert calls == ["ocr"]
-        assert persist.created[-1][0].parse_method == "ocr"
+        assert persist.writes[-1].result.parse_method == "ocr"
 
     async def test_low_confidence_ocr_reaches_llm_only_when_enabled(self) -> None:
         low = _make_parse_result()
@@ -393,7 +397,7 @@ class TestProcessOneParseOutcomes:
         await intake.process_one(AsyncMock(), _make_attachment(), ParseSummary(), None)
 
         assert calls == ["ocr", "llm"]
-        assert persist.created[-1][0].parse_method == "llm"
+        assert persist.writes[-1].result.parse_method == "llm"
 
     async def test_llm_off_stops_after_low_confidence_ocr(self) -> None:
         low = _make_parse_result()
@@ -420,14 +424,15 @@ class TestProcessOneParseOutcomes:
 
         assert calls == ["ocr"]
         assert summary.failed_count == 1
-        assert persist.created == []
+        assert persist.writes == []
         assert persist.status_calls[-1][1] == StagedAttachmentStatus.PARSE_FAILED
 
     async def test_existing_bill_without_force_is_skipped(self) -> None:
         registry = _ParserRegistry()
         registry.register(FakeParser("CTBC", "v1", _make_parse_result()))
-        persistence = InMemoryParsePersistencePort()
-        persistence.existing_bills.add(("CTBC", "2026-03"))
+        persistence = InMemoryParsePersistencePort(
+            outcome=StatementWriteOutcome.SKIPPED
+        )
         intake, _cfg, persist = _make_intake(registry=registry, persistence=persistence)
         attachment = _make_attachment()
         summary = ParseSummary()
@@ -436,15 +441,16 @@ class TestProcessOneParseOutcomes:
 
         assert summary.skipped_count == 1
         assert summary.parsed_count == 0
-        assert persist.created == []
-        assert persist.deleted == []
-        assert persist.status_calls[-1][1] == StagedAttachmentStatus.PARSED
+        assert [w.force for w in persist.writes] == [False]
+        # 附件狀態由寫入模組負責，intake 不另外改寫。
+        assert persist.status_calls == []
 
     async def test_existing_bill_with_force_deletes_and_recreates(self) -> None:
         registry = _ParserRegistry()
         registry.register(FakeParser("CTBC", "v1", _make_parse_result()))
-        persistence = InMemoryParsePersistencePort()
-        persistence.existing_bills.add(("CTBC", "2026-03"))
+        persistence = InMemoryParsePersistencePort(
+            outcome=StatementWriteOutcome.REBUILT
+        )
         intake, _cfg, persist = _make_intake(registry=registry, persistence=persistence)
         attachment = _make_attachment()
         summary = ParseSummary()
@@ -452,9 +458,9 @@ class TestProcessOneParseOutcomes:
         await intake.process_one(AsyncMock(), attachment, summary, None, force=True)
 
         assert summary.parsed_count == 1
-        assert persist.deleted == [("CTBC", "2026-03")]
-        assert len(persist.created) == 1
-        assert persist.status_calls[-1][1] == StagedAttachmentStatus.PARSED
+        assert summary.skipped_count == 0
+        assert [w.force for w in persist.writes] == [True]
+        assert persist.status_calls == []
 
     async def test_new_bill_is_created_with_file_path(self) -> None:
         registry = _ParserRegistry()
@@ -466,10 +472,10 @@ class TestProcessOneParseOutcomes:
         await intake.process_one(AsyncMock(), attachment, summary, None)
 
         assert summary.parsed_count == 1
-        assert persist.deleted == []
-        assert len(persist.created) == 1
-        _, file_path = persist.created[-1]
-        assert file_path == str(resolve_staged_path(TEST_STAGING_DIR, "CTBC/bill.pdf"))
+        assert len(persist.writes) == 1
+        assert persist.writes[-1].file_path == str(
+            resolve_staged_path(TEST_STAGING_DIR, "CTBC/bill.pdf")
+        )
 
 
 # -- registry ordering (active-version-first + fallback) --
@@ -593,23 +599,23 @@ class TestRun:
         session = AsyncMock()
 
         call_count = 0
-        original_create_bill = persist.create_bill
+        original_write = persist.write_statement
 
-        async def flaky_create_bill(session, result, *, file_path):
+        async def flaky_write_statement(session, attachment, result, **kwargs):
             nonlocal call_count
             call_count += 1
             if call_count == 2:
                 raise RuntimeError("persistence boom")
-            return await original_create_bill(session, result, file_path=file_path)
+            return await original_write(session, attachment, result, **kwargs)
 
-        persist.create_bill = flaky_create_bill
+        persist.write_statement = flaky_write_statement  # type: ignore[method-assign]
 
         with caplog.at_level(logging.ERROR, logger="ccas.parser.intake"):
             summary = await intake.run(session)
 
         # 1st item preserved: parsed_count bumped once, one bill created.
         assert summary.parsed_count == 1
-        assert len(persist.created) == 1
+        assert len(persist.writes) == 1
         assert summary.failed_count == 1
         assert any("persistence boom" in error for error in summary.errors)
         assert persist.status_calls[-1][1] == StagedAttachmentStatus.PARSE_FAILED
