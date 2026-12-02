@@ -14,7 +14,7 @@
 cd ~/ccas    # 你 docker-compose.yml 所在的目錄
 
 # 1) 修改 .env 的版本
-sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.13.1/' .env
+sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.14.0/' .env
 
 # 2) 拉新 image 並重啟
 docker compose -f docker-compose.yml pull
@@ -40,7 +40,7 @@ URL，見 [`mcp-installation.md`](mcp-installation.md)。systemd／launchd **不
 ```bash
 cd /path/to/ccas
 git fetch --tags
-git checkout v0.13.1    # 改成目標 tag
+git checkout v0.14.0    # 改成目標 tag
 
 cd backend
 uv sync --frozen --extra supervisor
@@ -70,7 +70,7 @@ cd ..
 [`non-docker-agent-host.md`](non-docker-agent-host.md) 與
 [`non-docker-host-services.md`](non-docker-host-services.md)。
 `host-services.sh` 不會跑 alembic；有 schema 變更時先在 `backend/` 執行
-`uv run alembic upgrade head`。v0.13.1 無資料庫 schema 變更（自 v0.12.x 升級者仍須套用 v0.13.0 的 `staged_attachments.failure_notified_at` migration）。
+`uv run alembic upgrade head`。v0.14.0 含資料庫 schema 變更（通知 delivery claim 欄位與 `reminder_banners` 表；自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration）。
 
 ---
 
@@ -85,6 +85,21 @@ CCAS 採 [SemVer](https://semver.org/)：
 | Major（`v0.x.x` → `v1.0.0`） | 可能 breaking change；release notes 會明示 | 升級前**閱讀 release notes**、備份 |
 
 每次 release 的詳細 changelog 見 [GitHub Releases](https://github.com/<owner>/ccas/releases)。
+
+---
+
+## v0.14.0（Minor）— 2026-12-02 — 帳單繳款提醒設定驅動、通知交付 claim 持久化與管線／讀取模型深化
+
+**適用對象**：v0.13.1 升級至 v0.14.0。含資料庫 schema 變更（`payment_reminders`／`budget_alerts`／`staged_attachments` 的 delivery claim 欄位，以及新表 `reminder_banners`），升級時需執行 alembic migration（`uv run alembic upgrade head`）或重啟 Docker Compose 服務自動遷移。
+
+**繳款提醒與儀表板橫幅（#104）**：
+- 繳款提醒改由每張帳單設定驅動排程，支援 UI 橫幅與既有通知管道。
+- 新增 `reminder_banners` 與對應 migration；`/api/overview` 讀取未過期橫幅。
+
+**通知交付與管線深化（#98–#107）**：
+- 修正並持久化未確認的 Telegram 交付 claim（#100），避免帳單／提醒被永久鎖定。
+- 深化附件生命週期、pipeline 操作快照、預算／分類統計與 statement 寫入邊界（#99–#102、#105–#107）。
+- 新增 [`RELEASE.md`](../RELEASE.md)、`scripts/bump_version.py` 與 `scripts/check_release_images.py` 精簡發佈流程（#98）。
 
 ---
 
