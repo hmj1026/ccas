@@ -52,6 +52,19 @@ export interface OverviewData {
   readonly total_paid: number
   readonly total_unpaid: number
   readonly upcoming_bills: readonly UpcomingBillItem[]
+  readonly reminder_banners: readonly ReminderBannerItem[]
+}
+
+/** 總覽頁付款提醒橫幅（未過期且帳單未繳）。 */
+export interface ReminderBannerItem {
+  readonly bill_id: number
+  readonly bank_code: string
+  readonly bank_name: string | null
+  readonly total_amount: number
+  readonly due_date: string
+  readonly kind: string
+  readonly days_before: number | null
+  readonly is_test: boolean
 }
 
 // -- Transactions --
@@ -282,7 +295,7 @@ export type PipelineRunDetail = PipelineRunSummary
 // -- Reminders (bills-management-and-insights §5) --
 
 /** 通知管道。 */
-export type ReminderChannel = 'telegram' | 'ui_banner' | 'both'
+export type ReminderChannel = 'telegram' | 'ui_banner' | 'both' | 'none'
 
 /** 單張帳單的提醒設定 + 帳單摘要（給設定頁列表用）。 */
 export interface ReminderSettingItem {

@@ -174,6 +174,17 @@ class TestRenderDueReminder:
         )
         assert "明天到期" in result
 
+    def test_due_day_reminder(self):
+        result = render_due_reminder(
+            "國泰世華",
+            total_amount=8000,
+            due_date=date(2026, 4, 10),
+            bill_id=7,
+            days_until_due=0,
+        )
+        assert "今天到期" in result
+        assert "明天到期" not in result
+
 
 class TestRenderParseFailureNotification:
     """解析失敗通知 rendering 測試（多份帳單附件合併為一則訊息）。"""

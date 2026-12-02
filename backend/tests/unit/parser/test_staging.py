@@ -7,7 +7,7 @@ so the SQL actually executes (cascade deletes, flush-assigned PKs, etc.).
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 
 import pytest
 from sqlalchemy import func, select
@@ -28,6 +28,8 @@ from ccas.storage.models import (
     Base,
     Bill,
     PaymentReminder,
+    ReminderBanner,
+    ReminderSetting,
     StagedAttachment,
     StagedAttachmentStatus,
     Transaction,
@@ -206,6 +208,32 @@ class TestDeleteExistingBill:
         assert (
             await db_session.scalar(select(func.count()).select_from(PaymentReminder))
         ) == 0
+
+    async def test_removes_reminder_settings_and_banners(self, db_session):
+        bill = Bill(
+            bank_code="CTBC",
+            billing_month="2026-03",
+            total_amount=100,
+            due_date=date(2026, 4, 15),
+        )
+        db_session.add(bill)
+        await db_session.flush()
+        db_session.add(ReminderSetting(bill_id=bill.id, days_before=[3]))
+        db_session.add(
+            ReminderBanner(
+                bill_id=bill.id,
+                kind="3day",
+                expires_at=datetime(2026, 4, 13, tzinfo=UTC),
+            )
+        )
+        await db_session.flush()
+
+        assert await delete_existing_bill(db_session, "CTBC", "2026-03") is True
+
+        for model in (Bill, ReminderSetting, ReminderBanner):
+            assert (
+                await db_session.scalar(select(func.count()).select_from(model))
+            ) == 0
 
     async def test_returns_false_when_bill_missing(self, db_session):
         assert await delete_existing_bill(db_session, "CTBC", "2099-12") is False

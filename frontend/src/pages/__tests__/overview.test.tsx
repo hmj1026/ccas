@@ -6,6 +6,7 @@ import userEvent from '@testing-library/user-event'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import OverviewPage from '../overview'
 import { renderWithProviders } from '@/test-utils'
+import type { ReminderBannerItem } from '@/lib/types'
 
 vi.mock('@/lib/api-client', () => ({
   apiGet: vi.fn(),
@@ -32,6 +33,7 @@ const MOCK_OVERVIEW = {
         is_paid: false,
       },
     ],
+    reminder_banners: [] as readonly ReminderBannerItem[],
   },
   message: '',
 }
@@ -71,6 +73,32 @@ describe('OverviewPage', () => {
     expect(screen.getAllByText('$20,000')).toHaveLength(2)
     expect(screen.getByText('中國信託')).toBeInTheDocument()
     expect(screen.getAllByText('未繳')).toHaveLength(2)
+  })
+
+  it('renders payment reminder banners from overview data', async () => {
+    setupMocks({
+      ...MOCK_OVERVIEW,
+      data: {
+        ...MOCK_OVERVIEW.data,
+        reminder_banners: [
+          {
+            bill_id: 1,
+            bank_code: 'CTBC',
+            bank_name: '中國信託',
+            total_amount: 20000,
+            due_date: '2026-04-15',
+            kind: '1day',
+            days_before: 1,
+            is_test: false,
+          },
+        ],
+      },
+    })
+    renderWithProviders(<OverviewPage />)
+
+    expect(
+      await screen.findByRole('status', { name: '付款提醒' }),
+    ).toHaveTextContent('中國信託 應繳 $20,000，到期日 2026-04-15（1 天後到期）')
   })
 
   it('shows empty state when no data', async () => {

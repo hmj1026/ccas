@@ -111,17 +111,20 @@ curl -fsS -X DELETE -H "Authorization: Bearer $TOKEN" \
 
 - 列出全部「未付」帳單，每筆獨立設定
 - 預設 `enabled=true / days_before=[3, 1] / channel=telegram`
-- `days_before`：在帳單到期前 N 天推送（多值以逗號分隔輸入，blur 解析）
-- `channel`：`telegram` / `ui_banner` / `both`
+- `days_before`：在帳單到期前 N 天提醒，N 為 0–30（0 為到期當天；多值以逗號分隔輸入，blur 解析）
+- `channel`：`telegram` / `ui_banner` / `both` / `none`（停用，等同取消 `enabled`）
+- 每日 09:00 的排程依上述設定執行：`ui_banner` / `both` 會在總覽頁顯示付款提醒橫幅（保留 1 天，帳單繳清即消失）
 
 ### 「測試發送」按鈕
 
 | channel | 行為 |
 |---|---|
-| `telegram` / `both` | 立即送一則 Telegram 訊息，UI 顯示 ✓ |
-| `ui_banner` | 不外送，UI 顯示「以 banner 提示」 |
+| `telegram` | 立即送一則 Telegram 測試訊息 |
+| `ui_banner` | 寫入 10 分鐘的「[測試]」橫幅，到總覽頁可看到 |
+| `both` | 兩者都做 |
+| `none` | 不做任何事，回覆提醒已停用 |
 
-> Telegram 未設定時 `telegram` channel fail-soft，scheduler 不會 raise；但 settings 頁的「測試」按鈕會回明確錯誤。
+> Telegram 未設定時排程只略過 Telegram，橫幅照常寫入；settings 頁的「測試」按鈕會回明確錯誤。
 
 ---
 
