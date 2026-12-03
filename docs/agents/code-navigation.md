@@ -9,6 +9,7 @@ This project is indexed by GitNexus as **ccas**. Use the GitNexus MCP tools to u
 - Before modifying a function, class, or method, run `gitnexus_impact({target: "symbolName", direction: "upstream"})` and report the blast radius (direct callers, affected processes, risk level) to the user. Markdown, config, and other non-symbol changes are exempt.
 - Before committing, run `gitnexus_detect_changes()` to verify that changes affect only expected symbols and execution flows. This is an advisory check; no repository hook enforces it.
 - Warn the user before proceeding when impact analysis returns HIGH or CRITICAL risk.
+- When the GitNexus MCP server is unavailable, list the callers with `cx references --name <symbol>` and report both checks as `NOT_RUN`.
 - When exploring unfamiliar code, use `gitnexus_query({query: "concept"})` to find execution flows instead of grepping. It returns process-grouped results ranked by relevance.
 - When you need full context on a specific symbol — callers, callees, which execution flows it participates in — use `gitnexus_context({name: "symbolName"})`.
 
