@@ -14,7 +14,7 @@
 cd ~/ccas    # 你 docker-compose.yml 所在的目錄
 
 # 1) 修改 .env 的版本
-sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.14.0/' .env
+sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.14.1/' .env
 
 # 2) 拉新 image 並重啟
 docker compose -f docker-compose.yml pull
@@ -40,7 +40,7 @@ URL，見 [`mcp-installation.md`](mcp-installation.md)。systemd／launchd **不
 ```bash
 cd /path/to/ccas
 git fetch --tags
-git checkout v0.14.0    # 改成目標 tag
+git checkout v0.14.1    # 改成目標 tag
 
 cd backend
 uv sync --frozen --extra supervisor
@@ -70,7 +70,7 @@ cd ..
 [`non-docker-agent-host.md`](non-docker-agent-host.md) 與
 [`non-docker-host-services.md`](non-docker-host-services.md)。
 `host-services.sh` 不會跑 alembic；有 schema 變更時先在 `backend/` 執行
-`uv run alembic upgrade head`。v0.14.0 含資料庫 schema 變更（通知 delivery claim 欄位與 `reminder_banners` 表；自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration）。
+`uv run alembic upgrade head`。v0.14.1 無資料庫 schema 變更；自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表）。
 
 ---
 
@@ -85,6 +85,17 @@ CCAS 採 [SemVer](https://semver.org/)：
 | Major（`v0.x.x` → `v1.0.0`） | 可能 breaking change；release notes 會明示 | 升級前**閱讀 release notes**、備份 |
 
 每次 release 的詳細 changelog 見 [GitHub Releases](https://github.com/<owner>/ccas/releases)。
+
+---
+
+## v0.14.1（Patch）— 2026-12-03 — 修正 Intel AMX 主機上 FUBON CAPTCHA 辨識失效的 CI 檢查
+
+**適用對象**：v0.14.0 升級至 v0.14.1。無資料庫 schema 變更，不需執行 migration。執行期程式與 image 行為與 v0.14.0 相同，僅版號 metadata 更新；已在 v0.14.0 的部署可選擇不升級。
+
+**CI：FUBON CAPTCHA 檢查與 Intel AMX（#108、#110–#114）**：
+- 查明 v0.14.0 master CI 失敗原因：onnxruntime 在 Intel AMX 主機上以 AMX int8 運算執行 ddddocr 量化模型時輸出錯誤，所有驗證碼都辨識成同一字串（CI 接受率 0%）。
+- CI 在 AMX 主機上以 `LD_PRELOAD` 載入 `backend/scripts/issue108_noamx.c`，拒絕 onnxruntime 申請 AMX 權限，改走非 AMX 運算（Xeon 6975P-C 實測接受率 97.8%、準確率 100%）。
+- 新增 `backend/scripts/diag_ort_qgemm_selftest.py`、`diag_captcha_input_stats.py` 診斷腳本。
 
 ---
 

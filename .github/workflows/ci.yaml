@@ -124,6 +124,23 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen --all-extras
 
+      # Issue #108: onnxruntime's AMX int8 kernels decode the quantized ddddocr
+      # model wrongly (every fixture -> the same text). On AMX hosts, preload a
+      # shim that denies AMX so MLAS uses its non-AMX kernels. GITHUB_ENV makes
+      # it apply to every later step, including the real-OCR integration tests.
+      # Drop once onnxruntime ships a fix (#108).
+      - name: Deny AMX to onnxruntime on AMX hosts (issue 108)
+        run: |
+          set -euo pipefail
+          if ! grep -qw amx_tile /proc/cpuinfo; then
+            echo "No AMX on this host; shim not needed."
+            exit 0
+          fi
+          shim="${RUNNER_TEMP}/issue108_noamx.so"
+          cc -shared -fPIC -O2 -o "$shim" scripts/issue108_noamx.c -ldl
+          echo "LD_PRELOAD=${shim}" >> "$GITHUB_ENV"
+          echo "AMX host: onnxruntime AMX denied via ${shim}"
+
       - name: Evaluate FUBON CAPTCHA fixtures
         env:
           OMP_NUM_THREADS: "1"
@@ -137,6 +154,9 @@ jobs:
           uv run python -c 'import onnxruntime; print(f"ONNX Runtime: {onnxruntime.__version__}")'
           cpu_count="$(nproc --all)"
           echo "Available CPUs: ${cpu_count}"
+          # Issue #108: record the host CPU so failures can be matched to a model.
+          lscpu | grep -E '^(Model name|Vendor ID|Hypervisor vendor):' || true
+          echo "SIMD flags: $(grep -m1 -oE '\b(avx2|avx512[a-z_0-9]*|amx[a-z_0-9]*|avx_vnni)\b' /proc/cpuinfo | sort -u | tr '\n' ' ')"
 
           run_eval() {
             local mode="$1"
