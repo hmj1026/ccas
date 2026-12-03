@@ -128,7 +128,7 @@ jobs:
       # model wrongly (every fixture -> the same text). On AMX hosts, preload a
       # shim that denies AMX so MLAS uses its non-AMX kernels. GITHUB_ENV makes
       # it apply to every later step, including the real-OCR integration tests.
-      # Drop once onnxruntime ships a fix (#108).
+      # Drop once onnxruntime ships a fix (#116).
       - name: Deny AMX to onnxruntime on AMX hosts (issue 108)
         run: |
           set -euo pipefail
@@ -157,6 +157,15 @@ jobs:
           # Issue #108: record the host CPU so failures can be matched to a model.
           lscpu | grep -E '^(Model name|Vendor ID|Hypervisor vendor):' || true
           echo "SIMD flags: $(grep -m1 -oE '\b(avx2|avx512[a-z_0-9]*|amx[a-z_0-9]*|avx_vnni)\b' /proc/cpuinfo | sort -u | tr '\n' ' ')"
+          # One greppable line per run: gh run view <id> --log | grep CAPTCHA_GATE
+          if [[ "${LD_PRELOAD:-}" == *issue108_noamx* ]]; then
+            amx_state="denied"
+          elif grep -qw amx_tile /proc/cpuinfo; then
+            amx_state="enabled"
+          else
+            amx_state="absent"
+          fi
+          echo "CAPTCHA_GATE host=\"$(lscpu | sed -n 's/^Model name: *//p' | head -n1)\" amx=${amx_state}"
 
           run_eval() {
             local mode="$1"
