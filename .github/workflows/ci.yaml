@@ -124,27 +124,41 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen --all-extras
 
-      # Issue #108: on Intel AMX/AVX-512 hosts the locked onnxruntime decodes
-      # every fixture to the same text. Informational only: measure which
-      # onnxruntime versions decode correctly there, then restore the lock.
-      - name: Probe onnxruntime versions on AMX hosts (issue 108)
+      # Issue #108: on Intel AMX hosts the quantized ddddocr model decodes every
+      # fixture to the same text. Informational only: run the integer-kernel
+      # self-test and input stats, then repeat with an LD_PRELOAD shim that
+      # denies AMX to onnxruntime. Passing only under the shim implicates AMX.
+      - name: Diagnose AMX int8 kernels on AMX hosts (issue 108)
         continue-on-error: true
         run: |
-          set -uo pipefail
+          set +e -uo pipefail  # runner default is bash -e; keep going past failures
           if ! grep -qw amx_tile /proc/cpuinfo; then
-            echo "No AMX on this host; probe skipped."
+            echo "No AMX on this host; diagnosis skipped."
             exit 0
           fi
           lscpu | grep -E '^Model name:' || true
-          for version in 1.23.2 1.22.1 1.20.1; do
-            echo "=== onnxruntime ${version} ==="
-            if ! uv pip install --quiet "onnxruntime==${version}"; then
-              echo "install failed"
-              continue
-            fi
-            uv run --no-sync python scripts/eval_captcha.py | grep -E '^(Accepted|Accuracy|PASS|FAIL)'
-          done
-          uv sync --frozen --all-extras
+
+          diagnose() {
+            local label="$1"
+            shift
+            echo "=== ${label}: integer-kernel self-test ==="
+            uv run --no-sync --with onnx env "$@" python scripts/diag_ort_qgemm_selftest.py
+            echo "=== ${label}: CAPTCHA input stats ==="
+            env "$@" .venv/bin/python scripts/diag_captcha_input_stats.py
+            echo "=== ${label}: CAPTCHA evaluator ==="
+            env "$@" .venv/bin/python scripts/eval_captcha.py | grep -E '^(Accepted|Accuracy|PASS|FAIL)'
+          }
+
+          diagnose "AMX allowed"
+
+          shim="${RUNNER_TEMP}/issue108_noamx.so"
+          if ! cc -shared -fPIC -O2 -o "$shim" scripts/issue108_noamx.c -ldl; then
+            echo "::warning::issue108 shim build failed"
+            exit 0
+          fi
+          # Confirm the shim actually refuses the AMX permission request.
+          LD_PRELOAD="$shim" .venv/bin/python -c 'import ctypes; s = ctypes.CDLL(None).syscall; s.restype = ctypes.c_long; print("arch_prctl(ARCH_REQ_XCOMP_PERM) under shim ->", s(ctypes.c_long(158), ctypes.c_long(0x1023), ctypes.c_long(18)))'
+          diagnose "AMX denied" LD_PRELOAD="$shim"
 
       - name: Evaluate FUBON CAPTCHA fixtures
         env:
