@@ -131,7 +131,7 @@ jobs:
       - name: Diagnose AMX int8 kernels on AMX hosts (issue 108)
         continue-on-error: true
         run: |
-          set -uo pipefail
+          set +e -uo pipefail  # runner default is bash -e; keep going past failures
           if ! grep -qw amx_tile /proc/cpuinfo; then
             echo "No AMX on this host; diagnosis skipped."
             exit 0
