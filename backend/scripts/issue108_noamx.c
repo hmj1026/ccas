@@ -1,10 +1,12 @@
 /*
- * Issue #108 diagnostic: LD_PRELOAD shim that denies AMX to onnxruntime.
+ * Issue #108 workaround: LD_PRELOAD shim that denies AMX to onnxruntime.
  *
- * ORT's MLAS asks the Linux kernel for AMX tile state through
+ * On Intel AMX hosts, ORT's AMX int8 kernels decode the quantized ddddocr
+ * model wrongly (CI: 0% accepted with AMX, 97.8% with this shim). MLAS asks
+ * the Linux kernel for AMX tile state through
  * syscall(SYS_arch_prctl, ARCH_REQ_XCOMP_PERM, XFEATURE_XTILEDATA) via the
  * glibc syscall@plt import. Refusing that request makes MLAS fall back to its
- * non-AMX int8 kernels, which isolates AMX as the cause of the bad decodes.
+ * non-AMX int8 kernels. The CI CAPTCHA gate preloads it on AMX hosts.
  *
  * Build: cc -shared -fPIC -O2 -o issue108_noamx.so issue108_noamx.c -ldl
  */
