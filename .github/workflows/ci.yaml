@@ -124,42 +124,6 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen --all-extras
 
-      # Issue #108: on Intel AMX hosts the quantized ddddocr model decodes every
-      # fixture to the same text. Informational only: run the integer-kernel
-      # self-test and input stats, then repeat with an LD_PRELOAD shim that
-      # denies AMX to onnxruntime. Passing only under the shim implicates AMX.
-      - name: Diagnose AMX int8 kernels on AMX hosts (issue 108)
-        continue-on-error: true
-        run: |
-          set +e -uo pipefail  # runner default is bash -e; keep going past failures
-          if ! grep -qw amx_tile /proc/cpuinfo; then
-            echo "No AMX on this host; diagnosis skipped."
-            exit 0
-          fi
-          lscpu | grep -E '^Model name:' || true
-
-          diagnose() {
-            local label="$1"
-            shift
-            echo "=== ${label}: integer-kernel self-test ==="
-            uv run --no-sync --with onnx env "$@" python scripts/diag_ort_qgemm_selftest.py
-            echo "=== ${label}: CAPTCHA input stats ==="
-            env "$@" .venv/bin/python scripts/diag_captcha_input_stats.py
-            echo "=== ${label}: CAPTCHA evaluator ==="
-            env "$@" .venv/bin/python scripts/eval_captcha.py | grep -E '^(Accepted|Accuracy|PASS|FAIL)'
-          }
-
-          diagnose "AMX allowed"
-
-          shim="${RUNNER_TEMP}/issue108_noamx.so"
-          if ! cc -shared -fPIC -O2 -o "$shim" scripts/issue108_noamx.c -ldl; then
-            echo "::warning::issue108 shim build failed"
-            exit 0
-          fi
-          # Confirm the shim actually refuses the AMX permission request.
-          LD_PRELOAD="$shim" .venv/bin/python -c 'import ctypes; s = ctypes.CDLL(None).syscall; s.restype = ctypes.c_long; print("arch_prctl(ARCH_REQ_XCOMP_PERM) under shim ->", s(ctypes.c_long(158), ctypes.c_long(0x1023), ctypes.c_long(18)))'
-          diagnose "AMX denied" LD_PRELOAD="$shim"
-
       - name: Evaluate FUBON CAPTCHA fixtures
         env:
           OMP_NUM_THREADS: "1"
@@ -176,6 +140,17 @@ jobs:
           # Issue #108: record the host CPU so failures can be matched to a model.
           lscpu | grep -E '^(Model name|Vendor ID|Hypervisor vendor):' || true
           echo "SIMD flags: $(grep -m1 -oE '\b(avx2|avx512[a-z_0-9]*|amx[a-z_0-9]*|avx_vnni)\b' /proc/cpuinfo | sort -u | tr '\n' ' ')"
+
+          # Issue #108: onnxruntime's AMX int8 kernels decode the quantized
+          # ddddocr model wrongly (every fixture -> the same text). Deny AMX via
+          # an LD_PRELOAD shim so MLAS uses its non-AMX kernels. Drop once ORT
+          # ships a fix (#108).
+          if grep -qw amx_tile /proc/cpuinfo; then
+            shim="${RUNNER_TEMP}/issue108_noamx.so"
+            cc -shared -fPIC -O2 -o "$shim" scripts/issue108_noamx.c -ldl
+            export LD_PRELOAD="$shim"
+            echo "AMX host: onnxruntime AMX denied via ${shim}"
+          fi
 
           run_eval() {
             local mode="$1"
