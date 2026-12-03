@@ -31,6 +31,7 @@ from ccas.storage.models import (
     Bill,
     PaymentReminder,
     ReminderBanner,
+    ReminderChannel,
     ReminderSetting,
     StagedAttachment,
     StagedAttachmentStatus,
@@ -396,6 +397,62 @@ class TestWriteParsedStatement:
         bill = (await db_session.execute(select(Bill))).scalar_one()
         assert bill.total_amount == 12345
         assert attachment.status == StagedAttachmentStatus.PARSED
+
+    async def test_force_preserves_custom_reminder_setting(self, db_session):
+        old_bill = await _seed_existing_bill(db_session)
+        old_bill_id = old_bill.id
+        # 另一張較晚建立的帳單佔住下一個 id，確保重建後的帳單不會沿用舊 id。
+        db_session.add(
+            Bill(
+                bank_code="CTBC",
+                billing_month="2026-04",
+                total_amount=1,
+                due_date=date(2026, 5, 15),
+            )
+        )
+        db_session.add(
+            ReminderSetting(
+                bill_id=old_bill_id,
+                enabled=False,
+                days_before=[7, 2],
+                channel=ReminderChannel.BOTH,
+            )
+        )
+        attachment = _make_attachment("parsed")
+        db_session.add(attachment)
+        await db_session.flush()
+
+        await write_parsed_statement(
+            db_session, attachment, _make_parse_result(), file_path=None, force=True
+        )
+
+        new_bill = (
+            await db_session.execute(
+                select(Bill).where(Bill.billing_month == "2026-03")
+            )
+        ).scalar_one()
+        settings = (await db_session.execute(select(ReminderSetting))).scalars().all()
+        assert new_bill.id != old_bill_id
+        assert len(settings) == 1
+        assert settings[0].bill_id == new_bill.id
+        assert settings[0].enabled is False
+        assert settings[0].days_before == [7, 2]
+        assert settings[0].channel == ReminderChannel.BOTH
+
+    async def test_force_without_reminder_setting_creates_none(self, db_session):
+        await _seed_existing_bill(db_session)
+        attachment = _make_attachment("parsed")
+        db_session.add(attachment)
+        await db_session.flush()
+
+        await write_parsed_statement(
+            db_session, attachment, _make_parse_result(), file_path=None, force=True
+        )
+
+        count = await db_session.scalar(
+            select(func.count()).select_from(ReminderSetting)
+        )
+        assert count == 0
 
     async def test_force_without_existing_bill_creates(self, db_session):
         attachment = _make_attachment("parse_failed")

@@ -18,6 +18,7 @@ from ccas.storage.models import (
     Bill,
     PaymentReminder,
     ReminderBanner,
+    ReminderChannel,
     ReminderSetting,
     StagedAttachment,
     StagedAttachmentStatus,
@@ -98,6 +99,24 @@ async def check_bill_exists(
     return result.scalar_one_or_none() is not None
 
 
+async def _snapshot_reminder_setting(
+    session: AsyncSession, bank_code: str, billing_month: str
+) -> tuple[bool, list[int], ReminderChannel] | None:
+    """讀取既有帳單的使用者自訂提醒設定（無設定列則回傳 None）。
+
+    force 重建會刪除舊帳單並產生新 id，呼叫端以此快照在重建後寫回設定。
+    """
+    stmt = (
+        select(ReminderSetting)
+        .join(Bill, Bill.id == ReminderSetting.bill_id)
+        .where(Bill.bank_code == bank_code, Bill.billing_month == billing_month)
+    )
+    setting = (await session.execute(stmt)).scalar_one_or_none()
+    if setting is None:
+        return None
+    return setting.enabled, list(setting.days_before), ReminderChannel(setting.channel)
+
+
 async def delete_existing_bill(
     session: AsyncSession,
     bank_code: str,
@@ -128,7 +147,8 @@ async def delete_existing_bill(
         return False
 
     # 先刪除參照該帳單的提醒資料（FK 無 cascade）：寄送紀錄、設定與橫幅。
-    # 重建後的帳單會取得新 id，舊設定無法沿用（TODO #103：重建時保留設定）。
+    # 重建後的帳單會取得新 id，故設定列一併刪除；使用者自訂的提醒設定由
+    # write_parsed_statement 先行快照、重建後再寫回（#103）。
     for model in (PaymentReminder, ReminderSetting, ReminderBanner):
         await session.execute(sa_delete(model).where(model.bill_id == bill.id))
 
@@ -218,7 +238,8 @@ async def write_parsed_statement(
     """寫入一份已通過解析判定的帳單，並將帳單附件標為已解析。
 
     同銀行同帳單月份已有帳單時：非 force 略過寫入；force 先刪除舊帳單與其
-    提醒資料再重建。三種情況附件皆標為 ``parsed``。只 flush 不 commit，
+    提醒資料再重建，並將使用者自訂的提醒設定（enabled / days_before / channel）
+    寫回新帳單。三種情況附件皆標為 ``parsed``。只 flush 不 commit，
     提交或回滾由逐附件持久化（``ccas.shared.attachment_persistence``）負責。
     """
     bank_code = parse_result.bank_code
@@ -227,9 +248,26 @@ async def write_parsed_statement(
     if exists and not force:
         outcome = StatementWriteOutcome.SKIPPED
     else:
+        saved_setting = None
         if exists:
+            saved_setting = await _snapshot_reminder_setting(
+                session, bank_code, billing_month
+            )
             await delete_existing_bill(session, bank_code, billing_month)
-        await create_bill_and_transactions(session, parse_result, file_path=file_path)
+        new_bill = await create_bill_and_transactions(
+            session, parse_result, file_path=file_path
+        )
+        if saved_setting is not None:
+            enabled, days_before, channel = saved_setting
+            session.add(
+                ReminderSetting(
+                    bill_id=new_bill.id,
+                    enabled=enabled,
+                    days_before=days_before,
+                    channel=channel,
+                )
+            )
+            await session.flush()
         outcome = (
             StatementWriteOutcome.REBUILT if exists else StatementWriteOutcome.CREATED
         )
