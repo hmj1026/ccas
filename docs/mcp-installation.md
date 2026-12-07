@@ -182,7 +182,7 @@ AI 執行時必須遵守：
 本 repository 的 [`.mcp.json`](../.mcp.json) 已提供 GitNexus server，供代理進行程式碼
 探索與 impact analysis。它與 CCAS 業務 MCP 是兩個不同 server：
 
-- `gitnexus`：程式碼知識圖譜，command 為 `npx -y gitnexus@1.6.3 mcp`。
+- `gitnexus`：程式碼知識圖譜，command 為 `npx -y gitnexus@1.6.12 mcp`。
 - `ccas`：業務資料唯讀查詢。`.mcp.json` 已登錄 loopback HTTP 條目
   （`http://127.0.0.1:8001/mcp` + `Authorization: Bearer ${API_TOKEN}`），需要
   `ccas-mcp-http` 已常駐且環境有 `API_TOKEN`；stdio 後援為 `uv run ... ccas-mcp`。
