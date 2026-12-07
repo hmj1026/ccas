@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+import re
+
 # 跨行通用退款商戶關鍵字（保守集合，只收各行皆適用的明確退款措辭）。
 # 銀行專屬措辭（如永豐「永豐自扣」）由各 parser 以 ``extra_keywords`` 補充，
 # 不放入共用集合，以免把其他行的正常消費誤判為退款。
@@ -24,6 +26,11 @@ GENERAL_REFUND_KEYWORDS: tuple[str, ...] = (
 
 # 明確標示貸方的行首符號（半形/全形負號、(-)）。
 REFUND_LINE_PREFIXES: tuple[str, ...] = ("(-)", "－", "(−)")
+
+_AMOUNT_DIGITS = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)"
+_OPTIONAL_AMOUNT_PATTERN = re.compile(
+    rf"^(?:[+-－−]?{_AMOUNT_DIGITS}|[（(]{_AMOUNT_DIGITS}[）)])$"
+)
 
 
 def is_refund_merchant(merchant: str, *, extra_keywords: tuple[str, ...] = ()) -> bool:
@@ -65,3 +72,14 @@ def parse_amount_cell(raw: str) -> int:
         text = text[1:].strip()
     value = int(text)
     return -value if negative else value
+
+
+def parse_optional_amount(raw: str) -> int | None:
+    """Parse a summary amount without allowing malformed text to fail a parse."""
+    value = raw.strip()
+    if not _OPTIONAL_AMOUNT_PATTERN.fullmatch(value):
+        return None
+    try:
+        return parse_amount_cell(value)
+    except (TypeError, ValueError):
+        return None

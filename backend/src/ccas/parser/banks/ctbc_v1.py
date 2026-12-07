@@ -18,7 +18,11 @@ import pdfplumber.page
 
 from ccas.parser.banks.ctbc.ocr_postprocess import normalize_ocr_merchant
 from ccas.parser.base import BankParser, ParseError
-from ccas.parser.dates import ROC_OFFSET, parse_mmdd
+from ccas.parser.dates import (
+    ROC_OFFSET,
+    parse_labelled_closing_date,
+    parse_mmdd,
+)
 from ccas.parser.ocr import extract_text_from_image, is_ocr_available
 from ccas.parser.refund_utils import is_refund_merchant, parse_amount_cell
 from ccas.parser.registry import registry
@@ -60,6 +64,10 @@ _RE_TOTAL_AMOUNT_OCR_LEGACY = re.compile(r"本期應繳總金額\s+([\d,]+)")
 _RE_PAGE1_RATE_LINE = re.compile(r"^\d{3}/\d{2}\s+([\d.]+)$", re.MULTILINE)
 # ROC year+month only (no day), negative lookahead avoids matching full NNN/MM/DD dates
 _RE_ROC_YEAR_MONTH = re.compile(r"\b(\d{3})/(\d{2})\b(?!/)")
+
+
+def _extract_closing_date(text: str) -> date | None:
+    return parse_labelled_closing_date(text, "帳單結帳日")
 
 
 def _is_garbled(text: str) -> bool:
@@ -141,8 +149,9 @@ class CtbcV1Parser(BankParser):
         """Parse CTBC statement PDF into structured result."""
         with pdfplumber.open(pdf_path) as pdf:
             pages = pdf.pages
+            summary_text = "\n".join(page.extract_text() or "" for page in pages)
             billing_month, total_amount, due_date, due_date_estimated = (
-                self._extract_summary(pages)
+                self._extract_summary(pages, full_text=summary_text)
             )
             billing_year = int(billing_month.split("-")[0])
             billing_month_num = int(billing_month.split("-")[1])
@@ -157,6 +166,7 @@ class CtbcV1Parser(BankParser):
             due_date=due_date,
             transactions=transactions,
             due_date_estimated=due_date_estimated,
+            closing_date=_extract_closing_date(summary_text),
         )
 
     def _identify(self, text: str) -> bool:
@@ -175,7 +185,7 @@ class CtbcV1Parser(BankParser):
         return has_keywords or has_roc_header
 
     def _extract_summary(
-        self, pages: list[pdfplumber.page.Page]
+        self, pages: list[pdfplumber.page.Page], *, full_text: str | None = None
     ) -> tuple[str, int, date, bool]:
         """Extract billing_month, total_amount, due_date, due_date_estimated.
 
@@ -187,7 +197,8 @@ class CtbcV1Parser(BankParser):
         Raises:
             ParseError: If any mandatory summary field is missing.
         """
-        full_text = "\n".join(page.extract_text() or "" for page in pages)
+        if full_text is None:
+            full_text = "\n".join(page.extract_text() or "" for page in pages)
         first_page_text = pages[0].extract_text() or ""
         last_page_text = pages[-1].extract_text() or ""
 

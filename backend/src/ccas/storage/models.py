@@ -68,6 +68,8 @@ class Bill(Base):
     bank_code: Mapped[str] = mapped_column(Text, nullable=False)
     billing_month: Mapped[str] = mapped_column(Text, nullable=False)
     total_amount: Mapped[int] = mapped_column(Integer, nullable=False)
+    min_payment: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    closing_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     due_date: Mapped[date] = mapped_column(Date, nullable=False)
     # 內部觀測旗標（不對外暴露於任何 API/前端 schema）：True 表示 due_date 為估算值
     # （目前僅 CTBC 兩頁帳單缺乏精確截止日時估算為當月 28 日）。提醒邏輯據此放寬比對窗。
