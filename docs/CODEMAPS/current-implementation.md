@@ -76,7 +76,7 @@ Scheduler 的固定工作為：每日 00:00 觸發 pipeline、每日 02:00 評�
 
 | Stage | 輸入與主要行為 | 成功結果 | 失敗／重試語意 | 主要實作 |
 |---|---|---|---|---|
-| ingest | 查詢啟用銀行；搜尋 Gmail PDF 或符合條件的 FUBON web-fetch 郵件；以 message/part 去重後下載 | `staged_attachments.status=staged` | 單附件失敗記為 `failed`；失效 serial key 記為 `fetch_expired`；每項目提交 | `ingestor/job.py`, `gmail_client.py`, `fetcher/` |
+| ingest | 查詢啟用銀行；搜尋 Gmail PDF 或符合條件的 FUBON web-fetch 郵件；以 message/part 去重後下載 | `staged_attachments.status=staged` | 單附件失敗記為 `failed`；失效 serial key 記為 `fetch_expired`；FUBON 雙憑證皆未設定時記為可重試的 `fetch_credentials_missing`，每銀行每次執行最多警告一次 | `ingestor/job.py`, `gmail_client.py`, `fetcher/` |
 | decrypt | 取 `staged` 附件，依銀行解析 DB 密碼與 env fallback；未加密 PDF 直接透通 | `decrypted` | 單附件失敗記為 `decrypt_failed`；每銀行只解析一次密碼，逐項提交 | `decryptor/job.py`, `decrypt.py`, `password.py` |
 | parse | 取 `decrypted` 附件；依 bank code 與 active parser version 嘗試候選 parser；必要時使用 OCR | 建立 `Bill` 與 `Transaction`，附件成為 `parsed` | 單附件失敗記為 `parse_failed`；零額歷史帳單為 `parse_skipped`；單項提交；`force` 可刪除同銀行同月份舊 Bill 重建 | `parser/intake.py`, `parser/registry.py`, `parser/banks/*_vN.py` |
 | classify | 取未分類交易；保留手動覆寫；依 user rules 再走內建 keyword engine | 寫入 category；回傳 user/engine/default 統計 | 整批寫入為 all-or-nothing；flush/commit 失敗會 rollback 並使 stage 失敗 | `classifier/job.py`, `engine.py`, `user_rules.py` |

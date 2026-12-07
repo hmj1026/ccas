@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ccas.config import Settings, get_settings
 from ccas.ingestor.auth import load_credentials
 from ccas.ingestor.credentials import resolve_bank_credential
+from ccas.ingestor.fetcher.base import CredentialsNotConfiguredError
 from ccas.ingestor.filters import should_skip_attachment
 from ccas.ingestor.gmail_client import (
     GmailAttachmentMeta,
@@ -26,6 +27,7 @@ from ccas.ingestor.gmail_client import (
     search_messages,
 )
 from ccas.ingestor.lifecycle import (
+    FetchCredentialsMissingError,
     FetchExpiredError,
     StagedSource,
     StagingDisposition,
@@ -45,6 +47,11 @@ logger = logging.getLogger(__name__)
 _EXPIRED_FETCH_MARKERS: tuple[str, ...] = ("record_not_found:",)
 _EXPIRED_FETCH_REASON = (
     "fetch_expired: 下載連結已失效（serial_key 已被使用或超過有效期）"
+)
+_MISSING_FUBON_CREDENTIALS_REASON = (
+    "fetch_credentials_missing: 請至「設定 → 登入憑證」頁面 "
+    "(/setup/login-credentials)設定 FUBON_NATIONAL_ID 與 "
+    "FUBON_ROC_BIRTHDAY；設定完成後，下一次 Ingestion 會自動重試。"
 )
 
 
@@ -227,6 +234,11 @@ async def _process_web_fetch(
                 html_body,
                 credentials,
             )
+        except CredentialsNotConfiguredError as error:
+            raise FetchCredentialsMissingError(
+                str(error),
+                error_reason=_MISSING_FUBON_CREDENTIALS_REASON,
+            ) from error
         except Exception as error:
             if any(marker in str(error) for marker in _EXPIRED_FETCH_MARKERS):
                 raise FetchExpiredError(
@@ -312,6 +324,7 @@ async def run_ingestion_job(
         return summary
 
     force = options.force if options else False
+    missing_credentials_warnings: set[str] = set()
     # Copy every ORM-backed config value before item commits/rollbacks can
     # expire BankConfig instances. Later banks must remain processable after
     # an earlier item's transaction fails.
@@ -413,6 +426,13 @@ async def run_ingestion_job(
                         settings,
                         force=force,
                     )
+                    if (
+                        result is not None
+                        and result.warning_message is not None
+                        and bank_code not in missing_credentials_warnings
+                    ):
+                        logger.warning("%s", result.warning_message)
+                        missing_credentials_warnings.add(bank_code)
                     _record_staging_result(summary, result)
                 except StagingRollbackError:
                     raise

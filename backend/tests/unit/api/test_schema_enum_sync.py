@@ -51,7 +51,7 @@ async def test_literal_values_match_strenum(
     )
 
 
-async def test_staged_attachment_status_has_all_nine_values():
+async def test_staged_attachment_status_has_all_ten_values():
     assert {member.value for member in models.StagedAttachmentStatus} == {
         "staged",
         "decrypted",
@@ -62,6 +62,7 @@ async def test_staged_attachment_status_has_all_nine_values():
         "manual_review_needed",
         "failed",
         "fetch_expired",
+        "fetch_credentials_missing",
     }
 
 

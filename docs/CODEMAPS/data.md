@@ -75,7 +75,7 @@ bank_code (str, UQ), bank_name, gmail_filter, pdf_password_rule?, active_parser_
 | message_date | datetime | |
 | original_filename | str | |
 | staged_path | str? | 相對 STAGING_DIR 路徑 |
-| status | str | staged/decrypted/decrypt_failed/parsed/parse_skipped/parse_failed/manual_review_needed/failed/fetch_expired |
+| status | str | staged/decrypted/decrypt_failed/parsed/parse_skipped/parse_failed/manual_review_needed/failed/fetch_expired/fetch_credentials_missing |
 | error_reason | str? | |
 | failure_notified_at | datetime? | 解析失敗通知的送達確認 |
 | failure_delivery_claimed_at | datetime? | 發送前的認領，保留供查核 |
