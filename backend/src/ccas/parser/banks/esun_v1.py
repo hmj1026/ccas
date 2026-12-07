@@ -38,12 +38,21 @@ _RE_ESUN_REAL_BILLING = re.compile(
 )
 # 繳費截止日：2026/04/15 or 繳款截止日：2026-04-15
 _RE_DUE_DATE = re.compile(r"繳[費款]截止日[：:]\s*(\d{4})[/-](\d{1,2})[/-](\d{1,2})")
-# Real ESUN format: "115/04/07 7.88%" (ROC year date followed by interest rate).
-# Use percent-rate as anchor to avoid matching unrelated dates.
-_RE_ESUN_REAL_DUE_DATE = re.compile(r"(\d{2,3})/(\d{1,2})/(\d{1,2})\s+\d+\.\d+\s*%")
+# Real ESUN format: "115/04/07 7.88%" or "2026/12/07 7.88%".
+# Use percent-rate as anchor to avoid matching unrelated dates, and a year
+# boundary so a Gregorian year cannot be partially matched as an ROC year.
+_RE_ESUN_REAL_DUE_DATE = re.compile(
+    r"(?<!\d)(\d{2,3}|\d{4})/(\d{1,2})/(\d{1,2})\s+\d+\.\d+\s*%"
+)
 # Prefer "本期應繳總金額： TWD 26,920" on later pages (real format). The
 # first-pass regex is strict to avoid matching "本期最低應繳金額" header rows.
 _RE_TOTAL_AMOUNT_REAL = re.compile(r"本期應繳總金額[：:]?\s*(?:NT\$?|TWD)\s*([\d,]+)")
+# Summary table fallback: currency, previous balance, new charges, total due,
+# minimum payment. The total due is the third amount following the currency.
+_RE_TOTAL_AMOUNT_REAL_TABLE = re.compile(
+    r"繳款幣別\s+上期未繳餘額\s+本期新增款項\s+本期應繳總金額\s+本期最低應繳金額"
+    r"\s+TWD\s+-?[\d,]+\s+-?[\d,]+\s+([\d,]+)\s+[\d,]+"
+)
 # Fallback: legacy synthetic formats like "本期應繳總額：NT$ 12,345".
 _RE_TOTAL_AMOUNT = re.compile(
     r"(?:本期)?應繳(?:總金額|總額|金額)[：:]?\s*(?:NT\$?|TWD)?\s*([\d,]+)"
@@ -64,7 +73,7 @@ _TRANSACTION_HEADER_KEYWORDS = ("交易日", "金額")
 # Real ESUN format: MM/DD MM/DD MERCHANT TWD AMOUNT
 _RE_ESUN_TXN_LINE = re.compile(
     r"^(\d{1,2}/\d{1,2})\s+(\d{1,2}/\d{1,2})\s+"
-    r"(.+?)\s+TWD\s+(-?[\d,]+)\s*$",
+    r"(.+?)(?:\s+TWD\s+[\d,]+)?\s+TWD\s+(-?[\d,]+)\s*$",
     re.MULTILINE,
 )
 # Single-date refund/payment row (e.g. "03/09 感謝您辦理本行自動轉帳繳款！ TWD -10,615")
@@ -157,9 +166,14 @@ class EsunV1Parser(BankParser):
         """
         full_text = "\n".join(page.extract_text() or "" for page in pages)
 
-        # Zero-balance historical bills have no due date or amount and are
-        # marked with "無需繳款". Skip as not-an-error.
-        if "無需繳款" in full_text:
+        has_zero_balance_marker = "無需繳款" in full_text
+        total_amount = (
+            self._extract_total_amount(full_text) if has_zero_balance_marker else None
+        )
+
+        # "無需繳款" also appears in a standing delivery footnote. Treat it as
+        # a zero-balance marker only when no positive total can be extracted.
+        if has_zero_balance_marker and (total_amount is None or total_amount <= 0):
             raise ParseError(
                 "zero-balance historical bill",
                 reason="ESUN 無消費帳單無 due_date 與金額，略過",
@@ -173,7 +187,8 @@ class EsunV1Parser(BankParser):
         if due_date is None:
             raise ParseError("帳單摘要缺失", reason="找不到繳費截止日")
 
-        total_amount = self._extract_total_amount(full_text)
+        if total_amount is None:
+            total_amount = self._extract_total_amount(full_text)
         if total_amount is None:
             raise ParseError("帳單摘要缺失", reason="找不到應繳總額")
 
@@ -217,18 +232,18 @@ class EsunV1Parser(BankParser):
         # the percent-rate to avoid matching unrelated dates.
         match = _RE_ESUN_REAL_DUE_DATE.search(text)
         if match:
-            roc_year = int(match.group(1))
-            if roc_year < 200:
-                return date(
-                    roc_year + _ROC_OFFSET,
-                    int(match.group(2)),
-                    int(match.group(3)),
-                )
+            year = int(match.group(1))
+            if year < 200:
+                year += _ROC_OFFSET
+            return date(year, int(match.group(2)), int(match.group(3)))
         return None
 
     def _extract_total_amount(self, text: str) -> int | None:
         """Extract total payable amount from text."""
         match = _RE_TOTAL_AMOUNT_REAL.search(text)
+        if match:
+            return int(match.group(1).replace(",", ""))
+        match = _RE_TOTAL_AMOUNT_REAL_TABLE.search(text)
         if match:
             return int(match.group(1).replace(",", ""))
         match = _RE_TOTAL_AMOUNT.search(text)
