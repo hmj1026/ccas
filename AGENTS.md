@@ -35,3 +35,7 @@ For code exploration use `cx`. Reference: `~/.claude/CX.md` (global, all project
 When exploring code, assessing symbol changes, or preparing a commit, follow
 [code navigation and phase isolation](docs/agents/code-navigation.md) for the
 GitNexus impact/review gates, evidence reporting, and worktree guidance.
+
+## Review checklist
+
+When reviewing a diff, follow [review checklist](docs/agents/review-checklist.md).

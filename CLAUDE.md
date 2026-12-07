@@ -26,6 +26,10 @@ Uses the five canonical labels as-is (`needs-triage`, `needs-info`, `ready-for-a
 
 Single-context layout (`GLOSSARY.md` + `docs/adr/` at repo root, created lazily). Read `GLOSSARY.md` before naming domain concepts, writing issue/test names, or changing business language; read relevant ADRs before changing a recorded decision. See `docs/agents/domain.md` for the routing rules.
 
+### Review checklist
+
+When reviewing a diff, follow `docs/agents/review-checklist.md`.
+
 ### Implementation docs
 
 Read `docs/CODEMAPS/current-implementation.md` when a task touches pipeline flow, API/auth, storage, integrations, deployment, or frontend behavior; follow its linked detail map for that branch. Treat source/config/tests as the final source of truth when the document and repository disagree.
