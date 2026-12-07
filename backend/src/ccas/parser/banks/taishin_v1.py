@@ -96,9 +96,72 @@ _RE_TAISHIN_TXN_REAL = re.compile(
     r"\s*$",
     re.MULTILINE,
 )
+_RE_TAISHIN_AMOUNT_LIKE = re.compile(r"(?<!\w)[+-]?[\d,]+(?:\.\d+)?(?!\w)")
+_TAISHIN_TITLE_LINES = (
+    "台新銀行",
+    "信用卡帳單",
+    "信用卡電子帳單",
+    "Taishin Bank Credit Card Statement",
+    "帳務資訊",
+)
+_TAISHIN_SUMMARY_LABELS = (
+    "月份帳單",
+    "帳單結帳日",
+    "上期帳單結帳日",
+    "繳款截止日",
+    "繳費截止日",
+    "本期應繳總額",
+    "本期累計應繳金額",
+    "本期最低應繳金額",
+    "上期應繳總額",
+    "本期新增款項",
+    "已繳退款總額",
+    "前期餘額",
+    "循環信用利息",
+)
 
 # 卡號末四碼:1234 or 卡號末四碼：1234
 _RE_TAISHIN_CARD_LAST4 = re.compile(r"卡號末四碼[：:]\s*(\d{4})")
+
+_TAISHIN_REAL_TRANSACTION_HEADER_LABELS = (
+    "消費日",
+    "入帳起息日",
+    "消費明細",
+    "新臺幣金額",
+)
+
+
+def _is_taishin_summary_line(line: str) -> bool:
+    """Check exact statement titles or caption labels, ignoring extracted spacing."""
+    normalized_line = re.sub(r"\s+", "", line)
+    return any(
+        normalized_line == re.sub(r"\s+", "", title) for title in _TAISHIN_TITLE_LINES
+    ) or any(
+        re.sub(r"\s+", "", label) in normalized_line
+        for label in _TAISHIN_SUMMARY_LABELS
+    )
+
+
+def _is_taishin_transaction_header_line(line: str) -> bool:
+    """Recognize real-text and table-style transaction column headers."""
+    normalized_line = re.sub(r"\s+", "", line)
+    return all(
+        keyword in normalized_line for keyword in _TRANSACTION_HEADER_KEYWORDS
+    ) or all(
+        label in normalized_line for label in _TAISHIN_REAL_TRANSACTION_HEADER_LABELS
+    )
+
+
+def _is_taishin_merchant_name_candidate(line: str) -> bool:
+    """Return whether a line can serve as a merchant or merchant suffix."""
+    return bool(
+        line
+        and _RE_TAISHIN_TXN_REAL.match(line) is None
+        and _RE_TAISHIN_CARD_LAST4.search(line) is None
+        and _RE_TAISHIN_AMOUNT_LIKE.search(line) is None
+        and not _is_taishin_summary_line(line)
+        and not _is_taishin_transaction_header_line(line)
+    )
 
 
 def _parse_date(raw: str, billing_year: int, billing_month_num: int = 0) -> date | None:
@@ -373,15 +436,21 @@ def _extract_transactions_real(
 
     Processes each page line by line so we can track the currently-active
     card (header line ``(卡號末四碼:1234)``) and attach it to following
-    transaction rows. Uses :data:`_RE_TAISHIN_TXN_REAL` which tolerates
-    FX trailers and country codes after the NT amount.
+    transaction rows. Merchant-less rows use the preceding line only when it
+    passes the shared merchant-text predicate: title lines must match exactly
+    after whitespace normalization, caption labels match by substring, and
+    amount-like lines, card headers, dated rows, and transaction column headers
+    are rejected. A valid name may append at most one following line that
+    passes the same predicate, unless that line belongs to the next row. Uses
+    :data:`_RE_TAISHIN_TXN_REAL`, which tolerates FX trailers and country codes
+    after the NT amount.
     """
     items: list[TransactionItem] = []
     for page in pages:
         text = page.extract_text() or ""
         current_card: str | None = None
-        for raw_line in text.split("\n"):
-            line = raw_line.strip()
+        lines = [raw_line.strip() for raw_line in text.split("\n")]
+        for line_index, line in enumerate(lines):
             if not line:
                 continue
 
@@ -394,7 +463,35 @@ def _extract_transactions_real(
             if match is None:
                 continue
 
-            item = _parse_taishin_real_transaction(match, current_card)
+            merchant_override: str | None = None
+            if not (match.group(3) or "").strip():
+                previous_line = lines[line_index - 1] if line_index > 0 else ""
+                if _is_taishin_merchant_name_candidate(previous_line):
+                    merchant_override = previous_line
+                    following_line = (
+                        lines[line_index + 1] if line_index + 1 < len(lines) else ""
+                    )
+                    following_match = (
+                        _RE_TAISHIN_TXN_REAL.match(lines[line_index + 2])
+                        if line_index + 2 < len(lines)
+                        else None
+                    )
+                    following_line_belongs_to_next_row = (
+                        following_match is not None
+                        and not (following_match.group(3) or "").strip()
+                        and _is_taishin_merchant_name_candidate(following_line)
+                    )
+                    if (
+                        _is_taishin_merchant_name_candidate(following_line)
+                        and not following_line_belongs_to_next_row
+                    ):
+                        merchant_override = f"{merchant_override} {following_line}"
+
+            item = _parse_taishin_real_transaction(
+                match,
+                current_card,
+                merchant=merchant_override,
+            )
             if item is not None:
                 items.append(item)
     return items
@@ -403,12 +500,14 @@ def _extract_transactions_real(
 def _parse_taishin_real_transaction(
     match: re.Match[str],
     card_last4: str | None,
+    merchant: str | None = None,
 ) -> TransactionItem | None:
     """Build a TransactionItem from a real-format regex match."""
     try:
         trans_date = _parse_date(match.group(1), 0)
         posting_date = _parse_date(match.group(2), 0)
-        merchant = (match.group(3) or "").strip()
+        merchant_text = merchant if merchant is not None else match.group(3)
+        resolved_merchant = (merchant_text or "").strip()
         amount = int(match.group(4).replace(",", ""))
     except (ValueError, IndexError):
         logger.warning("跳過無法解析的交易行: %s", match.group(0))
@@ -418,12 +517,12 @@ def _parse_taishin_real_transaction(
         return None
 
     # 退款商戶（退款/退費/退貨/沖銷…）保留為負數明細；負號金額本就由 regex 捕捉。
-    if is_refund_merchant(merchant):
+    if is_refund_merchant(resolved_merchant):
         amount = -abs(amount)
 
     return TransactionItem(
         trans_date=trans_date,
-        merchant=merchant,
+        merchant=resolved_merchant,
         amount=amount,
         posting_date=posting_date,
         card_last4=card_last4,
