@@ -1,9 +1,8 @@
 /**
  * StagedAttachmentsWarning -- 呈現需要注意的 Gmail 附件。
  *
- * 顯示 fetch_expired / failed / parse_failed 三種異常狀態，
- * 幫助使用者識別哪些帳單是永久無法下載（連結已過期）、
- * 哪些需要人工介入。空結果時不渲染，避免在一切正常時干擾介面。
+ * 顯示需要操作的 staged attachment 狀態，包含永久失效連結、未設定的
+ * FUBON 登入憑證與處理失敗。空結果時不渲染，避免干擾介面。
  */
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
@@ -18,6 +17,7 @@ import { formatDate } from '@/lib/utils'
 
 const WARN_STATUSES = [
   'fetch_expired',
+  'fetch_credentials_missing',
   'failed',
   'parse_failed',
 ] as const satisfies readonly StagedAttachmentStatus[]
@@ -32,6 +32,10 @@ const STATUS_BADGE: Record<
     label: '連結已失效',
     className: 'bg-orange-100 text-orange-700 border-orange-300',
   },
+  fetch_credentials_missing: {
+    label: '未設定 FUBON 登入資料',
+    className: 'bg-blue-100 text-blue-700 border-blue-300',
+  },
   failed: {
     label: '下載失敗',
     className: 'bg-red-100 text-red-700 border-red-300',
@@ -45,6 +49,8 @@ const STATUS_BADGE: Record<
 const STATUS_HINT: Record<WarnStatus, string> = {
   fetch_expired:
     '下載連結已一次性使用過期，無法再自動抓取（此為正常現象，可從銀行網銀補下載後手動匯入）',
+  fetch_credentials_missing:
+    '設定 FUBON_NATIONAL_ID 與 FUBON_ROC_BIRTHDAY 後，系統會在下次匯入時重試',
   failed: '系統嘗試下載失敗，請檢查憑證或網路',
   parse_failed: 'PDF 解析失敗，請確認檔案格式或建立 parser issue',
 }

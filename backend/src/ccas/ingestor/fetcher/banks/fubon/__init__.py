@@ -189,10 +189,17 @@ class FubonFetcher(BankFetcher):
         """
         national_id = credentials.get("national_id", "").strip()
         roc_birthday = credentials.get("roc_birthday", "").strip()
+        if not national_id and not roc_birthday:
+            raise FetchError(
+                self.bank_code,
+                "credentials_missing: FUBON_NATIONAL_ID and "
+                "FUBON_ROC_BIRTHDAY are not set",
+            )
         if not national_id or not roc_birthday:
             raise FetchError(
                 self.bank_code,
-                "credentials_missing: FUBON_NATIONAL_ID or FUBON_ROC_BIRTHDAY not set",
+                "credentials_wrong: Set both FUBON_NATIONAL_ID and "
+                "FUBON_ROC_BIRTHDAY together",
             )
         if not _ID_RE.match(national_id):
             raise FetchError(

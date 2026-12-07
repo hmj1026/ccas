@@ -96,6 +96,20 @@ class TestFetchPdf:
                 {"national_id": "", "roc_birthday": ""},
             )
 
+    @pytest.mark.parametrize(
+        "credentials",
+        [
+            {"national_id": "present-id", "roc_birthday": ""},
+            {"national_id": "", "roc_birthday": "0750101"},
+        ],
+    )
+    def test_partially_configured_credentials_raise_credentials_wrong(
+        self, credentials
+    ):
+        fetcher = FubonFetcher()
+        with pytest.raises(FetchError, match="credentials_wrong"):
+            fetcher.fetch_pdf(_SPA_IMG_ANCHOR_HTML, credentials)
+
     def test_invalid_id_format_raises_credentials_wrong(self):
         fetcher = FubonFetcher()
         with pytest.raises(FetchError, match="credentials_wrong"):

@@ -1,7 +1,7 @@
 """Staged Attachments API：暴露 Gmail 附件 staging 狀態供前端呈現。
 
-主要用途：讓前端能夠提醒使用者哪些附件卡在非正常狀態（例如
-``fetch_expired``、``failed``、``parse_failed``），並解釋原因。刻意
+主要用途：讓前端能夠提醒使用者哪些附件需要注意（例如
+``fetch_expired``、``fetch_credentials_missing``、``failed``、``parse_failed``），並解釋原因。刻意
 **不** 暴露檔案系統路徑與 Gmail 內部識別，避免洩漏實作細節。
 """
 
@@ -63,7 +63,7 @@ async def list_staged_attachments(
     status: str | None = Query(
         default=None,
         description=(
-            "附件狀態篩選（逗號分隔，例：fetch_expired,failed,parse_failed）。"
+            "附件狀態篩選（逗號分隔，例：fetch_expired,fetch_credentials_missing,failed）。"
             "未指定時回傳全部狀態。"
         ),
     ),
