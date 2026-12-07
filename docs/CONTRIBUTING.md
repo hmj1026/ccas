@@ -66,6 +66,10 @@ Agent 客戶端設定與已安裝 skills 不納入版控；所有開發者若要
 ./scripts/setup-hooks.sh
 ```
 
+安裝器會在 Git 共用 hooks 目錄建立入口，執行時依目前 worktree 根目錄呼叫自己的
+`scripts/pre-commit.sh` 或 `scripts/pre-push.sh`。既有 clone 請重新執行一次
+`./scripts/setup-hooks.sh`，以新入口取代舊 symlink。
+
 ### Pre-commit hook（`scripts/pre-commit.sh`）
 
 只針對 **staged 檔案**執行，速度快：
@@ -106,7 +110,7 @@ Agent 客戶端設定與已安裝 skills 不納入版控；所有開發者若要
 | `dev-test.sh` | `uv run pytest "$@"`（預設；in-memory SQLite，免 Docker / Redis），或 `--ci [--suite unit|integration|e2e]` 執行 CI suites |
 | `pre-commit.sh` | gitleaks + ruff + pyright + eslint（針對 staged 檔案） |
 | `pre-push.sh` | ruff + pyright + pnpm lint/build/test；backend 沒變更時跑 unit suite，有變更或 diff 無法判定時跑三個 CI suites |
-| `setup-hooks.sh` | 安裝 git pre-commit / pre-push hooks |
+| `setup-hooks.sh` | 安裝 git pre-commit / pre-push 入口，執行時定位目前 worktree 的腳本 |
 | `setup.sh` | 互動式環境初始化（依賴、`.env`、Gmail OAuth、banks.yaml 等） |
 | `pipeline.sh` | `docker compose exec backend uv run python -m ccas.pipeline "$@"` |
 | `start.sh` | 啟動本機 dev backend（`uv run uvicorn ccas.api.app:create_app --factory --reload`） |

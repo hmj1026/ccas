@@ -1,14 +1,32 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_ROOT="$(git rev-parse --show-toplevel)"
-HOOKS_DIR="$REPO_ROOT/.git/hooks"
+HOOKS_DIR="$(git rev-parse --git-path hooks)"
+mkdir -p "$HOOKS_DIR"
 
-ln -sf ../../scripts/pre-commit.sh "$HOOKS_DIR/pre-commit"
-echo "pre-commit hook installed"
+install_hook() {
+    local hook="$1"
+    local hook_path="$HOOKS_DIR/$hook"
 
-ln -sf ../../scripts/pre-push.sh "$HOOKS_DIR/pre-push"
-echo "pre-push hook installed"
+    rm -f "$hook_path"
+    cat > "$hook_path" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+
+HOOK_ROOT="\$(git rev-parse --show-toplevel)"
+HOOK_SCRIPT="\$HOOK_ROOT/scripts/$hook.sh"
+if [[ ! -f "\$HOOK_SCRIPT" ]]; then
+    echo "$hook: hook script not found: \$HOOK_SCRIPT" >&2
+    exit 1
+fi
+exec "\$HOOK_SCRIPT" "\$@"
+EOF
+    chmod +x "$hook_path"
+    echo "$hook hook installed"
+}
+
+install_hook pre-commit
+install_hook pre-push
 
 if ! command -v gitleaks >/dev/null 2>&1; then
     echo ""
