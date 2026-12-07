@@ -275,7 +275,8 @@ async def test_ingest_emits_per_bank_started_with_attachment_total() -> None:
         bank_code: str | None = None,
         partial_errors: Any = None,
     ) -> list[Any]:
-        return bank_messages[query]
+        base_filter = query.partition(" after:")[0]
+        return bank_messages[base_filter]
 
     with (
         patch("ccas.ingestor.job.load_credentials", return_value=MagicMock()),

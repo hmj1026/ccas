@@ -142,3 +142,19 @@ async def test_scheduler_submission_persists_queued_run_after_rq_accepts_job(
     assert runs[0].job_id == returned_job_id
     assert runs[0].id == queue.enqueue.call_args.kwargs["run_id"]
     assert _scheduler_database.disposal_probe.dispose_calls == 1
+
+
+async def test_scheduler_default_submission_has_unscoped_params(
+    _scheduler_database: _SchedulerDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue = _mock_scheduler_queue(monkeypatch, job_id="rq-scheduler-default-123")
+
+    returned_job_id = await asyncio.to_thread(trigger_pipeline_via_rq)
+
+    runs = await _saved_runs(_scheduler_database.session_factory)
+    assert returned_job_id == "rq-scheduler-default-123"
+    assert len(runs) == 1
+    assert runs[0].params == {}
+    assert queue.enqueue.call_args.args[1] == {}
+    assert _scheduler_database.disposal_probe.dispose_calls == 1

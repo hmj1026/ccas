@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -176,17 +176,21 @@ class TestFetchActiveBanks:
 # _build_gmail_query
 # --------------------------------------------------------------------------- #
 class TestBuildGmailQuery:
-    def test_no_options_returns_base(self) -> None:
-        assert _build_gmail_query("from:ctbc", None) == "from:ctbc"
+    def test_no_options_uses_default_lookback(self) -> None:
+        assert (
+            _build_gmail_query("from:ctbc", None, today=date(2026, 12, 7))
+            == "from:ctbc after:2026/08/09"
+        )
 
     def test_no_date_clause_returns_base(self) -> None:
-        # 無 year/month → gmail_date_filter() 為空字串。
-        assert _build_gmail_query("from:ctbc", PipelineOptions()) == "from:ctbc"
+        assert (
+            _build_gmail_query("from:ctbc", PipelineOptions(), lookback_days=0)
+            == "from:ctbc"
+        )
 
     def test_appends_date_clause(self) -> None:
         result = _build_gmail_query("from:ctbc", PipelineOptions(year=2026, month=3))
-        assert result.startswith("from:ctbc ")
-        assert "after:" in result and "before:" in result
+        assert result == "from:ctbc after:2026/02/28 before:2026/04/01"
 
 
 # --------------------------------------------------------------------------- #
@@ -456,6 +460,43 @@ class TestProcessWebFetch:
 # run_ingestion_job orchestration
 # --------------------------------------------------------------------------- #
 class TestRunIngestionJob:
+    @pytest.mark.parametrize("lookback_days", [23, 0])
+    async def test_unscoped_search_uses_configured_lookback_days(
+        self, lookback_days: int
+    ) -> None:
+        # Settings mocks must provide a real number for numeric fields.
+        today = date.today()
+        settings = MagicMock(
+            ingest_lookback_days=lookback_days,
+            gmail_credentials_path="credentials.json",
+            gmail_token_path="token.json",
+            staging_dir="/staging",
+        )
+        bank = MagicMock(bank_code="CTBC", gmail_filter="from:ctbc")
+        search_messages = MagicMock(return_value=[])
+        with (
+            patch("ccas.ingestor.job.get_settings", return_value=settings),
+            patch("ccas.ingestor.job.load_credentials", return_value=MagicMock()),
+            patch("ccas.ingestor.job.build_gmail_service", return_value=MagicMock()),
+            patch(
+                "ccas.ingestor.job._fetch_active_banks",
+                new=AsyncMock(return_value=[bank]),
+            ),
+            patch("ccas.ingestor.job.search_messages", new=search_messages),
+        ):
+            await run_ingestion_job(
+                AsyncMock(), options=PipelineOptions(), reporter=None
+            )
+
+        if lookback_days == 0:
+            expected_query = "from:ctbc"
+        else:
+            cutoff = today - timedelta(days=lookback_days)
+            expected_query = (
+                f"from:ctbc after:{cutoff.year}/{cutoff.month:02d}/{cutoff.day:02d}"
+            )
+        assert search_messages.call_args.args[1] == expected_query
+
     async def test_no_active_banks_reports_and_returns(self) -> None:
         """無啟用銀行 → 記錄警告、emit total=0、提早返回（reporter=None 走 Noop）。"""
         session = AsyncMock()

@@ -113,6 +113,11 @@ MCP-only 不需要 Redis。worker 會從 Redis 取 RQ job，scheduler 會把週�
 入同一個 queue；只有啟動這兩個程序時才需要在 host 管理 Redis。使用 loopback
 連線並在 `.env` 設定：
 
+未指定年份與月份的首次匯入只載入最近 `INGEST_LOOKBACK_DAYS` 天（預設 120 天）。
+要載入更早的帳單時，請每次指定一組 `--year` 和 `--month`，逐月執行
+`cd backend && uv run python -m ccas.pipeline --year YYYY --month MM`。可在 `.env`
+設定 `INGEST_LOOKBACK_DAYS=0` 取消未指定月份時的日期限制。
+
 ```dotenv
 REDIS_URL=redis://localhost:6379/0
 ```

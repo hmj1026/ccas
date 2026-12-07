@@ -83,9 +83,13 @@ class TestDateRange:
 
 
 class TestGmailDateFilter:
-    def test_no_year_no_month_returns_empty(self):
+    def test_unscoped_uses_default_lookback(self):
         opts = PipelineOptions()
-        assert opts.gmail_date_filter() == ""
+        assert opts.gmail_date_filter(today=date(2026, 12, 7)) == "after:2026/08/09"
+
+    def test_zero_lookback_returns_empty(self):
+        opts = PipelineOptions()
+        assert opts.gmail_date_filter(lookback_days=0, today=date(2026, 12, 7)) == ""
 
     def test_year_and_month(self):
         opts = PipelineOptions(year=2026, month=3)

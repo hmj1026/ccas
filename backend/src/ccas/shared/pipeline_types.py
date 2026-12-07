@@ -73,19 +73,32 @@ class PipelineOptions:
             raise ValueError("effective_year must not be None for year-only filter")
         return (date(effective_year, 1, 1), date(effective_year + 1, 1, 1))
 
-    def gmail_date_filter(self) -> str:
-        """根據 year/month 產生 Gmail 查詢日期篩選子句。
+    def gmail_date_filter(
+        self,
+        lookback_days: int = 120,
+        today: date | None = None,
+    ) -> str:
+        """根據 year/month 或匯入回溯期產生 Gmail 查詢日期篩選子句。
 
         Gmail query syntax:
         - ``after:YYYY/MM/DD`` (exclusive)
         - ``before:YYYY/MM/DD`` (exclusive)
 
+        Unscoped runs use ``lookback_days``; zero disables date filtering.
+        ``today`` is injectable to keep the lookback boundary deterministic.
+
         Returns:
-            Gmail date filter clause, or empty string if no date filtering.
+            Gmail date filter clause, or empty string if date filtering is disabled.
         """
+        if lookback_days < 0:
+            raise ValueError("INGEST_LOOKBACK_DAYS must be greater than or equal to 0")
+
         dr = self.date_range()
         if dr is None:
-            return ""
+            if lookback_days == 0:
+                return ""
+            cutoff = (today or date.today()) - timedelta(days=lookback_days)
+            return f"after:{cutoff.year}/{cutoff.month:02d}/{cutoff.day:02d}"
 
         start, end = dr
         # Gmail after: is exclusive, so use day before start
