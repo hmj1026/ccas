@@ -30,6 +30,7 @@ StagedAttachmentStatusLiteral = Literal[
     "manual_review_needed",
     "failed",
     "fetch_expired",
+    "fetch_credentials_missing",
 ]
 PipelineRunStatusLiteral = Literal[
     "queued", "running", "succeeded", "failed", "cancelled"
