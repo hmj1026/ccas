@@ -327,6 +327,172 @@ class TestExtractTransactionsRoc:
         assert txns[0].card_last4 == "6713"
         assert txns[0].merchant == ""
 
+    def test_extracts_roc_transaction_with_single_character_inline_merchant(self):
+        parser = _make_parser()
+        page = make_mock_page("114/09/03 114/09/05 A 123 5678 TW\n")
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]), 2025
+        )
+
+        assert len(txns) == 1
+        assert txns[0].trans_date == date(2025, 9, 3)
+        assert txns[0].posting_date == date(2025, 9, 5)
+        assert txns[0].merchant == "A"
+        assert txns[0].amount == 123
+        assert txns[0].card_last4 == "5678"
+
+    def test_inline_roc_merchant_takes_precedence_over_image(self):
+        parser = _make_parser()
+        page = make_mock_page("114/09/03 114/09/05 INLINE MARKET 123 5678 TW\n")
+        page.images = [{"x0": 125.0, "width": 40.0, "top": 100.0, "bottom": 110.0}]
+        page.search.return_value = [{"top": 100.0, "bottom": 110.0}]
+
+        with patch(
+            "ccas.parser.banks.ctbc_v1._ocr_merchant_image",
+            return_value="OCR MERCHANT",
+        ):
+            txns = parser._extract_transactions(
+                cast(list[pdfplumber.page.Page], [page]), 2025
+            )
+
+        assert len(txns) == 1
+        assert txns[0].merchant == "INLINE MARKET"
+        assert txns[0].amount == 123
+
+    def test_inline_row_without_image_does_not_shift_other_merchants(self):
+        parser = _make_parser()
+        text = (
+            "114/09/01 114/09/02 10 1234 TW\n"
+            "114/09/03 114/09/04 INLINE COFFEE SHOP 20 1234 TW\n"
+            "114/09/05 114/09/06 30 1234 TW\n"
+        )
+        page = make_mock_page(text)
+        page.images = [
+            {"x0": 125.0, "width": 40.0, "top": 100.0, "bottom": 110.0},
+            {"x0": 125.0, "width": 40.0, "top": 140.0, "bottom": 150.0},
+        ]
+        page.search.return_value = [
+            {"top": 100.0, "bottom": 110.0},
+            {"top": 120.0, "bottom": 130.0},
+            {"top": 140.0, "bottom": 150.0},
+        ]
+
+        with patch(
+            "ccas.parser.banks.ctbc_v1._ocr_merchant_image",
+            side_effect=lambda _page, img: {
+                100.0: "FIRST IMAGE MERCHANT",
+                140.0: "LAST IMAGE MERCHANT",
+            }[float(img["top"])],
+        ):
+            txns = parser._extract_transactions(
+                cast(list[pdfplumber.page.Page], [page]), 2025
+            )
+
+        assert [txn.merchant for txn in txns] == [
+            "FIRST IMAGE MERCHANT",
+            "INLINE COFFEE SHOP",
+            "LAST IMAGE MERCHANT",
+        ]
+        assert [txn.amount for txn in txns] == [10, 20, 30]
+
+    def test_warns_for_unmatched_row_and_unused_merchant_image(self, caplog):
+        parser = _make_parser()
+        text = (
+            "114/09/01 114/09/02 INLINE MARKET 10 1234 TW\n"
+            "114/09/03 114/09/04 20 1234 TW\n"
+        )
+        page = make_mock_page(text)
+        page.images = [{"x0": 125.0, "width": 40.0, "top": 180.0, "bottom": 190.0}]
+        page.search.return_value = [
+            {"top": 100.0, "bottom": 110.0},
+            {"top": 120.0, "bottom": 130.0},
+        ]
+        caplog.set_level("WARNING", logger="ccas.parser.banks.ctbc_v1")
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]), 2025
+        )
+
+        assert [txn.merchant for txn in txns] == ["INLINE MARKET", ""]
+        warnings = [
+            record.getMessage()
+            for record in caplog.records
+            if record.name == "ccas.parser.banks.ctbc_v1"
+            and record.levelname == "WARNING"
+        ]
+        assert warnings == [
+            "CTBC ROC merchant image matching incomplete: page=1, "
+            "unmatched_rows=1, unused_images=1"
+        ]
+
+    def test_warns_when_transaction_matches_and_search_positions_mismatch(self, caplog):
+        parser = _make_parser()
+        text = "114/09/01 114/09/02 10 1234 TW\n114/09/03 114/09/04 20 1234 TW\n"
+        page = make_mock_page(text)
+        page.images = [{"x0": 125.0, "width": 40.0, "top": 100.0, "bottom": 110.0}]
+        page.search.return_value = [{"top": 100.0, "bottom": 110.0}]
+        caplog.set_level("WARNING", logger="ccas.parser.banks.ctbc_v1")
+
+        with patch("ccas.parser.banks.ctbc_v1._ocr_merchant_image", return_value=""):
+            txns = parser._extract_transactions(
+                cast(list[pdfplumber.page.Page], [page]), 2025
+            )
+
+        assert [txn.merchant for txn in txns] == ["", ""]
+        messages = [record.getMessage() for record in caplog.records]
+        assert (
+            "CTBC ROC search position count mismatch: page=1, matches=2, positions=1"
+        ) in messages
+
+    def test_all_matched_rows_and_images_log_no_warning(self, caplog):
+        parser = _make_parser()
+        text = "114/09/01 114/09/02 10 1234 TW\n114/09/03 114/09/04 20 1234 TW\n"
+        page = make_mock_page(text)
+        page.images = [
+            {"x0": 125.0, "width": 40.0, "top": 100.0, "bottom": 110.0},
+            {"x0": 125.0, "width": 40.0, "top": 120.0, "bottom": 130.0},
+        ]
+        page.search.return_value = [
+            {"top": 100.0, "bottom": 110.0},
+            {"top": 120.0, "bottom": 130.0},
+        ]
+        caplog.set_level("WARNING", logger="ccas.parser.banks.ctbc_v1")
+
+        with patch(
+            "ccas.parser.banks.ctbc_v1._ocr_merchant_image",
+            side_effect=["FIRST MERCHANT", "SECOND MERCHANT"],
+        ):
+            txns = parser._extract_transactions(
+                cast(list[pdfplumber.page.Page], [page]), 2025
+            )
+
+        assert [txn.merchant for txn in txns] == ["FIRST MERCHANT", "SECOND MERCHANT"]
+        assert not [
+            record
+            for record in caplog.records
+            if record.name == "ccas.parser.banks.ctbc_v1"
+            and record.levelname == "WARNING"
+        ]
+
+    def test_no_image_fallback_does_not_warn(self, caplog):
+        parser = _make_parser()
+        page = make_mock_page("114/09/01 114/09/02 10 1234 TW\n")
+        caplog.set_level("WARNING", logger="ccas.parser.banks.ctbc_v1")
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]), 2025
+        )
+
+        assert len(txns) == 1
+        assert txns[0].merchant == ""
+        assert not [
+            record
+            for record in caplog.records
+            if record.name == "ccas.parser.banks.ctbc_v1"
+            and record.levelname == "WARNING"
+        ]
+
     def test_skips_non_transaction_lines(self):
         """Summary and payment lines should not match transaction regex."""
         parser = _make_parser()

@@ -47,7 +47,7 @@ TBD - created by archiving change ctbc-parser-v1. Update Purpose after archive.
 
 ### Requirement: CTBC v1 parser 可提取交易明細
 
-系統 SHALL 從 CTBC 帳單 PDF 提取所有交易明細行。ROC 格式的商戶名稱 SHALL 透過 OCR 從圖片中提取（tesseract 可用時），不可用時 fallback 為空字串。
+系統 SHALL 從 CTBC 帳單 PDF 提取所有交易明細行。ROC 格式交易列若在入帳日期與金額間含有文字，該文字 SHALL 作為商戶名稱並優先於圖片 OCR；否則 SHALL 依交易列的垂直位置配對商戶圖片，tesseract 可用時透過 OCR 提取，找不到圖片或 tesseract 不可用時 fallback 為空字串。
 
 #### Scenario: 成功提取交易明細
 - **WHEN** 解析一份含有 N 筆交易的 CTBC 帳單
@@ -60,8 +60,20 @@ TBD - created by archiving change ctbc-parser-v1. Update Purpose after archive.
 - **WHEN** 解析 ROC 格式帳單且 tesseract 可用
 - **THEN** `TransactionItem.merchant` SHALL 包含從商戶圖片 OCR 辨識的文字
 
+#### Scenario: ROC 格式列內含單字元商戶名稱
+- **WHEN** 解析 `114/09/03 114/09/05 A 123 5678 TW` 交易列
+- **THEN** SHALL 建立一筆 `TransactionItem`，`merchant` 為 `A`，且日期、金額與 `card_last4` 正確
+
+#### Scenario: ROC 格式列內含多字元商戶名稱
+- **WHEN** 解析入帳日期與金額間含有多字元商戶文字的 ROC 交易列
+- **THEN** SHALL 建立一筆 `TransactionItem`，並將該文字作為 `merchant`
+
+#### Scenario: ROC 商戶圖片依交易列位置配對
+- **WHEN** 兩筆有商戶圖片的 ROC 交易列之間有一筆無圖片、但列內含商戶文字的交易
+- **THEN** 各交易 SHALL 保留自身商戶名稱；中間交易採用列內文字，前後交易採用各自位置的圖片 OCR 結果
+
 #### Scenario: ROC 格式 OCR 不可用 fallback
-- **WHEN** 解析 ROC 格式帳單且 tesseract 不可用
+- **WHEN** 解析沒有列內商戶文字的 ROC 格式帳單且 tesseract 不可用
 - **THEN** `TransactionItem.merchant` SHALL 為空字串 `""`，不影響其他欄位提取
 
 #### Scenario: 交易包含卡號末四碼
