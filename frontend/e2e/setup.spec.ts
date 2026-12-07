@@ -43,6 +43,7 @@ test.describe('Setup center', () => {
             granted_scopes: connected
               ? ['https://www.googleapis.com/auth/gmail.readonly']
               : [],
+            redirect_uri: 'http://localhost:8080/setup/gmail/callback',
           }),
         })
         return
@@ -75,6 +76,7 @@ test.describe('Setup center', () => {
             connected: false,
             email: null,
             granted_scopes: [],
+            redirect_uri: 'http://localhost:8080/setup/gmail/callback',
           }),
         })
         return
@@ -131,6 +133,7 @@ test.describe('Setup center', () => {
           connected: true,
           email: 'user@example.com',
           granted_scopes: ['https://www.googleapis.com/auth/gmail.readonly'],
+          redirect_uri: 'http://localhost:8080/setup/gmail/callback',
         }),
       })
     })

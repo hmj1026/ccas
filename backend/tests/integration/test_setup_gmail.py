@@ -7,6 +7,7 @@ from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 import respx
@@ -411,6 +412,45 @@ class TestCallback:
 
 
 class TestStatus:
+    async def test_status_redirect_uri_matches_authorize_request_and_revoke_response(
+        self,
+        client: AsyncClient,
+        gmail_paths: tuple[Path, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        creds_path, _ = gmail_paths
+        creds_path.write_text(json.dumps(_valid_credentials_payload()))
+        creds_path.chmod(0o600)
+        monkeypatch.setenv("PUBLIC_BASE_URL", "https://gmail.example.test/")
+        get_settings.cache_clear()
+
+        status_resp = await client.get(
+            "/api/setup/gmail/status",
+            headers=auth_headers(),
+        )
+        assert status_resp.status_code == 200
+        status_data = status_resp.json()["data"]
+        expected_redirect_uri = "https://gmail.example.test/setup/gmail/callback"
+        assert status_data["redirect_uri"] == expected_redirect_uri
+
+        authorize_resp = await client.get(
+            "/api/setup/gmail/authorize",
+            headers=auth_headers(),
+        )
+        assert authorize_resp.status_code == 200, authorize_resp.text
+        authorize_url = authorize_resp.json()["data"]["authorize_url"]
+        authorize_redirect_uri = parse_qs(urlparse(authorize_url).query)[
+            "redirect_uri"
+        ][0]
+        assert authorize_redirect_uri == status_data["redirect_uri"]
+
+        revoke_resp = await client.post(
+            "/api/setup/gmail/revoke",
+            headers=auth_headers(),
+        )
+        assert revoke_resp.status_code == 200
+        assert revoke_resp.json()["data"]["redirect_uri"] == expected_redirect_uri
+
     async def test_status_returns_disconnected_when_token_missing(
         self,
         client: AsyncClient,

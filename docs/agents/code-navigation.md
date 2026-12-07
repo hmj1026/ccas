@@ -54,6 +54,18 @@ checks the full backend with pyright; unrelated unfinished tests still affect
 that check. Auto-fix covers staged Python files only and stops when those files
 also contain unstaged changes, preserving the index/worktree boundary.
 
+Pull requests target `develop`, so a worktree for new work starts from
+`develop`. Agent worktree isolation may start from the default branch `master`
+instead:
+
+- Create the worktree with an explicit base (for example
+  `--base-branch develop`), or
+- rebase before opening the pull request:
+  `git rebase --onto develop <master-commit> <branch>`.
+
+Check at branch creation: `git merge-base develop HEAD` must equal
+`git rev-parse develop`.
+
 ## Repository precommit runner
 
 `precommit.config.json` declares the existing backend/frontend commands for the

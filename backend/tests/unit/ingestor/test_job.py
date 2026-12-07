@@ -471,11 +471,11 @@ class TestProcessWebFetch:
 class TestRunIngestionJob:
     @pytest.mark.parametrize("lookback_days", [23, 0])
     async def test_unscoped_search_uses_configured_lookback_days(
-        self, lookback_days: int
+        self, lookback_days: int, ingestion_settings_factory
     ) -> None:
-        # Settings mocks must provide a real number for numeric fields.
+        # Keep the lookback explicit for both parametrized search windows.
         fixed_today = date(2026, 12, 7)
-        settings = MagicMock(
+        settings = ingestion_settings_factory(
             ingest_lookback_days=lookback_days,
             gmail_credentials_path="credentials.json",
             gmail_token_path="token.json",

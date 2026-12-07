@@ -25,7 +25,11 @@ class TestIngestStage:
     """3.2: mock Gmail API，驗證 staging record 正確建立。"""
 
     async def test_ingest_creates_staged_record(
-        self, db_session: AsyncSession, bank_config: BankConfig, staging_dir: str
+        self,
+        db_session: AsyncSession,
+        bank_config: BankConfig,
+        staging_dir: str,
+        ingestion_settings_factory,
     ) -> None:
         from ccas.ingestor.gmail_client import GmailAttachmentMeta, GmailMessage
 
@@ -46,9 +50,10 @@ class TestIngestStage:
             Path(staging_dir) / "TESTBANK" / "msg-100_2026_202603_statement.pdf"
         )
 
-        mock_settings = MagicMock()
-        mock_settings.ingest_lookback_days = 120
-        mock_settings.staging_dir = staging_dir
+        settings = ingestion_settings_factory(
+            ingest_lookback_days=120,
+            staging_dir=staging_dir,
+        )
 
         with (
             patch("ccas.ingestor.job.load_credentials") as mock_creds,
@@ -59,7 +64,7 @@ class TestIngestStage:
                 "ccas.ingestor.lifecycle.build_staged_path",
                 return_value=staged_file,
             ),
-            patch("ccas.ingestor.job.get_settings", return_value=mock_settings),
+            patch("ccas.ingestor.job.get_settings", return_value=settings),
         ):
             mock_creds.return_value = MagicMock()
             mock_svc.return_value = MagicMock()
