@@ -4,6 +4,7 @@
 ``write_parsed_statement``：解析完成後的查重、略過或強制重建與附件狀態更新。
 """
 
+import logging
 from collections.abc import Sequence
 
 from sqlalchemy import delete as sa_delete
@@ -24,6 +25,8 @@ from ccas.storage.models import (
     StagedAttachmentStatus,
     Transaction,
 )
+
+logger = logging.getLogger(__name__)
 
 
 async def fetch_parseable_attachments(
@@ -91,12 +94,19 @@ async def check_bill_exists(
     Returns:
         True 表示帳單已存在。
     """
-    stmt = select(Bill.id).where(
+    return await get_existing_bill(session, bank_code, billing_month) is not None
+
+
+async def get_existing_bill(
+    session: AsyncSession, bank_code: str, billing_month: str
+) -> Bill | None:
+    """取得某銀行某月份的帳單；不存在時回傳 None。"""
+    stmt = select(Bill).where(
         Bill.bank_code == bank_code,
         Bill.billing_month == billing_month,
     )
     result = await session.execute(stmt)
-    return result.scalar_one_or_none() is not None
+    return result.scalar_one_or_none()
 
 
 async def _snapshot_reminder_setting(
@@ -241,10 +251,38 @@ async def write_parsed_statement(
     提醒資料再重建，並將使用者自訂的提醒設定（enabled / days_before / channel）
     寫回新帳單。三種情況附件皆標為 ``parsed``。只 flush 不 commit，
     提交或回滾由逐附件持久化（``ccas.shared.attachment_persistence``）負責。
+    若同銀行同帳單月份的既有帳單與解析結果總額或到期日不同，會記錄警告；force
+    重解析且 file_path 與既有帳單路徑相同時不會警告，而 file_path=None 時
+    無法辨識為同一附件。
     """
     bank_code = parse_result.bank_code
     billing_month = parse_result.billing_month
-    exists = await check_bill_exists(session, bank_code, billing_month)
+    existing_bill = await get_existing_bill(session, bank_code, billing_month)
+    exists = existing_bill is not None
+    same_statement_reparse = (
+        force
+        and file_path is not None
+        and existing_bill is not None
+        and existing_bill.file_path == file_path
+    )
+    if (
+        existing_bill is not None
+        and not same_statement_reparse
+        and (
+            existing_bill.total_amount != parse_result.total_amount
+            or existing_bill.due_date != parse_result.due_date
+        )
+    ):
+        logger.warning(
+            "同銀行同帳單月份出現不同帳單資料：bank=%s billing_month=%s "
+            "existing_total=%s new_total=%s existing_due_date=%s new_due_date=%s",
+            bank_code,
+            billing_month,
+            existing_bill.total_amount,
+            parse_result.total_amount,
+            existing_bill.due_date,
+            parse_result.due_date,
+        )
     if exists and not force:
         outcome = StatementWriteOutcome.SKIPPED
     else:
