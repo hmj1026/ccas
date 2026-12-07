@@ -10,7 +10,11 @@ from __future__ import annotations
 import pytest
 
 from ccas.ingestor.fetcher.banks.fubon import FubonFetcher
-from ccas.ingestor.fetcher.base import BankFetcher, FetchError
+from ccas.ingestor.fetcher.base import (
+    BankFetcher,
+    CredentialsNotConfiguredError,
+    FetchError,
+)
 
 # -- Test HTML fixtures --
 
@@ -90,11 +94,39 @@ class TestFetchPdf:
 
     def test_missing_credentials_raises(self):
         fetcher = FubonFetcher()
-        with pytest.raises(FetchError, match="credentials_missing"):
+        with pytest.raises(FetchError, match="credentials_missing") as exc_info:
             fetcher.fetch_pdf(
                 _SPA_IMG_ANCHOR_HTML,
                 {"national_id": "", "roc_birthday": ""},
             )
+        assert isinstance(exc_info.value, CredentialsNotConfiguredError)
+
+    @pytest.mark.parametrize(
+        "credentials",
+        [
+            {"national_id": "present-id", "roc_birthday": ""},
+            {"national_id": "", "roc_birthday": "0750101"},
+        ],
+    )
+    def test_partially_configured_credentials_raise_credentials_wrong(
+        self, credentials
+    ):
+        fetcher = FubonFetcher()
+        with pytest.raises(FetchError, match="credentials_wrong"):
+            fetcher.fetch_pdf(_SPA_IMG_ANCHOR_HTML, credentials)
+
+    @pytest.mark.parametrize(
+        "credentials",
+        [
+            {"national_id": "  ", "roc_birthday": "  "},
+            {"national_id": "", "roc_birthday": "  "},
+            {"national_id": "  ", "roc_birthday": ""},
+        ],
+    )
+    def test_whitespace_credentials_are_misconfigured(self, credentials):
+        fetcher = FubonFetcher()
+        with pytest.raises(FetchError, match="credentials_wrong"):
+            fetcher.fetch_pdf(_SPA_IMG_ANCHOR_HTML, credentials)
 
     def test_invalid_id_format_raises_credentials_wrong(self):
         fetcher = FubonFetcher()
