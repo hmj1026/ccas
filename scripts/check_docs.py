@@ -59,19 +59,30 @@ def destinations(text):
             yield number, link_target(line[definition.end():])
 
 
+def links_to_tracked_file(root, source, tracked):
+    try:
+        target = source.resolve()
+    except (OSError, RuntimeError):  # link loop
+        return False
+    if not target.is_relative_to(root) or not target.is_file():
+        return False
+    return target.relative_to(root).as_posix() in tracked
+
+
 def check(root):
     root = root.resolve()
     files = subprocess.check_output(["git", "ls-files", "-z"], cwd=root).split(b"\0")
+    tracked = {raw.decode("utf-8") for raw in files if raw}
     errors = []
-    for raw in files:
-        if not raw:
-            continue
-        relative = raw.decode("utf-8")
+    for relative in sorted(tracked):
         source = root / relative
         if source.suffix != ".md":
             continue
         if source.is_symlink():
-            errors.append(f"{relative}: symlink documentation is not inspected")
+            # A link to a tracked regular file in this repository is skipped: the
+            # target is inspected under its own name. Any other link is never read.
+            if not links_to_tracked_file(root, source, tracked):
+                errors.append(f"{relative}: symlink documentation is not inspected")
             continue
         if not source.is_file():
             continue
