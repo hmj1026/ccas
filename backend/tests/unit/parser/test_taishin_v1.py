@@ -37,6 +37,29 @@ from .conftest import (
     make_mock_page,
 )
 
+_TAISHIN_NON_MERCHANT_TEST_LINES = (
+    "本期累計應繳金額",
+    "本期最低應繳金額",
+    "上期應繳總額",
+    "本期新增款項",
+    "本期應繳總額",
+    "上期帳單結帳日",
+    "台新銀行",
+    "信用卡帳單",
+    "信用卡電子帳單",
+    "Taishin Bank Credit Card Statement",
+    "月份帳單",
+    "親愛的測試客戶先生您好",
+    "帳務資訊",
+    "帳 務 資 訊",
+    "帳單結帳日",
+    "繳款截止日",
+    "繳費截止日",
+    "已繳退款總額",
+    "前期餘額",
+    "循環信用利息",
+)
+
 
 def _make_parser():
     """Import and instantiate TaishinV1Parser (deferred import)."""
@@ -518,6 +541,102 @@ class TestRealPdfFormat:
         assert [txn.merchant for txn in txns] == ["商家A", "商家B"]
         assert [txn.amount for txn in txns] == [100, 200]
 
+    @pytest.mark.parametrize("label", _TAISHIN_NON_MERCHANT_TEST_LINES)
+    def test_real_known_non_merchant_labels_are_not_recovered_as_names(self, label):
+        parser = _make_parser()
+        page = make_mock_page(f"{label}\n114/10/01 114/10/01 100 TW\n")
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2025,
+        )
+
+        assert len(txns) == 1
+        assert txns[0].merchant == ""
+        assert txns[0].amount == 100
+
+    @pytest.mark.parametrize("label", _TAISHIN_NON_MERCHANT_TEST_LINES)
+    def test_real_known_non_merchant_labels_are_not_appended_as_suffixes(self, label):
+        parser = _make_parser()
+        page = make_mock_page(f"商家A\n114/10/01 114/10/01 100 TW\n{label}\n")
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2025,
+        )
+
+        assert len(txns) == 1
+        assert txns[0].merchant == "商家A"
+        assert txns[0].amount == 100
+
+    @pytest.mark.parametrize(
+        "header",
+        [
+            "消費日 入帳起息日消費明細 新臺幣金額 外幣折算日 消費地 幣別 外幣金額",
+            (
+                "消費日  入帳起息日  消費明細  新臺幣金額  "
+                "外幣折算日  消費地  幣別  外幣金額"
+            ),
+            "交易日 入帳日 卡號末四碼 交易說明 金額",
+        ],
+    )
+    def test_real_column_header_is_not_recovered_as_merchant(self, header):
+        parser = _make_parser()
+        page = make_mock_page(f"{header}\n114/10/01 114/10/01 100 TW\n")
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2025,
+        )
+
+        assert len(txns) == 1
+        assert txns[0].merchant == ""
+
+    def test_real_interest_line_is_rejected_without_suffix_recovery(self):
+        parser = _make_parser()
+        page = make_mock_page("循環信用利息 322\n114/10/01 114/10/01 100 TW\nTAIPEI\n")
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2025,
+        )
+
+        assert len(txns) == 1
+        assert txns[0].merchant == ""
+
+    def test_real_name_with_standalone_number_is_rejected(self):
+        parser = _make_parser()
+        page = make_mock_page("商家 101\n114/10/01 114/10/01 100 TW\n")
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2025,
+        )
+
+        assert len(txns) == 1
+        assert txns[0].merchant == ""
+
+    def test_real_column_header_that_fails_next_name_check_is_suffix_candidate(self):
+        parser = _make_parser()
+        column_header = (
+            "消費日 入帳起息日消費明細 新臺幣金額 外幣折算日 消費地 幣別 外幣金額"
+        )
+        page = make_mock_page(
+            "商家A\n"
+            "114/10/01 114/10/01 100 TW\n"
+            f"{column_header}\n"
+            "114/10/02 114/10/02 200 TW\n"
+        )
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2025,
+        )
+
+        assert len(txns) == 2
+        assert [txn.merchant for txn in txns] == [f"商家A {column_header}", ""]
+        assert [txn.amount for txn in txns] == [100, 200]
+
     def test_real_wrapped_name_rule_keeps_fx_fragment_and_summary_label(self):
         parser = _make_parser()
         page = make_mock_page(
@@ -534,11 +653,7 @@ class TestRealPdfFormat:
         )
 
         assert len(txns) == 3
-        assert [txn.merchant for txn in txns] == [
-            "商家A",
-            "0103 GB GBP 87.78",
-            "本期累計應繳金額",
-        ]
+        assert [txn.merchant for txn in txns] == ["商家A", "", ""]
         assert [txn.amount for txn in txns] == [100, 200, 300]
 
 

@@ -98,14 +98,67 @@ _RE_TAISHIN_TXN_REAL = re.compile(
 )
 _RE_TAISHIN_AMOUNT_LIKE = re.compile(r"(?<!\w)[+-]?[\d,]+(?:\.\d+)?(?!\w)")
 _TAISHIN_SUMMARY_LABELS = (
+    "台新銀行",
+    "信用卡帳單",
+    "信用卡電子帳單",
+    "Taishin Bank Credit Card Statement",
+    "月份帳單",
+    "親愛的測試客戶先生您好",
+    "帳務資訊",
+    "帳單結帳日",
+    "上期帳單結帳日",
+    "繳款截止日",
+    "繳費截止日",
+    "本期應繳總額",
     "本期累計應繳金額",
     "本期最低應繳金額",
     "上期應繳總額",
     "本期新增款項",
+    "已繳退款總額",
+    "前期餘額",
+    "循環信用利息",
 )
 
 # 卡號末四碼:1234 or 卡號末四碼：1234
 _RE_TAISHIN_CARD_LAST4 = re.compile(r"卡號末四碼[：:]\s*(\d{4})")
+
+_TAISHIN_REAL_TRANSACTION_HEADER_LABELS = (
+    "消費日",
+    "入帳起息日",
+    "消費明細",
+    "新臺幣金額",
+)
+
+
+def _is_taishin_summary_line(line: str) -> bool:
+    """Check known statement labels by substring, ignoring extracted spacing."""
+    normalized_line = re.sub(r"\s+", "", line)
+    return any(
+        re.sub(r"\s+", "", label) in normalized_line
+        for label in _TAISHIN_SUMMARY_LABELS
+    )
+
+
+def _is_taishin_transaction_header_line(line: str) -> bool:
+    """Recognize real-text and table-style transaction column headers."""
+    normalized_line = re.sub(r"\s+", "", line)
+    return all(
+        keyword in normalized_line for keyword in _TRANSACTION_HEADER_KEYWORDS
+    ) or all(
+        label in normalized_line for label in _TAISHIN_REAL_TRANSACTION_HEADER_LABELS
+    )
+
+
+def _is_taishin_merchant_name_candidate(line: str) -> bool:
+    """Return whether a non-dated line can name a merchant-less transaction."""
+    return bool(
+        line
+        and _RE_TAISHIN_TXN_REAL.match(line) is None
+        and _RE_TAISHIN_CARD_LAST4.search(line) is None
+        and _RE_TAISHIN_AMOUNT_LIKE.search(line) is None
+        and not _is_taishin_summary_line(line)
+        and not _is_taishin_transaction_header_line(line)
+    )
 
 
 def _parse_date(raw: str, billing_year: int, billing_month_num: int = 0) -> date | None:
@@ -380,10 +433,13 @@ def _extract_transactions_real(
 
     Processes each page line by line so we can track the currently-active
     card (header line ``(卡號末四碼:1234)``) and attach it to following
-    transaction rows. Merchant-less rows use the immediately preceding line
-    as their merchant unless it is dated or a card header, then append at most
-    one eligible following line. Uses :data:`_RE_TAISHIN_TXN_REAL` which
-    tolerates FX trailers and country codes after the NT amount.
+    transaction rows. Merchant-less rows use the preceding line only when it
+    is not a dated row or card/table header, contains no amount-like number,
+    and does not match the shared :data:`_TAISHIN_SUMMARY_LABELS` list. Only
+    rows with such a valid name may append at most one eligible following line,
+    which uses that same list. Uses
+    :data:`_RE_TAISHIN_TXN_REAL`, which tolerates FX trailers and country codes
+    after the NT amount.
     """
     items: list[TransactionItem] = []
     for page in pages:
@@ -406,11 +462,7 @@ def _extract_transactions_real(
             merchant_override: str | None = None
             if not (match.group(3) or "").strip():
                 previous_line = lines[line_index - 1] if line_index > 0 else ""
-                if (
-                    previous_line
-                    and _RE_TAISHIN_TXN_REAL.match(previous_line) is None
-                    and _RE_TAISHIN_CARD_LAST4.search(previous_line) is None
-                ):
+                if _is_taishin_merchant_name_candidate(previous_line):
                     merchant_override = previous_line
                     following_line = (
                         lines[line_index + 1] if line_index + 1 < len(lines) else ""
@@ -423,15 +475,14 @@ def _extract_transactions_real(
                     following_line_belongs_to_next_row = (
                         following_match is not None
                         and not (following_match.group(3) or "").strip()
+                        and _is_taishin_merchant_name_candidate(following_line)
                     )
                     if (
                         following_line
                         and _RE_TAISHIN_TXN_REAL.match(following_line) is None
                         and _RE_TAISHIN_CARD_LAST4.search(following_line) is None
                         and _RE_TAISHIN_AMOUNT_LIKE.search(following_line) is None
-                        and not any(
-                            label in following_line for label in _TAISHIN_SUMMARY_LABELS
-                        )
+                        and not _is_taishin_summary_line(following_line)
                         and not following_line_belongs_to_next_row
                     ):
                         merchant_override = f"{merchant_override} {following_line}"
