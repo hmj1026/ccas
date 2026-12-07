@@ -10,7 +10,7 @@
 ### Gmail API
 - **Module**: `ingestor/gmail_client.py`、`ingestor/auth.py`、`api/routers/setup/gmail.py`
 - **Auth**: OAuth2（client secret JSON 透過 setup wizard 上傳；token 存 token.json；OAuth state 存 `gmail_oauth_state` 表）
-- **Redirect URI**: 由 `public_base_url` 組成 `${public_base_url}/api/setup/gmail/callback`
+- **Redirect URI**: 由 `public_base_url` 組成 `${public_base_url}/setup/gmail/callback`
   （local / Docker / production 依部署網址設定）
 - **Library**: `google-api-python-client`
 

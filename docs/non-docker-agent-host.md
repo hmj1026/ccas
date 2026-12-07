@@ -202,7 +202,7 @@ pnpm install --frozen-lockfile
 
 登入頁與 Gmail 設定頁（`/login`、`/setup/gmail`、`/setup/secrets`）是 frontend
 SPA 的路由。supervisord 管理的 API（`127.0.0.1:8000`，見
-`scripts/host-service-runner.sh`）只提供 `/api/*`，不提供 SPA；要用這些頁面，
+`scripts/host-service-runner.sh`）只提供 `/api/*`、健康檢查與 `/docs`，不提供 SPA；要用這些頁面，
 必須另外在同一台 host 跑 frontend（Node／pnpm 準備見上一節）。
 
 **frontend 不受 `host-services.sh` 或 supervisord 監督**：關掉終端機、重開機或
@@ -222,6 +222,8 @@ static server 或 reverse proxy 提供，並需符合兩個條件：未命中檔
 `index.html`（SPA 路由），且把 `/api/` 轉送到 `http://127.0.0.1:8000`（參考
 `frontend/nginx.conf` 的 `location /api/` 與 `location /`）。frontend 以相對路徑
 `/api/...` 呼叫後端（`VITE_API_BASE` 預設為空），所以同源轉送不需額外設定。
+此時 `PUBLIC_BASE_URL` 須設為該 static server 的 origin，Google Cloud 的 redirect URI
+同步改為 `<origin>/setup/gmail/callback`，並遵守下一小節的三者一致規則。
 該 static server 同樣要自行管理（systemd、tmux 等）；把它加進 supervisord 設定不在
 本文範圍。
 
@@ -261,10 +263,10 @@ token exchange，再導回 `/setup/gmail`。
 `http://localhost:5173`，Google 會收到 `localhost` 的 URI，授權後瀏覽器被導向
 `localhost` origin，而該 origin 沒有登入 cookie，授權無法完成。
 
-> 注意：`/setup/gmail` 頁面顯示的 redirect URI 取自瀏覽器目前的
-> `window.location.origin`（`frontend/src/pages/setup/gmail.tsx`），不是後端的
-> `PUBLIC_BASE_URL`。兩者不一致時，頁面顯示的值不代表後端實際送出的值；請以
-> `PUBLIC_BASE_URL` 為準註冊，並維持上述三者一致。
+> 已知差異（追蹤於 [#131](https://github.com/hmj1026/ccas/issues/131)）：`/setup/gmail`
+> 頁面顯示的 redirect URI 取自瀏覽器目前的 `window.location.origin`
+> （`frontend/src/pages/setup/gmail.tsx`），不是後端的 `PUBLIC_BASE_URL`。兩者不一致時，
+> 頁面顯示的值不代表後端實際送出的值；請以 `PUBLIC_BASE_URL` 為準註冊，並維持上述三者一致。
 
 Gmail 憑證上傳與授權的操作步驟見 [`gmail-setup.md`](gmail-setup.md)。
 
@@ -283,16 +285,16 @@ origin 存取；frontend 與 `/api` 經同一個 origin 轉送時，瀏覽器不
 （`POST /api/auth/session`）。
 
 - token 來源：`.env` 的 `API_TOKEN`（`Settings.api_token` 沒有預設值，未設定時
-  後端無法啟動；產生方式見本文第 1 節）。若 `data/secrets/api-token`
+  後端無法啟動；產生方式見上文第 1 節的 `export API_TOKEN=...`）。若 `data/secrets/api-token`
   存在且非空，後端改用該檔內容（`api_token_path`，預設相對於 API 程序的工作目錄；
   supervisord 下是 `backend/`，即 `backend/data/secrets/api-token`），優先於
   `.env`。這個檔案由 Docker entrypoint 或 UI 的 token rotate 寫入；非 Docker 安裝
   只要沒執行過 rotate，就用 `.env` 的值。rotate 之後既有 session 立即失效。
 - cookie 屬性：`HttpOnly`、`SameSite=Lax`、效期預設 43200 秒（12 小時）。
 - `Secure` 旗標由 `API_COOKIE_SECURE` 決定，預設 `true`，代表 cookie 只會在 TLS
-  連線送出。以純 `http://` 存取（例如上面的 `http://localhost:5173`）時，必須在
-  `.env` 設 `API_COOKIE_SECURE=false`，否則登入後 cookie 不會被送回，頁面會停在
-  `/login`。改完同樣需重啟 `api` service。
+  連線送出。以純 `http://` 存取（例如上面的 `http://localhost:5173`）時，瀏覽器是否
+  接受 Secure cookie 因瀏覽器而異；若登入後仍停在 `/login`，表示 cookie 沒有被送回，
+  請在 `.env` 設 `API_COOKIE_SECURE=false` 並重啟 `api` service。
 - 以 `https://` 對外時維持預設 `true`；`scripts/check-env.sh` 會在
   `PUBLIC_BASE_URL` 為 `https://` 卻顯式把 `API_COOKIE_SECURE` 設成非 `true` 時
   拒絕通過。
