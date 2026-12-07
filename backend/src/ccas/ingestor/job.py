@@ -119,7 +119,7 @@ def _build_gmail_query(
     base_filter: str,
     options: PipelineOptions | None,
     *,
-    lookback_days: int = 120,
+    lookback_days: int,
     today: date | None = None,
 ) -> str:
     """組合銀行的 gmail_filter 與日期篩選子句。"""

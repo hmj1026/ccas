@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -176,9 +176,14 @@ class TestFetchActiveBanks:
 # _build_gmail_query
 # --------------------------------------------------------------------------- #
 class TestBuildGmailQuery:
-    def test_no_options_uses_default_lookback(self) -> None:
+    def test_no_options_uses_configured_lookback(self) -> None:
         assert (
-            _build_gmail_query("from:ctbc", None, today=date(2026, 12, 7))
+            _build_gmail_query(
+                "from:ctbc",
+                None,
+                lookback_days=120,
+                today=date(2026, 12, 7),
+            )
             == "from:ctbc after:2026/08/09"
         )
 
@@ -189,7 +194,11 @@ class TestBuildGmailQuery:
         )
 
     def test_appends_date_clause(self) -> None:
-        result = _build_gmail_query("from:ctbc", PipelineOptions(year=2026, month=3))
+        result = _build_gmail_query(
+            "from:ctbc",
+            PipelineOptions(year=2026, month=3),
+            lookback_days=120,
+        )
         assert result == "from:ctbc after:2026/02/28 before:2026/04/01"
 
 
@@ -465,7 +474,7 @@ class TestRunIngestionJob:
         self, lookback_days: int
     ) -> None:
         # Settings mocks must provide a real number for numeric fields.
-        today = date.today()
+        fixed_today = date(2026, 12, 7)
         settings = MagicMock(
             ingest_lookback_days=lookback_days,
             gmail_credentials_path="credentials.json",
@@ -475,6 +484,7 @@ class TestRunIngestionJob:
         bank = MagicMock(bank_code="CTBC", gmail_filter="from:ctbc")
         search_messages = MagicMock(return_value=[])
         with (
+            patch("ccas.shared.pipeline_types.date") as mock_date,
             patch("ccas.ingestor.job.get_settings", return_value=settings),
             patch("ccas.ingestor.job.load_credentials", return_value=MagicMock()),
             patch("ccas.ingestor.job.build_gmail_service", return_value=MagicMock()),
@@ -484,17 +494,15 @@ class TestRunIngestionJob:
             ),
             patch("ccas.ingestor.job.search_messages", new=search_messages),
         ):
+            mock_date.today.return_value = fixed_today
             await run_ingestion_job(
                 AsyncMock(), options=PipelineOptions(), reporter=None
             )
 
-        if lookback_days == 0:
-            expected_query = "from:ctbc"
-        else:
-            cutoff = today - timedelta(days=lookback_days)
-            expected_query = (
-                f"from:ctbc after:{cutoff.year}/{cutoff.month:02d}/{cutoff.day:02d}"
-            )
+        expected_query = {
+            23: "from:ctbc after:2026/11/14",
+            0: "from:ctbc",
+        }[lookback_days]
         assert search_messages.call_args.args[1] == expected_query
 
     async def test_no_active_banks_reports_and_returns(self) -> None:

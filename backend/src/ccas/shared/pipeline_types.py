@@ -75,7 +75,8 @@ class PipelineOptions:
 
     def gmail_date_filter(
         self,
-        lookback_days: int = 120,
+        *,
+        lookback_days: int,
         today: date | None = None,
     ) -> str:
         """根據 year/month 或匯入回溯期產生 Gmail 查詢日期篩選子句。

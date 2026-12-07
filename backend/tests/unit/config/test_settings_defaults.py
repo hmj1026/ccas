@@ -75,6 +75,12 @@ class TestDocumentedDefaults:
         monkeypatch.setenv("INGEST_LOOKBACK_DAYS", "0")
         assert Settings(_env_file=None).ingest_lookback_days == 0
 
+    def test_ingest_lookback_days_accepts_field_name(self, monkeypatch):
+        monkeypatch.setenv("API_TOKEN", "test-token")
+        monkeypatch.delenv("INGEST_LOOKBACK_DAYS", raising=False)
+        settings = Settings(_env_file=None, ingest_lookback_days=3)
+        assert settings.ingest_lookback_days == 3
+
 
 class TestRequiredFields:
     def test_api_token_required(self, monkeypatch):

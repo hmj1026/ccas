@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from dotenv import dotenv_values
-from pydantic import Field, PrivateAttr, SecretStr, field_validator
+from pydantic import AliasChoices, Field, PrivateAttr, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic_settings.sources.types import ENV_FILE_SENTINEL, DotenvType
 
@@ -61,7 +61,9 @@ class Settings(BaseSettings):
     gmail_token_path: str = "./data/token.json"
     staging_dir: str = "./data/staging"
     ingest_lookback_days: int = Field(
-        default=120, ge=0, validation_alias="INGEST_LOOKBACK_DAYS"
+        default=120,
+        ge=0,
+        validation_alias=AliasChoices("INGEST_LOOKBACK_DAYS", "ingest_lookback_days"),
     )
     # 單筆 PDF 解析逾時（秒）。毒藥 PDF 觸發 pdfplumber 無限阻塞時，
     # asyncio.wait_for 逾時讓 worker 標記 PARSE_FAILED 並繼續下一筆。
