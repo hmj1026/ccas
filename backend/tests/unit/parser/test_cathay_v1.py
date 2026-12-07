@@ -211,6 +211,75 @@ class TestExtractTransactions:
         assert txns[0].posting_date is None
         assert txns[0].card_last4 is None
 
+    def test_extracts_short_date_table_with_trailing_columns(self):
+        parser = _make_parser()
+        header = [
+            "消費日",
+            "入帳日",
+            "交易說明",
+            "新臺幣金額",
+            "卡號末四碼",
+            "交易代碼",
+            "國家",
+            "幣別",
+            "外幣金額",
+            "外幣日期",
+        ]
+        table = [
+            header,
+            [
+                "12/29",
+                "12/30",
+                "年末超市",
+                "1,200",
+                "1234",
+                "5678",
+                "TW",
+                "TWD",
+                "",
+                "",
+            ],
+            [
+                "01/03",
+                "01/04",
+                "海外商店",
+                "980",
+                "1234",
+                "5678",
+                "JP",
+                "JPY",
+                "6,500",
+                "12/31",
+            ],
+            [
+                "01/05",
+                "01/06",
+                "退款商店",
+                "-200",
+                "1234",
+                "5678",
+                "TW",
+                "TWD",
+                "",
+                "",
+            ],
+            ["", "", "繳款小計", "-1,980", "", "", "", "", "", ""],
+        ]
+        page = make_mock_page("", tables=[table])
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]), 2026, 1
+        )
+
+        assert [
+            (item.trans_date, item.posting_date, item.merchant, item.amount)
+            for item in txns
+        ] == [
+            (date(2025, 12, 29), date(2025, 12, 30), "年末超市", 1200),
+            (date(2026, 1, 3), date(2026, 1, 4), "海外商店", 980),
+            (date(2026, 1, 5), date(2026, 1, 6), "退款商店", -200),
+        ]
+
     def test_text_line_extraction_full_format(self):
         parser = _make_parser()
         text = "2026/03/02  2026/03/04  全家便利商店  180\n"

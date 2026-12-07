@@ -69,6 +69,24 @@ def test_cross_check_failure_requires_review() -> None:
     )
 
 
+def test_cathay_nonzero_total_without_transactions_requires_review() -> None:
+    result = finalize_parse_result(
+        _result(bank_code="CATHAY", transactions=()), method="rules"
+    )
+
+    assert result.needs_review is True
+    assert any("交易明細" in reason for reason in result.review_reasons)
+
+
+def test_non_cathay_zero_transactions_do_not_trigger_cathay_review_reason() -> None:
+    result = finalize_parse_result(
+        _result(bank_code="CTBC", transactions=()), method="rules"
+    )
+
+    assert result.needs_review is False
+    assert result.review_reasons == ()
+
+
 def test_full_valid_result_is_acceptable_with_confidence_one() -> None:
     result = finalize_parse_result(_result(), method="ocr")
 
