@@ -66,6 +66,8 @@ cd ..
 3. `seed_bank_settings`：為 `banks.yaml` 的每個銀行補上預設 `bank_settings`
    （啟用）。重跑安全（既有列不會被覆寫，保留你在 `/setup/banks` 做的修改）。
 
+`scripts/setup.sh` 已執行前兩個命令；若曾跑過它，只需補第三個，重跑整組也無害。
+
 捷徑：`./scripts/host-services.sh bootstrap` 會依同一順序執行這三個命令；任一命令
 以非零狀態結束時，腳本會指名失敗的命令並以非零狀態結束。它不跑 migration，也不需要
 service manager，可重複執行。

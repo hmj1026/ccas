@@ -630,8 +630,10 @@ smoke() {
 
 # Seed the tables an empty database needs, in the order scripts/docker-entrypoint.sh
 # db_bootstrap() runs them. Every tool is idempotent, so repeating is safe.
-# Unlike the entrypoint, seed_bank_settings is fail-hard here: an operator who
-# runs this step explicitly wants to know that the seed did not happen.
+# Unlike the entrypoint, a non-zero exit from seed_bank_settings stops the step:
+# an operator who runs it explicitly wants to know that the seed did not happen.
+# That tool returns 0 with only a warning when banks.yaml is missing or
+# unparsable; bank_configs reads the same file and fails first.
 bootstrap() {
   local -a steps=(
     "ccas.tools.bank_configs --apply"
