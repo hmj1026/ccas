@@ -537,6 +537,52 @@ class TestRealTextEdges:
         txns = parser._extract_transactions(self._pages(text), 2026)
         assert txns == ()
 
+    def test_fx_trailer_row_and_foreign_fee_are_kept(self):
+        parser = _make_parser()
+        text = (
+            "11/03 11/05 1234 SHOP TOKYO 1,234 11/04 JPY12,345.00\n"
+            "11/03 11/05 1234 SHOP TOKYO 國外交易服務費 18\n"
+        )
+        txns = parser._extract_transactions(self._pages(text), 2026)
+
+        assert len(txns) == 2
+        purchase, fee = txns
+        assert purchase.trans_date == date(2026, 11, 3)
+        assert purchase.posting_date == date(2026, 11, 5)
+        assert purchase.card_last4 == "1234"
+        assert purchase.merchant == "SHOP TOKYO"
+        assert purchase.amount == 1234
+        assert fee.merchant == "SHOP TOKYO 國外交易服務費"
+        assert fee.amount == 18
+
+    def test_fx_trailer_row_without_card_last_four_is_kept(self):
+        parser = _make_parser()
+        text = "11/03 11/05 SHOP TOKYO 1,234 11/04 JPY12,345.00\n"
+        txns = parser._extract_transactions(self._pages(text), 2026)
+
+        assert len(txns) == 1
+        assert txns[0].merchant == "SHOP TOKYO"
+        assert txns[0].amount == 1234
+        assert txns[0].card_last4 is None
+
+    def test_domestic_merchant_ending_in_digits_is_unchanged(self):
+        parser = _make_parser()
+        text = "11/03 11/05 SHOP 123 1,234\n"
+        txns = parser._extract_transactions(self._pages(text), 2026)
+
+        assert len(txns) == 1
+        assert txns[0].merchant == "SHOP 123"
+        assert txns[0].amount == 1234
+
+    def test_fx_trailer_refund_remains_negative(self):
+        parser = _make_parser()
+        text = "11/03 11/05 1234 SHOP REFUND -1,234 11/04 JPY12,345.00\n"
+        txns = parser._extract_transactions(self._pages(text), 2026)
+
+        assert len(txns) == 1
+        assert txns[0].merchant == "SHOP REFUND"
+        assert txns[0].amount == -1234
+
     def test_invalid_mmdd_value_caught(self):
         # group(1) "13/45" matches the regex but date() raises → swallowed.
         parser = _make_parser()

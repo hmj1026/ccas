@@ -48,6 +48,16 @@ TBD - created by archiving change add-sinopac-bank-support. Update Purpose after
 - **WHEN** 帳單 PDF 包含多筆正常消費行
 - **THEN** `ParseResult.transactions` SHALL 包含對應數量的 `TransactionItem`
 
+#### Scenario: MM/DD 外幣交易附註不污染商家或臺幣金額
+- **GIVEN** PDF 文字含 `"11/03 11/05 1234 SHOP TOKYO 1,234 11/04 JPY12,345.00"`
+- **WHEN** parser 處理該行
+- **THEN** `transactions` SHALL 包含 `trans_date=2026-11-03`、`posting_date=2026-11-05`、`card_last4="1234"`、`merchant="SHOP TOKYO"`、`amount=1234` 的 `TransactionItem`
+
+#### Scenario: 沒有卡號時仍解析 MM/DD 外幣交易列
+- **GIVEN** PDF 文字含 `"11/03 11/05 SHOP TOKYO 1,234 11/04 JPY12,345.00"`
+- **WHEN** parser 處理該行
+- **THEN** `transactions` SHALL 包含 `merchant="SHOP TOKYO"`、`amount=1234` 且 `card_last4` 為 `None` 的 `TransactionItem`
+
 #### Scenario: 退款 keyword 行被過濾
 
 - **GIVEN** PDF 文字含 `"05/10 退款-網路購物 -1,234"`
