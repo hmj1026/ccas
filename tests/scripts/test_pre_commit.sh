@@ -2,6 +2,7 @@
 # Exercise the hook in a disposable repository with deterministic tool doubles.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+source "$ROOT/tests/scripts/lib/git_isolation.sh"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/repo/backend/.venv" "$TMP/bin"

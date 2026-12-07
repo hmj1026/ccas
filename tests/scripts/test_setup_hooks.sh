@@ -2,19 +2,10 @@
 # Exercise hook installation and worktree resolution in a disposable repository.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+source "$ROOT/tests/scripts/lib/git_isolation.sh"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 TMP_ROOT="$(cd "$TMP" && pwd -P)"
-
-# Do not let user or system Git configuration redirect fixture hooks outside
-# this disposable repository.
-export GIT_CONFIG_GLOBAL=/dev/null
-export GIT_CONFIG_NOSYSTEM=1
-
-# Git exports repository-local variables to hooks. Clear them before creating
-# the disposable repository so every git command stays inside this fixture.
-# shellcheck disable=SC2046
-unset $(git -C "$ROOT" rev-parse --local-env-vars)
 
 REPO="$TMP/repo"
 PRE_COMMIT_WT="$TMP/pre-commit-worktree"

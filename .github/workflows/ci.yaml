@@ -237,6 +237,9 @@ jobs:
       - name: Hook setup worktree regression
         run: bash tests/scripts/test_setup_hooks.sh
 
+      - name: Hook test isolation regression
+        run: bash tests/scripts/test_hook_test_isolation.sh
+
       - name: host-services.sh unit tests
         run: ./tests/scripts/test_host_services.sh
 

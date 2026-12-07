@@ -96,6 +96,14 @@
         ]
       },
       {
+        "name": "hook-test-isolation",
+        "cwd": ".",
+        "command": "bash",
+        "args": [
+          "tests/scripts/test_hook_test_isolation.sh"
+        ]
+      },
+      {
         "name": "workflow-tools",
         "cwd": ".",
         "command": "python3",
