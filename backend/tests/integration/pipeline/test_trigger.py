@@ -120,6 +120,8 @@ class TestPipelineTriggerEndpoint:
         opts_arg = enqueue_call[0][1]
         assert opts_arg["force"] is False
         assert opts_arg["bank_code"] is None
+        assert opts_arg["year"] is None
+        assert opts_arg["month"] is None
 
     @pytest.mark.asyncio
     async def test_trigger_invalid_month_returns_422(self, client: AsyncClient):

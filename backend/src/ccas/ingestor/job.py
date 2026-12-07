@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass, field
+from datetime import date
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -124,11 +125,15 @@ async def _fetch_active_banks(
 def _build_gmail_query(
     base_filter: str,
     options: PipelineOptions | None,
+    *,
+    lookback_days: int,
+    today: date | None = None,
 ) -> str:
     """組合銀行的 gmail_filter 與日期篩選子句。"""
-    if not options:
-        return base_filter
-    date_clause = options.gmail_date_filter()
+    date_clause = (options or PipelineOptions()).gmail_date_filter(
+        lookback_days=lookback_days,
+        today=today,
+    )
     if not date_clause:
         return base_filter
     return f"{base_filter} {date_clause}"
@@ -333,7 +338,11 @@ async def run_ingestion_job(
     for bank_code, gmail_filter in bank_sources:
         summary.banks_processed += 1
 
-        gmail_query = _build_gmail_query(gmail_filter, options)
+        gmail_query = _build_gmail_query(
+            gmail_filter,
+            options,
+            lookback_days=settings.ingest_lookback_days,
+        )
 
         try:
             # summary.errors is mutated inside the worker thread; safe because

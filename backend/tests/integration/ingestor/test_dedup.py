@@ -32,6 +32,7 @@ async def _create_test_session():
 
 def _mock_settings(staging_dir: str):
     settings = MagicMock()
+    settings.ingest_lookback_days = 120
     settings.gmail_credentials_path = "/fake/creds.json"
     settings.gmail_token_path = "/fake/token.json"
     settings.staging_dir = staging_dir
