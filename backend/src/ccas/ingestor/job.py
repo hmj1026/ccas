@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ccas.config import Settings, get_settings
 from ccas.ingestor.auth import load_credentials
 from ccas.ingestor.credentials import resolve_bank_credential
+from ccas.ingestor.fetcher.base import CredentialsNotConfiguredError
 from ccas.ingestor.filters import should_skip_attachment
 from ccas.ingestor.gmail_client import (
     GmailAttachmentMeta,
@@ -47,10 +48,10 @@ _EXPIRED_FETCH_MARKERS: tuple[str, ...] = ("record_not_found:",)
 _EXPIRED_FETCH_REASON = (
     "fetch_expired: 下載連結已失效（serial_key 已被使用或超過有效期）"
 )
-_MISSING_FUBON_CREDENTIALS_MARKER = "credentials_missing:"
 _MISSING_FUBON_CREDENTIALS_REASON = (
-    "fetch_credentials_missing: 未設定 FUBON 網銀登入資料；請同時設定 "
-    "FUBON_NATIONAL_ID 與 FUBON_ROC_BIRTHDAY 後重試。"
+    "fetch_credentials_missing: 請至「設定 → 登入憑證」頁面 "
+    "(/setup/login-credentials)設定 FUBON_NATIONAL_ID 與 "
+    "FUBON_ROC_BIRTHDAY；設定完成後，下一次 Ingestion 會自動重試。"
 )
 
 
@@ -217,17 +218,15 @@ async def _process_web_fetch(
     )
 
     async def acquire_pdf() -> bytes:
-        national_id = (
-            await resolve_bank_credential(session, settings, bank_code, "NATIONAL_ID")
-            or ""
-        )
-        roc_birthday = (
-            await resolve_bank_credential(session, settings, bank_code, "ROC_BIRTHDAY")
-            or ""
-        )
         credentials = {
-            "national_id": national_id,
-            "roc_birthday": roc_birthday,
+            "national_id": await resolve_bank_credential(
+                session, settings, bank_code, "NATIONAL_ID"
+            )
+            or "",
+            "roc_birthday": await resolve_bank_credential(
+                session, settings, bank_code, "ROC_BIRTHDAY"
+            )
+            or "",
         }
         try:
             return await asyncio.to_thread(
@@ -235,17 +234,12 @@ async def _process_web_fetch(
                 html_body,
                 credentials,
             )
+        except CredentialsNotConfiguredError as error:
+            raise FetchCredentialsMissingError(
+                str(error),
+                error_reason=_MISSING_FUBON_CREDENTIALS_REASON,
+            ) from error
         except Exception as error:
-            if (
-                bank_code == "FUBON"
-                and not national_id.strip()
-                and not roc_birthday.strip()
-                and _MISSING_FUBON_CREDENTIALS_MARKER in str(error)
-            ):
-                raise FetchCredentialsMissingError(
-                    str(error),
-                    error_reason=_MISSING_FUBON_CREDENTIALS_REASON,
-                ) from error
             if any(marker in str(error) for marker in _EXPIRED_FETCH_MARKERS):
                 raise FetchExpiredError(
                     str(error),

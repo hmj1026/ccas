@@ -9,10 +9,16 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from ccas.ingestor.fetcher.base import BankFetcher, FetchError
+from ccas.ingestor.fetcher.banks.fubon import FubonFetcher
+from ccas.ingestor.fetcher.base import (
+    BankFetcher,
+    CredentialsNotConfiguredError,
+    FetchError,
+)
 from ccas.ingestor.fetcher.registry import _FetcherRegistry
 from ccas.ingestor.gmail_client import GmailMessage
 from ccas.ingestor.job import _process_web_fetch, run_ingestion_job
@@ -44,11 +50,12 @@ class _MockFetcher(BankFetcher):
         return _FAKE_PDF
 
 
-class _CredentialAwareFubonFetcher(BankFetcher):
-    """FUBON fixture that requires both login credentials before fetching."""
+class _ScenarioFubonFetcher(BankFetcher):
+    """Scenario-controlled fetcher for run-level ingestion lifecycle tests."""
 
     def __init__(self) -> None:
         self.calls: list[dict[str, str]] = []
+        self.outcome = "credentials_missing"
 
     @property
     def bank_code(self) -> str:
@@ -59,15 +66,13 @@ class _CredentialAwareFubonFetcher(BankFetcher):
 
     def fetch_pdf(self, html_body: str, credentials: dict[str, str]) -> bytes:
         self.calls.append(dict(credentials))
-        national_id = credentials["national_id"].strip()
-        birthday = credentials["roc_birthday"].strip()
-        if not national_id and not birthday:
-            raise FetchError(
+        if self.outcome == "credentials_missing":
+            raise CredentialsNotConfiguredError(
                 "FUBON",
                 "credentials_missing: Set both FUBON_NATIONAL_ID and "
                 "FUBON_ROC_BIRTHDAY to fetch web statements.",
             )
-        if not national_id or not birthday:
+        if self.outcome == "credentials_wrong":
             raise FetchError("FUBON", "credentials_wrong: Both values are required.")
         return _FAKE_PDF
 
@@ -159,6 +164,68 @@ class TestProcessWebFetch:
 
 
 class TestMissingFubonCredentials:
+    @pytest.mark.parametrize(
+        ("national_id", "birthday"),
+        [("", ""), ("  ", "  "), ("", "  "), ("  ", "")],
+    )
+    async def test_real_fubon_fetcher_handles_missing_and_blank_credentials(
+        self, national_id: str, birthday: str, tmp_path: Path
+    ):
+        engine, session_factory = await _create_test_session()
+        settings = _mock_settings()
+        settings.staging_dir = str(tmp_path)
+        registry = _FetcherRegistry()
+        registry.register(FubonFetcher())
+        credentials = {
+            "NATIONAL_ID": national_id,
+            "ROC_BIRTHDAY": birthday,
+        }
+
+        async def resolve_credential(session, current_settings, bank_code, key):
+            return credentials[key]
+
+        with (
+            patch("ccas.ingestor.fetcher.fetcher_registry", registry),
+            patch(
+                "ccas.ingestor.job.resolve_bank_credential",
+                new=AsyncMock(side_effect=resolve_credential),
+            ),
+            patch(
+                "ccas.ingestor.fetcher.banks.fubon.flow.download",
+                new_callable=AsyncMock,
+            ) as download,
+        ):
+            async with session_factory() as session:
+                message = _fubon_web_fetch_message(
+                    f"msg-fubon-credential-{len(national_id)}-{len(birthday)}"
+                )
+                outcome = await _process_web_fetch(
+                    session,
+                    "FUBON",
+                    message,
+                    str(tmp_path),
+                    settings,
+                )
+                record = await session.scalar(select(StagedAttachment))
+
+                assert outcome is not None
+                assert record is not None
+                download.assert_not_awaited()
+                if not national_id and not birthday:
+                    assert outcome.disposition == StagingDisposition.SKIPPED
+                    assert record.status == "fetch_credentials_missing"
+                    assert record.error_reason is not None
+                    assert "/setup/login-credentials" in record.error_reason
+                    assert "下一次 Ingestion 會自動重試" in record.error_reason
+                    assert outcome.warning_message is not None
+                    assert "下一次 Ingestion 會自動重試" in outcome.warning_message
+                else:
+                    assert outcome.disposition == StagingDisposition.FAILED
+                    assert record.status == "failed"
+                    assert "credentials_wrong:" in (record.error_reason or "")
+
+        await engine.dispose()
+
     async def test_missing_credentials_skip_once_per_run_and_retry_when_set(
         self, tmp_path: Path, caplog
     ):
@@ -178,7 +245,7 @@ class TestMissingFubonCredentials:
             return credentials[key]
 
         registry = _FetcherRegistry()
-        fetcher = _CredentialAwareFubonFetcher()
+        fetcher = _ScenarioFubonFetcher()
         registry.register(fetcher)
 
         with (
@@ -200,7 +267,7 @@ class TestMissingFubonCredentials:
             patch("ccas.ingestor.fetcher.fetcher_registry", registry),
         ):
             async with session_factory() as session:
-                with caplog.at_level(logging.WARNING):
+                with caplog.at_level(logging.INFO):
                     first = await run_ingestion_job(session)
                     first_warnings = [
                         record
@@ -227,8 +294,14 @@ class TestMissingFubonCredentials:
                         if record.levelno == logging.WARNING
                         and "FUBON" in record.getMessage()
                     ]
+                    second_retry_logs = [
+                        record
+                        for record in caplog.records
+                        if "自動重試附件" in record.getMessage()
+                    ]
 
                     credentials.update(NATIONAL_ID="configured-id")
+                    fetcher.outcome = "credentials_wrong"
                     caplog.clear()
                     partial = await run_ingestion_job(session)
                     partial_records = list(
@@ -242,6 +315,7 @@ class TestMissingFubonCredentials:
                     )
 
                     credentials.update(ROC_BIRTHDAY="configured-birthday")
+                    fetcher.outcome = "success"
                     caplog.clear()
                     third = await run_ingestion_job(session)
 
@@ -249,6 +323,8 @@ class TestMissingFubonCredentials:
                 assert first.skipped_count == 2
                 assert first.errors == []
                 assert len(first_warnings) == 1
+                assert "/setup/login-credentials" in first_warnings[0].getMessage()
+                assert "下一次 Ingestion 會自動重試" in first_warnings[0].getMessage()
                 run_result = RunLifecycle.classify(
                     PipelineSummary(
                         stages=(_ingest_stage_summary(first),), total_seconds=0
@@ -261,12 +337,18 @@ class TestMissingFubonCredentials:
                 assert all(
                     "FUBON_NATIONAL_ID" in (error_reason or "")
                     and "FUBON_ROC_BIRTHDAY" in (error_reason or "")
+                    and "/setup/login-credentials" in (error_reason or "")
                     for _, error_reason in skipped_records
                 )
                 assert second.failed_count == 0
                 assert second.skipped_count == 2
                 assert second.errors == []
                 assert len(second_warnings) == 1
+                assert len(second_retry_logs) == 2
+                assert all(
+                    "status=fetch_credentials_missing" in record.getMessage()
+                    for record in second_retry_logs
+                )
                 assert partial.failed_count == 2
                 assert partial.skipped_count == 0
                 assert len(partial.errors) == 2

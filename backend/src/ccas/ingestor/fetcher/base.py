@@ -17,6 +17,10 @@ class FetchError(Exception):
         super().__init__(f"[{bank_code}] {message}")
 
 
+class CredentialsNotConfiguredError(FetchError):
+    """Credentials were not configured, so a web-fetch cannot be attempted."""
+
+
 class BankFetcher(abc.ABC):
     """銀行帳單 web-fetch 抽象介面。
 

@@ -70,7 +70,7 @@ class FetchExpiredError(Exception):
 
 
 class FetchCredentialsMissingError(Exception):
-    """FUBON web-fetch cannot run until both login credentials are configured."""
+    """A source cannot be fetched until its credentials are configured."""
 
     def __init__(self, message: str, *, error_reason: str) -> None:
         super().__init__(message)
@@ -146,7 +146,7 @@ async def _persist_acquisition_failure(
     if status == StagedAttachmentStatus.FETCH_CREDENTIALS_MISSING:
         return StagingResult(
             StagingDisposition.SKIPPED,
-            warning_message=f"FUBON 網銀 web-fetch 略過：{error_reason}",
+            warning_message=error_reason,
         )
 
     logger.error(message, exc_info=(type(error), error, error.__traceback__))
@@ -240,7 +240,8 @@ async def stage_source(
 
         if is_failed_retry:
             logger.info(
-                "自動重試 failed 附件：%s/%s",
+                "自動重試附件（status=%s）：%s/%s",
+                existing.status,
                 source.message_id,
                 source.attachment_id,
             )

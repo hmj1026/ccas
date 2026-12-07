@@ -130,8 +130,10 @@ describe('StagedAttachmentsWarning', () => {
       screen.getByText(/系統嘗試下載失敗/),
     ).toBeInTheDocument()
     expect(
-      screen.getAllByText(/設定 FUBON_NATIONAL_ID 與 FUBON_ROC_BIRTHDAY/),
-    ).toHaveLength(2)
+      screen.getByText(
+        /設定 → 登入憑證.*FUBON_NATIONAL_ID 與 FUBON_ROC_BIRTHDAY；設定完成後，下一次 Ingestion 會自動重試/,
+      ),
+    ).toBeInTheDocument()
   })
 
   it('requests only warning statuses from the API', async () => {

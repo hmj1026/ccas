@@ -50,7 +50,7 @@ const STATUS_HINT: Record<WarnStatus, string> = {
   fetch_expired:
     '下載連結已一次性使用過期，無法再自動抓取（此為正常現象，可從銀行網銀補下載後手動匯入）',
   fetch_credentials_missing:
-    '設定 FUBON_NATIONAL_ID 與 FUBON_ROC_BIRTHDAY 後，系統會在下次匯入時重試',
+    '請至「設定 → 登入憑證」（/setup/login-credentials）設定 FUBON_NATIONAL_ID 與 FUBON_ROC_BIRTHDAY；設定完成後，下一次 Ingestion 會自動重試',
   failed: '系統嘗試下載失敗，請檢查憑證或網路',
   parse_failed: 'PDF 解析失敗，請確認檔案格式或建立 parser issue',
 }

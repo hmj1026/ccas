@@ -25,7 +25,11 @@ from bs4 import BeautifulSoup
 
 from ccas.config import get_settings
 from ccas.ingestor.fetcher.banks.fubon import flow
-from ccas.ingestor.fetcher.base import BankFetcher, FetchError
+from ccas.ingestor.fetcher.base import (
+    BankFetcher,
+    CredentialsNotConfiguredError,
+    FetchError,
+)
 from ccas.ingestor.fetcher.registry import fetcher_registry
 
 _ID_RE = re.compile(r"^[A-Z][12]\d{8}$")
@@ -187,14 +191,16 @@ class FubonFetcher(BankFetcher):
             FetchError: credentials missing / malformed, or both SPA and
                 manual-staging paths failed.
         """
-        national_id = credentials.get("national_id", "").strip()
-        roc_birthday = credentials.get("roc_birthday", "").strip()
+        national_id = credentials.get("national_id", "")
+        roc_birthday = credentials.get("roc_birthday", "")
         if not national_id and not roc_birthday:
-            raise FetchError(
+            raise CredentialsNotConfiguredError(
                 self.bank_code,
                 "credentials_missing: FUBON_NATIONAL_ID and "
                 "FUBON_ROC_BIRTHDAY are not set",
             )
+        national_id = national_id.strip()
+        roc_birthday = roc_birthday.strip()
         if not national_id or not roc_birthday:
             raise FetchError(
                 self.bank_code,
