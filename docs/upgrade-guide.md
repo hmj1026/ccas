@@ -14,7 +14,7 @@
 cd ~/ccas    # 你 docker-compose.yml 所在的目錄
 
 # 1) 修改 .env 的版本
-sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.14.1/' .env
+sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.15.0/' .env
 
 # 2) 拉新 image 並重啟
 docker compose -f docker-compose.yml pull
@@ -79,7 +79,7 @@ if uv run --directory backend --no-sync supervisorctl \
 fi
 
 git fetch --tags
-git checkout v0.14.1    # 改成目標 tag
+git checkout v0.15.0    # 改成目標 tag
 
 cd backend
 uv sync --frozen --extra supervisor
@@ -112,7 +112,7 @@ cd ..
 [`non-docker-agent-host.md`](non-docker-agent-host.md) 與
 [`non-docker-host-services.md`](non-docker-host-services.md)。
 `host-services.sh` 不會跑 alembic；有 schema 變更時先在 `backend/` 執行
-`uv run alembic upgrade head`。v0.14.1 無資料庫 schema 變更；自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表）。
+`uv run alembic upgrade head`。v0.15.0 含資料庫 schema 變更（`bills` 表新增可空的 `min_payment` 與 `closing_date`）；v0.14.1 無 schema 變更。自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表；v0.15.0 新增帳單繳款摘要欄位）。
 
 升級後**不必**重跑 seed 命令，但重跑無害：已初始化的資料庫升級時沿用既有資料；只有
 全新資料庫（migration 後資料表為空）必須執行一次 `./scripts/host-services.sh bootstrap`。
@@ -134,6 +134,33 @@ CCAS 採 [SemVer](https://semver.org/)：
 | Major（`v0.x.x` → `v1.0.0`） | 可能 breaking change；release notes 會明示 | 升級前**閱讀 release notes**、備份 |
 
 每次 release 的詳細 changelog 見 [GitHub Releases](https://github.com/<owner>/ccas/releases)。
+
+---
+
+## v0.15.0（Minor）— 2026-12-07 — 帳單 PDF 靜態加密、繳款摘要 metadata、Gmail 匯入收斂與 parser 強化
+
+**適用對象**：v0.14.1 升級至 v0.15.0。含資料庫 schema 變更（`bills.min_payment`、`bills.closing_date` 可空欄位，migration `e91a72c4d608`），升級時需執行 alembic migration（`uv run alembic upgrade head`）或重啟 Docker Compose 服務自動遷移。解密後的帳單 PDF 改以 `master.key` 加密落檔；既有 staging 明文 PDF 會在容器 entrypoint 或非 Docker 升級步驟中由 `encrypt_statement_pdfs` 轉換（見上方 TL;DR）。升級前請備份 `${CCAS_DATA_LOCATION}` 與 `secrets/master.key`。
+
+**Statement PDF 靜態加密（#124、ADR-0003）**：
+- 通過 decrypt stage 的帳單 PDF 以 Fernet（`master.key`）加密寫入 staging；下載與 force 重解析在記憶體內解密。
+- 提供 `ccas.tools.encrypt_statement_pdfs` 與 key guard／金鑰不符時的升級路徑；文件化 at-rest 範圍與備份風險。
+
+**帳單繳款摘要與 API（#121、#129）**：
+- Parser 與 staging 暴露最低應繳、結帳日等 summary metadata；API／服務層可查詢。
+- 新增 migration；既有帳單列維持 NULL，由之後重新解析或新帳單填入。
+
+**Gmail 匯入與 FUBON（#129 等）**：
+- 可設定 ingestion lookback，限制未加範圍的 Gmail 搜尋；配額 403 自動重試。
+- 空白 FUBON 憑證與缺憑證時略過 web fetch；設定頁顯示實際 Gmail redirect URI。
+- 非 Docker 新增 `host-services.sh bootstrap` 做 idempotent seed。
+
+**Parser 與帳單生命週期**：
+- 多銀行 summary／短日期列、ESUN 零餘額脚注、FUBON 帳單月等修正；force 重解析時保留繳款提醒設定（#103）。
+- Statement PDF migration 在 key 不符或邊界檔案時更可預期。
+
+**開發流程與 CI**：
+- `pre-push` 隔離 worktree／全域 Git 設定洩漏；後端測試 suite 集中於 `dev-test.sh --ci`。
+- Agent 文件與 Gmail／non-docker 設定說明更新。
 
 ---
 
