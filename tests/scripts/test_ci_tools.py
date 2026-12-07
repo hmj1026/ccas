@@ -1,10 +1,12 @@
 """Behavioral checks for the documentation lane and its aggregate gate."""
 
 import importlib.util
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -14,6 +16,30 @@ def load(name):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def fixture_git_env():
+    """Environment for fixture repositories, without the variables that bind git to a repository.
+
+    A git hook run from a linked worktree inherits GIT_DIR; with it set, `git init`,
+    `git config` and `git commit` in a temp dir act on the real repository.
+    """
+    bound = subprocess.check_output(["git", "rev-parse", "--local-env-vars"], text=True).split()
+    return {name: value for name, value in os.environ.items() if name not in bound}
+
+
+class FixtureGitEnvTests(unittest.TestCase):
+    def test_fixture_commits_stay_out_of_the_repository_named_by_git_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            victim = Path(tmp) / "victim.git"
+            subprocess.check_call(["git", "init", "-q", "--bare", str(victim)], env=fixture_git_env())
+            with mock.patch.dict(os.environ, {"GIT_DIR": str(victim)}):
+                fixture = PlanTests("test_only_documentation_uses_light_lane")
+                fixture.setUp()
+                fixture.doCleanups()
+            refs = subprocess.check_output(
+                ["git", "--git-dir", str(victim), "for-each-ref"], text=True, env=fixture_git_env())
+            self.assertEqual(refs, "")
 
 
 class PlanTests(unittest.TestCase):
@@ -29,7 +55,8 @@ class PlanTests(unittest.TestCase):
         self.base = self.git("rev-parse", "HEAD").strip()
 
     def git(self, *args):
-        return subprocess.check_output(["git", *args], cwd=self.root, text=True)
+        return subprocess.check_output(
+            ["git", *args], cwd=self.root, text=True, env=fixture_git_env())
 
     def commit(self):
         self.git("add", ".")

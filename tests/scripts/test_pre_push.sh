@@ -56,4 +56,18 @@ expect_checks 'deletion + branch push' \
     "(delete) $ZERO refs/heads/old $PUSHED" \
     "refs/heads/master $LOCAL refs/heads/master $PUSHED"
 expect_checks 'empty ref list' ''
-echo 'PASS: ref-only pushes skip checks; pushes carrying commits run them'
+
+# git exports GIT_DIR to hooks run from a linked worktree. If the hook passes it
+# on, the fixture repositories of the script tests (git init / config / commit
+# in a temp dir) operate on the real repository instead.
+mkdir -p scripts
+printf '%s\n' \
+    'import os, pathlib, sys' \
+    'pathlib.Path(sys.argv[2], "child-git-dir").write_text(os.environ.get("GIT_DIR", ""))' \
+    'sys.exit(1)' > scripts/check_docs.py
+printf '%s\n' "refs/heads/master $LOCAL refs/heads/master $PUSHED" \
+    | GIT_DIR="$TMP/repo/.git" RUN_BACKEND=0 RUN_FRONTEND=0 bash "$TMP/hook.sh" > "$TMP/output" 2>&1 || true
+if [ ! -f child-git-dir ] || [ -s child-git-dir ]; then
+    echo "FAIL: hook must not pass GIT_DIR on to its checks" >&2; cat "$TMP/output" >&2; exit 1
+fi
+echo 'PASS: ref-only pushes skip checks; pushes carrying commits run them without GIT_DIR'
