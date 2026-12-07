@@ -28,7 +28,8 @@ Cloud Console 取得 `credentials.json`，並使用 `/setup/gmail` Web flow 完�
    - Developer contact: 同上
 4. Scopes 區段：點 **Add or remove scopes**，搜尋並勾選：
    - `https://www.googleapis.com/auth/gmail.readonly`
-   - 只需要這一個 scope：CCAS 只讀取信件，不會修改、標記或刪除任何信件
+
+   只需要這一個 scope：CCAS 只讀取信件，不會修改、標記或刪除任何信件。
 5. **Test users**：點「+ Add Users」→ 填入要授權的 Gmail（即你自己），存檔
    - 不送上架審查時 OAuth 限「test users」最多 100 人，個人使用足夠
 
