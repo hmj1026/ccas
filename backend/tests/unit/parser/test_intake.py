@@ -25,7 +25,12 @@ from fpdf import FPDF
 from ccas.parser.base import BankParser, ParseError, PdfInput
 from ccas.parser.intake import OcrFallbackResult, ParserIntake, ParseSummary
 from ccas.parser.registry import _ParserRegistry
-from ccas.parser.result import ParseResult, StatementWriteOutcome, TransactionItem
+from ccas.parser.result import (
+    ParseResult,
+    StatementWriteOutcome,
+    TransactionItem,
+    finalize_parse_result,
+)
 from ccas.storage.models import StagedAttachmentStatus
 from ccas.storage.paths import resolve_staged_path
 from ccas.storage.secrets import MasterKeyManager
@@ -538,6 +543,40 @@ class TestProcessOneParseOutcomes:
         await intake.process_one(AsyncMock(), _make_attachment(), summary, None)
 
         assert calls == ["ocr"]
+        assert summary.failed_count == 1
+        assert persist.writes == []
+        assert persist.status_calls[-1][1] == StagedAttachmentStatus.PARSE_FAILED
+
+    async def test_cathay_zero_transactions_with_no_fallback_is_parse_failed(
+        self,
+    ) -> None:
+        cathay_result = finalize_parse_result(
+            ParseResult(
+                bank_code="CATHAY",
+                billing_month="2026-03",
+                total_amount=5000,
+                due_date=date(2026, 4, 15),
+                transactions=(),
+            ),
+            method="rules",
+        )
+        registry = _ParserRegistry()
+        registry.register(FakeParser("CATHAY", "v1", cathay_result))
+        calls: list[str] = []
+        intake, _cfg, persist = _make_intake(
+            registry=registry,
+            ocr_fallback=FakeOcrFallback(None, calls),
+            llm_reference=FakeLlmReference(None, calls),
+            llm_enabled=True,
+        )
+        summary = ParseSummary()
+
+        await intake.process_one(
+            AsyncMock(), _make_attachment(bank_code="CATHAY"), summary, None
+        )
+
+        assert calls == ["ocr", "llm"]
+        assert summary.parsed_count == 0
         assert summary.failed_count == 1
         assert persist.writes == []
         assert persist.status_calls[-1][1] == StagedAttachmentStatus.PARSE_FAILED

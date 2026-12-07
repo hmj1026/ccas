@@ -116,6 +116,13 @@ def _applicable_checks(result: ParseResult) -> tuple[int, int, tuple[str, ...]]:
     total = 0
     reasons: list[str] = []
 
+    if (
+        result.bank_code == "CATHAY"
+        and result.total_amount != 0
+        and not result.transactions
+    ):
+        reasons.append("CATHAY 帳單總額非零但未擷取到交易明細")
+
     if result.transactions:
         total += 1
         if sum(item.amount for item in result.transactions) == result.total_amount:

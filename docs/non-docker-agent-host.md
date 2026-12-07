@@ -45,6 +45,33 @@ uv run alembic upgrade head
 並跳過 migration。相對路徑是以 `backend/` 為目前工作目錄解析；需要固定位置時，
 請改成絕對路徑。
 
+migration 只建立空的資料表。新資料庫接著必須依序執行下列三個 seed 命令（從
+`backend/` 目錄執行；Docker entrypoint 每次啟動也是照這個順序跑），否則銀行設定
+頁會顯示「尚未初始化銀行設定…」，Ingestion 也會以同樣提示失敗：
+
+```bash
+cd backend
+uv run python -m ccas.tools.bank_configs --apply
+uv run python -m ccas.tools.categories --apply
+uv run python -m ccas.tools.seed_bank_settings
+cd ..
+```
+
+1. `bank_configs --apply`：把 `config/banks.yaml` 與 `config/bank-code-registry.yaml`
+   同步成 `bank_configs` 資料列。重跑安全（以 YAML 為準 upsert，不會產生重複列；
+   YAML 有變更時會更新對應欄位）。
+2. `categories --apply`：把 `config/categories.yaml` 的分類關鍵字同步成 `categories`
+   資料列。重跑安全（只更新或移除來源為 `seed` 的列，使用者自行新增或修改的關鍵字
+   不會被覆蓋）。
+3. `seed_bank_settings`：為 `banks.yaml` 的每個銀行補上預設 `bank_settings`
+   （啟用）。重跑安全（既有列不會被覆寫，保留你在 `/setup/banks` 做的修改）。
+
+`scripts/setup.sh` 已執行前兩個命令；若曾跑過它，只需補第三個，重跑整組也無害。
+
+捷徑：`./scripts/host-services.sh bootstrap` 會依同一順序執行這三個命令；任一命令
+以非零狀態結束時，腳本會指名失敗的命令並以非零狀態結束。它不跑 migration，也不需要
+service manager，可重複執行。
+
 ### 2. 啟動與設定 MCP client（首選 HTTP）
 
 Grok／Cursor 家族請把 host 指到 URL，不要 spawn `ccas-mcp`。常駐用 supervisord
@@ -197,6 +224,107 @@ pnpm install --frozen-lockfile
 上面的 `--install-directory "$HOME/.local/bin"`，並把該目錄加入 shell 的 PATH。
 也可以改用 nvm、asdf 或 Homebrew 安裝使用者自己的 Node，再重試 `corepack enable`；
 不要用 sudo 把專案依賴寫進系統 Node 目錄。
+
+## Onboarding UI
+
+登入頁與 Gmail 設定頁（`/login`、`/setup/gmail`、`/setup/secrets`）是 frontend
+SPA 的路由。supervisord 管理的 API（`127.0.0.1:8000`，見
+`scripts/host-service-runner.sh`）只提供 `/api/*`、健康檢查與 `/docs`，不提供 SPA；要用這些頁面，
+必須另外在同一台 host 跑 frontend（Node／pnpm 準備見上一節）。
+
+**frontend 不受 `host-services.sh` 或 supervisord 監督**：關掉終端機、重開機或
+程序崩潰後不會自動重啟。至少用下列一種方式讓它持續執行：
+
+```bash
+# tmux（或 screen）：開一個 session 後在裡面執行 pnpm dev
+tmux new -s ccas-frontend
+cd frontend && pnpm dev
+
+# 或 nohup 放背景
+cd frontend && nohup pnpm dev > ../frontend-dev.log 2>&1 &
+```
+
+也可以改用 production build：`pnpm build` 產出 `frontend/dist/`，再由你自己的
+static server 或 reverse proxy 提供，並需符合兩個條件：未命中檔案時回傳
+`index.html`（SPA 路由），且把 `/api/` 轉送到 `http://127.0.0.1:8000`（參考
+`frontend/nginx.conf` 的 `location /api/` 與 `location /`）。frontend 以相對路徑
+`/api/...` 呼叫後端（`VITE_API_BASE` 預設為空），所以同源轉送不需額外設定。
+此時 `PUBLIC_BASE_URL` 須設為該 static server 的 origin，Google Cloud 的 redirect URI
+同步改為 `<origin>/setup/gmail/callback`，並遵守下一小節的三者一致規則。
+該 static server 同樣要自行管理（systemd、tmux 等）；把它加進 supervisord 設定不在
+本文範圍。
+
+### 要開哪個 URL、要註冊哪個 redirect URI
+
+`pnpm dev` 的 Vite dev server 監聽 `5173`，並把 `/api` 轉送到
+`http://127.0.0.1:8000`（`VITE_API_PROXY_TARGET` 可覆寫，見 `frontend/README.md`）。
+以預設 dev server 為例，在 `.env` 設定：
+
+```bash
+PUBLIC_BASE_URL=http://localhost:5173
+```
+
+重啟 `api` service 讓設定生效（`./scripts/host-services.sh --driver=supervisord restart api`），然後在
+瀏覽器開 `http://localhost:5173/login`。此時要註冊到 Google Cloud Console
+（Authorized redirect URIs）的 URI 是：
+
+```text
+http://localhost:5173/setup/gmail/callback
+```
+
+後端送給 Google 的 redirect URI 是 `PUBLIC_BASE_URL`（去掉尾端 `/`）加上固定路徑
+`/setup/gmail/callback`（`backend/src/ccas/api/routers/setup/gmail.py`）；
+`PUBLIC_BASE_URL` 未設定時預設為 `http://localhost:8080`，這與 dev server 的
+`5173` 不同，所以非 Docker 安裝**必須**自行設定。Google 導回該 URI 後，SPA 的
+callback 頁會把 `code`、`state` 轉發到 `/api/setup/gmail/callback`，由後端完成
+token exchange，再導回 `/setup/gmail`。
+
+三個值必須完全一致，包含 scheme、host 與 port：
+
+1. Google Cloud Console 註冊的 redirect URI，
+2. `.env` 的 `PUBLIC_BASE_URL` 加上 `/setup/gmail/callback`，
+3. 你在瀏覽器網址列使用的 origin。
+
+`127.0.0.1` 與 `localhost` 是不同的 origin，不會互相通用：用
+`http://127.0.0.1:5173` 開頁面，卻把 `PUBLIC_BASE_URL` 設成
+`http://localhost:5173`，Google 會收到 `localhost` 的 URI，授權後瀏覽器被導向
+`localhost` origin，而該 origin 沒有登入 cookie，授權無法完成。
+
+> 已知差異（追蹤於 [#131](https://github.com/hmj1026/ccas/issues/131)）：`/setup/gmail`
+> 頁面顯示的 redirect URI 取自瀏覽器目前的 `window.location.origin`
+> （`frontend/src/pages/setup/gmail.tsx`），不是後端的 `PUBLIC_BASE_URL`。兩者不一致時，
+> 頁面顯示的值不代表後端實際送出的值；請以 `PUBLIC_BASE_URL` 為準註冊，並維持上述三者一致。
+
+Gmail 憑證上傳與授權的操作步驟見 [`gmail-setup.md`](gmail-setup.md)。
+
+### FRONTEND_ORIGINS
+
+`FRONTEND_ORIGINS`（逗號分隔）是後端 CORS 允許的來源清單
+（`backend/src/ccas/api/app.py`，並允許帶 cookie）。預設值為
+`http://127.0.0.1:5173,http://localhost:5173`，涵蓋預設 dev server 的兩種寫法。
+若你從其他 origin 開頁面（例如 production build 使用別的 port 或網域），把該
+origin（scheme + host + port，無路徑）加進清單。該值為空時沒有任何來源被允許跨
+origin 存取；frontend 與 `/api` 經同一個 origin 轉送時，瀏覽器不需要 CORS。
+
+### 登入、API token 與 session cookie
+
+登入頁只要求 API token，成功後後端核發名為 `ccas_session` 的 cookie
+（`POST /api/auth/session`）。
+
+- token 來源：`.env` 的 `API_TOKEN`（`Settings.api_token` 沒有預設值，未設定時
+  後端無法啟動；產生方式見上文第 1 節的 `export API_TOKEN=...`）。若 `data/secrets/api-token`
+  存在且非空，後端改用該檔內容（`api_token_path`，預設相對於 API 程序的工作目錄；
+  supervisord 下是 `backend/`，即 `backend/data/secrets/api-token`），優先於
+  `.env`。這個檔案由 Docker entrypoint 或 UI 的 token rotate 寫入；非 Docker 安裝
+  只要沒執行過 rotate，就用 `.env` 的值。rotate 之後既有 session 立即失效。
+- cookie 屬性：`HttpOnly`、`SameSite=Lax`、效期預設 43200 秒（12 小時）。
+- `Secure` 旗標由 `API_COOKIE_SECURE` 決定，預設 `true`，代表 cookie 只會在 TLS
+  連線送出。以純 `http://` 存取（例如上面的 `http://localhost:5173`）時，瀏覽器是否
+  接受 Secure cookie 因瀏覽器而異；若登入後仍停在 `/login`，表示 cookie 沒有被送回，
+  請在 `.env` 設 `API_COOKIE_SECURE=false` 並重啟 `api` service。
+- 以 `https://` 對外時維持預設 `true`；`scripts/check-env.sh` 會在
+  `PUBLIC_BASE_URL` 為 `https://` 卻顯式把 `API_COOKIE_SECURE` 設成非 `true` 時
+  拒絕通過。
 
 ## 問題定位
 

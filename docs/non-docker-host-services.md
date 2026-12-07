@@ -16,6 +16,9 @@ Frontend 與 Telegram bot 不由這組 service manager 管理。MCP client 設�
 [`mcp-installation.md`](mcp-installation.md)；MCP-only 依賴見
 [`non-docker-agent-host.md`](non-docker-agent-host.md)。
 
+Frontend 需自行另外執行與保活；登入頁、redirect URI 與 `PUBLIC_BASE_URL` 的設定見
+[`non-docker-agent-host.md` 的 Onboarding UI](non-docker-agent-host.md#onboarding-ui)。
+
 ## 前置條件
 
 在 repository root 執行：
@@ -88,6 +91,20 @@ driver 支援的 capabilities 展開；systemd／launchd 不支援 `api` 與 `mc
 掛掉而失敗。install 會啟動選定服務，並設定失敗自動重啟：worker/scheduler 在
 Linux 使用 Restart=on-failure，在 macOS 使用 KeepAlive=true 與 5 秒 throttle。
 執行多次 install 是安全的，會重新產生目前 checkout 的 definition。
+
+全新資料庫在 `alembic upgrade head` 之後，還要寫入銀行設定、分類與銀行啟用設定，
+否則銀行設定頁會顯示「尚未初始化銀行設定…」。用 `bootstrap` 一次完成：
+
+```bash
+./scripts/host-services.sh bootstrap
+```
+
+它不接受 target，也不需要 service manager；從 `backend/` 依序執行
+`uv run python -m ccas.tools.bank_configs --apply`、
+`uv run python -m ccas.tools.categories --apply`、
+`uv run python -m ccas.tools.seed_bank_settings`（與 Docker entrypoint 同順序）。
+三個 seed 都可重複執行；任一命令以非零狀態結束就停止，訊息會指名該命令，並以非零
+狀態結束。各 seed 的說明見 [`non-docker-agent-host.md`](non-docker-agent-host.md)。
 
 ## Linux：systemd user services
 

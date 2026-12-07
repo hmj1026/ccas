@@ -28,7 +28,8 @@ Cloud Console 取得 `credentials.json`，並使用 `/setup/gmail` Web flow 完�
    - Developer contact: 同上
 4. Scopes 區段：點 **Add or remove scopes**，搜尋並勾選：
    - `https://www.googleapis.com/auth/gmail.readonly`
-   - `https://www.googleapis.com/auth/gmail.modify`（CCAS 會標記已處理的信件）
+
+   只需要這一個 scope：CCAS 只讀取信件，不會修改、標記或刪除任何信件。
 5. **Test users**：點「+ Add Users」→ 填入要授權的 Gmail（即你自己），存檔
    - 不送上架審查時 OAuth 限「test users」最多 100 人，個人使用足夠
 
@@ -47,6 +48,9 @@ Cloud Console 取得 `credentials.json`，並使用 `/setup/gmail` Web flow 完�
 > CLI fallback 可另外建立 **Desktop app** client；Web flow 建議使用 Web application，redirect URI
 > 才能明確綁到 `/setup/gmail/callback`。
 
+> 無 Docker（supervisord）安裝的 redirect URI 與 `PUBLIC_BASE_URL` 設定，見
+> [`non-docker-agent-host.md` 的 Onboarding UI](non-docker-agent-host.md#onboarding-ui)。
+
 ---
 
 ## B. 取得 `token.json`（首次 OAuth 授權）
@@ -57,7 +61,8 @@ Cloud Console 取得 `credentials.json`，並使用 `/setup/gmail` Web flow 完�
 2. 開啟設定頁：根目錄 dev Compose 使用 `http://localhost:5173/setup/gmail`；self-build／pull-only
    使用 `http://localhost:${CCAS_PORT:-8080}/setup/gmail`
 3. 上傳從 Google Cloud Console 下載的 `credentials.json`
-4. 確認頁面顯示的 redirect URI 已存在於 OAuth client 的 Authorized redirect URIs
+4. 確認 OAuth client 的 Authorized redirect URIs 含有 `PUBLIC_BASE_URL` 加
+   `/setup/gmail/callback`（頁面顯示的值不一定相同，見下方 `redirect_uri_mismatch` 說明）
 5. 點「授權 Google」，在 Google consent 頁同意 Gmail 權限
 6. Google 會導回 `/setup/gmail/callback`，成功後頁面顯示 connected
 
@@ -142,7 +147,10 @@ CLI fallback 則刪除 token.json + 重跑 `gmail_auth`。
 
 代表 Google OAuth client 沒有加入目前 CCAS 顯示的 callback URL。回到
 Google Cloud Console → APIs & Services → Credentials → 你的 OAuth client →
-Authorized redirect URIs，加入 `/setup/gmail` 頁面顯示的完整 redirect URI。
+Authorized redirect URIs，加入 `PUBLIC_BASE_URL` 加上 `/setup/gmail/callback` 的完整 URI。
+
+實際送給 Google 的是 `PUBLIC_BASE_URL` 加 `/setup/gmail/callback`；若與頁面顯示值不同，以
+`PUBLIC_BASE_URL` 為準，並讓瀏覽器 origin 與它一致（含 `127.0.0.1` 與 `localhost` 的差別）。
 
 ---
 
