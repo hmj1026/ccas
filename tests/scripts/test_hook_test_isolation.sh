@@ -2,6 +2,7 @@
 # Verify hook regression tests ignore hostile Git config and repository env.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+# Deliberately duplicate the helper preamble; this check must not depend on it.
 export GIT_CONFIG_GLOBAL=/dev/null
 export GIT_CONFIG_NOSYSTEM=1
 
@@ -30,6 +31,7 @@ make_target_repo() {
         commit -qm baseline
 }
 
+# Snapshot commands run in this clean parent shell, outside the env wrappers below.
 snapshot_target() {
     local repo="$1" destination="$2"
     mkdir -p "$destination"
@@ -40,9 +42,15 @@ snapshot_target() {
     else
         printf 'absent\n' > "$destination/packed-refs"
     fi
+    cp "$repo/.git/index" "$destination/index"
+    cp -R "$repo/.git/hooks" "$destination/hooks"
     cp "$repo/.git/config" "$destination/config"
+    find "$repo/.git/objects" -type f -print | LC_ALL=C sort \
+        > "$destination/object-files"
     git -C "$repo" log --all --format='%H%x00%P%x00%an%x00%ae%x00%s' \
         > "$destination/commit-log"
+    GIT_OPTIONAL_LOCKS=0 git -C "$repo" status --porcelain \
+        > "$destination/status"
 }
 
 compare_target() {
@@ -51,12 +59,16 @@ compare_target() {
     if ! diff -r "$before/refs" "$after/refs" >/dev/null || \
         ! cmp -s "$before/HEAD" "$after/HEAD" || \
         ! cmp -s "$before/packed-refs" "$after/packed-refs" || \
+        ! cmp -s "$before/index" "$after/index" || \
+        ! diff -r "$before/hooks" "$after/hooks" >/dev/null || \
         ! cmp -s "$before/config" "$after/config" || \
-        ! cmp -s "$before/commit-log" "$after/commit-log"; then
+        ! cmp -s "$before/object-files" "$after/object-files" || \
+        ! cmp -s "$before/commit-log" "$after/commit-log" || \
+        ! cmp -s "$before/status" "$after/status"; then
         changed=1
     fi
     if (( changed )); then
-        echo "FAIL: $label changed throwaway repository refs, commit log, or config" >&2
+        echo "FAIL: $label changed throwaway repository refs, index, hooks, objects, status, commit log, or config" >&2
         diff -ru "$before" "$after" >&2 || true
         FAILURES=$((FAILURES + 1))
         return 1
@@ -100,20 +112,41 @@ for test_name in "${TESTS[@]}"; do
 
     output="$TMP/${test_name%.sh}.git-dir.output"
     status=0
-    env GIT_DIR="$target/.git" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+    env GIT_DIR="$target/.git" GIT_WORK_TREE="$target" \
+        GIT_INDEX_FILE="$target/.git/index" \
+        GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
         bash "$ROOT/tests/scripts/$test_name" > "$output" 2>&1 || status=$?
     if (( status != 0 )); then
-        echo "FAIL: $test_name under hostile GIT_DIR (exit $status)" >&2
+        echo "FAIL: $test_name under hostile repository Git variables (exit $status)" >&2
         cat "$output" >&2
         FAILURES=$((FAILURES + 1))
     fi
     snapshot_target "$target" "$after"
     target_unchanged=0
-    if compare_target "$before" "$after" "$test_name under hostile GIT_DIR"; then
+    if compare_target "$before" "$after" \
+        "$test_name under hostile repository Git variables"; then
         target_unchanged=1
     fi
     if (( status == 0 && target_unchanged )); then
-        echo "PASS: $test_name under hostile GIT_DIR; throwaway repository stayed unchanged"
+        echo "PASS: $test_name under hostile repository Git variables; throwaway repository stayed unchanged"
+    fi
+
+    invalid_git_dir="$TMP/does-not-exist/git-dir"
+    if [[ -e "$invalid_git_dir" ]]; then
+        echo "FAIL: invalid GIT_DIR unexpectedly exists: $invalid_git_dir" >&2
+        FAILURES=$((FAILURES + 1))
+        continue
+    fi
+    output="$TMP/${test_name%.sh}.invalid-git-dir.output"
+    status=0
+    env GIT_DIR="$invalid_git_dir" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+        bash "$ROOT/tests/scripts/$test_name" > "$output" 2>&1 || status=$?
+    if (( status != 0 )); then
+        echo "FAIL: $test_name under invalid GIT_DIR (exit $status)" >&2
+        cat "$output" >&2
+        FAILURES=$((FAILURES + 1))
+    else
+        echo "PASS: $test_name under invalid GIT_DIR"
     fi
 done
 
@@ -121,4 +154,4 @@ if (( FAILURES > 0 )); then
     echo "FAIL: hook test isolation check found $FAILURES failure(s)"
     exit 1
 fi
-echo 'PASS: all hook regression tests are isolated from global Git config and GIT_DIR'
+echo 'PASS: all hook regression tests are isolated from global config and repository Git variables'
