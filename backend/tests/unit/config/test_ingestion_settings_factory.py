@@ -30,7 +30,10 @@ def test_ingestion_settings_factory_ignores_environment_and_env_file(
     )
 
     assert settings.api_token.get_secret_value() == "test-token"
-    assert settings.ingest_lookback_days == 120
+    assert (
+        settings.ingest_lookback_days
+        == Settings.model_fields["ingest_lookback_days"].default
+    )
     assert settings.staging_dir != "dotenv-staging"
     assert settings.staging_dir != "environment-staging"
     assert settings.get_bank_credential("FUBON", "NATIONAL_ID") is None
