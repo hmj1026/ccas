@@ -87,7 +87,7 @@ _RE_TRANSACTION_LINE_SIMPLE = re.compile(
 _RE_TAISHIN_TXN_REAL = re.compile(
     r"^(\d{2,3}/\d{1,2}/\d{1,2})\s+"  # trans_date (ROC/AD)
     r"(\d{2,3}/\d{1,2}/\d{1,2})\s+"  # posting_date (ROC/AD)
-    r"(.+?)\s+"  # merchant (non-greedy)
+    r"(?:(.+?)\s+)?"  # optional merchant (non-greedy)
     r"(-?[\d,]+)"  # NT amount (may be negative)
     # Optional FX trailer: " MMDD CC CUR amount.dec" (e.g. "0103 GB GBP 87.78")
     r"(?:\s+\d{4}\s+[A-Z]{2,3}\s+[A-Z]{3}\s+[\d,]+\.[\d]+)?"
@@ -408,7 +408,7 @@ def _parse_taishin_real_transaction(
     try:
         trans_date = _parse_date(match.group(1), 0)
         posting_date = _parse_date(match.group(2), 0)
-        merchant = match.group(3).strip()
+        merchant = (match.group(3) or "").strip()
         amount = int(match.group(4).replace(",", ""))
     except (ValueError, IndexError):
         logger.warning("跳過無法解析的交易行: %s", match.group(0))

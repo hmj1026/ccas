@@ -71,6 +71,11 @@ TBD - created by archiving change add-taishin-bank-support. Update Purpose after
 - **WHEN** 呼叫 `_extract_transactions`
 - **THEN** 產生一筆 `TransactionItem`，`amount=800`、`trans_date=date(2019,12,13)`、`posting_date=date(2019,12,18)`
 
+#### Scenario: 商家缺失時仍保留交易明細
+- **GIVEN** 文字含 `114/11/03 114/11/05 1,234 TW`，日期與金額之間沒有商家文字
+- **WHEN** 呼叫 `_extract_transactions`
+- **THEN** 產生一筆 `TransactionItem`，`merchant=""`、`amount=1234`、`trans_date=date(2025,11,3)`、`posting_date=date(2025,11,5)`
+
 #### Scenario: 外幣交易含 FX 尾綴
 - **GIVEN** 文字含 `109/01/02 109/01/06 ProDirectSoccer newt newton 3,496 0103 GB GBP 87.78`
 - **WHEN** 呼叫 `_extract_transactions`

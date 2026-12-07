@@ -328,6 +328,64 @@ class TestRealPdfFormat:
         assert len(txns) == 1
         assert txns[0].card_last4 == "1234"
 
+    def test_real_transaction_without_merchant_before_amount(self):
+        parser = _make_parser()
+        page = make_mock_page("114/11/03 114/11/05 1,234 TW\n")
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2025,
+        )
+
+        assert len(txns) == 1
+        assert txns[0].merchant == ""
+        assert txns[0].amount == 1234
+        assert txns[0].trans_date == date(2025, 11, 3)
+        assert txns[0].posting_date == date(2025, 11, 5)
+
+    def test_real_merchantless_transaction_without_country_code_and_negative(self):
+        parser = _make_parser()
+        page = make_mock_page("114/11/03 114/11/05 123\n114/11/04 114/11/06 -45 TW\n")
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2025,
+        )
+
+        assert len(txns) == 2
+        assert [txn.merchant for txn in txns] == ["", ""]
+        assert [txn.amount for txn in txns] == [123, -45]
+
+    def test_real_merchantless_transaction_uses_active_card_last4(self):
+        parser = _make_parser()
+        page = make_mock_page(
+            "御璽卡 (卡號末四碼:5678)\n114/11/03 114/11/05 1,234 TW\n"
+        )
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2025,
+        )
+
+        assert len(txns) == 1
+        assert txns[0].merchant == ""
+        assert txns[0].card_last4 == "5678"
+
+    def test_real_block_mixes_merchant_and_merchantless_transactions(self):
+        parser = _make_parser()
+        page = make_mock_page(
+            "114/11/03 114/11/05 SHOP123 123 TW\n114/11/04 114/11/06 1,234 TW\n"
+        )
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2025,
+        )
+
+        assert len(txns) == 2
+        assert [txn.merchant for txn in txns] == ["SHOP123", ""]
+        assert sum(txn.amount for txn in txns) == 1357
+
 
 # -- Helper-function unit tests (added for branch coverage) --
 
