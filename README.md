@@ -89,6 +89,7 @@ cp config/banks.example.yaml config/banks.yaml
 ./scripts/setup.sh        # direct-host setup: deps, Gmail OAuth, alembic upgrade head
 ./scripts/start.sh        # runs backend (:8000) + frontend (:5173); Ctrl+C stops both
 ./scripts/dev-test.sh     # backend pytest (in-memory SQLite)
+./scripts/dev-test.sh --ci  # CI unit, integration, and e2e suites
 ./scripts/dev-lint.sh     # ruff + pyright
 ```
 
@@ -147,7 +148,8 @@ Architecture maps for contributors: [`docs/CODEMAPS/`](docs/CODEMAPS/) — `curr
 GitHub Actions on push & PR to `develop` / `master`:
 
 - **backend-lint** — `ruff check` + `ruff format --check` + `pyright`
-- **backend-test** — `pytest tests/unit/` with coverage ≥ 80%
+- **backend-test** — unit suite through `scripts/dev-test.sh`
+- **backend-integration-test** — integration and e2e suites through `scripts/dev-test.sh`
 - **frontend-lint-test** — `pnpm lint` + `pnpm build` (includes `tsc`) + `pnpm test`
 
 Release pipeline: merging a `Release vX.Y.Z` PR into `master` auto-tags it (`release-tag.yaml`), which builds and pushes container images to GHCR (`release-docker.yaml`).

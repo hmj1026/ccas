@@ -220,11 +220,11 @@ cd frontend && pnpm dev
 測試使用 in-memory SQLite，不需 Docker、tesseract 或 Redis。
 
 ```bash
-./scripts/dev-test.sh                      # 全部測試
-./scripts/dev-test.sh tests/unit/ -v       # 只跑 unit tests
-./scripts/dev-test.sh tests/integration/   # 只跑 integration tests
-./scripts/dev-test.sh --cov --cov-report=term-missing  # 含 coverage
-./scripts/dev-test.sh -x                   # 第一個失敗就停
+./scripts/dev-test.sh                      # 預設 pytest 工作流程
+./scripts/dev-test.sh --ci                 # CI 的 unit、integration、e2e suites
+./scripts/dev-test.sh --ci --suite unit    # 單獨執行 unit suite
+./scripts/dev-test.sh --ci --suite integration
+./scripts/dev-test.sh --ci --suite e2e
 ```
 
 ### 從 backend/ 目錄執行
@@ -232,8 +232,9 @@ cd frontend && pnpm dev
 ```bash
 cd backend
 uv run pytest
-uv run pytest tests/unit/
 ```
+
+完整 CI backend suites 請從專案根目錄執行 `./scripts/dev-test.sh --ci`。
 
 ### Docker 環境（QA 或需 OCR 時）
 

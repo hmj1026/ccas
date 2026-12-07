@@ -85,7 +85,7 @@ Agent 客戶端設定與已安裝 skills 不納入版控；所有開發者若要
 | 步驟 | 說明 |
 |------|------|
 | ruff check + format + pyright | 完整 backend 靜態分析 |
-| pytest (unit, --cov ≥ 80%) | Unit test coverage 門檻 |
+| pytest suites | backend 變更執行與 CI 相同的 unit、integration、e2e suites；其他變更維持 unit suite |
 | pnpm lint + build + test | 前端完整驗證（TypeScript 編譯含其中）|
 
 注意：
@@ -137,11 +137,12 @@ Agent 客戶端設定與已安裝 skills 不納入版控；所有開發者若要
 
 ```bash
 # 從專案根目錄（推薦）
-./scripts/dev-test.sh                              # 全部測試
-./scripts/dev-test.sh --cov --cov-report=term-missing  # 含 coverage
+./scripts/dev-test.sh                              # 預設 pytest 工作流程
+./scripts/dev-test.sh --ci                         # CI 的 unit、integration、e2e suites
+./scripts/dev-test.sh --ci --suite integration     # 單獨執行一個 CI suite
 ```
 
-Coverage 門檻：CI、`pre-push` hook 與 `backend/pyproject.toml` 的 `fail_under` 都是 **80%**。
+`pre-push` 會依 pushed commits 是否改動 `backend/` 選擇 unit suite 或三個 CI suites；suite 的 pytest 設定集中在 `scripts/dev-test.sh`。
 
 ### Lint & Type Check
 
@@ -169,8 +170,7 @@ uv run pyright           # type check
 
 在提交 PR 前確認：
 
-- [ ] 測試通過：`./scripts/dev-test.sh`
-- [ ] Coverage ≥ 80%：`./scripts/dev-test.sh --cov`
+- [ ] 本機完整 backend 驗證通過：`./scripts/dev-test.sh --ci`
 - [ ] Lint 通過：`./scripts/dev-lint.sh`
 - [ ] 新功能有對應的 unit / integration tests
 - [ ] Commit messages 符合 Conventional Commits 格式

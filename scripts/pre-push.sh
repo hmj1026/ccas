@@ -11,13 +11,17 @@ cd "$REPO_ROOT"
 unset $(git rev-parse --local-env-vars)
 RUN_BACKEND="${RUN_BACKEND:-1}"
 RUN_FRONTEND="${RUN_FRONTEND:-1}"
+PUSHED_REFS="$(mktemp)"
+trap 'rm -f "$PUSHED_REFS"' EXIT
+cat > "$PUSHED_REFS"
 
 # Ref-only pushes carry no unchecked commits: branch deletions, and tags whose
 # commit is already on a remote-tracking branch (e.g. a release tag on the
-# merged master commit). Anything else, including an empty ref list, runs the
-# full suite. stdin lines: <local ref> <local sha> <remote ref> <remote sha>.
+# merged master commit). stdin lines: <local ref> <local sha> <remote ref>
+# <remote sha>. Keep the captured refs so backend-change detection can reuse
+# them after the ref-only check.
 ref_only_push() {
-    local local_ref local_sha remote_ref _remote_sha commit seen=0
+    local refs_file="$1" local_ref local_sha remote_ref _remote_sha commit seen=0
     while read -r local_ref local_sha remote_ref _remote_sha; do
         [ -n "$local_ref" ] || continue
         seen=1
@@ -25,11 +29,37 @@ ref_only_push() {
         [[ "$remote_ref" == refs/tags/* ]] || return 1
         commit="$(git rev-parse --verify --quiet "$local_sha^{commit}")" || return 1
         [ -n "$(git for-each-ref --contains "$commit" --count=1 refs/remotes)" ] || return 1
-    done
+    done < "$refs_file"
     [ "$seen" = 1 ]
 }
 
-if ref_only_push; then
+backend_changes_pushed() {
+    local refs_file="$1" local_ref local_sha _remote_ref remote_sha base_ref base_commit commit seen=0
+    while read -r local_ref local_sha _remote_ref remote_sha; do
+        [ -n "$local_ref" ] || continue
+        seen=1
+        [[ "$local_sha" =~ ^0+$ ]] && continue
+
+        if [[ "$remote_sha" =~ ^0+$ ]]; then
+            base_ref="$(git for-each-ref --format='%(upstream)' "$local_ref")" || return 0
+            [ -n "$base_ref" ] || return 0
+            base_commit="$(git rev-parse --verify --quiet "$base_ref^{commit}")" || return 0
+        else
+            base_commit="$(git rev-parse --verify --quiet "$remote_sha^{commit}")" || return 0
+        fi
+        commit="$(git rev-parse --verify --quiet "$local_sha^{commit}")" || return 0
+
+        if ! git -C "$REPO_ROOT" diff --quiet "$base_commit" "$commit" -- backend/; then
+            return 0
+        fi
+    done < "$refs_file"
+
+    # Empty input or only deletions cannot establish a clean backend diff.
+    [ "$seen" = 1 ] || return 0
+    return 1
+}
+
+if ref_only_push "$PUSHED_REFS"; then
     echo "pre-push: ref-only push; skipping checks"
     exit 0
 fi
@@ -67,8 +97,13 @@ if [ "$RUN_BACKEND" = "1" ]; then
     uv run ruff format --check .
     echo "-> pyright"
     uv run pyright
-    echo "-> pytest"
-    uv run pytest tests/unit/ -m "not live_fubon and not captcha_model" --cov --cov-report=term:skip-covered --cov-fail-under=80 -q
+    if backend_changes_pushed "$PUSHED_REFS"; then
+        echo "-> backend tests: CI suites (backend changes or diff unavailable)"
+        "$REPO_ROOT/scripts/dev-test.sh" --ci
+    else
+        echo "-> backend tests: unit suite (no backend changes)"
+        "$REPO_ROOT/scripts/dev-test.sh" --ci --suite unit
+    fi
 fi
 
 if [ "$RUN_FRONTEND" = "1" ]; then
