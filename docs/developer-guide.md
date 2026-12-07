@@ -57,7 +57,7 @@ Docker Compose 啟動時會再覆寫成容器內的 `/data/` 掛載點。
 ./scripts/setup-hooks.sh
 ```
 
-Pre-commit hook 針對 staged 檔案執行 gitleaks secret scan、ruff auto-fix、pyright、frontend ESLint。Pre-push hook 模擬完整 CI（lint + unit test ≥ 80% + frontend build & test）。需要 gitleaks：`brew install gitleaks`。
+Pre-commit hook 針對 staged 檔案執行 gitleaks secret scan、ruff auto-fix、pyright、frontend ESLint。Pre-push hook 執行 backend lint/type 與 frontend lint/build/test；backend 測試在 pushed refs 沒有 `backend/` 變更時只跑 unit suite，有 backend 變更或 diff 無法判定時跑 CI 的三個 suites。需要 gitleaks：`brew install gitleaks`。
 
 常見失敗模式：
 - Python 變更只通過 `ruff check` 不代表 CI 會過；`ruff format --check` 也會擋下過長行與格式不一致。提交前請至少跑 `./scripts/dev-lint.sh` 或 `cd backend && uv run ruff format --check .`
@@ -271,7 +271,7 @@ GitHub Actions 的工作定義以 [ci.yaml](../.github/workflows/ci.yaml) 為準
 文件變更仍執行 `Documentation Links` 與 `Scripts & Env Sync Checks`。
 前者檢查所有已追蹤 Markdown 的本機連結目的地（含圖片與 reference links），
 略過 fenced 範例、遠端 URL 與標題 anchor；不是完整 Markdown parser 或外部連結檢查器。
-其他變更另執行 backend lint/unit/integration、frontend lint/build/unit 與 Playwright E2E。
+其他變更另執行 backend lint/unit/integration/e2e、frontend lint/build/unit 與 Playwright E2E。
 固定的 `CI Gate` 會驗證所選工作確實成功；完整流程中意外 skipped 的工作不算通過。
 若啟用 branch protection，應以 `CI Gate` 作為必要檢查，避免文件分流等待被跳過的工作。
 

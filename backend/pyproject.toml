@@ -115,10 +115,9 @@ omit = [
 
 [tool.coverage.report]
 show_missing = true
-# SSOT for the unit-only coverage gate. Measured unit coverage (with the omit
-# list above) is ~89%; the floor is pinned at 80 — comfortably below measured so
-# a small unrelated regression doesn't redden CI. The local entry point and CI
-# use this configured floor.
+# scripts/dev-test.sh applies the unit-only coverage gate with its explicit
+# threshold. Keep this report default aligned with that threshold; measured unit
+# coverage (with the omit list above) is ~89%, leaving room for unrelated changes.
 # Raising this requires adding tests, not just bumping the number.
 fail_under = 80
 

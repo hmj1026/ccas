@@ -70,8 +70,10 @@ Check at branch creation: `git merge-base develop HEAD` must equal
 
 `precommit.config.json` declares the existing backend/frontend commands for the
 updated dhpk precommit runner. Its `lint_fix` stage uses the repository's
-read-only lint/type checks; full mode also builds the frontend. Fast mode skips
-that build. Native Git hooks and CI retain their own additional gates.
+read-only lint/type checks; full mode also builds the frontend and runs the
+backend integration and e2e suites through `scripts/dev-test.sh`. Fast mode
+skips the build and those suites; backend unit tests remain in `test_unit`.
+Native Git hooks and CI retain their own additional gates.
 
 Use a dhpk runner with repository-config support. An older installed runner
 that reports no steps has not verified this project; update through the normal
