@@ -43,6 +43,16 @@ def test_existing_parser_defaults_are_rules_and_full_confidence() -> None:
     assert result.review_reasons == ()
 
 
+def test_missing_bill_summary_metadata_does_not_change_parse_assessment() -> None:
+    result = _result()
+
+    assert result.min_payment is None
+    assert result.closing_date is None
+    assessment = assess_parse_result(result)
+    assert assessment.needs_review is False
+    assert assessment.parse_confidence == 1.0
+
+
 def test_three_of_four_fields_rounds_half_up_to_083() -> None:
     result = _result(bank_code="")
 

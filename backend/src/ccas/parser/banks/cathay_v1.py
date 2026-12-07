@@ -44,6 +44,12 @@ _RE_TOTAL_AMOUNT_REAL = re.compile(r"本期應繳總額[：:]?\s*(?:NT\$?\s*)?([
 _RE_TOTAL_AMOUNT = re.compile(
     r"(?<!最低)應繳[總金][額額][：:]?\s*(?:NT\$?\s*)?([\d,]+)"
 )
+_RE_MIN_PAYMENT = re.compile(r"本期最低應繳(?:總額|金額)[：:]?\s*(?:NT\$?\s*)?([\d,]+)")
+_RE_CLOSING_DATE_LABEL = re.compile(r"帳單結帳日[：:]?\s*(\d{2,4}/\d{1,2}/\d{1,2})")
+_RE_CLOSING_DUE_DATE_PAIR = re.compile(
+    r"^(\d{2,4}/\d{1,2}/\d{1,2})\s+\d{2,4}/\d{1,2}/\d{1,2}\s*$",
+    re.MULTILINE,
+)
 
 # -- ROC date support --
 
@@ -92,6 +98,18 @@ def _crop_transaction_section(text: str) -> str:
         if idx != -1 and idx < earliest:
             earliest = idx
     return text[:earliest]
+
+
+def _extract_min_payment(text: str) -> int | None:
+    match = _RE_MIN_PAYMENT.search(text)
+    return int(match.group(1).replace(",", "")) if match else None
+
+
+def _extract_closing_date(text: str) -> date | None:
+    match = _RE_CLOSING_DATE_LABEL.search(text) or _RE_CLOSING_DUE_DATE_PAIR.search(
+        text
+    )
+    return _parse_date(match.group(1), 2000) if match else None
 
 
 # Text line-based transactions:
@@ -164,6 +182,7 @@ class CathayV1Parser(BankParser):
         with pdfplumber.open(pdf_path) as pdf:
             pages = pdf.pages
             billing_month, total_amount, due_date = self._extract_summary(pages)
+            summary_text = "\n".join(page.extract_text() or "" for page in pages)
             billing_year = int(billing_month.split("-")[0])
             billing_month_num = int(billing_month.split("-")[1])
             transactions = self._extract_transactions(
@@ -176,6 +195,8 @@ class CathayV1Parser(BankParser):
             total_amount=total_amount,
             due_date=due_date,
             transactions=transactions,
+            min_payment=_extract_min_payment(summary_text),
+            closing_date=_extract_closing_date(summary_text),
         )
 
     def _identify(self, text: str) -> bool:

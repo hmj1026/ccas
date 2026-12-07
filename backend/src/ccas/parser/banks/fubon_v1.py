@@ -63,6 +63,10 @@ _RE_FUBON_DUE_DATE = re.compile(
     r".*?(\d{2,3})/(\d{1,2})/(\d{1,2})\s+"
     r"(\d{2,3})/(\d{1,2})/(\d{1,2})"
 )
+_RE_FUBON_CLOSING_DATE = re.compile(
+    r"帳單年月[^\n]*帳單結帳日[^\n]*繳款截止日[^\n]*\n"
+    r"[^\n]*?(\d{2,4}/\d{1,2}/\d{1,2})\s+\d{2,4}/\d{1,2}/\d{1,2}"
+)
 
 # -- Transaction patterns --
 
@@ -114,6 +118,11 @@ def _parse_mmdd(raw: str, billing_year: int, billing_month_num: int = 0) -> date
     return parse_mmdd(raw, billing_year, billing_month_num)
 
 
+def _extract_closing_date(text: str) -> date | None:
+    match = _RE_FUBON_CLOSING_DATE.search(text)
+    return _parse_date(match.group(1), 2000) if match else None
+
+
 def _extract_installment(
     merchant: str,
 ) -> tuple[str, int | None, int | None]:
@@ -153,6 +162,7 @@ class FubonV1Parser(BankParser):
         with pdfplumber.open(pdf_path) as pdf:
             pages = pdf.pages
             billing_month, total_amount, due_date = self._extract_summary(pages)
+            summary_text = "\n".join(page.extract_text() or "" for page in pages)
             billing_year = int(billing_month.split("-")[0])
             billing_month_num = int(billing_month.split("-")[1])
             transactions = self._extract_transactions(
@@ -165,6 +175,7 @@ class FubonV1Parser(BankParser):
             total_amount=total_amount,
             due_date=due_date,
             transactions=transactions,
+            closing_date=_extract_closing_date(summary_text),
         )
 
     def _identify(self, text: str) -> bool:

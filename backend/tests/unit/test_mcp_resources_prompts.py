@@ -103,6 +103,28 @@ async def test_read_resource_returns_bill_json(seeded_bill_id: int) -> None:
     assert payload["data"]["bank_code"] == "CTBC"
 
 
+async def test_bill_tools_include_nullable_summary_metadata(
+    seeded_bill_id: int,
+) -> None:
+    tool_calls = (
+        ("list_bills", {}, True),
+        ("get_bill", {"bill_id": seeded_bill_id}, False),
+        ("get_payment_due", {}, True),
+    )
+
+    for tool_name, arguments, is_list in tool_calls:
+        result = await _call(
+            "tools/call",
+            types.CallToolRequestParams(name=tool_name, arguments=arguments),
+        )
+        assert result.is_error is not True
+        payload = json.loads(result.content[0].text)
+        bill = payload["data"][0] if is_list else payload["data"]
+
+        assert bill["min_payment"] is None
+        assert bill["closing_date"] is None
+
+
 async def test_read_resource_returns_payment_due_json(seeded_bill_id: int) -> None:
     params = types.ReadResourceRequestParams(uri=_PAYMENT_DUE_URI)
 

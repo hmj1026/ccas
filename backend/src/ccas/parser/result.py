@@ -56,6 +56,8 @@ class ParseResult:
         bank_code: 銀行代碼。
         billing_month: 帳單月份（格式如 "2026-03"）。
         total_amount: 應繳總額（整數，元為單位）。
+        min_payment: 最低應繳金額（TWD 整數元）；未擷取時為 None，不參與解析品質檢查。
+        closing_date: 結帳日；未擷取時為 None。
         due_date: 繳費截止日。
         transactions: 交易明細列表（tuple，不可變）。
         due_date_estimated: 內部觀測旗標。為 ``True`` 時表示 ``due_date``
@@ -78,6 +80,8 @@ class ParseResult:
     parse_confidence: float = 1.0
     needs_review: bool = False
     review_reasons: tuple[str, ...] = ()
+    min_payment: int | None = None
+    closing_date: date | None = None
 
 
 @dataclass(frozen=True)

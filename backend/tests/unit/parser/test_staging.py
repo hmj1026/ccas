@@ -500,6 +500,26 @@ class TestWriteParsedStatement:
         assert bill.total_amount == 12345
         assert attachment.status == StagedAttachmentStatus.PARSED
 
+    async def test_force_reparse_persists_metadata_for_existing_bill(self, db_session):
+        await _seed_existing_bill(db_session)
+        attachment = _make_attachment("parsed")
+        db_session.add(attachment)
+        await db_session.flush()
+        parse_result = replace(
+            _make_parse_result(),
+            min_payment=1200,
+            closing_date=date(2026, 3, 25),
+        )
+
+        outcome = await write_parsed_statement(
+            db_session, attachment, parse_result, file_path=None, force=True
+        )
+
+        assert outcome is StatementWriteOutcome.REBUILT
+        bill = (await db_session.execute(select(Bill))).scalar_one()
+        assert bill.min_payment == 1200
+        assert bill.closing_date == date(2026, 3, 25)
+
     async def test_force_preserves_custom_reminder_setting(self, db_session):
         old_bill = await _seed_existing_bill(db_session)
         old_bill_id = old_bill.id

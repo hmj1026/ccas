@@ -206,7 +206,10 @@ dictionary. CLI/MCP still serialize only `payload`, preserving existing money an
 `rest_items`. Native integer amounts and PDF availability stay together; the web list and
 payment-status update share one native-to-response mapping. Agent callers serialize only
 `payload`, retaining Money, card validation and reconciliation identity without exposing
-PDF paths or availability. Payment updates do not acquire Agent-only validation after commit.
+PDF paths or availability. Bill responses include `bank_code`, `bank_name`, `billing_month`,
+`total_amount`, nullable `min_payment`, nullable `closing_date`, `due_date`, `is_paid`,
+`created_at`, `card_last4s` and `reconciliation_key`; unknown summary metadata is serialized
+as null. Payment updates do not acquire Agent-only validation after commit.
 
 Agent `budget_status` accepts optional `month` (`YYYY-MM`) and returns `assessment`
 only for a requested billing month (`budget_basis=current_settings`). Its optional

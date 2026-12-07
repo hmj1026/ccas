@@ -53,6 +53,11 @@ _RE_TOTAL_AMOUNT_REAL_TABLE = re.compile(
     r"繳款幣別\s+上期未繳餘額\s+本期新增款項\s+本期應繳總金額\s+本期最低應繳金額"
     r"\s+TWD\s+-?[\d,]+\s+-?[\d,]+\s+([\d,]+)\s+[\d,]+"
 )
+# Real summary table: minimum payment is the fourth amount after the TWD marker.
+_RE_ESUN_MIN_PAYMENT = re.compile(
+    r"繳款幣別\s+上期未繳餘額\s+本期新增款項\s+本期應繳總金額\s+本期最低應繳金額"
+    r"\s+TWD\s+-?[\d,]+\s+-?[\d,]+\s+-?[\d,]+\s+([\d,]+)"
+)
 # Fallback: legacy synthetic formats like "本期應繳總額：NT$ 12,345".
 _RE_TOTAL_AMOUNT = re.compile(
     r"(?:本期)?應繳(?:總金額|總額|金額)[：:]?\s*(?:NT\$?|TWD)?\s*([\d,]+)"
@@ -111,6 +116,11 @@ def _parse_mmdd(raw: str, billing_year: int, billing_month_num: int = 0) -> date
     return parse_mmdd(raw, billing_year, billing_month_num)
 
 
+def _extract_min_payment(text: str) -> int | None:
+    match = _RE_ESUN_MIN_PAYMENT.search(text)
+    return int(match.group(1).replace(",", "")) if match else None
+
+
 class EsunV1Parser(BankParser):
     """玉山銀行信用卡帳單 v1 parser。"""
 
@@ -138,6 +148,7 @@ class EsunV1Parser(BankParser):
         with pdfplumber.open(pdf_path) as pdf:
             pages = pdf.pages
             billing_month, total_amount, due_date = self._extract_summary(pages)
+            summary_text = "\n".join(page.extract_text() or "" for page in pages)
             billing_year = int(billing_month.split("-")[0])
             billing_month_num = int(billing_month.split("-")[1])
             transactions = self._extract_transactions(
@@ -150,6 +161,7 @@ class EsunV1Parser(BankParser):
             total_amount=total_amount,
             due_date=due_date,
             transactions=transactions,
+            min_payment=_extract_min_payment(summary_text),
         )
 
     def _identify(self, text: str) -> bool:

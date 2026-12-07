@@ -18,7 +18,7 @@ import pdfplumber.page
 
 from ccas.parser.banks.ctbc.ocr_postprocess import normalize_ocr_merchant
 from ccas.parser.base import BankParser, ParseError
-from ccas.parser.dates import ROC_OFFSET, parse_mmdd
+from ccas.parser.dates import ROC_OFFSET, parse_mmdd, parse_slash_date
 from ccas.parser.ocr import extract_text_from_image, is_ocr_available
 from ccas.parser.refund_utils import is_refund_merchant, parse_amount_cell
 from ccas.parser.registry import registry
@@ -34,6 +34,7 @@ _CTBC_URL_MARKER = "ctbc.tw"
 # -- Labeled format (synthetic test PDFs) --
 
 _RE_DUE_DATE = re.compile(r"繳費截止日[：:]\s*(\d{4})/(\d{2})/(\d{2})")
+_RE_CLOSING_DATE = re.compile(r"帳單結帳日[：:]?\s*(\d{2,4}/\d{1,2}/\d{1,2})")
 _RE_TOTAL_AMOUNT = re.compile(r"本期應繳總額[：:]\s*NT\$\s*([\d,]+)")
 _RE_BILLING_MONTH = re.compile(r"帳單月份[：:]\s*(\d{4})年(\d{2})月")
 _TRANSACTION_HEADER_KEYWORDS = ("交易日", "金額")
@@ -60,6 +61,11 @@ _RE_TOTAL_AMOUNT_OCR_LEGACY = re.compile(r"本期應繳總金額\s+([\d,]+)")
 _RE_PAGE1_RATE_LINE = re.compile(r"^\d{3}/\d{2}\s+([\d.]+)$", re.MULTILINE)
 # ROC year+month only (no day), negative lookahead avoids matching full NNN/MM/DD dates
 _RE_ROC_YEAR_MONTH = re.compile(r"\b(\d{3})/(\d{2})\b(?!/)")
+
+
+def _extract_closing_date(text: str) -> date | None:
+    match = _RE_CLOSING_DATE.search(text)
+    return parse_slash_date(match.group(1), 2000) if match else None
 
 
 def _is_garbled(text: str) -> bool:
@@ -144,6 +150,7 @@ class CtbcV1Parser(BankParser):
             billing_month, total_amount, due_date, due_date_estimated = (
                 self._extract_summary(pages)
             )
+            summary_text = "\n".join(page.extract_text() or "" for page in pages)
             billing_year = int(billing_month.split("-")[0])
             billing_month_num = int(billing_month.split("-")[1])
             transactions = self._extract_transactions(
@@ -157,6 +164,7 @@ class CtbcV1Parser(BankParser):
             due_date=due_date,
             transactions=transactions,
             due_date_estimated=due_date_estimated,
+            closing_date=_extract_closing_date(summary_text),
         )
 
     def _identify(self, text: str) -> bool:

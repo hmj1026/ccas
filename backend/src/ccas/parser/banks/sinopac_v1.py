@@ -42,6 +42,11 @@ _RE_TOTAL_AMOUNT = re.compile(
 _RE_SUMMARY_ROW = re.compile(
     r"臺幣\s+([\d,]+)\s+([\d,]+)\s+([\d,]+)\s+([\d,]+)\s+([\d,]+)\s+([\d,]+)\s+([\d,]+)"
 )
+_RE_SINOPAC_MIN_PAYMENT = re.compile(
+    r"本期最低應繳金額[^\n]*\n[ \t]*臺幣[ \t]+"
+    r"(-?[\d,]+(?:[ \t]+-?[\d,]+)*)"
+)
+_RE_CLOSING_DATE = re.compile(r"(?:您的)?結帳日[：:]?\s*(\d{2,4}/\d{1,2}/\d{1,2})")
 # Zero-balance historical bills carry this marker and have no due date / amount.
 _ZERO_BALANCE_MARKER = "無需繳款"
 
@@ -120,6 +125,19 @@ def _parse_mmdd(raw: str, year: int, billing_month_num: int = 0) -> date | None:
     return parse_mmdd(raw, year, billing_month_num)
 
 
+def _extract_min_payment(text: str) -> int | None:
+    match = _RE_SINOPAC_MIN_PAYMENT.search(text)
+    if match is None:
+        return None
+    amounts = match.group(1).split()
+    return int(amounts[-1].replace(",", "")) if amounts else None
+
+
+def _extract_closing_date(text: str) -> date | None:
+    match = _RE_CLOSING_DATE.search(text)
+    return _parse_date(match.group(1), 2000) if match else None
+
+
 class SinopacV1Parser(BankParser):
     """永豐銀行信用卡帳單 v1 parser。"""
 
@@ -143,6 +161,7 @@ class SinopacV1Parser(BankParser):
         with pdfplumber.open(pdf_path) as pdf:
             pages = pdf.pages
             billing_month, total_amount, due_date = self._extract_summary(pages)
+            summary_text = "\n".join(page.extract_text() or "" for page in pages)
             billing_year = int(billing_month.split("-")[0])
             billing_month_num = int(billing_month.split("-")[1])
             transactions = self._extract_transactions(
@@ -155,6 +174,8 @@ class SinopacV1Parser(BankParser):
             total_amount=total_amount,
             due_date=due_date,
             transactions=transactions,
+            min_payment=_extract_min_payment(summary_text),
+            closing_date=_extract_closing_date(summary_text),
         )
 
     def _identify(self, text: str) -> bool:

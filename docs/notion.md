@@ -139,6 +139,8 @@ CCAS 的長期目標，是把分散在 Gmail、PDF、聊天提醒與人工記帳
 - `bank_code`
 - `billing_month`
 - `total_amount`
+- `min_payment`（nullable，最低應繳金額）
+- `closing_date`（nullable，結帳日）
 - `due_date`
 - `is_paid`
 - `is_notified`

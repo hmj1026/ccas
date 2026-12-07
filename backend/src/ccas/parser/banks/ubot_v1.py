@@ -66,7 +66,7 @@ _RE_ROC_BILLING_MONTH = re.compile(r"(\d{2,3})\s*年\s*(\d{1,2})\s*月")
 # "以下為您01月份之信用卡消費帳單" — billing month from 為您XX月份 marker
 _RE_UBOT_MONTH_REAL = re.compile(r"為您(\d{1,2})月份")
 # Bill closing date with interest rate: "115/01/27 2.1% 起" → ROC year anchor
-_RE_UBOT_CLOSE_DATE = re.compile(r"(\d{2,3})/(\d{1,2})/\d{1,2}\s+[\d.]+\s*%")
+_RE_UBOT_CLOSE_DATE = re.compile(r"(\d{2,4})/(\d{1,2})/(\d{1,2})\s+[\d.]+\s*%")
 # Due date anchored by auto-debit label: "115/02/11 已申請自動轉帳"
 _RE_UBOT_DUE_REAL = re.compile(r"(\d{2,3})/(\d{1,2})/(\d{1,2})\s+已申請自動轉帳")
 # Amounts row: "6,850 6,850 4,000,000 優惠注意事項" — first column = 本期應繳總額
@@ -140,6 +140,13 @@ def _parse_mmdd(raw: str, billing_year: int, billing_month_num: int = 0) -> date
     return parse_mmdd(raw, billing_year, billing_month_num)
 
 
+def _extract_closing_date(text: str) -> date | None:
+    match = _RE_UBOT_CLOSE_DATE.search(text)
+    if match is None:
+        return None
+    return _parse_date("/".join(match.groups()), 2000)
+
+
 def _parse_mmdd_loose(
     raw: str, billing_year: int, billing_month_num: int = 0
 ) -> date | None:
@@ -175,6 +182,7 @@ class UbotV1Parser(BankParser):
         with pdfplumber.open(pdf_path) as pdf:
             pages = pdf.pages
             billing_month, total_amount, due_date = self._extract_summary(pages)
+            summary_text = "\n".join(page.extract_text() or "" for page in pages)
             billing_year = int(billing_month.split("-")[0])
             billing_month_num = int(billing_month.split("-")[1])
             transactions = self._extract_transactions(
@@ -187,6 +195,7 @@ class UbotV1Parser(BankParser):
             total_amount=total_amount,
             due_date=due_date,
             transactions=transactions,
+            closing_date=_extract_closing_date(summary_text),
         )
 
     def _identify(self, text: str) -> bool:
