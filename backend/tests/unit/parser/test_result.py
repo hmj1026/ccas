@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from ccas.parser.base import BankParser, ParseError
+from ccas.parser.base import BankParser, ParseError, PdfInput
 from ccas.parser.result import ParseResult, TransactionItem
 
 
@@ -139,10 +139,10 @@ class TestBankParserContract:
             bank_code = "TEST"
             version = "v1"
 
-            def can_parse(self, pdf_path: Path) -> bool:
+            def can_parse(self, pdf_path: PdfInput) -> bool:
                 return True
 
-            def parse(self, pdf_path: Path) -> ParseResult:
+            def parse(self, pdf_path: PdfInput) -> ParseResult:
                 return ParseResult(
                     bank_code="TEST",
                     billing_month="2026-01",

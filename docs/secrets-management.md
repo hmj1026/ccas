@@ -6,7 +6,7 @@
 
 | 項目 | 預設位置 | 用途 |
 |---|---|---|
-| `master.key` | `${CCAS_DATA_LOCATION}/secrets/master.key` | Fernet 對稱金鑰，用來解密 `bank_secrets` 與 Gmail OAuth 憑證 |
+| `master.key` | `${CCAS_DATA_LOCATION}/secrets/master.key` | Fernet 對稱金鑰，用來解密 `bank_secrets`、Gmail OAuth 憑證與 staging 帳單 PDF |
 | API token | `${CCAS_DATA_LOCATION}/secrets/api-token` | Web UI / API 的登入 token |
 | API token version | `${CCAS_DATA_LOCATION}/secrets/api-token-version` | cookie session 失效控制 |
 | Gmail credentials | `${CCAS_DATA_LOCATION}/credentials.json` | OAuth client（含 `client_secret`）— 以 `master.key` 加密落檔 |
@@ -23,8 +23,14 @@ entrypoint 首次啟動會自動產生 `master.key`，權限為 `0600`。既有�
 `/setup/secrets` 寫入 PDF 密碼時，後端會用 `master.key` 加密後存進 `bank_secrets`。
 DB 內不會保存明文密碼。
 
-遺失 `master.key` 後，即使 SQLite DB 還在，既有 `bank_secrets` 也無法解密。系統會明確回報
-`master.key` 與加密資料不匹配，而不是把它誤判為 PDF 密碼錯誤。
+Decrypt stage 解開銀行 PDF 密碼後，會在記憶體中讀取解密結果，並以同一把
+`master.key` 加密後原子寫回 staging。解析與帳單 PDF 下載會在記憶體解密；staging
+不會保存解密後的帳單明文 PDF。
+
+遺失 `master.key` 後，即使 SQLite DB 還在，既有 `bank_secrets` 與已儲存的帳單 PDF
+都無法解密。系統會明確回報 `master.key` 與加密資料不匹配，而不是把它誤判為 PDF
+密碼錯誤。已儲存的 PDF 無法復原，只能重新匯入；資料庫內已解析的信用卡帳單與消費
+交易不受影響。
 
 ## PDF 密碼來源優先序
 
@@ -93,8 +99,10 @@ docker compose -f docker-compose.yml start
 建議另備份 `.env`，因為它可能含 Telegram token 與 env fallback 密碼。
 
 還原時，解壓同一份 data 目錄並使用同一份 `.env` 啟動即可。只還原 SQLite、不還原
-`secrets/master.key` 會造成 DB 內的 PDF 密碼密文（及 `token.json` /
-`credentials.json` 加密 OAuth 憑證）無法解密。
+`secrets/master.key` 會造成 DB 內的 PDF 密碼密文、`token.json` /
+`credentials.json` 加密 OAuth 憑證與 staging 中已加密的帳單 PDF 無法解密。沒有
+`master.key` 的資料目錄備份不再含有可直接閱讀的帳單內容；若金鑰遺失，已儲存 PDF
+只能重新匯入，資料庫內已解析的帳單與交易仍可使用。
 
 > **金鑰分離備援**：`data/` 同時存放「加密後的 OAuth 憑證」與會解密它們的
 > `secrets/master.key`。把整個 `data/` 打包外送（雲端硬碟、第三方備份）時，

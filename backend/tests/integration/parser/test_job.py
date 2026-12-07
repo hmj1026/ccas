@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from ccas.ingestor.staging import resolve_staged_path
-from ccas.parser.base import BankParser, ParseError
+from ccas.parser.base import BankParser, ParseError, PdfInput
 from ccas.parser.job import run_parse_job
 from ccas.parser.registry import _ParserRegistry
 from ccas.parser.result import ParseResult, TransactionItem
@@ -40,10 +40,10 @@ class FakeSuccessParser(BankParser):
     bank_code = "CTBC"
     version = "v1"
 
-    def can_parse(self, pdf_path: Path) -> bool:
+    def can_parse(self, pdf_path: PdfInput) -> bool:
         return True
 
-    def parse(self, pdf_path: Path) -> ParseResult:
+    def parse(self, pdf_path: PdfInput) -> ParseResult:
         return ParseResult(
             bank_code="CTBC",
             billing_month="2026-03",
@@ -71,10 +71,10 @@ class FakeFailParser(BankParser):
     bank_code = "ESUN"
     version = "v1"
 
-    def can_parse(self, pdf_path: Path) -> bool:
+    def can_parse(self, pdf_path: PdfInput) -> bool:
         return False
 
-    def parse(self, pdf_path: Path) -> ParseResult:
+    def parse(self, pdf_path: PdfInput) -> ParseResult:
         raise ParseError("不應被呼叫")
 
 
@@ -84,10 +84,10 @@ class FakeCanParseButFailParser(BankParser):
     bank_code = "ESUN"
     version = "v2"
 
-    def can_parse(self, pdf_path: Path) -> bool:
+    def can_parse(self, pdf_path: PdfInput) -> bool:
         return True
 
-    def parse(self, pdf_path: Path) -> ParseResult:
+    def parse(self, pdf_path: PdfInput) -> ParseResult:
         raise ParseError("格式不支援")
 
 
@@ -140,7 +140,7 @@ def _make_bank_config(
 class TestSuccessfulParse:
     """成功解析流程的整合測試。"""
 
-    async def test_parse_creates_bill_and_transactions(self) -> None:
+    async def test_parse_creates_bill_and_transactions(self, tmp_path: Path) -> None:
         """解析成功後建立 Bill 與 Transaction 記錄。"""
         test_registry = _ParserRegistry()
         test_registry.register(FakeSuccessParser())
@@ -157,8 +157,14 @@ class TestSuccessfulParse:
                 patch("ccas.parser.intake.registry", test_registry),
                 patch("ccas.parser.intake.get_settings") as mock_get_settings,
             ):
-                mock_get_settings.return_value.staging_dir = TEST_STAGING_DIR
+                staging_root = tmp_path / "staging"
+                mock_get_settings.return_value.staging_dir = str(staging_root)
                 mock_get_settings.return_value.pdf_parse_timeout_seconds = 30.0
+                staged_pdf = Path(
+                    _resolved_test_path("/tmp/ctbc.pdf", str(staging_root))
+                )
+                staged_pdf.parent.mkdir(parents=True, exist_ok=True)
+                staged_pdf.write_bytes(b"%PDF-1.7 synthetic parser fixture")
                 summary = await run_parse_job(session)
 
             assert summary.parsed_count == 1
@@ -172,7 +178,7 @@ class TestSuccessfulParse:
             assert bills[0].billing_month == "2026-03"
             assert bills[0].total_amount == 5000
             assert bills[0].due_date == date(2026, 4, 15)
-            assert bills[0].file_path == _resolved_test_path("/tmp/ctbc.pdf")
+            assert bills[0].file_path == str(staged_pdf)
             assert bills[0].parse_method == "rules"
             assert bills[0].parse_confidence == 1.0
             assert bills[0].needs_review is False

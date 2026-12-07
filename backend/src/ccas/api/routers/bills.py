@@ -1,9 +1,9 @@
 """Bills API：帳單列表、狀態更新、PDF 下載。"""
 
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from fastapi.responses import FileResponse
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,6 +24,8 @@ from ccas.services.schemas import AgentBill
 from ccas.storage.database import get_db_session
 from ccas.storage.models import Bill, Transaction
 from ccas.storage.queries import fetch_bank_names
+from ccas.storage.secrets import MasterKeyMismatchError
+from ccas.storage.statement_pdfs import read_statement_pdf
 
 router = APIRouter(prefix="/api/bills", tags=["bills"], route_class=AgentQueryRoute)
 
@@ -225,10 +227,16 @@ async def download_bill_pdf(
     settings = get_settings()
     pdf_path = _resolve_bill_pdf_path(bill.file_path, settings.staging_dir)
 
-    return FileResponse(
-        path=pdf_path,
+    try:
+        pdf_bytes = read_statement_pdf(pdf_path, settings.master_key_manager)
+    except MasterKeyMismatchError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    filename = quote(pdf_path.name, safe="")
+    return Response(
+        content=pdf_bytes,
         media_type="application/pdf",
-        filename=pdf_path.name,
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
     )
 
 

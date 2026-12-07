@@ -189,6 +189,12 @@ db_bootstrap() {
   printf '==> 套用資料庫 migration\n'
   uv run alembic upgrade head
 
+  printf '==> Encrypt existing staged statement PDFs\n'
+  if ! uv run python -m ccas.tools.encrypt_statement_pdfs; then
+    printf '[ERROR] staged statement PDF conversion failed; refusing to start.\n' >&2
+    exit 1
+  fi
+
   printf '==> Seed bank_configs from %s\n' "${CCAS_CONFIG_DIR}"
   if ! uv run python -m ccas.tools.bank_configs --apply; then
     printf '[ERROR] bank_configs seed failed (see stderr above)。\n' >&2

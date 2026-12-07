@@ -25,6 +25,8 @@ curl -fsS http://localhost:${CCAS_PORT:-8080}/api/health
 ```
 
 **alembic migration 會在 backend 容器啟動時自動執行**（entrypoint 已內建），不需手動跑。
+entrypoint 也會自動將既有 staging 明文帳單 PDF 轉成 `master.key` 密文；若轉換失敗，
+backend 會停止啟動並在日誌列出失敗檔案。
 
 ---
 
@@ -44,6 +46,8 @@ git checkout v0.14.1    # 改成目標 tag
 
 cd backend
 uv sync --frozen --extra supervisor
+# 將升級前 staging 內的明文帳單 PDF 轉成 master.key 密文；可安全重複執行
+uv run python -m ccas.tools.encrypt_statement_pdfs
 cd ..
 
 # Redis：systemd / brew / daemonize，見 non-docker-agent-host.md

@@ -1,11 +1,14 @@
 """Bills router 單元測試。"""
 
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException
 
 from ccas.api.routers.bills import _resolve_bill_pdf_path
+from ccas.storage.secrets import MasterKeyManager
 
 
 class TestResolveBillPdfPath:
@@ -30,6 +33,73 @@ class TestResolveBillPdfPath:
         with pytest.raises(HTTPException) as exc_info:
             _resolve_bill_pdf_path(str(outside_pdf), str(allowed_root))
         assert exc_info.value.status_code == 404
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+async def test_download_returns_decrypted_pdf_bytes(
+    encrypted: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ccas.api.routers import bills
+
+    staging_root = tmp_path / "staging"
+    bank_dir = staging_root / "CTBC"
+    bank_dir.mkdir(parents=True)
+    pdf_path = bank_dir / "bill.pdf"
+    plaintext = b"%PDF-1.7\nsynthetic statement\n"
+    manager = MasterKeyManager(tmp_path / "master.key")
+    pdf_path.write_bytes(manager.encrypt_bytes(plaintext) if encrypted else plaintext)
+
+    monkeypatch.setattr(
+        bills,
+        "get_settings",
+        lambda: SimpleNamespace(
+            staging_dir=str(staging_root), master_key_manager=manager
+        ),
+    )
+    monkeypatch.setattr(
+        bills,
+        "_get_bill_or_404",
+        AsyncMock(return_value=SimpleNamespace(file_path=str(pdf_path))),
+    )
+
+    response = await bills.download_bill_pdf(42, AsyncMock())
+
+    assert response.body == plaintext
+    assert response.media_type == "application/pdf"
+
+
+async def test_download_wrong_master_key_returns_explicit_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ccas.api.routers import bills
+
+    staging_root = tmp_path / "staging"
+    bank_dir = staging_root / "CTBC"
+    bank_dir.mkdir(parents=True)
+    pdf_path = bank_dir / "bill.pdf"
+    writer = MasterKeyManager(tmp_path / "writer.key")
+    reader = MasterKeyManager(tmp_path / "reader.key")
+    reader.get_fernet()
+    pdf_path.write_bytes(writer.encrypt_bytes(b"%PDF-1.7\nsynthetic statement\n"))
+
+    monkeypatch.setattr(
+        bills,
+        "get_settings",
+        lambda: SimpleNamespace(
+            staging_dir=str(staging_root), master_key_manager=reader
+        ),
+    )
+    monkeypatch.setattr(
+        bills,
+        "_get_bill_or_404",
+        AsyncMock(return_value=SimpleNamespace(file_path=str(pdf_path))),
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await bills.download_bill_pdf(42, AsyncMock())
+
+    assert exc_info.value.status_code == 500
+    assert "master.key" in exc_info.value.detail
 
     def test_rebases_path_from_different_environment(self, tmp_path: Path):
         """Docker 環境下，以本機路徑儲存的 file_path

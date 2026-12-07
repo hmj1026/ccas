@@ -77,8 +77,8 @@ Scheduler 的固定工作為：每日 00:00 觸發 pipeline、每日 02:00 評�
 | Stage | 輸入與主要行為 | 成功結果 | 失敗／重試語意 | 主要實作 |
 |---|---|---|---|---|
 | ingest | 查詢啟用銀行；搜尋 Gmail PDF 或符合條件的 FUBON web-fetch 郵件；以 message/part 去重後下載 | `staged_attachments.status=staged` | 單附件失敗記為 `failed`；失效 serial key 記為 `fetch_expired`；每項目提交 | `ingestor/job.py`, `gmail_client.py`, `fetcher/` |
-| decrypt | 取 `staged` 附件，依銀行解析 DB 密碼與 env fallback；未加密 PDF 直接透通 | `decrypted` | 單附件失敗記為 `decrypt_failed`；每銀行只解析一次密碼，逐項提交 | `decryptor/job.py`, `decrypt.py`, `password.py` |
-| parse | 取 `decrypted` 附件；依 bank code 與 active parser version 嘗試候選 parser；必要時使用 OCR | 建立 `Bill` 與 `Transaction`，附件成為 `parsed` | 單附件失敗記為 `parse_failed`；零額歷史帳單為 `parse_skipped`；單項提交；`force` 可刪除同銀行同月份舊 Bill 重建 | `parser/intake.py`, `parser/registry.py`, `parser/banks/*_vN.py` |
+| decrypt | 取 `staged` 附件，依銀行解析 DB 密碼與 env fallback；不論來源 PDF 是否有銀行密碼，解密結果都以 `master.key` Fernet 加密後原子寫回 staging | `decrypted`（staging 內是 Fernet 密文） | 單附件失敗記為 `decrypt_failed`；每銀行只解析一次密碼，逐項提交 | `decryptor/job.py`, `decrypt.py`, `password.py`, `storage/statement_pdfs.py` |
+| parse | 取 `decrypted` 附件；於記憶體解密 legacy 明文或 Fernet 密文，再依 bank code 與 active parser version 嘗試候選 parser；必要時使用 OCR | 建立 `Bill` 與 `Transaction`，附件成為 `parsed` | master.key 不匹配會以明確錯誤記為 `parse_failed`；其他單附件失敗亦記為 `parse_failed`；零額歷史帳單為 `parse_skipped`；單項提交；`force` 可刪除同銀行同月份舊 Bill 重建 | `parser/intake.py`, `parser/registry.py`, `parser/banks/*_vN.py` |
 | classify | 取未分類交易；保留手動覆寫；依 user rules 再走內建 keyword engine | 寫入 category；回傳 user/engine/default 統計 | 整批寫入為 all-or-nothing；flush/commit 失敗會 rollback 並使 stage 失敗 | `classifier/job.py`, `engine.py`, `user_rules.py` |
 | notify | 查詢 `is_notified=false` 的 Bill 與 `parse_failed` 且尚未確認或認領的附件；經 `Outbox` 持久認領後投遞 | 成功後設 `Bill.is_notified=true`；解析失敗合併一則訊息並設 `failure_notified_at` | 缺 Telegram 設定時跳過；明確拒絕可重試，結果未確認時保留認領供查核 | `bot/job.py`, `outbox.py` |
 

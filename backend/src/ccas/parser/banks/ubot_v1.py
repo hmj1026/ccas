@@ -10,13 +10,12 @@ from __future__ import annotations
 import logging
 import re
 from datetime import date
-from pathlib import Path
 
 import pdfplumber
 import pdfplumber.page
 from pdfplumber.utils.exceptions import PdfminerException
 
-from ccas.parser.base import BankParser, ParseError
+from ccas.parser.base import BankParser, ParseError, PdfInput
 from ccas.parser.dates import (
     ROC_OFFSET,
     parse_mmdd,
@@ -153,7 +152,7 @@ class UbotV1Parser(BankParser):
     bank_code = "UBOT"
     version = "v1"
 
-    def can_parse(self, pdf_path: Path) -> bool:
+    def can_parse(self, pdf_path: PdfInput) -> bool:
         """Check if PDF is a UBOT credit card statement.
 
         Scans text from all pages because newer UBOT layouts drop the legacy
@@ -170,7 +169,7 @@ class UbotV1Parser(BankParser):
             logger.debug("Cannot open PDF: %s", pdf_path, exc_info=True)
             return False
 
-    def parse(self, pdf_path: Path) -> ParseResult:
+    def parse(self, pdf_path: PdfInput) -> ParseResult:
         """Parse UBOT statement PDF into structured result."""
         with pdfplumber.open(pdf_path) as pdf:
             pages = pdf.pages

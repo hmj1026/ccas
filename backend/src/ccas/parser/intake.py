@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ccas.config import get_settings
 from ccas.ingestor.staging import resolve_staged_path
 from ccas.parser import staging
-from ccas.parser.base import BankParser, ParseError
+from ccas.parser.base import BankParser, InMemoryPdf, ParseError, PdfInput
 from ccas.parser.ocr import extract_text_from_pdf
 from ccas.parser.registry import ParserNotFoundError, registry
 from ccas.parser.result import (
@@ -33,6 +33,8 @@ from ccas.shared.attachment_persistence import persist_attachment_batch
 from ccas.shared.pipeline_types import PipelineOptions
 from ccas.shared.progress import NoopProgressReporter, ProgressReporter
 from ccas.storage.models import StagedAttachment, StagedAttachmentStatus
+from ccas.storage.secrets import MasterKeyManager, MasterKeyMismatchError
+from ccas.storage.statement_pdfs import read_statement_pdf
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +69,7 @@ class OcrFallbackPort(Protocol):
     """OCR fallback adapter。"""
 
     async def parse(
-        self, pdf_path: Path, candidates: Sequence[BankParser]
+        self, pdf_path: PdfInput, candidates: Sequence[BankParser]
     ) -> OcrFallbackResult: ...
 
 
@@ -88,7 +90,7 @@ class _DefaultOcrFallback:
     """Production OCR adapter with optional parser text adapters."""
 
     async def parse(
-        self, pdf_path: Path, candidates: Sequence[BankParser]
+        self, pdf_path: PdfInput, candidates: Sequence[BankParser]
     ) -> OcrFallbackResult:
         text = await asyncio.to_thread(extract_text_from_pdf, pdf_path)
         if not text:
@@ -132,13 +134,14 @@ def _with_method(result: ParseResult, method: str) -> ParseResult:
 
 
 def _try_parse(
-    candidates: Sequence[BankParser], pdf_path: Path
+    candidates: Sequence[BankParser], pdf_path: Path, pdf_bytes: bytes | None = None
 ) -> tuple[bool, ParseResult | None, str]:
     """依序嘗試候選 parser，回傳第一個成功的結果。
 
     Args:
         candidates: 排序後的候選 parser 列表。
-        pdf_path: 已解密 PDF 的檔案路徑。
+        pdf_path: staged PDF 路徑，供診斷與保留來源名稱。
+        pdf_bytes: 已在記憶體內解密的 PDF bytes。
 
     Returns:
         (success, result, error_message) 三元組。
@@ -146,6 +149,10 @@ def _try_parse(
 
     errors: list[str] = []
     pdf_filename = pdf_path.name
+
+    def parser_input() -> PdfInput:
+        return pdf_path if pdf_bytes is None else InMemoryPdf(pdf_bytes, pdf_filename)
+
     for parser in candidates:
         try:
             logger.debug(
@@ -154,7 +161,7 @@ def _try_parse(
                 parser.version,
                 pdf_filename,
             )
-            if not parser.can_parse(pdf_path):
+            if not parser.can_parse(parser_input()):
                 logger.debug(
                     "parser %s/%s can_parse=False: %s",
                     parser.bank_code,
@@ -163,7 +170,7 @@ def _try_parse(
                 )
                 errors.append(f"{parser.bank_code}/{parser.version}: can_parse=False")
                 continue
-            result = parser.parse(pdf_path)
+            result = parser.parse(parser_input())
             logger.info(
                 "parser 匹配成功: parser=%s/%s, bank_code=%s, pdf=%s",
                 parser.bank_code,
@@ -271,6 +278,10 @@ class ParserIntake:
     persistence: ParsePersistencePort
     timeout_provider: Callable[[], float]
     staging_root_provider: Callable[[], str]
+    master_key_manager_provider: Callable[[], MasterKeyManager] = lambda: (
+        get_settings().master_key_manager
+    )
+    statement_pdf_reader: Callable[[Path, MasterKeyManager], bytes] = read_statement_pdf
     ocr_fallback: OcrFallbackPort | None = None
     llm_reference: LlmReferencePort | None = None
     llm_enabled_provider: Callable[[], bool] = lambda: False
@@ -348,8 +359,46 @@ class ParserIntake:
         # pdfplumber 自然返回（Python thread 無法強制中止），thread 會短暫洩漏，
         # 但 worker 可立即繼續處理下一筆——已達隔離目的。
         try:
+            pdf_bytes = await asyncio.to_thread(
+                self.statement_pdf_reader,
+                staged_path,
+                self.master_key_manager_provider(),
+            )
+        except MasterKeyMismatchError as exc:
+            error_msg = str(exc)
+            summary.failed_count += 1
+            summary.errors.append(error_msg)
+            logger.error(
+                "staged PDF master.key 不匹配: bank_code=%s pdf=%s",
+                bank_code,
+                attachment.original_filename,
+                exc_info=True,
+            )
+            await self.persistence.set_status(
+                session,
+                attachment,
+                status=StagedAttachmentStatus.PARSE_FAILED,
+                error_reason=error_msg,
+            )
+            return
+        except Exception as exc:  # noqa: BLE001 -- staged read failure is per item
+            error_msg = (
+                f"讀取 staged PDF 失敗：bank_code={bank_code}, path={raw_path}: {exc}"
+            )
+            summary.failed_count += 1
+            summary.errors.append(error_msg)
+            logger.error(error_msg, exc_info=True)
+            await self.persistence.set_status(
+                session,
+                attachment,
+                status=StagedAttachmentStatus.PARSE_FAILED,
+                error_reason=error_msg,
+            )
+            return
+
+        try:
             success, parse_result, error_detail = await asyncio.wait_for(
-                asyncio.to_thread(_try_parse, candidates, staged_path),
+                asyncio.to_thread(_try_parse, candidates, staged_path, pdf_bytes),
                 timeout=self.timeout_provider(),
             )
         except TimeoutError:
@@ -419,7 +468,9 @@ class ParserIntake:
         if selected_result is None:
             try:
                 assert self.ocr_fallback is not None
-                ocr_result = await self.ocr_fallback.parse(staged_path, candidates)
+                ocr_result = await self.ocr_fallback.parse(
+                    InMemoryPdf(pdf_bytes, staged_path.name), candidates
+                )
             except Exception as exc:  # noqa: BLE001 -- one attachment must continue
                 ocr_result = OcrFallbackResult(None, error=f"OCR fallback 失敗: {exc}")
                 logger.warning(

@@ -1,18 +1,22 @@
-"""PDF 解密核心模組。
+"""PDF decrypt core with master.key encryption at rest.
 
-使用 pikepdf 嘗試開啟 PDF 檔案，偵測是否加密，並以指定密碼解密後
-*原子性* 覆寫原始檔案：來源以唯讀開啟，解密結果先寫入同目錄的暫存檔，
-成功後才以 ``os.replace`` 換入。中途崩潰只會留下暫存檔，原始 PDF 不會
-半寫損毀。
+The decrypted PDF exists only in memory; the staged file is atomically replaced
+with Fernet ciphertext before the decrypt stage returns.
 """
 
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 
 import pikepdf
 
 from ccas.errors import DecryptError
-from ccas.storage.atomic import atomic_replace_via
+from ccas.storage.atomic import atomic_write_bytes
+from ccas.storage.secrets import MasterKeyManager
+from ccas.storage.statement_pdfs import (
+    is_plaintext_statement_pdf,
+    is_statement_pdf_ciphertext,
+)
 
 
 class DecryptionError(DecryptError):
@@ -22,20 +26,16 @@ class DecryptionError(DecryptError):
         super().__init__("PDF 解密失敗", reason=reason, **ctx)
 
 
-def _save_decrypted(pdf_path: Path, password: str | None) -> None:
-    """Open *pdf_path* read-only and atomically overwrite it decrypted.
-
-    The source is opened without ``allow_overwriting_input`` so pikepdf keeps a
-    read-only handle; the decrypted output is written to a same-directory temp
-    file and ``os.replace``-d into place. ``pikepdf.PasswordError`` propagates to
-    let the caller try the next candidate password; any ``OSError`` from save or
-    rename also propagates so the job marks the attachment failed (never
-    swallowed). Leftover temp files are removed by ``atomic_replace_via``.
-    """
+def _save_decrypted(
+    pdf_path: Path, password: str | None, master_key_manager: MasterKeyManager
+) -> None:
+    """Decrypt to memory, then atomically replace staging with ciphertext."""
     # pikepdf.open expects str | bytes for password; an empty string means
     # "no password" and is equivalent to the prior no-arg open() call.
     with pikepdf.open(pdf_path, password=password or "") as pdf:
-        atomic_replace_via(pdf_path, pdf.save, suffix=".dec.tmp")
+        plaintext = BytesIO()
+        pdf.save(plaintext)
+    atomic_write_bytes(pdf_path, master_key_manager.encrypt_bytes(plaintext.getvalue()))
 
 
 @dataclass(frozen=True)
@@ -43,20 +43,24 @@ class DecryptResult:
     """PDF 解密結果。
 
     Attributes:
-        needed_decryption: True 表示 PDF 原本加密且已成功解密；
-                           False 表示 PDF 未加密，直接透通。
+        needed_decryption: True 表示 PDF 原本有銀行密碼並已解開；False 表示
+                           PDF 未加密透通，或已是 master.key 密文（重試時略過）。
     """
 
     needed_decryption: bool
 
 
-def decrypt_pdf_multi(pdf_path: Path, passwords: tuple[str, ...]) -> DecryptResult:
+def decrypt_pdf_multi(
+    pdf_path: Path,
+    passwords: tuple[str, ...],
+    master_key_manager: MasterKeyManager,
+) -> DecryptResult:
     """嘗試以多組候選密碼解密 PDF 檔案。
 
     流程：
     1. 嘗試無密碼開啟 -- 成功表示未加密，直接透通
     2. 依序嘗試 passwords tuple 中每個密碼
-    3. 任一成功即覆寫原始檔案並回傳
+    3. 任一成功即以 master.key 加密並原子覆寫原始檔案
     4. 全失敗或無候選密碼則拋出 DecryptionError
 
     Args:
@@ -70,8 +74,16 @@ def decrypt_pdf_multi(pdf_path: Path, passwords: tuple[str, ...]) -> DecryptResu
         DecryptionError: 密碼缺漏或全部錯誤導致無法解密。
         FileNotFoundError: PDF 檔案不存在。
     """
+    if pdf_path.is_file():
+        content = pdf_path.read_bytes()
+        if is_statement_pdf_ciphertext(content):
+            plaintext = master_key_manager.decrypt_bytes(content)
+            if not is_plaintext_statement_pdf(plaintext):
+                raise DecryptionError("Stored statement PDF ciphertext is not a PDF")
+            return DecryptResult(needed_decryption=False)
+
     try:
-        _save_decrypted(pdf_path, password=None)
+        _save_decrypted(pdf_path, password=None, master_key_manager=master_key_manager)
         return DecryptResult(needed_decryption=False)
     except pikepdf.PasswordError:
         pass
@@ -81,7 +93,9 @@ def decrypt_pdf_multi(pdf_path: Path, passwords: tuple[str, ...]) -> DecryptResu
 
     for pw in passwords:
         try:
-            _save_decrypted(pdf_path, password=pw)
+            _save_decrypted(
+                pdf_path, password=pw, master_key_manager=master_key_manager
+            )
             return DecryptResult(needed_decryption=True)
         except pikepdf.PasswordError:
             continue
@@ -89,8 +103,12 @@ def decrypt_pdf_multi(pdf_path: Path, passwords: tuple[str, ...]) -> DecryptResu
     raise DecryptionError(f"Invalid password (tried {len(passwords)} candidates)")
 
 
-def decrypt_pdf(pdf_path: Path, password: str | None) -> DecryptResult:
-    """嘗試解密 PDF 檔案並覆寫原始路徑。
+def decrypt_pdf(
+    pdf_path: Path,
+    password: str | None,
+    master_key_manager: MasterKeyManager,
+) -> DecryptResult:
+    """嘗試解密 PDF 檔案並以 master.key 密文覆寫原始路徑。
 
     流程：
     1. 嘗試無密碼開啟 -- 成功表示未加密，直接透通
@@ -109,7 +127,7 @@ def decrypt_pdf(pdf_path: Path, password: str | None) -> DecryptResult:
         FileNotFoundError: PDF 檔案不存在。
     """
     try:
-        _save_decrypted(pdf_path, password=None)
+        _save_decrypted(pdf_path, password=None, master_key_manager=master_key_manager)
         return DecryptResult(needed_decryption=False)
     except pikepdf.PasswordError:
         pass
@@ -118,7 +136,9 @@ def decrypt_pdf(pdf_path: Path, password: str | None) -> DecryptResult:
         raise DecryptionError("Password not found in settings")
 
     try:
-        _save_decrypted(pdf_path, password=password)
+        _save_decrypted(
+            pdf_path, password=password, master_key_manager=master_key_manager
+        )
         return DecryptResult(needed_decryption=True)
     except pikepdf.PasswordError as exc:
         raise DecryptionError("Invalid password") from exc
