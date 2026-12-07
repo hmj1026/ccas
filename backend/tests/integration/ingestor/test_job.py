@@ -58,15 +58,6 @@ async def _create_test_session():
     return engine, session_factory
 
 
-def _mock_settings():
-    settings = MagicMock()
-    settings.ingest_lookback_days = 120
-    settings.gmail_credentials_path = "/fake/creds.json"
-    settings.gmail_token_path = "/fake/token.json"
-    settings.staging_dir = "/tmp/test_staging"
-    return settings
-
-
 class TestMultiBankProcessing:
     """多銀行處理的測試案例。"""
 
@@ -75,7 +66,12 @@ class TestMultiBankProcessing:
     @patch("ccas.ingestor.job.load_credentials")
     @patch("ccas.ingestor.job.get_settings")
     async def test_processes_all_active_banks(
-        self, mock_settings, mock_load_creds, mock_build_service, mock_to_thread
+        self,
+        mock_settings,
+        mock_load_creds,
+        mock_build_service,
+        mock_to_thread,
+        ingestion_settings_factory,
     ):
         """所有啟用中的銀行都被處理。"""
         engine, session_factory = await _create_test_session()
@@ -91,7 +87,12 @@ class TestMultiBankProcessing:
                 )
             await session.commit()
 
-            mock_settings.return_value = _mock_settings()
+            mock_settings.return_value = ingestion_settings_factory(
+                ingest_lookback_days=120,
+                gmail_credentials_path="/fake/creds.json",
+                gmail_token_path="/fake/token.json",
+                staging_dir="/tmp/test_staging",
+            )
             mock_load_creds.return_value = MagicMock()
             mock_build_service.return_value = MagicMock()
 
@@ -126,7 +127,12 @@ class TestMultiBankProcessing:
     @patch("ccas.ingestor.job.load_credentials")
     @patch("ccas.ingestor.job.get_settings")
     async def test_inactive_bank_skipped(
-        self, mock_settings, mock_load_creds, mock_build_service, mock_to_thread
+        self,
+        mock_settings,
+        mock_load_creds,
+        mock_build_service,
+        mock_to_thread,
+        ingestion_settings_factory,
     ):
         """未啟用的銀行不被處理。"""
         engine, session_factory = await _create_test_session()
@@ -141,7 +147,12 @@ class TestMultiBankProcessing:
             )
             await session.commit()
 
-            mock_settings.return_value = _mock_settings()
+            mock_settings.return_value = ingestion_settings_factory(
+                ingest_lookback_days=120,
+                gmail_credentials_path="/fake/creds.json",
+                gmail_token_path="/fake/token.json",
+                staging_dir="/tmp/test_staging",
+            )
             mock_load_creds.return_value = MagicMock()
             mock_build_service.return_value = MagicMock()
 
@@ -160,7 +171,12 @@ class TestBatchSummary:
     @patch("ccas.ingestor.job.load_credentials")
     @patch("ccas.ingestor.job.get_settings")
     async def test_summary_counts(
-        self, mock_settings, mock_load_creds, mock_build_service, mock_to_thread
+        self,
+        mock_settings,
+        mock_load_creds,
+        mock_build_service,
+        mock_to_thread,
+        ingestion_settings_factory,
     ):
         """驗證 summary 的 staged/skipped/failed 計數。"""
         engine, session_factory = await _create_test_session()
@@ -187,7 +203,12 @@ class TestBatchSummary:
             )
             await session.commit()
 
-            mock_settings.return_value = _mock_settings()
+            mock_settings.return_value = ingestion_settings_factory(
+                ingest_lookback_days=120,
+                gmail_credentials_path="/fake/creds.json",
+                gmail_token_path="/fake/token.json",
+                staging_dir="/tmp/test_staging",
+            )
             mock_load_creds.return_value = MagicMock()
             mock_build_service.return_value = MagicMock()
 
@@ -236,7 +257,12 @@ class TestFaultTolerance:
     @patch("ccas.ingestor.job.load_credentials")
     @patch("ccas.ingestor.job.get_settings")
     async def test_bank_search_failure_continues_others(
-        self, mock_settings, mock_load_creds, mock_build_service, mock_to_thread
+        self,
+        mock_settings,
+        mock_load_creds,
+        mock_build_service,
+        mock_to_thread,
+        ingestion_settings_factory,
     ):
         """某家銀行搜尋失敗，其他銀行仍正常處理。"""
         engine, session_factory = await _create_test_session()
@@ -252,7 +278,12 @@ class TestFaultTolerance:
                 )
             await session.commit()
 
-            mock_settings.return_value = _mock_settings()
+            mock_settings.return_value = ingestion_settings_factory(
+                ingest_lookback_days=120,
+                gmail_credentials_path="/fake/creds.json",
+                gmail_token_path="/fake/token.json",
+                staging_dir="/tmp/test_staging",
+            )
             mock_load_creds.return_value = MagicMock()
             mock_build_service.return_value = MagicMock()
 
