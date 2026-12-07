@@ -47,6 +47,9 @@ Cloud Console 取得 `credentials.json`，並使用 `/setup/gmail` Web flow 完�
 > CLI fallback 可另外建立 **Desktop app** client；Web flow 建議使用 Web application，redirect URI
 > 才能明確綁到 `/setup/gmail/callback`。
 
+> 無 Docker（supervisord）安裝的 redirect URI 與 `PUBLIC_BASE_URL` 設定，見
+> [`non-docker-agent-host.md` 的 Onboarding UI](non-docker-agent-host.md#onboarding-ui)。
+
 ---
 
 ## B. 取得 `token.json`（首次 OAuth 授權）
@@ -143,6 +146,9 @@ CLI fallback 則刪除 token.json + 重跑 `gmail_auth`。
 代表 Google OAuth client 沒有加入目前 CCAS 顯示的 callback URL。回到
 Google Cloud Console → APIs & Services → Credentials → 你的 OAuth client →
 Authorized redirect URIs，加入 `/setup/gmail` 頁面顯示的完整 redirect URI。
+
+實際送給 Google 的是 `PUBLIC_BASE_URL` 加 `/setup/gmail/callback`；若與頁面顯示值不同，以
+`PUBLIC_BASE_URL` 為準，並讓瀏覽器 origin 與它一致（含 `127.0.0.1` 與 `localhost` 的差別）。
 
 ---
 

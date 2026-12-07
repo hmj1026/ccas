@@ -16,6 +16,9 @@ Frontend 與 Telegram bot 不由這組 service manager 管理。MCP client 設�
 [`mcp-installation.md`](mcp-installation.md)；MCP-only 依賴見
 [`non-docker-agent-host.md`](non-docker-agent-host.md)。
 
+Frontend 需自行另外執行與保活；登入頁、redirect URI 與 `PUBLIC_BASE_URL` 的設定見
+[`non-docker-agent-host.md` 的 Onboarding UI](non-docker-agent-host.md#onboarding-ui)。
+
 ## 前置條件
 
 在 repository root 執行：
