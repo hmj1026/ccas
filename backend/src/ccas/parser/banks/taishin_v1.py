@@ -97,14 +97,15 @@ _RE_TAISHIN_TXN_REAL = re.compile(
     re.MULTILINE,
 )
 _RE_TAISHIN_AMOUNT_LIKE = re.compile(r"(?<!\w)[+-]?[\d,]+(?:\.\d+)?(?!\w)")
-_TAISHIN_SUMMARY_LABELS = (
+_TAISHIN_TITLE_LINES = (
     "台新銀行",
     "信用卡帳單",
     "信用卡電子帳單",
     "Taishin Bank Credit Card Statement",
-    "月份帳單",
-    "親愛的測試客戶先生您好",
     "帳務資訊",
+)
+_TAISHIN_SUMMARY_LABELS = (
+    "月份帳單",
     "帳單結帳日",
     "上期帳單結帳日",
     "繳款截止日",
@@ -131,9 +132,11 @@ _TAISHIN_REAL_TRANSACTION_HEADER_LABELS = (
 
 
 def _is_taishin_summary_line(line: str) -> bool:
-    """Check known statement labels by substring, ignoring extracted spacing."""
+    """Check exact statement titles or caption labels, ignoring extracted spacing."""
     normalized_line = re.sub(r"\s+", "", line)
     return any(
+        normalized_line == re.sub(r"\s+", "", title) for title in _TAISHIN_TITLE_LINES
+    ) or any(
         re.sub(r"\s+", "", label) in normalized_line
         for label in _TAISHIN_SUMMARY_LABELS
     )
@@ -150,7 +153,7 @@ def _is_taishin_transaction_header_line(line: str) -> bool:
 
 
 def _is_taishin_merchant_name_candidate(line: str) -> bool:
-    """Return whether a non-dated line can name a merchant-less transaction."""
+    """Return whether a line can serve as a merchant or merchant suffix."""
     return bool(
         line
         and _RE_TAISHIN_TXN_REAL.match(line) is None
@@ -434,10 +437,11 @@ def _extract_transactions_real(
     Processes each page line by line so we can track the currently-active
     card (header line ``(卡號末四碼:1234)``) and attach it to following
     transaction rows. Merchant-less rows use the preceding line only when it
-    is not a dated row or card/table header, contains no amount-like number,
-    and does not match the shared :data:`_TAISHIN_SUMMARY_LABELS` list. Only
-    rows with such a valid name may append at most one eligible following line,
-    which uses that same list. Uses
+    passes the shared merchant-text predicate: title lines must match exactly
+    after whitespace normalization, caption labels match by substring, and
+    amount-like lines, card headers, dated rows, and transaction column headers
+    are rejected. A valid name may append at most one following line that
+    passes the same predicate, unless that line belongs to the next row. Uses
     :data:`_RE_TAISHIN_TXN_REAL`, which tolerates FX trailers and country codes
     after the NT amount.
     """
@@ -478,11 +482,7 @@ def _extract_transactions_real(
                         and _is_taishin_merchant_name_candidate(following_line)
                     )
                     if (
-                        following_line
-                        and _RE_TAISHIN_TXN_REAL.match(following_line) is None
-                        and _RE_TAISHIN_CARD_LAST4.search(following_line) is None
-                        and _RE_TAISHIN_AMOUNT_LIKE.search(following_line) is None
-                        and not _is_taishin_summary_line(following_line)
+                        _is_taishin_merchant_name_candidate(following_line)
                         and not following_line_belongs_to_next_row
                     ):
                         merchant_override = f"{merchant_override} {following_line}"

@@ -49,7 +49,6 @@ _TAISHIN_NON_MERCHANT_TEST_LINES = (
     "信用卡電子帳單",
     "Taishin Bank Credit Card Statement",
     "月份帳單",
-    "親愛的測試客戶先生您好",
     "帳務資訊",
     "帳 務 資 訊",
     "帳單結帳日",
@@ -592,6 +591,33 @@ class TestRealPdfFormat:
         assert len(txns) == 1
         assert txns[0].merchant == ""
 
+    def test_real_brand_mention_in_payment_description_is_recovered_for_negative_row(
+        self,
+    ):
+        parser = _make_parser()
+        page = make_mock_page("台新銀行自動扣繳\n115/10/27 115/10/27 -9,999\n")
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2026,
+        )
+
+        assert len(txns) == 1
+        assert txns[0].merchant == "台新銀行自動扣繳"
+        assert txns[0].amount == -9999
+
+    def test_real_title_line_is_not_recovered_as_merchant(self):
+        parser = _make_parser()
+        page = make_mock_page("台新銀行\n115/10/27 115/10/27 999\n")
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2026,
+        )
+
+        assert len(txns) == 1
+        assert txns[0].merchant == ""
+
     def test_real_interest_line_is_rejected_without_suffix_recovery(self):
         parser = _make_parser()
         page = make_mock_page("循環信用利息 322\n114/10/01 114/10/01 100 TW\nTAIPEI\n")
@@ -616,7 +642,7 @@ class TestRealPdfFormat:
         assert len(txns) == 1
         assert txns[0].merchant == ""
 
-    def test_real_column_header_that_fails_next_name_check_is_suffix_candidate(self):
+    def test_real_column_header_is_not_appended_as_suffix(self):
         parser = _make_parser()
         column_header = (
             "消費日 入帳起息日消費明細 新臺幣金額 外幣折算日 消費地 幣別 外幣金額"
@@ -634,7 +660,7 @@ class TestRealPdfFormat:
         )
 
         assert len(txns) == 2
-        assert [txn.merchant for txn in txns] == [f"商家A {column_header}", ""]
+        assert [txn.merchant for txn in txns] == ["商家A", ""]
         assert [txn.amount for txn in txns] == [100, 200]
 
     def test_real_wrapped_name_rule_keeps_fx_fragment_and_summary_label(self):
