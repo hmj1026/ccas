@@ -2,6 +2,13 @@
 set -euo pipefail
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
+# git exports GIT_DIR (and friends) to hooks run from a linked worktree. Left in
+# place, every git command the checks start in another directory, such as the
+# fixture repositories of tests/scripts, acts on this repository instead. The
+# hook's own git calls resolve the repository from the working directory.
+cd "$REPO_ROOT"
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars)
 RUN_BACKEND="${RUN_BACKEND:-1}"
 RUN_FRONTEND="${RUN_FRONTEND:-1}"
 
