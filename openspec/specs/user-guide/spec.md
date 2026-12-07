@@ -44,7 +44,7 @@ TBD - created by archiving change local-ops-overhaul. Update Purpose after archi
 #### Scenario: 舊文件不再存在
 
 - **WHEN** 變更完成後
-- **THEN** `docs/beginner-setup-guide.md` SHALL 不存在於專案中，`CLAUDE.md` 中的引用 SHALL 更新為新文件路徑
+- **THEN** `docs/beginner-setup-guide.md` SHALL 不存在於專案中，`AGENTS.md` 中的引用 SHALL 更新為新文件路徑
 
 ### Requirement: user-guide SHALL 說明 FUBON 自動下載設定與免責聲明
 

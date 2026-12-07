@@ -24,34 +24,34 @@ instructions SHALL remain in versioned root files and `docs/`.
 - **WHEN** executing `for path in .claude/settings.json .codex/skills/example .cursor/rules/example .gemini/skills/example .agents/skills/example .agent/example .gitnexus/meta.json skills-lock.json; do git check-ignore -q -- "$path" || exit 1; done`
 - **THEN** the command succeeds for every path
 
-### Requirement: CLAUDE.md does not reference unavailable project skills (F2)
+### Requirement: AGENTS.md does not reference unavailable project skills (F2)
 
-CLAUDE.md SHALL only reference skills supplied by the runtime catalog or
+AGENTS.md SHALL only reference skills supplied by the runtime catalog or
 documented project workflows; obsolete `ccas-dev-commands`,
 `ccas-env-config`, `ccas-qa-acceptance`, and `ccas-tech-stack` references SHALL
 be absent.
 
 #### Scenario: Obsolete skill references are absent
 
-- **WHEN** executing `git grep -n -E 'ccas-dev-commands|ccas-env-config|ccas-qa-acceptance|ccas-tech-stack' -- CLAUDE.md`
+- **WHEN** executing `git grep -n -E 'ccas-dev-commands|ccas-env-config|ccas-qa-acceptance|ccas-tech-stack' -- AGENTS.md`
 - **THEN** the command produces no output
 
-### Requirement: CLAUDE.md does not contain volatile GitNexus statistics (F3)
+### Requirement: AGENTS.md does not contain volatile GitNexus statistics (F3)
 
-CLAUDE.md SHALL not contain concrete GitNexus symbol, relationship, or flow
+AGENTS.md SHALL not contain concrete GitNexus symbol, relationship, or flow
 counts that would drift when the index is rebuilt.
 
 #### Scenario: Volatile statistics are absent
 
-- **WHEN** executing `grep -c '12114\|21142' CLAUDE.md`
+- **WHEN** executing `grep -c '12114\|21142' AGENTS.md`
 - **THEN** the output is `0`
 
 ### Requirement: Advisory checks are described accurately (F4)
 
-CLAUDE.md SHALL describe `gitnexus_impact` and `gitnexus_detect_changes` as
+AGENTS.md SHALL describe `gitnexus_impact` and `gitnexus_detect_changes` as
 advisory checks when no repository hook enforces them.
 
 #### Scenario: No false mandatory wording
 
-- **WHEN** executing `grep -c 'MUST run impact analysis\|MUST run .gitnexus_detect_changes' CLAUDE.md`
+- **WHEN** executing `grep -c 'MUST run impact analysis\|MUST run .gitnexus_detect_changes' AGENTS.md`
 - **THEN** the output is `0`

@@ -13,7 +13,7 @@
 
 - `docs/CODEMAPS/current-implementation.md`：runtime as-built 行為的入口
 - `openspec/specs/`：需求意圖與已接受設計，可能保留歷史命名
-- `CLAUDE.md`：開發流程、指令與 repo 工作方式的 SSOT
+- `AGENTS.md`：開發流程、指令與 repo 工作方式的 SSOT（`CLAUDE.md` 為指向它的 symlink）
 - `docs/notion.md`：產品方向、階段目標、現況摘要
 
 ---

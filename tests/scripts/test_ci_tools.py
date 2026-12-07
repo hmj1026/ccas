@@ -130,6 +130,27 @@ class PlanTests(unittest.TestCase):
         self.commit()
         self.assertTrue(any("symlink" in error for error in load("check_docs").check(self.root)))
 
+    def test_symlink_to_tracked_document_in_repository_is_accepted(self):
+        (self.root / "AGENTS.md").write_text("[readme](README.md)\n")
+        (self.root / "CLAUDE.md").symlink_to("AGENTS.md")
+        self.commit()
+        self.assertEqual(load("check_docs").check(self.root), [])
+
+    def test_symlink_to_missing_untracked_or_non_file_target_is_rejected(self):
+        (self.root / "docs").mkdir()
+        (self.root / "docs" / "guide.md").write_text("guide\n")
+        (self.root / "missing.md").symlink_to("nowhere.md")
+        (self.root / "dir.md").symlink_to("docs")
+        self.commit()
+        (self.root / "untracked-target.md").write_text("local\n")
+        (self.root / "untracked.md").symlink_to("untracked-target.md")
+        self.git("add", "untracked.md")
+        self.git("-c", "core.hooksPath=/dev/null", "commit", "-qm", "link")
+        errors = load("check_docs").check(self.root)
+        for name in ["missing.md", "dir.md", "untracked.md"]:
+            with self.subTest(name=name):
+                self.assertTrue(any(error.startswith(f"{name}: symlink") for error in errors))
+
     def test_parenthesized_links_and_inline_examples(self):
         (self.root / "terms(v2).md").write_text("# Terms\n")
         (self.root / "README.md").write_text(

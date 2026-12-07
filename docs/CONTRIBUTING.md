@@ -5,7 +5,7 @@
 開始貢獻前請先閱讀：
 
 - [開發者指南](developer-guide.md) — 環境設定、架構總覽、測試流程
-- [CLAUDE.md](../CLAUDE.md) — 專案 SSOT：技術棧、指令、OpenSpec 工作流
+- [AGENTS.md](../AGENTS.md) — 專案 SSOT：技術棧、指令、OpenSpec 工作流（`CLAUDE.md` 為指向它的 symlink）
 
 ## 分支策略
 
