@@ -200,9 +200,10 @@ class FubonV1Parser(BankParser):
         # The FUBON tabular header is authoritative when present.
         match = _RE_FUBON_BILLING_MONTH.search(text)
         if match:
-            roc_year = int(match.group(1))
             month = int(match.group(2))
-            return f"{roc_year + _ROC_OFFSET}-{month:02d}"
+            if 1 <= month <= 12:
+                roc_year = int(match.group(1))
+                return f"{roc_year + _ROC_OFFSET}-{month:02d}"
         # Fall back to generic Western year-month text.
         match = _RE_BILLING_MONTH.search(text)
         if match:

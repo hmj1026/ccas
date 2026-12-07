@@ -428,6 +428,34 @@ class TestWriteParsedStatement:
             for message in warnings
         )
 
+    async def test_collision_with_matching_statement_data_does_not_log_warning(
+        self, db_session, caplog
+    ):
+        existing_bill = await _seed_existing_bill(db_session)
+        existing_bill.file_path = "/data/staging/CTBC/msg-001_bill.pdf"
+        attachment = _make_attachment(
+            "decrypted",
+            message_id="msg-002",
+            attachment_id="att-002",
+            staged_path="/data/staging/CTBC/msg-002_bill.pdf",
+        )
+        db_session.add(attachment)
+        await db_session.flush()
+        parse_result = replace(_make_parse_result(), total_amount=1)
+
+        with caplog.at_level(logging.WARNING, logger="ccas.parser.staging"):
+            await write_parsed_statement(
+                db_session,
+                attachment,
+                parse_result,
+                file_path="/data/staging/CTBC/msg-002_bill.pdf",
+                force=False,
+            )
+
+        assert not [
+            record for record in caplog.records if record.levelno == logging.WARNING
+        ]
+
     async def test_force_reparse_of_same_statement_does_not_log_mismatch(
         self, db_session, caplog
     ):
