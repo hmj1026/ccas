@@ -204,6 +204,19 @@ redis-cli ping
 `redis://:password@localhost:6379/0`）同步寫入 `REDIS_URL`，不要只設定
 `REDIS_PASSWORD`。
 
+## 首次匯入與載入舊帳單
+
+未指定年份與月份的首次匯入只載入最近 `INGEST_LOOKBACK_DAYS` 天（預設 120 天）。
+要載入更早的帳單時，請每次指定一組 `--year` 和 `--month`，逐月執行 CLI。
+在 repository 根目錄執行以下命令；它會先切到 `backend/` 再啟動 CLI：
+
+```bash
+cd backend
+uv run python -m ccas.pipeline --year YYYY --month MM
+```
+
+可在 `.env` 設定 `INGEST_LOOKBACK_DAYS=0` 取消未指定月份時的日期限制。
+
 ## Frontend 的 Node、pnpm 與 Corepack
 
 只有要在同一台 host 開發或提供 frontend 時才需要這一節。專案以 Node.js 22+

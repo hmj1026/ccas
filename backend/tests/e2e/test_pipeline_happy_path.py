@@ -47,6 +47,7 @@ class TestIngestStage:
         )
 
         mock_settings = MagicMock()
+        mock_settings.ingest_lookback_days = 120
         mock_settings.staging_dir = staging_dir
 
         with (

@@ -10,6 +10,7 @@ from ccas.config import Settings
 def settings(monkeypatch):
     """Minimal Settings with only required fields."""
     monkeypatch.setenv("API_TOKEN", "test-token")
+    monkeypatch.delenv("INGEST_LOOKBACK_DAYS", raising=False)
     return Settings(_env_file=None)
 
 
@@ -66,11 +67,31 @@ class TestDocumentedDefaults:
     def test_fubon_manual_staging_dir_default(self, settings):
         assert settings.fubon_manual_staging_dir.endswith("manual-staging/FUBON")
 
+    def test_ingest_lookback_days_default(self, settings):
+        assert settings.ingest_lookback_days == 120
+
+    def test_ingest_lookback_days_zero_is_allowed(self, monkeypatch):
+        monkeypatch.setenv("API_TOKEN", "test-token")
+        monkeypatch.setenv("INGEST_LOOKBACK_DAYS", "0")
+        assert Settings(_env_file=None).ingest_lookback_days == 0
+
+    def test_ingest_lookback_days_accepts_field_name(self, monkeypatch):
+        monkeypatch.setenv("API_TOKEN", "test-token")
+        monkeypatch.delenv("INGEST_LOOKBACK_DAYS", raising=False)
+        settings = Settings(_env_file=None, ingest_lookback_days=3)
+        assert settings.ingest_lookback_days == 3
+
 
 class TestRequiredFields:
     def test_api_token_required(self, monkeypatch):
         monkeypatch.delenv("API_TOKEN", raising=False)
         with pytest.raises(ValidationError):
+            Settings(_env_file=None)
+
+    def test_negative_ingest_lookback_days_names_setting(self, monkeypatch):
+        monkeypatch.setenv("API_TOKEN", "test-token")
+        monkeypatch.setenv("INGEST_LOOKBACK_DAYS", "-1")
+        with pytest.raises(ValidationError, match="INGEST_LOOKBACK_DAYS"):
             Settings(_env_file=None)
 
 

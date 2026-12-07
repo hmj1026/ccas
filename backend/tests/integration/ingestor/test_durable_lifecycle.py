@@ -154,6 +154,7 @@ def _patch_ingestion_inputs(
         gmail_credentials_path="/unused/credentials.json",
         gmail_token_path="/unused/token.json",
         staging_dir=str(staging_dir),
+        ingest_lookback_days=120,
         get_bank_credential=lambda _bank, _key: "",
     )
     messages = _messages_for_source(source)
