@@ -211,6 +211,139 @@ class TestExtractTransactions:
         assert txns[0].posting_date is None
         assert txns[0].card_last4 is None
 
+    def test_extracts_short_date_table_with_trailing_columns(self):
+        parser = _make_parser()
+        header = [
+            "消費日",
+            "入帳日",
+            "交易說明",
+            "新臺幣金額",
+            "卡號末四碼",
+            "交易代碼",
+            "國家",
+            "幣別",
+            "外幣金額",
+            "外幣日期",
+        ]
+        table = [
+            header,
+            [
+                "12/29",
+                "12/30",
+                "年末超市",
+                "1,200",
+                "1234",
+                "5678",
+                "TW",
+                "TWD",
+                "",
+                "",
+            ],
+            [
+                "01/03",
+                "01/04",
+                "海外商店",
+                "980",
+                "1234",
+                "5678",
+                "JP",
+                "JPY",
+                "6,500",
+                "12/31",
+            ],
+            [
+                "01/05",
+                "01/06",
+                "退款商店",
+                "-200",
+                "1234",
+                "5678",
+                "TW",
+                "TWD",
+                "",
+                "",
+            ],
+            ["", "", "繳款小計", "-1,980", "", "", "", "", "", ""],
+        ]
+        page = make_mock_page("", tables=[table])
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]), 2026, 1
+        )
+
+        assert [
+            (item.trans_date, item.posting_date, item.merchant, item.amount)
+            for item in txns
+        ] == [
+            (date(2025, 12, 29), date(2025, 12, 30), "年末超市", 1200),
+            (date(2026, 1, 3), date(2026, 1, 4), "海外商店", 980),
+            (date(2026, 1, 5), date(2026, 1, 6), "退款商店", -200),
+        ]
+        assert txns[0].card_last4 == "1234"
+
+    @pytest.mark.parametrize("card_last4", ["1234", ""])
+    def test_dated_table_payment_subtotal_is_skipped_without_warning(
+        self, card_last4, caplog
+    ):
+        parser = _make_parser()
+        header = [
+            "消費日",
+            "入帳日",
+            "交易說明",
+            "新臺幣金額",
+            "卡號末四碼",
+            "交易代碼",
+            "國家",
+            "幣別",
+        ]
+        row = [
+            "01/05",
+            "01/05",
+            "繳款小計",
+            "-5,000",
+            card_last4,
+            "5678",
+            "TW",
+            "TWD",
+        ]
+        page = make_mock_page("", tables=[[header, row]])
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]), 2026, 1
+        )
+
+        assert txns == ()
+        assert "跳過無法解析的交易行" not in caplog.text
+
+    @pytest.mark.parametrize(
+        ("row", "expected_merchant", "expected_amount"),
+        [
+            (
+                ["01/05", "01/06", "legacy-card", "SHOP", "1234", "5678", "TW", "TWD"],
+                "SHOP",
+                1234,
+            ),
+            (
+                ["01/05", "01/06", "legacy-card", "1234", "5678", "xx", "TW", "TWD"],
+                "1234",
+                5678,
+            ),
+        ],
+    )
+    def test_legacy_wide_row_with_four_digit_amount_uses_legacy_columns(
+        self, row, expected_merchant, expected_amount
+    ):
+        page = make_mock_page("", tables=[[CATHAY_TABLE_HEADER_ROW, row]])
+
+        txns = _make_parser()._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]), 2026, 1
+        )
+
+        assert len(txns) == 1
+        assert txns[0].merchant == expected_merchant
+        assert txns[0].amount == expected_amount
+        assert txns[0].card_last4 is None
+
     def test_text_line_extraction_full_format(self):
         parser = _make_parser()
         text = "2026/03/02  2026/03/04  全家便利商店  180\n"
@@ -405,3 +538,88 @@ class TestExtractTransactionsTextMultiPage:
         items = _extract_transactions_text([page1, page2], 2026)
         assert len(items) == 1
         assert items[0].merchant == "誠品書店"
+
+
+class TestShortDateTextTransactions:
+    @pytest.mark.parametrize("trailing_columns", ["1234 5678 TW TWD", "5678 TW TWD"])
+    def test_dated_payment_subtotal_is_skipped_without_warning(
+        self, trailing_columns, caplog
+    ):
+        text = f"01/05 01/05 繳款小計 -5,000 {trailing_columns}\n"
+
+        items = _extract_transactions_text([make_mock_page(text)], 2026, 1)
+
+        assert items == []
+        assert "跳過無法解析的交易行" not in caplog.text
+
+    def test_extracts_amount_with_thousands_separator(self):
+        text = "01/02 01/03 LOCAL SHOP 1,234 1234 5678 TW TWD\n"
+
+        items = _extract_transactions_text([make_mock_page(text)], 2026, 1)
+
+        assert len(items) == 1
+        assert items[0].merchant == "LOCAL SHOP"
+        assert items[0].amount == 1234
+
+    def test_description_can_contain_digits_and_spaces(self):
+        text = "01/02 01/03 FOO 2024 99 1234 5678 TW TWD\n"
+
+        items = _extract_transactions_text([make_mock_page(text)], 2026, 1)
+
+        assert len(items) == 1
+        assert items[0].merchant == "FOO 2024"
+        assert items[0].amount == 99
+
+    def test_foreign_currency_row_uses_twd_amount_and_captures_card(self):
+        text = "01/02 01/03 FOREIGN SHOP 980 1234 5678 JP JPY 6,500 12/31\n"
+
+        items = _extract_transactions_text([make_mock_page(text)], 2026, 1)
+
+        assert len(items) == 1
+        assert items[0].merchant == "FOREIGN SHOP"
+        assert items[0].amount == 980
+        assert items[0].card_last4 == "1234"
+
+    def test_row_without_card_last4_still_extracts(self):
+        text = "01/02 01/03 NO CARD 99 5678 TW TWD\n"
+
+        items = _extract_transactions_text([make_mock_page(text)], 2026, 1)
+
+        assert len(items) == 1
+        assert items[0].merchant == "NO CARD"
+        assert items[0].amount == 99
+        assert items[0].card_last4 is None
+
+    def test_refund_row_preserves_negative_amount(self):
+        text = "01/04 01/05 退款商店 -200 1234 5678 TW TWD\n"
+
+        items = _extract_transactions_text([make_mock_page(text)], 2026, 1)
+
+        assert len(items) == 1
+        assert items[0].amount == -200
+
+    def test_unpadded_short_date_is_parsed(self):
+        text = "1/6 01/06 SHORTDATE 99 1234 5678 TW TWD\n"
+
+        items = _extract_transactions_text([make_mock_page(text)], 2026, 1)
+
+        assert len(items) == 1
+        assert items[0].trans_date == date(2026, 1, 6)
+        assert items[0].merchant == "SHORTDATE"
+
+    def test_december_transaction_uses_previous_year(self):
+        text = "12/29 12/30 YEAR END 100 1234 5678 TW TWD\n"
+
+        items = _extract_transactions_text([make_mock_page(text)], 2026, 1)
+
+        assert len(items) == 1
+        assert items[0].trans_date == date(2025, 12, 29)
+        assert items[0].posting_date == date(2025, 12, 30)
+
+    def test_invalid_matched_short_date_is_logged(self, caplog):
+        text = "13/40 13/40 INVALID DATE 100 1234 5678 TW TWD\n"
+
+        items = _extract_transactions_text([make_mock_page(text)], 2026, 1)
+
+        assert items == []
+        assert "跳過無法解析的交易行" in caplog.text

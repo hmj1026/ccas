@@ -9,14 +9,22 @@ from __future__ import annotations
 import logging
 import re
 from datetime import date
-from pathlib import Path
 
 import pdfplumber
 import pdfplumber.page
 
-from ccas.parser.base import BankParser, ParseError
-from ccas.parser.dates import ROC_OFFSET, parse_mmdd, parse_slash_date
-from ccas.parser.refund_utils import REFUND_LINE_PREFIXES, is_refund_merchant
+from ccas.parser.base import BankParser, ParseError, PdfInput
+from ccas.parser.dates import (
+    ROC_OFFSET,
+    parse_labelled_closing_date,
+    parse_mmdd,
+    parse_slash_date,
+)
+from ccas.parser.refund_utils import (
+    REFUND_LINE_PREFIXES,
+    is_refund_merchant,
+    parse_optional_amount,
+)
 from ccas.parser.registry import registry
 from ccas.parser.result import ParseResult, TransactionItem
 
@@ -41,6 +49,10 @@ _RE_TOTAL_AMOUNT = re.compile(
 # columns following the 臺幣 literal, with the 6th being 本期應繳總金額 (index 5).
 _RE_SUMMARY_ROW = re.compile(
     r"臺幣\s+([\d,]+)\s+([\d,]+)\s+([\d,]+)\s+([\d,]+)\s+([\d,]+)\s+([\d,]+)\s+([\d,]+)"
+)
+_RE_SINOPAC_MIN_PAYMENT = re.compile(
+    r"本期最低應繳金額[^\n]*\r?\n[ \t]*臺幣[ \t]+"
+    r"([+-]?[\d,]+(?:[ \t]+[+-]?[\d,]+)*)"
 )
 # Zero-balance historical bills carry this marker and have no due date / amount.
 _ZERO_BALANCE_MARKER = "無需繳款"
@@ -120,13 +132,25 @@ def _parse_mmdd(raw: str, year: int, billing_month_num: int = 0) -> date | None:
     return parse_mmdd(raw, year, billing_month_num)
 
 
+def _extract_min_payment(text: str) -> int | None:
+    match = _RE_SINOPAC_MIN_PAYMENT.search(text)
+    if match is None:
+        return None
+    amounts = match.group(1).split()
+    return parse_optional_amount(amounts[-1]) if amounts else None
+
+
+def _extract_closing_date(text: str) -> date | None:
+    return parse_labelled_closing_date(text, "結帳日")
+
+
 class SinopacV1Parser(BankParser):
     """永豐銀行信用卡帳單 v1 parser。"""
 
     bank_code = "SINOPAC"
     version = "v1"
 
-    def can_parse(self, pdf_path: Path) -> bool:
+    def can_parse(self, pdf_path: PdfInput) -> bool:
         """Check if PDF is a SinoPac credit card statement."""
         try:
             with pdfplumber.open(pdf_path) as pdf:
@@ -138,11 +162,14 @@ class SinopacV1Parser(BankParser):
             logger.debug("無法開啟 PDF: %s", pdf_path, exc_info=True)
             return False
 
-    def parse(self, pdf_path: Path) -> ParseResult:
+    def parse(self, pdf_path: PdfInput) -> ParseResult:
         """Parse SinoPac statement PDF into structured result."""
         with pdfplumber.open(pdf_path) as pdf:
             pages = pdf.pages
-            billing_month, total_amount, due_date = self._extract_summary(pages)
+            summary_text = "\n".join(page.extract_text() or "" for page in pages)
+            billing_month, total_amount, due_date = self._extract_summary(
+                pages, full_text=summary_text
+            )
             billing_year = int(billing_month.split("-")[0])
             billing_month_num = int(billing_month.split("-")[1])
             transactions = self._extract_transactions(
@@ -155,6 +182,8 @@ class SinopacV1Parser(BankParser):
             total_amount=total_amount,
             due_date=due_date,
             transactions=transactions,
+            min_payment=_extract_min_payment(summary_text),
+            closing_date=_extract_closing_date(summary_text),
         )
 
     def _identify(self, text: str) -> bool:
@@ -162,7 +191,7 @@ class SinopacV1Parser(BankParser):
         return all(kw in text for kw in _SINOPAC_KEYWORDS)
 
     def _extract_summary(
-        self, pages: list[pdfplumber.page.Page]
+        self, pages: list[pdfplumber.page.Page], *, full_text: str | None = None
     ) -> tuple[str, int, date]:
         """Extract billing_month, total_amount, due_date from page text.
 
@@ -172,7 +201,8 @@ class SinopacV1Parser(BankParser):
                 is an old no-activity bill that intentionally omits due date
                 and amount.
         """
-        full_text = "\n".join(page.extract_text() or "" for page in pages)
+        if full_text is None:
+            full_text = "\n".join(page.extract_text() or "" for page in pages)
 
         if _ZERO_BALANCE_MARKER in full_text:
             raise ParseError(

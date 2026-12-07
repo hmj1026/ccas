@@ -36,6 +36,18 @@ const WARN_RESPONSE = {
       created_at: '2026-03-16T00:00:00',
     },
     {
+      id: 3,
+      bank_code: 'FUBON',
+      bank_name: '富邦',
+      status: 'fetch_credentials_missing',
+      original_filename: 'fubon-2026-04.pdf',
+      message_date: '2026-04-15T00:00:00',
+      error_reason:
+        'fetch_credentials_missing: 設定 FUBON_NATIONAL_ID 與 FUBON_ROC_BIRTHDAY',
+      source_type: 'web_fetch',
+      created_at: '2026-04-16T00:00:00',
+    },
+    {
       id: 2,
       bank_code: 'CTBC',
       bank_name: '中國信託',
@@ -48,7 +60,7 @@ const WARN_RESPONSE = {
     },
   ],
   message: '',
-  pagination: { page: 1, page_size: 100, total: 2, total_pages: 1 },
+  pagination: { page: 1, page_size: 100, total: 3, total_pages: 1 },
 }
 
 beforeEach(() => {
@@ -76,9 +88,10 @@ describe('StagedAttachmentsWarning', () => {
     renderWithProviders(<StagedAttachmentsWarning />)
 
     await waitFor(() => {
-      expect(screen.getByText(/需要注意的附件（2 筆）/)).toBeInTheDocument()
+      expect(screen.getByText(/需要注意的附件（3 筆）/)).toBeInTheDocument()
     })
     expect(screen.getByText(/連結已失效 1/)).toBeInTheDocument()
+    expect(screen.getByText(/未設定 FUBON 登入資料 1/)).toBeInTheDocument()
     expect(screen.getByText(/下載失敗 1/)).toBeInTheDocument()
   })
 
@@ -106,7 +119,7 @@ describe('StagedAttachmentsWarning', () => {
     expect(
       document.getElementById('staged-attachments-panel'),
     ).not.toHaveAttribute('hidden')
-    expect(screen.getByText('富邦')).toBeInTheDocument()
+    expect(screen.getAllByText('富邦')).toHaveLength(2)
     expect(screen.getByText('fubon-2026-03.pdf')).toBeInTheDocument()
     expect(screen.getByText('中國信託')).toBeInTheDocument()
     expect(screen.getByText('ctbc-2026-02.pdf')).toBeInTheDocument()
@@ -115,6 +128,11 @@ describe('StagedAttachmentsWarning', () => {
     ).toBeInTheDocument()
     expect(
       screen.getByText(/系統嘗試下載失敗/),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        /設定 → 登入憑證.*FUBON_NATIONAL_ID 與 FUBON_ROC_BIRTHDAY；設定完成後，下一次 Ingestion 會自動重試/,
+      ),
     ).toBeInTheDocument()
   })
 
@@ -126,7 +144,8 @@ describe('StagedAttachmentsWarning', () => {
       expect(mockApiGet).toHaveBeenCalledWith(
         '/api/staged-attachments',
         expect.objectContaining({
-          status: 'fetch_expired,failed,parse_failed',
+          status:
+            'fetch_expired,fetch_credentials_missing,failed,parse_failed',
           page_size: 100,
         }),
       )

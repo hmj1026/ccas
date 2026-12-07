@@ -9,14 +9,17 @@ from __future__ import annotations
 import logging
 import re
 from datetime import date
-from pathlib import Path
 
 import pdfplumber
 import pdfplumber.page
 
-from ccas.parser.base import BankParser, ParseError
+from ccas.parser.base import BankParser, ParseError, PdfInput
 from ccas.parser.dates import ROC_OFFSET, parse_mmdd, parse_mmdd_loose, parse_slash_date
-from ccas.parser.refund_utils import is_refund_merchant, parse_amount_cell
+from ccas.parser.refund_utils import (
+    is_refund_merchant,
+    parse_amount_cell,
+    parse_optional_amount,
+)
 from ccas.parser.registry import registry
 from ccas.parser.result import ParseResult, TransactionItem
 
@@ -38,12 +41,27 @@ _RE_ESUN_REAL_BILLING = re.compile(
 )
 # 繳費截止日：2026/04/15 or 繳款截止日：2026-04-15
 _RE_DUE_DATE = re.compile(r"繳[費款]截止日[：:]\s*(\d{4})[/-](\d{1,2})[/-](\d{1,2})")
-# Real ESUN format: "115/04/07 7.88%" (ROC year date followed by interest rate).
-# Use percent-rate as anchor to avoid matching unrelated dates.
-_RE_ESUN_REAL_DUE_DATE = re.compile(r"(\d{2,3})/(\d{1,2})/(\d{1,2})\s+\d+\.\d+\s*%")
+# Real ESUN format: "115/04/07 7.88%" or "2026/12/07 7.88%".
+# Use percent-rate as anchor to avoid matching unrelated dates, and a year
+# boundary so a Gregorian year cannot be partially matched as an ROC year.
+_RE_ESUN_REAL_DUE_DATE = re.compile(
+    r"(?<!\d)(\d{2,3}|\d{4})/(\d{1,2})/(\d{1,2})\s+\d+\.\d+\s*%"
+)
 # Prefer "本期應繳總金額： TWD 26,920" on later pages (real format). The
 # first-pass regex is strict to avoid matching "本期最低應繳金額" header rows.
 _RE_TOTAL_AMOUNT_REAL = re.compile(r"本期應繳總金額[：:]?\s*(?:NT\$?|TWD)\s*([\d,]+)")
+# Summary table fallback: currency, previous balance, new charges, total due,
+# minimum payment. The total due is the third amount following the currency.
+_RE_TOTAL_AMOUNT_REAL_TABLE = re.compile(
+    r"繳款幣別\s+上期未繳餘額\s+本期新增款項\s+本期應繳總金額\s+本期最低應繳金額"
+    r"\s+TWD\s+-?[\d,]+\s+-?[\d,]+\s+([\d,]+)\s+[\d,]+"
+)
+# Real summary table: minimum payment is the fourth amount after the TWD marker.
+_RE_ESUN_MIN_PAYMENT = re.compile(
+    r"繳款幣別[ \t]+上期未繳餘額[ \t]+本期新增款項[ \t]+本期應繳總金額"
+    r"[ \t]+本期最低應繳金額[ \t]*\r?\n"
+    r"[ \t]*TWD[ \t]+-?[\d,]+[ \t]+-?[\d,]+[ \t]+-?[\d,]+[ \t]+([+-]?[\d,]+)"
+)
 # Fallback: legacy synthetic formats like "本期應繳總額：NT$ 12,345".
 _RE_TOTAL_AMOUNT = re.compile(
     r"(?:本期)?應繳(?:總金額|總額|金額)[：:]?\s*(?:NT\$?|TWD)?\s*([\d,]+)"
@@ -64,7 +82,7 @@ _TRANSACTION_HEADER_KEYWORDS = ("交易日", "金額")
 # Real ESUN format: MM/DD MM/DD MERCHANT TWD AMOUNT
 _RE_ESUN_TXN_LINE = re.compile(
     r"^(\d{1,2}/\d{1,2})\s+(\d{1,2}/\d{1,2})\s+"
-    r"(.+?)\s+TWD\s+(-?[\d,]+)\s*$",
+    r"(.+?)(?:\s+TWD\s+[\d,]+)?\s+TWD\s+(-?[\d,]+)\s*$",
     re.MULTILINE,
 )
 # Single-date refund/payment row (e.g. "03/09 感謝您辦理本行自動轉帳繳款！ TWD -10,615")
@@ -102,13 +120,18 @@ def _parse_mmdd(raw: str, billing_year: int, billing_month_num: int = 0) -> date
     return parse_mmdd(raw, billing_year, billing_month_num)
 
 
+def _extract_min_payment(text: str) -> int | None:
+    match = _RE_ESUN_MIN_PAYMENT.search(text)
+    return parse_optional_amount(match.group(1)) if match else None
+
+
 class EsunV1Parser(BankParser):
     """玉山銀行信用卡帳單 v1 parser。"""
 
     bank_code = "ESUN"
     version = "v1"
 
-    def can_parse(self, pdf_path: Path) -> bool:
+    def can_parse(self, pdf_path: PdfInput) -> bool:
         """Check if PDF is an E.SUN credit card statement.
 
         Scans all pages because some ESUN bills only mention "玉山銀行" on
@@ -124,11 +147,14 @@ class EsunV1Parser(BankParser):
             logger.debug("無法開啟 PDF: %s", pdf_path, exc_info=True)
             return False
 
-    def parse(self, pdf_path: Path) -> ParseResult:
+    def parse(self, pdf_path: PdfInput) -> ParseResult:
         """Parse E.SUN statement PDF into structured result."""
         with pdfplumber.open(pdf_path) as pdf:
             pages = pdf.pages
-            billing_month, total_amount, due_date = self._extract_summary(pages)
+            summary_text = "\n".join(page.extract_text() or "" for page in pages)
+            billing_month, total_amount, due_date = self._extract_summary(
+                pages, full_text=summary_text
+            )
             billing_year = int(billing_month.split("-")[0])
             billing_month_num = int(billing_month.split("-")[1])
             transactions = self._extract_transactions(
@@ -141,6 +167,7 @@ class EsunV1Parser(BankParser):
             total_amount=total_amount,
             due_date=due_date,
             transactions=transactions,
+            min_payment=_extract_min_payment(summary_text),
         )
 
     def _identify(self, text: str) -> bool:
@@ -148,18 +175,24 @@ class EsunV1Parser(BankParser):
         return all(kw in text for kw in _ESUN_KEYWORDS)
 
     def _extract_summary(
-        self, pages: list[pdfplumber.page.Page]
+        self, pages: list[pdfplumber.page.Page], *, full_text: str | None = None
     ) -> tuple[str, int, date]:
         """Extract billing_month, total_amount, due_date from page text.
 
         Raises:
             ParseError: If any mandatory summary field is missing.
         """
-        full_text = "\n".join(page.extract_text() or "" for page in pages)
+        if full_text is None:
+            full_text = "\n".join(page.extract_text() or "" for page in pages)
 
-        # Zero-balance historical bills have no due date or amount and are
-        # marked with "無需繳款". Skip as not-an-error.
-        if "無需繳款" in full_text:
+        has_zero_balance_marker = "無需繳款" in full_text
+        total_amount = (
+            self._extract_total_amount(full_text) if has_zero_balance_marker else None
+        )
+
+        # "無需繳款" also appears in a standing delivery footnote. Treat it as
+        # a zero-balance marker only when no positive total can be extracted.
+        if has_zero_balance_marker and (total_amount is None or total_amount <= 0):
             raise ParseError(
                 "zero-balance historical bill",
                 reason="ESUN 無消費帳單無 due_date 與金額，略過",
@@ -173,7 +206,8 @@ class EsunV1Parser(BankParser):
         if due_date is None:
             raise ParseError("帳單摘要缺失", reason="找不到繳費截止日")
 
-        total_amount = self._extract_total_amount(full_text)
+        if total_amount is None:
+            total_amount = self._extract_total_amount(full_text)
         if total_amount is None:
             raise ParseError("帳單摘要缺失", reason="找不到應繳總額")
 
@@ -217,18 +251,18 @@ class EsunV1Parser(BankParser):
         # the percent-rate to avoid matching unrelated dates.
         match = _RE_ESUN_REAL_DUE_DATE.search(text)
         if match:
-            roc_year = int(match.group(1))
-            if roc_year < 200:
-                return date(
-                    roc_year + _ROC_OFFSET,
-                    int(match.group(2)),
-                    int(match.group(3)),
-                )
+            year = int(match.group(1))
+            if year < 200:
+                year += _ROC_OFFSET
+            return date(year, int(match.group(2)), int(match.group(3)))
         return None
 
     def _extract_total_amount(self, text: str) -> int | None:
         """Extract total payable amount from text."""
         match = _RE_TOTAL_AMOUNT_REAL.search(text)
+        if match:
+            return int(match.group(1).replace(",", ""))
+        match = _RE_TOTAL_AMOUNT_REAL_TABLE.search(text)
         if match:
             return int(match.group(1).replace(",", ""))
         match = _RE_TOTAL_AMOUNT.search(text)

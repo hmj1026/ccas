@@ -14,7 +14,7 @@
 cd ~/ccas    # 你 docker-compose.yml 所在的目錄
 
 # 1) 修改 .env 的版本
-sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.14.1/' .env
+sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.15.0/' .env
 
 # 2) 拉新 image 並重啟
 docker compose -f docker-compose.yml pull
@@ -25,6 +25,37 @@ curl -fsS http://localhost:${CCAS_PORT:-8080}/api/health
 ```
 
 **alembic migration 會在 backend 容器啟動時自動執行**（entrypoint 已內建），不需手動跑。
+entrypoint 也會執行 staging PDF converter：未加密且可直接開啟的 PDF 會轉成
+`master.key` 密文，仍有銀行密碼的 PDF 會保留給 decrypt stage。退出碼 3 代表轉換中的
+寫入或 I/O 失敗，backend 會停止啟動；退出碼 4 代表 key guard 拒絕轉換，entrypoint
+會警告並繼續啟動（目前金鑰缺失或無效也使用此碼）；退出碼 5 代表有無法辨識或損毀的 PDF，entrypoint 會列出檔名並警告，
+但仍繼續啟動。其他非零退出碼表示 converter 本身沒有正確執行，backend 會停止啟動。
+
+at-rest 加密只涵蓋成功通過 decrypt stage 的 PDF。Ingestion 到 decrypt 之前，附件仍在
+staging 以銀行寄來的原貌存放（通常有銀行密碼，有時未加密）；`decrypt_failed` 附件
+亦維持原貌。FUBON manual-staging fallback 移入 `staging/FUBON/` 的檔案，會留在該處
+直到下一次 converter 執行。OCR 期間 pytesseract 會把頁面影像與辨識文字寫入系統 temp，
+正常結束後清除，但程序被強制終止時可能殘留；操作人員可把服務 temp 目錄設在 tmpfs。
+Converter 會列出舊版留下的 dot-prefixed `*.tmp` staging 檔供操作人員檢查，但不會
+自動刪除；它們可能包含舊版解密時產生的明文 PDF。
+因此，沒有 `master.key` 的 data 目錄備份不會讀取已通過 decrypt stage 的 PDF，但仍可能
+含有 decrypt 前或尚未轉換的 Statement attachment。資料庫本身不加密，解析後的 Bills
+與 Transactions 仍以明文存放。
+
+若 key guard 警告 `master.key` 與既有加密資料不匹配，服務仍會啟動，讓操作人員可選擇：
+
+1. 從備份還原原本的 `${CCAS_DATA_LOCATION}/secrets/master.key`，以讀取舊帳單 PDF、銀行
+   密碼與 OAuth 憑證。
+2. 明確放棄舊密文：舊金鑰加密的 statement PDF 與 stored secrets 仍會無法讀取；重新
+   輸入銀行密碼、登入憑證與 Gmail 授權，並重新匯入 statements。停止服務以免和 decrypt
+   stage 同時讀寫 staging，進入 `backend/` 後執行：
+
+   ```bash
+   uv run python -m ccas.tools.encrypt_statement_pdfs --accept-current-key
+   ```
+
+   這會略過舊密文金鑰檢查，以目前有效的 `master.key` 加密仍在磁碟上的明文 PDF；預設
+   converter 不會隱含接受目前金鑰。此旗標不會恢復原先已加密的資料。
 
 ---
 
@@ -39,11 +70,22 @@ URL，見 [`mcp-installation.md`](mcp-installation.md)。systemd／launchd **不
 
 ```bash
 cd /path/to/ccas
+# 先停止服務；converter 沒有鎖。未啟動的 supervisord 不需 stop。
+if uv run --directory backend --no-sync supervisorctl \
+  -c "${XDG_STATE_HOME:-${HOME}/.local/state}/supervisord/supervisord.conf" pid \
+  >/dev/null 2>&1; then
+  uv run --directory backend --no-sync supervisorctl \
+    -c "${XDG_STATE_HOME:-${HOME}/.local/state}/supervisord/supervisord.conf" stop all
+fi
+
 git fetch --tags
-git checkout v0.14.1    # 改成目標 tag
+git checkout v0.15.0    # 改成目標 tag
 
 cd backend
 uv sync --frozen --extra supervisor
+uv run alembic upgrade head
+# 轉換未加密的 legacy staging PDF；必須在 migration 後執行
+uv run python -m ccas.tools.encrypt_statement_pdfs
 cd ..
 
 # Redis：systemd / brew / daemonize，見 non-docker-agent-host.md
@@ -70,7 +112,14 @@ cd ..
 [`non-docker-agent-host.md`](non-docker-agent-host.md) 與
 [`non-docker-host-services.md`](non-docker-host-services.md)。
 `host-services.sh` 不會跑 alembic；有 schema 變更時先在 `backend/` 執行
-`uv run alembic upgrade head`。v0.14.1 無資料庫 schema 變更；自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表）。
+`uv run alembic upgrade head`。v0.15.0 含資料庫 schema 變更（`bills` 表新增可空的 `min_payment` 與 `closing_date`）；v0.14.1 無 schema 變更。自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表；v0.15.0 新增帳單繳款摘要欄位）。
+
+升級後**不必**重跑 seed 命令，但重跑無害：已初始化的資料庫升級時沿用既有資料；只有
+全新資料庫（migration 後資料表為空）必須執行一次 `./scripts/host-services.sh bootstrap`。
+Docker 的 entrypoint 每次啟動都會重跑這些 seed；非 Docker 不會自動執行，所以若升級
+連帶更新了 `config/banks.yaml`、`config/bank-code-registry.yaml` 或
+`config/categories.yaml`（例如新增銀行或分類關鍵字），請再執行一次 `bootstrap` 讓
+變更寫入資料庫。命令與說明見 [`non-docker-agent-host.md`](non-docker-agent-host.md)。
 
 ---
 
@@ -85,6 +134,33 @@ CCAS 採 [SemVer](https://semver.org/)：
 | Major（`v0.x.x` → `v1.0.0`） | 可能 breaking change；release notes 會明示 | 升級前**閱讀 release notes**、備份 |
 
 每次 release 的詳細 changelog 見 [GitHub Releases](https://github.com/<owner>/ccas/releases)。
+
+---
+
+## v0.15.0（Minor）— 2026-12-07 — 帳單 PDF 靜態加密、繳款摘要 metadata、Gmail 匯入收斂與 parser 強化
+
+**適用對象**：v0.14.1 升級至 v0.15.0。含資料庫 schema 變更（`bills.min_payment`、`bills.closing_date` 可空欄位，migration `e91a72c4d608`），升級時需執行 alembic migration（`uv run alembic upgrade head`）或重啟 Docker Compose 服務自動遷移。解密後的帳單 PDF 改以 `master.key` 加密落檔；既有 staging 明文 PDF 會在容器 entrypoint 或非 Docker 升級步驟中由 `encrypt_statement_pdfs` 轉換（見上方 TL;DR）。升級前請備份 `${CCAS_DATA_LOCATION}` 與 `secrets/master.key`。
+
+**Statement PDF 靜態加密（#124、ADR-0003）**：
+- 通過 decrypt stage 的帳單 PDF 以 Fernet（`master.key`）加密寫入 staging；下載與 force 重解析在記憶體內解密。
+- 提供 `ccas.tools.encrypt_statement_pdfs` 與 key guard／金鑰不符時的升級路徑；文件化 at-rest 範圍與備份風險。
+
+**帳單繳款摘要與 API（#121、#129）**：
+- Parser 與 staging 暴露最低應繳、結帳日等 summary metadata；API／服務層可查詢。
+- 新增 migration；既有帳單列維持 NULL，由之後重新解析或新帳單填入。
+
+**Gmail 匯入與 FUBON（#129 等）**：
+- 可設定 ingestion lookback，限制未加範圍的 Gmail 搜尋；配額 403 自動重試。
+- 空白 FUBON 憑證與缺憑證時略過 web fetch；設定頁顯示實際 Gmail redirect URI。
+- 非 Docker 新增 `host-services.sh bootstrap` 做 idempotent seed。
+
+**Parser 與帳單生命週期**：
+- 多銀行 summary／短日期列、ESUN 零餘額脚注、FUBON 帳單月等修正；force 重解析時保留繳款提醒設定（#103）。
+- Statement PDF migration 在 key 不符或邊界檔案時更可預期。
+
+**開發流程與 CI**：
+- `pre-push` 隔離 worktree／全域 Git 設定洩漏；後端測試 suite 集中於 `dev-test.sh --ci`。
+- Agent 文件與 Gmail／non-docker 設定說明更新。
 
 ---
 

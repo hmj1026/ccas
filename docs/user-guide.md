@@ -50,6 +50,7 @@ cp .env.example .env
 | 變數 | 預設值 | 說明 |
 |------|--------|------|
 | `DATABASE_URL` | `sqlite+aiosqlite:///./data/ccas.db` | 資料庫連線字串 |
+| `INGEST_LOOKBACK_DAYS` | `120` | 未指定年份或月份時向前搜尋的天數；設為 `0` 不限日期 |
 | `API_HOST` | `0.0.0.0` | API 伺服器綁定位址 |
 | `API_PORT` | `8000` | API 伺服器連接埠 |
 | `FRONTEND_ORIGINS` | `http://127.0.0.1:5173,http://localhost:5173` | CORS 允許來源 |
@@ -285,6 +286,9 @@ docker exec -it ccas-backend-1 uv run python -m ccas.pipeline --bank CTBC
 ```bash
 docker exec -it ccas-backend-1 uv run python -m ccas.pipeline --bank CTBC --year 2026 --month 3
 ```
+
+未指定年份與月份的首次匯入只載入最近 `INGEST_LOOKBACK_DAYS` 天（預設 120 天）。
+若要載入更早的帳單，請每次指定一個 `--year` 與 `--month`，逐月觸發 pipeline。
 
 ### 強制重新處理
 ```bash

@@ -7,6 +7,7 @@ from datetime import date
 import pytest
 
 from ccas.parser.dates import (
+    parse_labelled_closing_date,
     parse_mmdd,
     parse_mmdd_loose,
     parse_slash_date,
@@ -77,3 +78,32 @@ class TestParseSlashDate:
     @pytest.mark.parametrize("raw", ["02/30", "a/b", "2026", "1/2/3/4", "114/13/1"])
     def test_invalid_returns_none(self, raw: str) -> None:
         assert parse_slash_date(raw, 2026, 3) is None
+
+
+class TestParseLabelledClosingDate:
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("帳單結帳日 115/05/15", date(2026, 5, 15)),
+            ("結帳日: 99/03/25", date(2010, 3, 25)),
+            ("帳單結帳日2026/03/25", date(2026, 3, 25)),
+        ],
+    )
+    def test_parses_labelled_roc_and_gregorian_dates(
+        self, text: str, expected: date
+    ) -> None:
+        assert parse_labelled_closing_date(text, "結帳日") == expected
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "帳單結帳日\n2026/03/25",
+            "帳單結帳日 20/05/15",
+            "帳單結帳日 999/05/15",
+            "帳單結帳日 2026/02/30",
+            "帳單結帳日 2026/03/25suffix",
+            "帳單結帳日 2026/03/25/1",
+        ],
+    )
+    def test_rejects_unlabelled_out_of_range_or_partial_dates(self, text: str) -> None:
+        assert parse_labelled_closing_date(text, "帳單結帳日") is None

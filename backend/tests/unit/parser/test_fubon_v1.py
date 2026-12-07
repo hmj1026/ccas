@@ -280,6 +280,53 @@ class TestExtractSummary:
         billing_month, _, _ = parser._extract_summary([page1, page2])
         assert billing_month == "2026-04"
 
+    def test_tabular_billing_month_overrides_prior_gregorian_notice(self):
+        parser = _make_parser()
+        text = (
+            "本行服務通知：2026年10月起調整權益。\n帳單年月 信用額度\n115/11 200,000\n"
+        )
+
+        assert parser._extract_billing_month(text) == "2026-11"
+
+    def test_identical_notice_does_not_collapse_tabular_billing_months(self):
+        parser = _make_parser()
+        billing_months = []
+
+        for month in (9, 10, 11):
+            text = (
+                "本行服務通知：2026年10月起調整權益。\n"
+                "帳單年月 信用額度\n"
+                f"115/{month:02d} 200,000\n"
+            )
+            billing_months.append(parser._extract_billing_month(text))
+
+        assert billing_months == ["2026-09", "2026-10", "2026-11"]
+
+    @pytest.mark.parametrize("month", ["00", "13"])
+    def test_invalid_tabular_month_falls_back_to_generic_billing_month(self, month):
+        parser = _make_parser()
+        text = (
+            "本行服務通知：2026年10月起調整權益。\n"
+            "帳單年月 信用額度\n"
+            f"115/{month} 200,000\n"
+        )
+
+        assert parser._extract_billing_month(text) == "2026-10"
+
+    def test_tabular_billing_month_on_page_two_overrides_page_one_notice(self):
+        parser = _make_parser()
+        page1 = make_mock_page(
+            "台北富邦銀行 信用卡帳單\n"
+            "本行服務通知：2026年10月起調整權益。\n"
+            "繳費截止日：2026/12/24\n"
+            "本期應繳總額：NT$ 100\n"
+        )
+        page2 = make_mock_page("帳單年月 信用額度\n115/11 200,000\n")
+
+        billing_month, _, _ = parser._extract_summary([page1, page2])
+
+        assert billing_month == "2026-11"
+
 
 # -- _extract_transactions tests --
 

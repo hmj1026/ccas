@@ -21,6 +21,8 @@ SQLite triggers 同步維護 `updated_at`（避開 ORM `onupdate=` 在 Core-styl
 | bank_code | str | |
 | billing_month | str | |
 | total_amount | int | TWD（整數元） |
+| min_payment | int? | Minimum payment；TWD 整數元，未擷取時為 NULL |
+| closing_date | date? | Closing date；未擷取時為 NULL |
 | due_date | date | |
 | due_date_estimated | bool | default 0；CTBC 部分帳單繳款期為估計值，不直接列於 PDF（v0.4.0+） |
 | is_paid | bool | |
@@ -73,7 +75,7 @@ bank_code (str, UQ), bank_name, gmail_filter, pdf_password_rule?, active_parser_
 | message_date | datetime | |
 | original_filename | str | |
 | staged_path | str? | 相對 STAGING_DIR 路徑 |
-| status | str | staged/decrypted/decrypt_failed/parsed/parse_skipped/parse_failed/manual_review_needed/failed/fetch_expired |
+| status | str | staged/decrypted/decrypt_failed/parsed/parse_skipped/parse_failed/manual_review_needed/failed/fetch_expired/fetch_credentials_missing |
 | error_reason | str? | |
 | failure_notified_at | datetime? | 解析失敗通知的送達確認 |
 | failure_delivery_claimed_at | datetime? | 發送前的認領，保留供查核 |
@@ -208,3 +210,4 @@ PipelineRun (no FK，獨立紀錄)
 | a8c3f1d7e520 | Add staged_attachments.failure_notified_at（既有 parse_failed 回填為已通知） |
 | 076d4249c6f3 | Persist unconfirmed notification claims on reminders, alerts and attachments |
 | c7e2a9d4b6f1 | Add reminder_banners（付款提醒橫幅，UQ (bill_id, kind)） |
+| e91a72c4d608 | Add nullable bills.min_payment and bills.closing_date |

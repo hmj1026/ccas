@@ -53,7 +53,7 @@ Pipeline 各階段以狀態機推進：`staged → decrypted → parsed`，遇�
 ```bash
 mkdir ~/ccas && cd ~/ccas
 REPO_OWNER=<owner>   # GHCR namespace / GitHub owner（即 release 連結中的 <owner>）
-RELEASE=v0.14.1      # 改為要安裝的精確版號
+RELEASE=v0.15.0      # 改為要安裝的精確版號
 curl -fsSL -o docker-compose.yml \
   "https://github.com/${REPO_OWNER}/ccas/releases/download/${RELEASE}/docker-compose.yml"
 curl -fsSL -o example.env \
@@ -85,6 +85,7 @@ cp config/banks.example.yaml config/banks.yaml
 ./scripts/setup.sh        # 一次性：安裝相依、Gmail OAuth、alembic upgrade head
 ./scripts/start.sh        # 同時啟動 backend（:8000）+ frontend（:5173），Ctrl+C 一起收
 ./scripts/dev-test.sh     # 後端 pytest（in-memory SQLite）
+./scripts/dev-test.sh --ci  # CI 的 unit、integration、e2e suites
 ./scripts/dev-lint.sh     # ruff + pyright
 ```
 
@@ -139,7 +140,8 @@ ccas/
 GitHub Actions 於 push 與 PR 至 `develop` / `master` 時觸發：
 
 - **backend-lint** —— `ruff check` + `ruff format --check` + `pyright`
-- **backend-test** —— `pytest tests/unit/`，覆蓋率 ≥ 80%
+- **backend-test** —— unit suite 經由 `scripts/dev-test.sh`
+- **backend-integration-test** —— integration 與 e2e suites 經由 `scripts/dev-test.sh`
 - **frontend-lint-test** —— `pnpm lint` + `pnpm build`（含 `tsc`） + `pnpm test`
 
 發佈流程：`Release vX.Y.Z` PR 合併進 `master` 後自動打 tag（`release-tag.yaml`），再 build & push 容器 image 到 GHCR（`release-docker.yaml`）。

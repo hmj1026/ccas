@@ -9,13 +9,17 @@ from __future__ import annotations
 import logging
 import re
 from datetime import date
-from pathlib import Path
 
 import pdfplumber
 import pdfplumber.page
 
-from ccas.parser.base import BankParser, ParseError
-from ccas.parser.dates import ROC_OFFSET, parse_mmdd, parse_slash_date
+from ccas.parser.base import BankParser, ParseError, PdfInput
+from ccas.parser.dates import (
+    ROC_OFFSET,
+    parse_labelled_closing_date,
+    parse_mmdd,
+    parse_slash_date,
+)
 from ccas.parser.refund_utils import is_refund_merchant, parse_amount_cell
 from ccas.parser.registry import registry
 from ccas.parser.result import ParseResult, TransactionItem
@@ -114,6 +118,23 @@ def _parse_mmdd(raw: str, billing_year: int, billing_month_num: int = 0) -> date
     return parse_mmdd(raw, billing_year, billing_month_num)
 
 
+def _extract_closing_date(text: str) -> date | None:
+    lines = text.splitlines()
+    for header_index, header_line in enumerate(lines[:-1]):
+        headers = header_line.split()
+        if "帳單結帳日" not in headers:
+            continue
+        values = lines[header_index + 1].split()
+        closing_column = headers.index("帳單結帳日")
+        if closing_column >= len(values):
+            continue
+        labelled_value = f"帳單結帳日 {values[closing_column]}"
+        parsed = parse_labelled_closing_date(labelled_value, "帳單結帳日")
+        if parsed is not None:
+            return parsed
+    return None
+
+
 def _extract_installment(
     merchant: str,
 ) -> tuple[str, int | None, int | None]:
@@ -131,7 +152,7 @@ class FubonV1Parser(BankParser):
     bank_code = "FUBON"
     version = "v1"
 
-    def can_parse(self, pdf_path: Path) -> bool:
+    def can_parse(self, pdf_path: PdfInput) -> bool:
         """Check if PDF is a Taipei Fubon Bank credit card statement.
 
         Scans the first 2 pages because some FUBON statements omit
@@ -148,11 +169,14 @@ class FubonV1Parser(BankParser):
             logger.debug("無法開啟 PDF: %s", pdf_path, exc_info=True)
             return False
 
-    def parse(self, pdf_path: Path) -> ParseResult:
+    def parse(self, pdf_path: PdfInput) -> ParseResult:
         """Parse Taipei Fubon Bank statement PDF into structured result."""
         with pdfplumber.open(pdf_path) as pdf:
             pages = pdf.pages
-            billing_month, total_amount, due_date = self._extract_summary(pages)
+            summary_text = "\n".join(page.extract_text() or "" for page in pages)
+            billing_month, total_amount, due_date = self._extract_summary(
+                pages, full_text=summary_text
+            )
             billing_year = int(billing_month.split("-")[0])
             billing_month_num = int(billing_month.split("-")[1])
             transactions = self._extract_transactions(
@@ -165,6 +189,7 @@ class FubonV1Parser(BankParser):
             total_amount=total_amount,
             due_date=due_date,
             transactions=transactions,
+            closing_date=_extract_closing_date(summary_text),
         )
 
     def _identify(self, text: str) -> bool:
@@ -172,14 +197,15 @@ class FubonV1Parser(BankParser):
         return all(kw in text for kw in _FUBON_KEYWORDS)
 
     def _extract_summary(
-        self, pages: list[pdfplumber.page.Page]
+        self, pages: list[pdfplumber.page.Page], *, full_text: str | None = None
     ) -> tuple[str, int, date]:
         """Extract billing_month, total_amount, due_date from page text.
 
         Raises:
             ParseError: If any mandatory summary field is missing.
         """
-        full_text = "\n".join(page.extract_text() or "" for page in pages)
+        if full_text is None:
+            full_text = "\n".join(page.extract_text() or "" for page in pages)
 
         billing_month = self._extract_billing_month(full_text)
         if billing_month is None:
@@ -197,16 +223,17 @@ class FubonV1Parser(BankParser):
 
     def _extract_billing_month(self, text: str) -> str | None:
         """Extract billing month from text."""
-        # Try Western year first
+        # The FUBON tabular header is authoritative when present.
+        match = _RE_FUBON_BILLING_MONTH.search(text)
+        if match:
+            month = int(match.group(2))
+            if 1 <= month <= 12:
+                roc_year = int(match.group(1))
+                return f"{roc_year + _ROC_OFFSET}-{month:02d}"
+        # Fall back to generic Western year-month text.
         match = _RE_BILLING_MONTH.search(text)
         if match:
             return f"{match.group(1)}-{int(match.group(2)):02d}"
-        # Try FUBON tabular header (most specific, avoids disclaimer false positives)
-        match = _RE_FUBON_BILLING_MONTH.search(text)
-        if match:
-            roc_year = int(match.group(1))
-            month = int(match.group(2))
-            return f"{roc_year + _ROC_OFFSET}-{month:02d}"
         # Try generic ROC year
         match = _RE_ROC_BILLING_MONTH.search(text)
         if match:

@@ -4,6 +4,7 @@
 ``write_parsed_statement``：解析完成後的查重、略過或強制重建與附件狀態更新。
 """
 
+import logging
 from collections.abc import Sequence
 
 from sqlalchemy import delete as sa_delete
@@ -18,11 +19,14 @@ from ccas.storage.models import (
     Bill,
     PaymentReminder,
     ReminderBanner,
+    ReminderChannel,
     ReminderSetting,
     StagedAttachment,
     StagedAttachmentStatus,
     Transaction,
 )
+
+logger = logging.getLogger(__name__)
 
 
 async def fetch_parseable_attachments(
@@ -90,12 +94,37 @@ async def check_bill_exists(
     Returns:
         True 表示帳單已存在。
     """
-    stmt = select(Bill.id).where(
+    return await get_existing_bill(session, bank_code, billing_month) is not None
+
+
+async def get_existing_bill(
+    session: AsyncSession, bank_code: str, billing_month: str
+) -> Bill | None:
+    """取得某銀行某月份的帳單；不存在時回傳 None。"""
+    stmt = select(Bill).where(
         Bill.bank_code == bank_code,
         Bill.billing_month == billing_month,
     )
     result = await session.execute(stmt)
-    return result.scalar_one_or_none() is not None
+    return result.scalar_one_or_none()
+
+
+async def _snapshot_reminder_setting(
+    session: AsyncSession, bank_code: str, billing_month: str
+) -> tuple[bool, list[int], ReminderChannel] | None:
+    """讀取既有帳單的使用者自訂提醒設定（無設定列則回傳 None）。
+
+    force 重建會刪除舊帳單並產生新 id，呼叫端以此快照在重建後寫回設定。
+    """
+    stmt = (
+        select(ReminderSetting)
+        .join(Bill, Bill.id == ReminderSetting.bill_id)
+        .where(Bill.bank_code == bank_code, Bill.billing_month == billing_month)
+    )
+    setting = (await session.execute(stmt)).scalar_one_or_none()
+    if setting is None:
+        return None
+    return setting.enabled, list(setting.days_before), ReminderChannel(setting.channel)
 
 
 async def delete_existing_bill(
@@ -128,7 +157,8 @@ async def delete_existing_bill(
         return False
 
     # 先刪除參照該帳單的提醒資料（FK 無 cascade）：寄送紀錄、設定與橫幅。
-    # 重建後的帳單會取得新 id，舊設定無法沿用（TODO #103：重建時保留設定）。
+    # 重建後的帳單會取得新 id，故設定列一併刪除；使用者自訂的提醒設定由
+    # write_parsed_statement 先行快照、重建後再寫回（#103）。
     for model in (PaymentReminder, ReminderSetting, ReminderBanner):
         await session.execute(sa_delete(model).where(model.bill_id == bill.id))
 
@@ -157,6 +187,8 @@ async def create_bill_and_transactions(
         bank_code=parse_result.bank_code,
         billing_month=parse_result.billing_month,
         total_amount=parse_result.total_amount,
+        min_payment=parse_result.min_payment,
+        closing_date=parse_result.closing_date,
         due_date=parse_result.due_date,
         due_date_estimated=parse_result.due_date_estimated,
         file_path=file_path,
@@ -218,18 +250,64 @@ async def write_parsed_statement(
     """寫入一份已通過解析判定的帳單，並將帳單附件標為已解析。
 
     同銀行同帳單月份已有帳單時：非 force 略過寫入；force 先刪除舊帳單與其
-    提醒資料再重建。三種情況附件皆標為 ``parsed``。只 flush 不 commit，
+    提醒資料再重建，並將使用者自訂的提醒設定（enabled / days_before / channel）
+    寫回新帳單。三種情況附件皆標為 ``parsed``。只 flush 不 commit，
     提交或回滾由逐附件持久化（``ccas.shared.attachment_persistence``）負責。
+    若同銀行同帳單月份的既有帳單與解析結果總額或到期日不同，會記錄警告；force
+    重解析且 file_path 與既有帳單路徑相同時不會警告，而 file_path=None 時
+    無法辨識為同一附件。
     """
     bank_code = parse_result.bank_code
     billing_month = parse_result.billing_month
-    exists = await check_bill_exists(session, bank_code, billing_month)
+    existing_bill = await get_existing_bill(session, bank_code, billing_month)
+    exists = existing_bill is not None
+    same_statement_reparse = (
+        force
+        and file_path is not None
+        and existing_bill is not None
+        and existing_bill.file_path == file_path
+    )
+    if (
+        existing_bill is not None
+        and not same_statement_reparse
+        and (
+            existing_bill.total_amount != parse_result.total_amount
+            or existing_bill.due_date != parse_result.due_date
+        )
+    ):
+        logger.warning(
+            "同銀行同帳單月份出現不同帳單資料：bank=%s billing_month=%s "
+            "existing_total=%s new_total=%s existing_due_date=%s new_due_date=%s",
+            bank_code,
+            billing_month,
+            existing_bill.total_amount,
+            parse_result.total_amount,
+            existing_bill.due_date,
+            parse_result.due_date,
+        )
     if exists and not force:
         outcome = StatementWriteOutcome.SKIPPED
     else:
+        saved_setting = None
         if exists:
+            saved_setting = await _snapshot_reminder_setting(
+                session, bank_code, billing_month
+            )
             await delete_existing_bill(session, bank_code, billing_month)
-        await create_bill_and_transactions(session, parse_result, file_path=file_path)
+        new_bill = await create_bill_and_transactions(
+            session, parse_result, file_path=file_path
+        )
+        if saved_setting is not None:
+            enabled, days_before, channel = saved_setting
+            session.add(
+                ReminderSetting(
+                    bill_id=new_bill.id,
+                    enabled=enabled,
+                    days_before=days_before,
+                    channel=channel,
+                )
+            )
+            await session.flush()
         outcome = (
             StatementWriteOutcome.REBUILT if exists else StatementWriteOutcome.CREATED
         )

@@ -68,6 +68,8 @@ class Bill(Base):
     bank_code: Mapped[str] = mapped_column(Text, nullable=False)
     billing_month: Mapped[str] = mapped_column(Text, nullable=False)
     total_amount: Mapped[int] = mapped_column(Integer, nullable=False)
+    min_payment: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    closing_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     due_date: Mapped[date] = mapped_column(Date, nullable=False)
     # 內部觀測旗標（不對外暴露於任何 API/前端 schema）：True 表示 due_date 為估算值
     # （目前僅 CTBC 兩頁帳單缺乏精確截止日時估算為當月 28 日）。提醒邏輯據此放寬比對窗。
@@ -185,7 +187,7 @@ class BankConfig(Base):
 
 
 class StagedAttachmentStatus(StrEnum):
-    """Staged attachment 處理狀態 SSOT（全部九個合法值）。
+    """Staged attachment 處理狀態 SSOT（全部十個合法值）。
 
     staged: ingest 落地完成，等待 decrypt
     decrypted: 解密完成（或未加密透通），等待 parse
@@ -196,6 +198,7 @@ class StagedAttachmentStatus(StrEnum):
     manual_review_needed: pipeline 偵測到需人工介入（worker bulk update）
     failed: ingest 階段失敗
     fetch_expired: 來源下載連結過期（如 FUBON record_not_found）
+    fetch_credentials_missing: FUBON 登入憑證未設定；補齊後可自動重試
 
     DB 欄位維持 ``Mapped[str]``（Text），不做 enum migration；
     API Literal（``schemas.StagedAttachmentStatusLiteral``）須與本 enum
@@ -211,6 +214,7 @@ class StagedAttachmentStatus(StrEnum):
     MANUAL_REVIEW_NEEDED = "manual_review_needed"
     FAILED = "failed"
     FETCH_EXPIRED = "fetch_expired"
+    FETCH_CREDENTIALS_MISSING = "fetch_credentials_missing"
 
 
 class StagedAttachment(Base):

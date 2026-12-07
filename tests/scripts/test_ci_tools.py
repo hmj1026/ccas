@@ -1,10 +1,12 @@
 """Behavioral checks for the documentation lane and its aggregate gate."""
 
 import importlib.util
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -14,6 +16,30 @@ def load(name):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def fixture_git_env():
+    """Environment for fixture repositories, without the variables that bind git to a repository.
+
+    A git hook run from a linked worktree inherits GIT_DIR; with it set, `git init`,
+    `git config` and `git commit` in a temp dir act on the real repository.
+    """
+    bound = subprocess.check_output(["git", "rev-parse", "--local-env-vars"], text=True).split()
+    return {name: value for name, value in os.environ.items() if name not in bound}
+
+
+class FixtureGitEnvTests(unittest.TestCase):
+    def test_fixture_commits_stay_out_of_the_repository_named_by_git_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            victim = Path(tmp) / "victim.git"
+            subprocess.check_call(["git", "init", "-q", "--bare", str(victim)], env=fixture_git_env())
+            with mock.patch.dict(os.environ, {"GIT_DIR": str(victim)}):
+                fixture = PlanTests("test_only_documentation_uses_light_lane")
+                fixture.setUp()
+                fixture.doCleanups()
+            refs = subprocess.check_output(
+                ["git", "--git-dir", str(victim), "for-each-ref"], text=True, env=fixture_git_env())
+            self.assertEqual(refs, "")
 
 
 class PlanTests(unittest.TestCase):
@@ -29,7 +55,8 @@ class PlanTests(unittest.TestCase):
         self.base = self.git("rev-parse", "HEAD").strip()
 
     def git(self, *args):
-        return subprocess.check_output(["git", *args], cwd=self.root, text=True)
+        return subprocess.check_output(
+            ["git", *args], cwd=self.root, text=True, env=fixture_git_env())
 
     def commit(self):
         self.git("add", ".")
@@ -102,6 +129,27 @@ class PlanTests(unittest.TestCase):
         (self.root / "README.md").symlink_to("/etc/passwd")
         self.commit()
         self.assertTrue(any("symlink" in error for error in load("check_docs").check(self.root)))
+
+    def test_symlink_to_tracked_document_in_repository_is_accepted(self):
+        (self.root / "AGENTS.md").write_text("[readme](README.md)\n")
+        (self.root / "CLAUDE.md").symlink_to("AGENTS.md")
+        self.commit()
+        self.assertEqual(load("check_docs").check(self.root), [])
+
+    def test_symlink_to_missing_untracked_or_non_file_target_is_rejected(self):
+        (self.root / "docs").mkdir()
+        (self.root / "docs" / "guide.md").write_text("guide\n")
+        (self.root / "missing.md").symlink_to("nowhere.md")
+        (self.root / "dir.md").symlink_to("docs")
+        self.commit()
+        (self.root / "untracked-target.md").write_text("local\n")
+        (self.root / "untracked.md").symlink_to("untracked-target.md")
+        self.git("add", "untracked.md")
+        self.git("-c", "core.hooksPath=/dev/null", "commit", "-qm", "link")
+        errors = load("check_docs").check(self.root)
+        for name in ["missing.md", "dir.md", "untracked.md"]:
+            with self.subTest(name=name):
+                self.assertTrue(any(error.startswith(f"{name}: symlink") for error in errors))
 
     def test_parenthesized_links_and_inline_examples(self):
         (self.root / "terms(v2).md").write_text("# Terms\n")

@@ -10,14 +10,18 @@ Covers 5 scenarios per the spec:
 
 from __future__ import annotations
 
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import pikepdf
 import pytest
 
 from ccas.config import Settings
 from ccas.ingestor.fetcher.banks.fubon import FubonFetcher, flow
 from ccas.ingestor.fetcher.base import FetchError
+from ccas.storage.secrets import MasterKeyManager
+from ccas.tools.encrypt_statement_pdfs import encrypt_staged_pdfs
 
 _SPA_HTML = """
 <html><body>
@@ -53,6 +57,14 @@ def _write_pdf(
     content: bytes = b"%PDF-1.4\nfake",
 ) -> None:
     path.write_bytes(content)
+
+
+def _valid_pdf_bytes() -> bytes:
+    output = BytesIO()
+    with pikepdf.new() as pdf:
+        pdf.add_blank_page()
+        pdf.save(output)
+    return output.getvalue()
 
 
 def _spa_error(msg: str = "spa_not_implemented") -> FetchError:
@@ -97,7 +109,8 @@ class TestManualStagingMonthMatch:
 
         pdf = manual_dir / "fubon-2026-03.pdf"
         other = manual_dir / "fubon-2026-04.pdf"
-        _write_pdf(pdf, b"%PDF-1.4\nMarch")
+        manual_pdf = _valid_pdf_bytes()
+        _write_pdf(pdf, manual_pdf)
         _write_pdf(other, b"%PDF-1.4\nApril")
 
         fetcher = FubonFetcher()
@@ -118,11 +131,19 @@ class TestManualStagingMonthMatch:
         ):
             result = fetcher.fetch_pdf(html, _VALID_CREDS)
 
-        assert result == b"%PDF-1.4\nMarch"
+        assert result == manual_pdf
         assert not pdf.exists()
         dest = staging_dir / "FUBON" / "fubon-2026-03.pdf"
         assert dest.exists()
+        assert dest.read_bytes() == manual_pdf
         assert other.exists()
+
+        manager = MasterKeyManager(tmp_path / "master.key")
+        manager.get_fernet()
+        summary = encrypt_staged_pdfs(staging_dir, manager)
+
+        assert summary.encrypted_count == 1
+        assert manager.decrypt_bytes(dest.read_bytes()) == manual_pdf
 
 
 class TestManualStagingSingleNoMonth:

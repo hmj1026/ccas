@@ -34,6 +34,28 @@
         "args": [
           "build"
         ]
+      },
+      {
+        "name": "backend-integration",
+        "cwd": ".",
+        "command": "bash",
+        "args": [
+          "scripts/dev-test.sh",
+          "--ci",
+          "--suite",
+          "integration"
+        ]
+      },
+      {
+        "name": "backend-e2e",
+        "cwd": ".",
+        "command": "bash",
+        "args": [
+          "scripts/dev-test.sh",
+          "--ci",
+          "--suite",
+          "e2e"
+        ]
       }
     ],
     "test_unit": [
@@ -43,13 +65,9 @@
         "command": "bash",
         "args": [
           "scripts/dev-test.sh",
-          "tests/unit/",
-          "-m",
-          "not live_fubon and not captcha_model",
-          "--cov",
-          "--cov-report=term-missing",
-          "--cov-fail-under=80",
-          "-q"
+          "--ci",
+          "--suite",
+          "unit"
         ]
       },
       {
@@ -67,6 +85,22 @@
         "command": "bash",
         "args": [
           "tests/scripts/test_pre_commit.sh"
+        ]
+      },
+      {
+        "name": "hook-setup-worktree-regression",
+        "cwd": ".",
+        "command": "bash",
+        "args": [
+          "tests/scripts/test_setup_hooks.sh"
+        ]
+      },
+      {
+        "name": "hook-test-isolation",
+        "cwd": ".",
+        "command": "bash",
+        "args": [
+          "tests/scripts/test_hook_test_isolation.sh"
         ]
       },
       {

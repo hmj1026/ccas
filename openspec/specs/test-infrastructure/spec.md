@@ -32,7 +32,7 @@ unit 覆蓋率量測的 omit list SHALL 包含下列模組（這些模組皆由 
 - **THEN** 會顯示涵蓋 `ccas` 所有模組逐行資訊的 coverage 報告
 
 #### Scenario: unit-only 覆蓋率閘門通過
-- **WHEN** 執行 `pytest tests/unit/ --cov --cov-fail-under=80`
+- **WHEN** 執行 `./scripts/dev-test.sh --ci --suite unit`
 - **THEN** 所有非 omit 模組的 unit 覆蓋率合計 ≥ 80%，指令 exit code 為 0
 
 #### Scenario: 覆蓋率不足時 CI 失敗
@@ -42,7 +42,7 @@ unit 覆蓋率量測的 omit list SHALL 包含下列模組（這些模組皆由 
 ### Requirement: 核心子系統模組 unit 覆蓋率 ≥ 80%
 下列核心子系統的 `src/ccas/` 模組——pipeline、classifier、decryptor、ingestor、parser、scheduler、storage、tools、bot——其每個非 omit 模組 SHALL 個別達到 ≥ 80% 的 unit statement 覆蓋率。
 
-> 範圍註記：`api/` 層（routers 與 `deps.py` / `ratelimit.py`）不在本要求範圍內。該層的 router 由 CI 獨立的 router-coverage job（`--cov=src/ccas/api/routers --cov-fail-under=50`）與 `tests/integration/` 管轄；純 integration-tested 的 router 另列入上方 omit list。整體 unit 閘門（`fail_under = 80`）仍涵蓋所有未 omit 模組的合計覆蓋率。
+> 範圍註記：`api/` 層（routers 與 `deps.py` / `ratelimit.py`）不在本要求範圍內。該層的 router 由 `scripts/dev-test.sh --ci --suite integration` 與 integration tests 管轄；純 integration-tested 的 router 另列入上方 omit list。整體 unit 閘門（`fail_under = 80`）仍涵蓋所有未 omit 模組的合計覆蓋率。
 
 #### Scenario: pipeline/worker 覆蓋率達標
 - **WHEN** 執行 `pytest tests/unit/pipeline/ --cov=ccas.pipeline.worker`

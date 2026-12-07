@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 from datetime import datetime
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select
@@ -146,15 +145,20 @@ def _patch_ingestion_inputs(
     monkeypatch: pytest.MonkeyPatch,
     source: str,
     staging_dir: Path,
+    ingestion_settings_factory,
 ) -> None:
     from ccas.ingestor import fetcher as fetcher_package
     from ccas.ingestor import job
 
-    settings = SimpleNamespace(
+    settings = ingestion_settings_factory(
         gmail_credentials_path="/unused/credentials.json",
         gmail_token_path="/unused/token.json",
         staging_dir=str(staging_dir),
-        get_bank_credential=lambda _bank, _key: "",
+        ingest_lookback_days=120,
+        bank_credential_overrides={
+            ("MOCKBANK", "NATIONAL_ID"): "",
+            ("MOCKBANK", "ROC_BIRTHDAY"): "",
+        },
     )
     messages = _messages_for_source(source)
 
@@ -188,9 +192,10 @@ async def test_commit_failure_preserves_previous_file_and_continues_next_item(
     db_session: AsyncSession,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    ingestion_settings_factory,
 ):
     existing_id, old_file = await _seed_existing_item(db_session, source, tmp_path)
-    _patch_ingestion_inputs(monkeypatch, source, tmp_path)
+    _patch_ingestion_inputs(monkeypatch, source, tmp_path, ingestion_settings_factory)
 
     original_commit = db_session.commit
     commit_attempts = 0
@@ -238,9 +243,10 @@ async def test_cleanup_failure_keeps_committed_replacement(
     db_session: AsyncSession,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    ingestion_settings_factory,
 ):
     _existing_id, old_file = await _seed_existing_item(db_session, source, tmp_path)
-    _patch_ingestion_inputs(monkeypatch, source, tmp_path)
+    _patch_ingestion_inputs(monkeypatch, source, tmp_path, ingestion_settings_factory)
 
     async def fail_cleanup(*_args) -> None:
         raise OSError("injected cleanup failure")
@@ -269,6 +275,7 @@ async def test_commit_rollback_does_not_expire_later_bank_config(
     db_session: AsyncSession,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    ingestion_settings_factory,
 ):
     db_session.add_all(
         [
@@ -287,7 +294,9 @@ async def test_commit_rollback_does_not_expire_later_bank_config(
         ]
     )
     await db_session.commit()
-    _patch_ingestion_inputs(monkeypatch, "attachment", tmp_path)
+    _patch_ingestion_inputs(
+        monkeypatch, "attachment", tmp_path, ingestion_settings_factory
+    )
 
     from ccas.ingestor import job
 
@@ -331,6 +340,7 @@ async def test_sqlalchemy_credential_error_rolls_back_and_continues(
     db_session: AsyncSession,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    ingestion_settings_factory,
 ):
     db_session.add(
         BankConfig(
@@ -341,7 +351,9 @@ async def test_sqlalchemy_credential_error_rolls_back_and_continues(
         )
     )
     await db_session.commit()
-    _patch_ingestion_inputs(monkeypatch, "web_fetch", tmp_path)
+    _patch_ingestion_inputs(
+        monkeypatch, "web_fetch", tmp_path, ingestion_settings_factory
+    )
 
     from ccas.ingestor import job
 
@@ -375,6 +387,7 @@ async def test_rollback_failure_stops_before_processing_next_item(
     db_session: AsyncSession,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    ingestion_settings_factory,
 ):
     db_session.add(
         BankConfig(
@@ -385,7 +398,9 @@ async def test_rollback_failure_stops_before_processing_next_item(
         )
     )
     await db_session.commit()
-    _patch_ingestion_inputs(monkeypatch, "attachment", tmp_path)
+    _patch_ingestion_inputs(
+        monkeypatch, "attachment", tmp_path, ingestion_settings_factory
+    )
 
     from ccas.ingestor import job
 

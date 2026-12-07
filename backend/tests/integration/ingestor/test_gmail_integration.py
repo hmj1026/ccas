@@ -76,7 +76,12 @@ class TestSuccessfulDownload:
     @patch("ccas.ingestor.job.load_credentials")
     @patch("ccas.ingestor.job.get_settings")
     async def test_creates_staged_record(
-        self, mock_settings, mock_load_creds, mock_build_service, mock_to_thread
+        self,
+        mock_settings,
+        mock_load_creds,
+        mock_build_service,
+        mock_to_thread,
+        ingestion_settings_factory,
     ):
         """成功下載後 DB 中有一筆 status='staged' 的記錄。"""
         engine = create_async_engine("sqlite+aiosqlite:///:memory:")
@@ -90,11 +95,12 @@ class TestSuccessfulDownload:
             await _seed_bank(session, "CTBC")
             await session.commit()
 
-            settings = MagicMock()
-            settings.gmail_credentials_path = "/fake/creds.json"
-            settings.gmail_token_path = "/fake/token.json"
-            settings.staging_dir = "/tmp/test_staging"
-            mock_settings.return_value = settings
+            mock_settings.return_value = ingestion_settings_factory(
+                ingest_lookback_days=120,
+                gmail_credentials_path="/fake/creds.json",
+                gmail_token_path="/fake/token.json",
+                staging_dir="/tmp/test_staging",
+            )
 
             mock_load_creds.return_value = MagicMock()
             mock_build_service.return_value = MagicMock()
@@ -138,7 +144,12 @@ class TestDownloadFailure:
     @patch("ccas.ingestor.job.load_credentials")
     @patch("ccas.ingestor.job.get_settings")
     async def test_creates_failed_record(
-        self, mock_settings, mock_load_creds, mock_build_service, mock_to_thread
+        self,
+        mock_settings,
+        mock_load_creds,
+        mock_build_service,
+        mock_to_thread,
+        ingestion_settings_factory,
     ):
         """下載失敗後 DB 中有一筆 status='failed' 且 error_reason 非空。"""
         engine = create_async_engine("sqlite+aiosqlite:///:memory:")
@@ -152,11 +163,12 @@ class TestDownloadFailure:
             await _seed_bank(session, "CTBC")
             await session.commit()
 
-            settings = MagicMock()
-            settings.gmail_credentials_path = "/fake/creds.json"
-            settings.gmail_token_path = "/fake/token.json"
-            settings.staging_dir = "/tmp/test_staging"
-            mock_settings.return_value = settings
+            mock_settings.return_value = ingestion_settings_factory(
+                ingest_lookback_days=120,
+                gmail_credentials_path="/fake/creds.json",
+                gmail_token_path="/fake/token.json",
+                staging_dir="/tmp/test_staging",
+            )
 
             mock_load_creds.return_value = MagicMock()
             mock_build_service.return_value = MagicMock()

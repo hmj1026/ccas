@@ -6,7 +6,7 @@
 
 | 項目 | 預設位置 | 用途 |
 |---|---|---|
-| `master.key` | `${CCAS_DATA_LOCATION}/secrets/master.key` | Fernet 對稱金鑰，用來解密 `bank_secrets` 與 Gmail OAuth 憑證 |
+| `master.key` | `${CCAS_DATA_LOCATION}/secrets/master.key` | Fernet 對稱金鑰，用來解密 `bank_secrets`、Gmail OAuth 憑證與 staging 帳單 PDF |
 | API token | `${CCAS_DATA_LOCATION}/secrets/api-token` | Web UI / API 的登入 token |
 | API token version | `${CCAS_DATA_LOCATION}/secrets/api-token-version` | cookie session 失效控制 |
 | Gmail credentials | `${CCAS_DATA_LOCATION}/credentials.json` | OAuth client（含 `client_secret`）— 以 `master.key` 加密落檔 |
@@ -23,8 +23,46 @@ entrypoint 首次啟動會自動產生 `master.key`，權限為 `0600`。既有�
 `/setup/secrets` 寫入 PDF 密碼時，後端會用 `master.key` 加密後存進 `bank_secrets`。
 DB 內不會保存明文密碼。
 
-遺失 `master.key` 後，即使 SQLite DB 還在，既有 `bank_secrets` 也無法解密。系統會明確回報
-`master.key` 與加密資料不匹配，而不是把它誤判為 PDF 密碼錯誤。
+Decrypt stage 解開銀行 PDF 密碼後，解密結果只存在記憶體中，再以同一把
+`master.key` 加密後原子寫回 staging。完成 decrypt stage 的 PDF 在 staging 內是
+Fernet 密文；解析與帳單 PDF 下載會在記憶體解密。
+
+這項保護有明確邊界：
+
+- Ingestion 到 decrypt stage 之間，Statement attachment 會以銀行寄來的原貌存於
+  staging；通常有銀行密碼，有時沒有密碼。`decrypt_failed` 的附件也維持原貌，尚未
+  進入 at-rest 加密階段。
+- FUBON 手動 staging fallback 會把操作人員放入 manual-staging 的 PDF 移到
+  `staging/FUBON/`。`fetch_pdf` 會回傳手動檔的 bytes，Ingestion 再寫入另一份 staged
+  attachment；手動放入的原檔沒有 `staged_attachments` row，因此 decrypt stage 不會處理
+  它。下一次 converter 會加密可直接開啟的未加密 PDF；需要銀行密碼的檔案則以銀行寄來的
+  原貌保留，並在每次 converter 執行時列為 `pending_decrypt`。
+- OCR 使用 pytesseract 時，轉出的頁面影像與辨識文字會在執行期間寫入系統暫存目錄，
+  正常結束後會移除；若程序被強制終止，暫存檔可能殘留。`parser/ocr.py` 與
+  `banks/ctbc_v1.py` 都會走這段 OCR。需要降低此風險時，操作人員可將服務使用的系統
+  暫存目錄設在 tmpfs；Docker Compose 不會替你設定此項。
+- Converter 會列出舊版留下的 dot-prefixed `*.tmp` staging 檔供操作人員檢查，但不會
+  自動刪除；這些檔案可能含有舊版解密時寫出的明文 PDF。
+
+遺失 `master.key` 後，即使 SQLite DB 還在，既有 `bank_secrets` 與已儲存的帳單 PDF
+都無法解密。converter 的 key guard 會保留尚未加密的 PDF 並警告，但不會阻止服務啟動，
+因此仍可進入設定中心處理復原。資料庫內已解析的信用卡帳單與消費交易不受影響。
+
+有兩種處理方式：
+
+1. **復原舊資料**：先停止服務，從同一份備份還原原本的
+   `${CCAS_DATA_LOCATION}/secrets/master.key`，再啟動服務。既有帳單 PDF、銀行密碼與
+   OAuth 憑證便可用原金鑰讀取。
+2. **放棄舊密文並採用目前金鑰**：已用舊金鑰加密的 statement PDF 與 stored secrets
+   會繼續無法讀取；此選擇不能復原它們。重新輸入銀行密碼、登入憑證與 Gmail 授權，並
+   重新匯入 statements。停止 decrypt stage 後，在 `backend/` 執行明確接受旗標的轉換：
+
+   ```bash
+   uv run python -m ccas.tools.encrypt_statement_pdfs --accept-current-key
+   ```
+
+   這個旗標只跳過既有密文的金鑰比對，並以目前有效的 `master.key` 加密等待轉換的明文 PDF；
+   預設執行不會接受目前金鑰。
 
 ## PDF 密碼來源優先序
 
@@ -93,8 +131,12 @@ docker compose -f docker-compose.yml start
 建議另備份 `.env`，因為它可能含 Telegram token 與 env fallback 密碼。
 
 還原時，解壓同一份 data 目錄並使用同一份 `.env` 啟動即可。只還原 SQLite、不還原
-`secrets/master.key` 會造成 DB 內的 PDF 密碼密文（及 `token.json` /
-`credentials.json` 加密 OAuth 憑證）無法解密。
+`secrets/master.key` 會造成 DB 內的 PDF 密碼密文、`token.json` /
+`credentials.json` 加密 OAuth 憑證與已通過 decrypt stage 的 staging PDF 無法解密。
+這些 PDF 只能重新匯入；資料庫內已解析的 Bills 與 Transactions 仍可使用，但資料庫
+本身不加密，這些資料可由 SQLite 備份直接讀取。未通過 decrypt stage、處於
+`decrypt_failed` 或尚未轉換的 FUBON 手動 staging 檔案仍依上述邊界以原貌保存；因此，
+沒有 `master.key` 的 data 目錄備份仍可能含有可讀的 Statement attachment。
 
 > **金鑰分離備援**：`data/` 同時存放「加密後的 OAuth 憑證」與會解密它們的
 > `secrets/master.key`。把整個 `data/` 打包外送（雲端硬碟、第三方備份）時，

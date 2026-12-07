@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 from fpdf import FPDF
 
+from ccas.parser.base import InMemoryPdf
 from ccas.parser.registry import registry
 
 _COL_WIDTHS = [25, 25, 25, 60, 30]
@@ -69,6 +70,27 @@ def _create_cathay_pdf(
         ]:
             _write_table_row(pdf, row)
 
+    pdf.output(str(path))
+    return path
+
+
+def _create_cathay_short_date_pdf(path: Path, font_path: Path) -> Path:
+    """Generate a synthetic Cathay statement with short dates and trailing columns."""
+    pdf = _new_pdf(font_path)
+    pdf.add_page()
+    for line in (
+        "國泰世華銀行 信用卡帳單",
+        "2026年01月份帳單",
+        "繳費截止日：2026/02/15",
+        "本期應繳總額：NT$ 1,980",
+        "消費日 入帳日 交易說明 新臺幣金額 卡號末四碼 交易代碼 國家 幣別 "
+        "外幣金額 外幣日期",
+        "12/29 12/30 年末超市 1,200 1234 5678 TW TWD",
+        "01/03 01/04 海外商店 980 1234 5678 JP JPY 6,500 12/31",
+        "01/05 01/06 退款商店 -200 1234 5678 TW TWD",
+        "繳款小計 -1980",
+    ):
+        pdf.cell(0, 8, line, new_x="LMARGIN", new_y="NEXT")
     pdf.output(str(path))
     return path
 
@@ -144,6 +166,36 @@ class TestCathayV1PdfIntegration:
         assert len(result.transactions) == 3
         assert result.transactions[0].merchant == "全家便利商店"
         assert result.transactions[0].amount == 180
+
+    def test_real_parser_returns_same_result_for_path_and_in_memory_pdf(
+        self, tmp_path, cjk_font_path
+    ):
+        parser = self._get_parser()
+        pdf_path = _create_cathay_pdf(tmp_path / "cathay.pdf", cjk_font_path)
+
+        path_result = parser.parse(pdf_path)
+        memory_result = parser.parse(InMemoryPdf(pdf_path.read_bytes(), pdf_path.name))
+
+        assert memory_result == path_result
+
+    def test_parse_short_date_rows_with_trailing_columns(self, tmp_path, cjk_font_path):
+        parser = self._get_parser()
+        pdf_path = _create_cathay_short_date_pdf(
+            tmp_path / "cathay_short_dates.pdf", cjk_font_path
+        )
+
+        result = parser.parse(pdf_path)
+
+        assert result.billing_month == "2026-01"
+        assert len(result.transactions) == 3
+        assert [
+            (item.trans_date, item.posting_date, item.merchant, item.amount)
+            for item in result.transactions
+        ] == [
+            (date(2025, 12, 29), date(2025, 12, 30), "年末超市", 1200),
+            (date(2026, 1, 3), date(2026, 1, 4), "海外商店", 980),
+            (date(2026, 1, 5), date(2026, 1, 6), "退款商店", -200),
+        ]
 
     def test_parse_multi_page_pdf(self, tmp_path, cjk_font_path):
         parser = self._get_parser()

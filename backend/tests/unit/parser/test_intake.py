@@ -13,18 +13,27 @@ from __future__ import annotations
 import logging
 import threading
 from datetime import date
+from io import BytesIO
 from pathlib import Path
 from typing import Any, NamedTuple
 from unittest.mock import AsyncMock, MagicMock
 
+import pdfplumber
 import pytest
+from fpdf import FPDF
 
-from ccas.parser.base import BankParser, ParseError
+from ccas.parser.base import BankParser, ParseError, PdfInput
 from ccas.parser.intake import OcrFallbackResult, ParserIntake, ParseSummary
 from ccas.parser.registry import _ParserRegistry
-from ccas.parser.result import ParseResult, StatementWriteOutcome, TransactionItem
+from ccas.parser.result import (
+    ParseResult,
+    StatementWriteOutcome,
+    TransactionItem,
+    finalize_parse_result,
+)
 from ccas.storage.models import StagedAttachmentStatus
 from ccas.storage.paths import resolve_staged_path
+from ccas.storage.secrets import MasterKeyManager
 
 TEST_STAGING_DIR = "/tmp/test-staging-intake"
 
@@ -39,10 +48,10 @@ class FakeParser(BankParser):
         self.version = version
         self._result = result
 
-    def can_parse(self, pdf_path: Path) -> bool:
+    def can_parse(self, pdf_path: PdfInput) -> bool:
         return True
 
-    def parse(self, pdf_path: Path) -> ParseResult:
+    def parse(self, pdf_path: PdfInput) -> ParseResult:
         assert self._result is not None
         return self._result
 
@@ -54,10 +63,10 @@ class FakeCannotParseParser(BankParser):
         self.bank_code = bank_code
         self.version = version
 
-    def can_parse(self, pdf_path: Path) -> bool:
+    def can_parse(self, pdf_path: PdfInput) -> bool:
         return False
 
-    def parse(self, pdf_path: Path) -> ParseResult:
+    def parse(self, pdf_path: PdfInput) -> ParseResult:
         raise ParseError("不應被呼叫")
 
 
@@ -68,10 +77,10 @@ class FakeZeroBalanceParser(BankParser):
         self.bank_code = bank_code
         self.version = version
 
-    def can_parse(self, pdf_path: Path) -> bool:
+    def can_parse(self, pdf_path: PdfInput) -> bool:
         return True
 
-    def parse(self, pdf_path: Path) -> ParseResult:
+    def parse(self, pdf_path: PdfInput) -> ParseResult:
         raise ParseError("zero-balance historical bill")
 
 
@@ -83,10 +92,10 @@ class SlowParser(BankParser):
         self.version = version
         self._release = release
 
-    def can_parse(self, pdf_path: Path) -> bool:
+    def can_parse(self, pdf_path: PdfInput) -> bool:
         return True
 
-    def parse(self, pdf_path: Path) -> ParseResult:
+    def parse(self, pdf_path: PdfInput) -> ParseResult:
         self._release.wait(timeout=5.0)
         return _make_parse_result()
 
@@ -112,7 +121,7 @@ class FakeOcrFallback:
         self.result = result
         self.calls = calls
 
-    async def parse(self, pdf_path: Path, candidates) -> OcrFallbackResult:
+    async def parse(self, pdf_path: PdfInput, candidates) -> OcrFallbackResult:
         self.calls.append("ocr")
         return OcrFallbackResult(result=self.result, text="ocr text")
 
@@ -227,11 +236,122 @@ def _make_intake(
         persistence=persist,
         timeout_provider=lambda: timeout,
         staging_root_provider=lambda: TEST_STAGING_DIR,
+        master_key_manager_provider=lambda: MasterKeyManager(
+            Path("/tmp/test-master.key")
+        ),
+        statement_pdf_reader=lambda _path, _manager: b"%PDF-test fixture",
         ocr_fallback=ocr_fallback,
         llm_reference=llm_reference,
         llm_enabled_provider=lambda: llm_enabled,
     )
     return intake, cfg, persist
+
+
+async def test_legacy_and_encrypted_staged_pdfs_parse_to_the_same_result(
+    tmp_path: Path,
+) -> None:
+    """The parser sees identical in-memory PDF bytes, including during force parse."""
+    synthetic_pdf = FPDF()
+    synthetic_pdf.add_page()
+    synthetic_pdf.set_font("helvetica", size=12)
+    synthetic_pdf.cell(0, 10, "Synthetic statement layout 2026-03")
+    plaintext = bytes(synthetic_pdf.output())
+    staging_root = tmp_path / "staging"
+    bank_dir = staging_root / "CTBC"
+    bank_dir.mkdir(parents=True)
+    (bank_dir / "legacy.pdf").write_bytes(plaintext)
+    manager = MasterKeyManager(tmp_path / "secrets" / "master.key")
+    (bank_dir / "encrypted.pdf").write_bytes(manager.encrypt_bytes(plaintext))
+
+    class ContentParser(BankParser):
+        bank_code = "CTBC"
+        version = "v1"
+
+        def __init__(self) -> None:
+            self.parsed_text: list[str] = []
+
+        def can_parse(self, pdf_path: Path | BytesIO) -> bool:
+            with pdfplumber.open(pdf_path) as pdf:
+                return "Synthetic statement layout" in pdf.pages[0].extract_text()
+
+        def parse(self, pdf_path: Path | BytesIO) -> ParseResult:
+            with pdfplumber.open(pdf_path) as pdf:
+                self.parsed_text.append(pdf.pages[0].extract_text())
+            return _make_parse_result()
+
+    parser = ContentParser()
+    registry = _ParserRegistry()
+    registry.register(parser)
+    persistence = InMemoryParsePersistencePort()
+    intake = ParserIntake(
+        registry=registry,
+        config=InMemoryBankConfigPort(),
+        persistence=persistence,
+        timeout_provider=lambda: 30.0,
+        staging_root_provider=lambda: str(staging_root),
+        master_key_manager_provider=lambda: manager,
+    )
+    summary = ParseSummary()
+
+    await intake.process_one(
+        AsyncMock(),
+        _make_attachment(staged_path="CTBC/legacy.pdf", original_filename="legacy.pdf"),
+        summary,
+        None,
+    )
+    await intake.process_one(
+        AsyncMock(),
+        _make_attachment(
+            staged_path="CTBC/encrypted.pdf", original_filename="encrypted.pdf"
+        ),
+        summary,
+        None,
+        force=True,
+    )
+
+    assert summary.parsed_count == 2
+    assert summary.failed_count == 0
+    assert len(parser.parsed_text) == 2
+    assert parser.parsed_text[0] == parser.parsed_text[1]
+    assert "Synthetic statement layout" in parser.parsed_text[0]
+    assert persistence.writes[0].result == persistence.writes[1].result
+    assert [write.force for write in persistence.writes] == [False, True]
+
+
+@pytest.mark.parametrize("initialize_wrong_key", [False, True])
+async def test_parse_missing_or_wrong_master_key_reports_explicit_mismatch(
+    initialize_wrong_key: bool, tmp_path: Path
+) -> None:
+    staging_root = tmp_path / "staging"
+    bank_dir = staging_root / "CTBC"
+    bank_dir.mkdir(parents=True)
+    writer = MasterKeyManager(tmp_path / "writer.key")
+    encrypted = writer.encrypt_bytes(b"%PDF-1.7\nsynthetic statement\n")
+    (bank_dir / "bill.pdf").write_bytes(encrypted)
+    wrong_manager = MasterKeyManager(tmp_path / "wrong.key")
+    if initialize_wrong_key:
+        wrong_manager.get_fernet()
+    registry = _ParserRegistry()
+    registry.register(FakeParser("CTBC", "v1", _make_parse_result()))
+    persistence = InMemoryParsePersistencePort()
+    intake = ParserIntake(
+        registry=registry,
+        config=InMemoryBankConfigPort(),
+        persistence=persistence,
+        timeout_provider=lambda: 30.0,
+        staging_root_provider=lambda: str(staging_root),
+        master_key_manager_provider=lambda: wrong_manager,
+    )
+    summary = ParseSummary()
+
+    await intake.process_one(AsyncMock(), _make_attachment(), summary, None, force=True)
+
+    assert summary.failed_count == 1
+    assert summary.parsed_count == 0
+    assert "master.key" in summary.errors[0]
+    assert "不匹配" in summary.errors[0]
+    assert persistence.status_calls[-1][1] == StagedAttachmentStatus.PARSE_FAILED
+    assert "master.key" in (persistence.status_calls[-1][2] or "")
 
 
 # -- process_one: early-exit failure branches --
@@ -427,6 +547,40 @@ class TestProcessOneParseOutcomes:
         assert persist.writes == []
         assert persist.status_calls[-1][1] == StagedAttachmentStatus.PARSE_FAILED
 
+    async def test_cathay_zero_transactions_with_no_fallback_is_parse_failed(
+        self,
+    ) -> None:
+        cathay_result = finalize_parse_result(
+            ParseResult(
+                bank_code="CATHAY",
+                billing_month="2026-03",
+                total_amount=5000,
+                due_date=date(2026, 4, 15),
+                transactions=(),
+            ),
+            method="rules",
+        )
+        registry = _ParserRegistry()
+        registry.register(FakeParser("CATHAY", "v1", cathay_result))
+        calls: list[str] = []
+        intake, _cfg, persist = _make_intake(
+            registry=registry,
+            ocr_fallback=FakeOcrFallback(None, calls),
+            llm_reference=FakeLlmReference(None, calls),
+            llm_enabled=True,
+        )
+        summary = ParseSummary()
+
+        await intake.process_one(
+            AsyncMock(), _make_attachment(bank_code="CATHAY"), summary, None
+        )
+
+        assert calls == ["ocr", "llm"]
+        assert summary.parsed_count == 0
+        assert summary.failed_count == 1
+        assert persist.writes == []
+        assert persist.status_calls[-1][1] == StagedAttachmentStatus.PARSE_FAILED
+
     async def test_existing_bill_without_force_is_skipped(self) -> None:
         registry = _ParserRegistry()
         registry.register(FakeParser("CTBC", "v1", _make_parse_result()))
@@ -572,10 +726,10 @@ class TestRun:
             bank_code = "CTBC"
             version = "v1"
 
-            def can_parse(self, pdf_path: Path) -> bool:
+            def can_parse(self, pdf_path: PdfInput) -> bool:
                 return True
 
-            def parse(self, pdf_path: Path) -> ParseResult:
+            def parse(self, pdf_path: PdfInput) -> ParseResult:
                 month = "03" if pdf_path.name == "a.pdf" else "04"
                 return _make_parse_result(billing_month=f"2026-{month}")
 

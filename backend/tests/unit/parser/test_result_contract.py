@@ -43,6 +43,16 @@ def test_existing_parser_defaults_are_rules_and_full_confidence() -> None:
     assert result.review_reasons == ()
 
 
+def test_missing_bill_summary_metadata_does_not_change_parse_assessment() -> None:
+    result = _result()
+
+    assert result.min_payment is None
+    assert result.closing_date is None
+    assessment = assess_parse_result(result)
+    assert assessment.needs_review is False
+    assert assessment.parse_confidence == 1.0
+
+
 def test_three_of_four_fields_rounds_half_up_to_083() -> None:
     result = _result(bank_code="")
 
@@ -67,6 +77,33 @@ def test_cross_check_failure_requires_review() -> None:
     assert (
         is_parse_result_acceptable(finalize_parse_result(result, method="ocr")) is False
     )
+
+
+def test_cathay_nonzero_total_without_transactions_requires_review() -> None:
+    result = finalize_parse_result(
+        _result(bank_code="CATHAY", transactions=()), method="rules"
+    )
+
+    assert result.needs_review is True
+    assert any("交易明細" in reason for reason in result.review_reasons)
+
+
+def test_non_cathay_zero_transactions_do_not_trigger_cathay_review_reason() -> None:
+    result = finalize_parse_result(
+        _result(bank_code="CTBC", transactions=()), method="rules"
+    )
+
+    assert result.needs_review is False
+    assert result.review_reasons == ()
+
+
+def test_cathay_zero_total_without_transactions_does_not_require_review() -> None:
+    result = finalize_parse_result(
+        _result(bank_code="CATHAY", total_amount=0, transactions=()), method="rules"
+    )
+
+    assert result.needs_review is False
+    assert result.review_reasons == ()
 
 
 def test_full_valid_result_is_acceptable_with_confidence_one() -> None:

@@ -58,10 +58,19 @@ class StagingResult:
 
     disposition: StagingDisposition
     error_message: str | None = None
+    warning_message: str | None = None
 
 
 class FetchExpiredError(Exception):
     """A web-fetch adapter identified a permanently expired statement link."""
+
+    def __init__(self, message: str, *, error_reason: str) -> None:
+        super().__init__(message)
+        self.error_reason = error_reason
+
+
+class FetchCredentialsMissingError(Exception):
+    """A source cannot be fetched until its credentials are configured."""
 
     def __init__(self, message: str, *, error_reason: str) -> None:
         super().__init__(message)
@@ -134,6 +143,12 @@ async def _persist_acquisition_failure(
         logger.warning(message)
         return StagingResult(StagingDisposition.SKIPPED)
 
+    if status == StagedAttachmentStatus.FETCH_CREDENTIALS_MISSING:
+        return StagingResult(
+            StagingDisposition.SKIPPED,
+            warning_message=error_reason,
+        )
+
     logger.error(message, exc_info=(type(error), error, error.__traceback__))
     return StagingResult(StagingDisposition.FAILED, message)
 
@@ -199,7 +214,10 @@ async def stage_source(
         return StagingResult(StagingDisposition.FAILED, message)
 
     if existing is not None:
-        is_failed_retry = existing.status == "failed"
+        is_failed_retry = existing.status in (
+            "failed",
+            StagedAttachmentStatus.FETCH_CREDENTIALS_MISSING,
+        )
         if not force and not is_failed_retry:
             try:
                 await backfill_part_id(session, existing, source.part_id)
@@ -222,7 +240,8 @@ async def stage_source(
 
         if is_failed_retry:
             logger.info(
-                "自動重試 failed 附件：%s/%s",
+                "自動重試附件（status=%s）：%s/%s",
+                existing.status,
                 source.message_id,
                 source.attachment_id,
             )
@@ -246,6 +265,15 @@ async def stage_source(
             existing,
             error,
             status=StagedAttachmentStatus.FETCH_EXPIRED,
+            error_reason=error.error_reason,
+        )
+    except FetchCredentialsMissingError as error:
+        return await _persist_acquisition_failure(
+            session,
+            source,
+            existing,
+            error,
+            status=StagedAttachmentStatus.FETCH_CREDENTIALS_MISSING,
             error_reason=error.error_reason,
         )
     except SQLAlchemyError as error:

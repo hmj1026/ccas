@@ -118,6 +118,8 @@ class AgentBill(AgentModel):
     bank_name: str | None
     billing_month: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
     total_amount: Money
+    min_payment: int | None = None
+    closing_date: date | None = None
     due_date: date
     is_paid: bool
     created_at: datetime

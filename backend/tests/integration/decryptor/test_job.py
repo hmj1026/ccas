@@ -2,6 +2,8 @@
 
 import os
 from datetime import datetime
+from io import BytesIO
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pikepdf
@@ -17,6 +19,7 @@ from ccas.decryptor.job import run_decryption_job
 from ccas.ingestor.staging import resolve_staged_path
 from ccas.pipeline.options import PipelineOptions
 from ccas.storage.models import Base, StagedAttachment
+from ccas.storage.secrets import MasterKeyManager
 from tests.integration.conftest import fail_first_commit
 
 os.environ.setdefault("TELEGRAM_BOT_TOKEN", "test")
@@ -62,6 +65,71 @@ def _make_attachment(
 
 class TestMixedBatchScenario:
     """多附件混合情境（成功解密、透通、失敗）的測試案例。"""
+
+    @patch("ccas.decryptor.job.get_settings")
+    async def test_decrypt_stage_encrypts_passworded_and_unprotected_pdfs(
+        self, mock_get_settings, tmp_path: Path
+    ) -> None:
+        engine, session_factory = await _create_test_session()
+        staging_root = tmp_path / "staging"
+        (staging_root / "CTBC").mkdir(parents=True)
+        (staging_root / "CATHAY").mkdir(parents=True)
+        passworded_path = staging_root / "CTBC" / "passworded.pdf"
+        unprotected_path = staging_root / "CATHAY" / "unprotected.pdf"
+
+        with pikepdf.new() as pdf:
+            pdf.add_blank_page()
+            pdf.save(
+                passworded_path,
+                encryption=pikepdf.Encryption(owner="owner", user="bank-password"),
+            )
+        with pikepdf.new() as pdf:
+            pdf.add_blank_page()
+            pdf.save(unprotected_path)
+
+        manager = MasterKeyManager(tmp_path / "secrets" / "master.key")
+        settings = MagicMock()
+        settings.staging_dir = str(staging_root)
+        settings.master_key_manager = manager
+        settings.get_pdf_password.side_effect = lambda code: (
+            "bank-password" if code == "CTBC" else None
+        )
+        settings.get_pdf_passwords.return_value = []
+        mock_get_settings.return_value = settings
+
+        async with session_factory() as session:
+            session.add(
+                _make_attachment(
+                    "CTBC",
+                    "msg-passworded",
+                    "att-passworded",
+                    staged_path="CTBC/passworded.pdf",
+                )
+            )
+            session.add(
+                _make_attachment(
+                    "CATHAY",
+                    "msg-unprotected",
+                    "att-unprotected",
+                    staged_path="CATHAY/unprotected.pdf",
+                )
+            )
+            await session.commit()
+
+            summary = await run_decryption_job(session)
+
+            assert summary.decrypted_count == 1
+            assert summary.passthrough_count == 1
+            assert summary.failed_count == 0
+            for path in (passworded_path, unprotected_path):
+                ciphertext = path.read_bytes()
+                assert not ciphertext.startswith(b"%PDF-")
+                plaintext = manager.decrypt_bytes(ciphertext)
+                with pikepdf.open(BytesIO(plaintext)) as pdf:
+                    assert len(pdf.pages) == 1
+            assert not list(staging_root.rglob(".*.tmp"))
+
+        await engine.dispose()
 
     @patch("ccas.decryptor.job.asyncio.to_thread")
     @patch("ccas.decryptor.job.get_settings")
@@ -422,8 +490,11 @@ class TestCommitFailure:
         with pikepdf.Pdf.new() as pdf:
             pdf.add_blank_page()
             pdf.save(path, encryption=pikepdf.Encryption(owner="owner", user="pw"))
+        manager = MasterKeyManager(tmp_path / "master.key")
         mock_get_settings.return_value.staging_dir = tmp_path
         mock_get_settings.return_value.get_pdf_password.return_value = "pw"
+        mock_get_settings.return_value.get_pdf_passwords.return_value = []
+        mock_get_settings.return_value.master_key_manager = manager
         engine, session_factory = await _create_test_session()
         try:
             async with session_factory() as session:
@@ -434,10 +505,14 @@ class TestCommitFailure:
                 fail_first_commit(monkeypatch, session)
                 first = await run_decryption_job(session)
                 assert (first.decrypted_count, first.failed_count) == (0, 1)
-                with pikepdf.Pdf.open(path) as pdf:
-                    assert not pdf.is_encrypted
+                ciphertext = path.read_bytes()
+                assert not ciphertext.startswith(b"%PDF-")
+                decrypted = manager.decrypt_bytes(ciphertext)
+                with pikepdf.Pdf.open(BytesIO(decrypted)) as pdf:
+                    assert len(pdf.pages) == 1
                 second = await run_decryption_job(session, PipelineOptions(force=True))
                 assert (second.passthrough_count, second.failed_count) == (1, 0)
+                assert path.read_bytes() == ciphertext
                 assert (
                     await session.scalar(select(StagedAttachment.status)) == "decrypted"
                 )

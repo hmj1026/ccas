@@ -130,7 +130,7 @@ IMPLEMENTATION_PLAN.md
 evals/results/
 
 # Agent clients, indexes, and installed skills (local-only; never version-controlled)
-# Keep repository instructions in AGENTS.md / CLAUDE.md / GEMINI.md instead.
+# Keep repository instructions in AGENTS.md (CLAUDE.md is a symlink to it) instead.
 .claude/
 .codex/
 .cursor/

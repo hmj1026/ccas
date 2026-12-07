@@ -13,7 +13,7 @@
 
 - `docs/CODEMAPS/current-implementation.md`：runtime as-built 行為的入口
 - `openspec/specs/`：需求意圖與已接受設計，可能保留歷史命名
-- `CLAUDE.md`：開發流程、指令與 repo 工作方式的 SSOT
+- `AGENTS.md`：開發流程、指令與 repo 工作方式的 SSOT（`CLAUDE.md` 為指向它的 symlink）
 - `docs/notion.md`：產品方向、階段目標、現況摘要
 
 ---
@@ -139,6 +139,8 @@ CCAS 的長期目標，是把分散在 Gmail、PDF、聊天提醒與人工記帳
 - `bank_code`
 - `billing_month`
 - `total_amount`
+- `min_payment`（nullable，最低應繳金額）
+- `closing_date`（nullable，結帳日）
 - `due_date`
 - `is_paid`
 - `is_notified`

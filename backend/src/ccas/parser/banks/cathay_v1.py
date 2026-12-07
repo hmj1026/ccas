@@ -9,14 +9,22 @@ from __future__ import annotations
 import logging
 import re
 from datetime import date
-from pathlib import Path
 
 import pdfplumber
 import pdfplumber.page
 
-from ccas.parser.base import BankParser, ParseError
-from ccas.parser.dates import ROC_OFFSET, parse_mmdd, parse_slash_date
-from ccas.parser.refund_utils import is_refund_merchant, parse_amount_cell
+from ccas.parser.base import BankParser, ParseError, PdfInput
+from ccas.parser.dates import (
+    ROC_OFFSET,
+    parse_labelled_closing_date,
+    parse_mmdd,
+    parse_slash_date,
+)
+from ccas.parser.refund_utils import (
+    is_refund_merchant,
+    parse_amount_cell,
+    parse_optional_amount,
+)
 from ccas.parser.registry import registry
 from ccas.parser.result import ParseResult, TransactionItem
 
@@ -43,6 +51,9 @@ _RE_TOTAL_AMOUNT_REAL = re.compile(r"本期應繳總額[：:]?\s*(?:NT\$?\s*)?([
 # 早於「本期應繳總額」出現時誤抓最低應繳值。
 _RE_TOTAL_AMOUNT = re.compile(
     r"(?<!最低)應繳[總金][額額][：:]?\s*(?:NT\$?\s*)?([\d,]+)"
+)
+_RE_MIN_PAYMENT = re.compile(
+    r"本期最低應繳(?:總額|金額)[：:]?[ \t]*(?:NT\$?[ \t]*)?([\d,]+)"
 )
 
 # -- ROC date support --
@@ -94,6 +105,15 @@ def _crop_transaction_section(text: str) -> str:
     return text[:earliest]
 
 
+def _extract_min_payment(text: str) -> int | None:
+    match = _RE_MIN_PAYMENT.search(text)
+    return parse_optional_amount(match.group(1)) if match else None
+
+
+def _extract_closing_date(text: str) -> date | None:
+    return parse_labelled_closing_date(text, "帳單結帳日")
+
+
 # Text line-based transactions:
 # YYYY/MM/DD  YYYY/MM/DD  MERCHANT  AMOUNT  (or similar)
 # Also handle MM/DD format in some layouts
@@ -110,6 +130,19 @@ _RE_TRANSACTION_LINE_SIMPLE = re.compile(
     r"(\d{2,4}/\d{1,2}/\d{1,2})\s+"  # trans_date
     r"(.+?)\s+"  # merchant
     r"([\d,]+)\s*$",  # amount
+    re.MULTILINE,
+)
+
+# Newer Cathay rows put the TWD amount before an optional card last4 and the
+# code/country/currency fields; optional foreign-currency amount/date follow.
+_RE_SHORT_DATE_TRANSACTION_LINE = re.compile(
+    r"^\s*(\d{1,2}/\d{1,2})\s+"  # trans_date
+    r"(\d{1,2}/\d{1,2})\s+"  # posting_date
+    r"(.+?)\s+"  # merchant
+    r"([+-]?\(?[\d,]+\)?)\s+"  # TWD amount
+    r"(?:(\d{4})\s+)?"  # optional card last4
+    r"\d{4}\s+\S+\s+\S+"  # code, country, currency
+    r"(?:\s+[\d,.]+\s+\d{1,2}/\d{1,2})?\s*$",  # optional FX amount/date
     re.MULTILINE,
 )
 
@@ -130,7 +163,7 @@ class CathayV1Parser(BankParser):
     bank_code = "CATHAY"
     version = "v1"
 
-    def can_parse(self, pdf_path: Path) -> bool:
+    def can_parse(self, pdf_path: PdfInput) -> bool:
         """Check if PDF is a Cathay United Bank credit card statement.
 
         掃描全部頁面文字，因真實 PDF page 0 的收件人姓名常被 CID 字型遮蔽，
@@ -146,11 +179,14 @@ class CathayV1Parser(BankParser):
             logger.debug("無法開啟 PDF: %s", pdf_path, exc_info=True)
             return False
 
-    def parse(self, pdf_path: Path) -> ParseResult:
+    def parse(self, pdf_path: PdfInput) -> ParseResult:
         """Parse Cathay United Bank statement PDF into structured result."""
         with pdfplumber.open(pdf_path) as pdf:
             pages = pdf.pages
-            billing_month, total_amount, due_date = self._extract_summary(pages)
+            summary_text = "\n".join(page.extract_text() or "" for page in pages)
+            billing_month, total_amount, due_date = self._extract_summary(
+                pages, full_text=summary_text
+            )
             billing_year = int(billing_month.split("-")[0])
             billing_month_num = int(billing_month.split("-")[1])
             transactions = self._extract_transactions(
@@ -163,6 +199,8 @@ class CathayV1Parser(BankParser):
             total_amount=total_amount,
             due_date=due_date,
             transactions=transactions,
+            min_payment=_extract_min_payment(summary_text),
+            closing_date=_extract_closing_date(summary_text),
         )
 
     def _identify(self, text: str) -> bool:
@@ -172,14 +210,15 @@ class CathayV1Parser(BankParser):
         )
 
     def _extract_summary(
-        self, pages: list[pdfplumber.page.Page]
+        self, pages: list[pdfplumber.page.Page], *, full_text: str | None = None
     ) -> tuple[str, int, date]:
         """Extract billing_month, total_amount, due_date from page text.
 
         Raises:
             ParseError: If any mandatory summary field is missing.
         """
-        full_text = "\n".join(page.extract_text() or "" for page in pages)
+        if full_text is None:
+            full_text = "\n".join(page.extract_text() or "" for page in pages)
 
         billing_month = self._extract_billing_month(full_text)
         if billing_month is None:
@@ -329,12 +368,47 @@ def _parse_transaction_row(
 ) -> TransactionItem | None:
     """Parse a single table row into a TransactionItem.
 
-    Expected columns: [trans_date (MM/DD), posting_date (MM/DD), card_last4,
-    merchant, amount]. Rows with fewer than 5 columns fall back to
-    [trans_date, merchant, amount] for 3-column tables.
+    Supports legacy columns [trans_date, posting_date, card_last4, merchant,
+    amount], newer rows with TWD amount before trailing metadata, and 3-column
+    [trans_date, merchant, amount] tables.
     """
     try:
         cells = [str(cell or "").strip() for cell in row]
+        if (
+            len(cells) >= 8
+            and re.fullmatch(r"\d{1,2}/\d{1,2}", cells[0])
+            and re.fullmatch(r"\d{1,2}/\d{1,2}", cells[1])
+            and not (cells[2].isdigit() and len(cells[2]) == 4)
+            and (not cells[4] or (cells[4].isdigit() and len(cells[4]) == 4))
+            and cells[5].isdigit()
+            and len(cells[5]) == 4
+        ):
+            try:
+                amount = parse_amount_cell(cells[3])
+            except ValueError:
+                amount = None
+            if amount is not None:
+                raw_trans_date, raw_posting_date = cells[0], cells[1]
+                merchant = cells[2]
+                if "繳款小計" in merchant:
+                    return None
+
+                trans_date = _parse_mmdd(raw_trans_date, year, billing_month_num)
+                posting_date = _parse_mmdd(raw_posting_date, year, billing_month_num)
+                if trans_date is None:
+                    logger.warning("跳過無法解析交易日的行: %s", cells)
+                    return None
+
+                if is_refund_merchant(merchant):
+                    amount = -abs(amount)
+                return TransactionItem(
+                    trans_date=trans_date,
+                    merchant=merchant,
+                    amount=amount,
+                    posting_date=posting_date,
+                    card_last4=cells[4] or None,
+                )
+
         if len(cells) >= 5:
             raw_trans_date = cells[0]
             raw_posting_date = cells[1]
@@ -411,6 +485,21 @@ def _extract_transactions_text(
     simple-format fallback on later pages and silently drop their transactions.
     """
     items: list[TransactionItem] = []
+    # New Cathay rows carry trailing metadata after the TWD amount. Parse these
+    # first and return them as a complete layout so summary lines cannot be
+    # mistaken for the older date-merchant-amount text format.
+    for page in pages:
+        raw_text = page.extract_text() or ""
+        text = _crop_transaction_section(raw_text)
+        for match in _RE_SHORT_DATE_TRANSACTION_LINE.finditer(text):
+            item = _parse_short_date_text_transaction(
+                match, billing_year, billing_month_num
+            )
+            if item is not None:
+                items.append(item)
+    if items:
+        return items
+
     # Phase 1: full format across all pages.
     for page in pages:
         raw_text = page.extract_text() or ""
@@ -458,6 +547,42 @@ def _parse_text_transaction(
             merchant=merchant,
             amount=amount,
             posting_date=posting_date,
+        )
+    except (ValueError, IndexError):
+        logger.warning("跳過無法解析的交易行: %s", match.group(0))
+        return None
+
+
+def _parse_short_date_text_transaction(
+    match: re.Match[str],
+    billing_year: int,
+    billing_month_num: int = 0,
+) -> TransactionItem | None:
+    """Parse a short-date Cathay row and keep its TWD amount."""
+    try:
+        trans_date = _parse_mmdd(match.group(1), billing_year, billing_month_num)
+        if trans_date is None:
+            trans_date = _parse_date(match.group(1), billing_year, billing_month_num)
+        posting_date = _parse_mmdd(match.group(2), billing_year, billing_month_num)
+        if posting_date is None:
+            posting_date = _parse_date(match.group(2), billing_year, billing_month_num)
+        merchant = match.group(3).strip()
+        if "繳款小計" in merchant:
+            return None
+        amount = parse_amount_cell(match.group(4))
+
+        if trans_date is None:
+            logger.warning("跳過無法解析交易日的行: %s", match.group(0))
+            return None
+        if is_refund_merchant(merchant):
+            amount = -abs(amount)
+
+        return TransactionItem(
+            trans_date=trans_date,
+            merchant=merchant,
+            amount=amount,
+            posting_date=posting_date,
+            card_last4=match.group(5),
         )
     except (ValueError, IndexError):
         logger.warning("跳過無法解析的交易行: %s", match.group(0))

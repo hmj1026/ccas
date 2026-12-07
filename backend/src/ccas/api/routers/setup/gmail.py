@@ -84,6 +84,10 @@ _CALLBACK_PATH = "/setup/gmail/callback"
 _FRONTEND_RESULT_PATH = "/setup/gmail"
 
 
+def _build_gmail_redirect_uri(settings: Settings) -> str:
+    return f"{settings.get_public_base_url()}{_CALLBACK_PATH}"
+
+
 # ---------------------------------------------------------------------------
 # Production adapters (ports implemented against real settings/DB/httpx)
 # ---------------------------------------------------------------------------
@@ -290,7 +294,7 @@ def _build_service(
     read/write ``gmail_oauth_state``); the other endpoints never touch OAuth
     state and pass ``None``, wiring a :class:`_NullStateStore` instead.
     """
-    redirect_uri = f"{settings.get_public_base_url()}{_CALLBACK_PATH}"
+    redirect_uri = _build_gmail_redirect_uri(settings)
     config = GmailOAuthConfig(
         redirect_uri=redirect_uri,
         scopes=GMAIL_SCOPES,
@@ -435,6 +439,7 @@ async def status(
             connected=result.connected,
             email=result.email,
             granted_scopes=result.granted_scopes,
+            redirect_uri=_build_gmail_redirect_uri(settings),
         )
     )
 
@@ -454,5 +459,6 @@ async def revoke(
             connected=result.connected,
             email=result.email,
             granted_scopes=result.granted_scopes,
+            redirect_uri=_build_gmail_redirect_uri(settings),
         )
     )

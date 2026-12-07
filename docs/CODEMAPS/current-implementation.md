@@ -76,13 +76,15 @@ Scheduler 的固定工作為：每日 00:00 觸發 pipeline、每日 02:00 評�
 
 | Stage | 輸入與主要行為 | 成功結果 | 失敗／重試語意 | 主要實作 |
 |---|---|---|---|---|
-| ingest | 查詢啟用銀行；搜尋 Gmail PDF 或符合條件的 FUBON web-fetch 郵件；以 message/part 去重後下載 | `staged_attachments.status=staged` | 單附件失敗記為 `failed`；失效 serial key 記為 `fetch_expired`；每項目提交 | `ingestor/job.py`, `gmail_client.py`, `fetcher/` |
-| decrypt | 取 `staged` 附件，依銀行解析 DB 密碼與 env fallback；未加密 PDF 直接透通 | `decrypted` | 單附件失敗記為 `decrypt_failed`；每銀行只解析一次密碼，逐項提交 | `decryptor/job.py`, `decrypt.py`, `password.py` |
-| parse | 取 `decrypted` 附件；依 bank code 與 active parser version 嘗試候選 parser；必要時使用 OCR | 建立 `Bill` 與 `Transaction`，附件成為 `parsed` | 單附件失敗記為 `parse_failed`；零額歷史帳單為 `parse_skipped`；單項提交；`force` 可刪除同銀行同月份舊 Bill 重建 | `parser/intake.py`, `parser/registry.py`, `parser/banks/*_vN.py` |
+| ingest | 查詢啟用銀行；搜尋 Gmail PDF 或符合條件的 FUBON web-fetch 郵件；以 message/part 去重後下載，檔案仍是銀行寄來的原貌 | `staged_attachments.status=staged` | decrypt 前附件留在 staging；`decrypt_failed` 附件仍維持原貌；單附件失敗記為 `failed`；失效 serial key 記為 `fetch_expired`；FUBON 雙憑證皆未設定時記為可重試的 `fetch_credentials_missing`，每銀行每次執行最多警告一次；每項目提交 | `ingestor/job.py`, `gmail_client.py`, `fetcher/` |
+| decrypt | 取 `staged` 附件，依銀行解析 DB 密碼與 env fallback；不論來源 PDF 是否有銀行密碼，解密結果都以 `master.key` Fernet 加密後原子寫回 staging | `decrypted`（staging 內是 Fernet 密文） | 單附件失敗記為 `decrypt_failed`；每銀行只解析一次密碼，逐項提交 | `decryptor/job.py`, `decrypt.py`, `password.py`, `storage/statement_pdfs.py` |
+| parse | 取 `decrypted` 附件；於記憶體解密 legacy 明文或 Fernet 密文，再依 bank code 與 active parser version 嘗試候選 parser；必要時使用 OCR | 建立 `Bill` 與 `Transaction`，附件成為 `parsed` | master.key 不匹配會以明確錯誤記為 `parse_failed`；其他單附件失敗亦記為 `parse_failed`；零額歷史帳單為 `parse_skipped`；OCR 暫存影像與文字會寫入系統 temp，程序遭強制終止時可能殘留；單項提交；`force` 可刪除同銀行同月份舊 Bill 重建 | `parser/intake.py`, `parser/registry.py`, `parser/banks/*_vN.py` |
 | classify | 取未分類交易；保留手動覆寫；依 user rules 再走內建 keyword engine | 寫入 category；回傳 user/engine/default 統計 | 整批寫入為 all-or-nothing；flush/commit 失敗會 rollback 並使 stage 失敗 | `classifier/job.py`, `engine.py`, `user_rules.py` |
 | notify | 查詢 `is_notified=false` 的 Bill 與 `parse_failed` 且尚未確認或認領的附件；經 `Outbox` 持久認領後投遞 | 成功後設 `Bill.is_notified=true`；解析失敗合併一則訊息並設 `failure_notified_at` | 缺 Telegram 設定時跳過；明確拒絕可重試，結果未確認時保留認領供查核 | `bot/job.py`, `outbox.py` |
 
 每個 stage crash 都會被 `_run_stage()` 轉為 `StageSummary`，後續 stage 仍會執行。ingest/decrypt/parse 的已提交項目會保留；RQ job 若達到重試上限，worker 會把仍處於 `staged` 或 `decrypted` 的項目標為 `manual_review_needed`。
+
+PDF at-rest 加密只從 decrypt stage 成功後開始：Ingestion 到 decrypt 前的附件仍在磁碟上保持銀行寄來的原貌（通常有銀行密碼，有時未加密），`decrypt_failed` 附件亦同。FUBON manual-staging fallback 移入 `staging/FUBON/` 的檔案，在下一次 converter 執行前仍保持放入時的狀態。OCR 由 `parser/ocr.py` 和 `banks/ctbc_v1.py` 呼叫 pytesseract；它會在系統 temp 寫入頁面影像與辨識文字，正常結束後清除，但程序被強制終止時可能殘留。操作人員可把服務的系統 temp 設為 tmpfs。Converter 會列出但不刪除舊版留下的 dot-prefixed `*.tmp` staging 檔，因為可能含有明文 PDF。沒有 `master.key` 的備份不會讀取已通過 decrypt stage 的 PDF，但仍可能含有前述未保護的 Statement attachment。資料庫本身不加密，解析後的 Bills 與 Transactions 仍以明文存放。
 
 ## 3. Pipeline 執行生命週期
 
@@ -134,7 +136,9 @@ PipelineRun                  （獨立執行歷史，不與 Bill 建 FK）
 重要持久化集合：
 
 - `bills` / `transactions`：解析後的帳單與交易；金額以 NTD 整數元保存。`bills` 另保留
-  `parse_method`、`parse_confidence`、`needs_review`、`review_reasons` 解析觀測欄位。
+  nullable 的 `min_payment`、`closing_date`，以及 `parse_method`、`parse_confidence`、
+  `needs_review`、`review_reasons` 解析觀測欄位。未知摘要值為 NULL；只有強制重新解析
+  會更新既有帳單，沒有自動回填。
 - `categories`：seed 與 user keyword 分類資料；`classification_rules` 是支援 keyword/exact/regex/priority 的進階使用者規則。
 - `bank_configs` / `bank_settings`：前者是 parser／Gmail 設定，後者是使用者啟用與顯示偏好，兩者並存。
 - `staged_attachments`：來源文件、相對 staging path、處理狀態與錯誤原因；Gmail 的穩定去重鍵是 `(gmail_message_id, gmail_part_id)`。
@@ -169,7 +173,8 @@ Agent payload 與原生金額的 `rest_items`。網頁 adapter 直接映射完�
 信用卡帳單查詢同樣以不可變 `BillRead` 保存原生金額與 PDF 可用性，透過
 `BillProjection.rest_items` 供網頁使用；列表與付款狀態更新共用映射，不再拼接
 metadata。Agent 只序列化安全 `payload`，不包含 PDF 路徑或可用性；付款更新
-不在 commit 後新增 Agent 專用的卡號或月份驗證。
+不在 commit 後新增 Agent 專用的卡號或月份驗證。REST 與 Agent Bill 回應都包含 nullable
+的 `min_payment` 與 `closing_date`，未知時輸出 NULL。
 
 消費類別統計由 `services/category_spending.py` 決定：依帳單月份歸期、未分類歸入預設
 消費類別、退款以負數相抵為交易淨額。網頁 `/api/analytics/categories`、
@@ -199,13 +204,13 @@ MCP client 的人工安裝與委託 AI 安裝步驟集中於 [`docs/mcp-installa
 
 ```bash
 ./scripts/dev-test.sh                 # backend pytest
-./scripts/dev-test.sh tests/unit/ --cov --cov-report=term-missing
+./scripts/dev-test.sh --ci            # backend CI unit, integration, and e2e suites
 ./scripts/dev-lint.sh                 # ruff + format check + pyright
 cd frontend && pnpm lint && pnpm build && pnpm test
 cd frontend && pnpm e2e              # 需要可運作的應用環境
 ```
 
-Backend unit coverage gate 目前由 `backend/pyproject.toml`、CI 與 pre-push 一致設定為 80%；integration 與 E2E 是獨立驗證層。
+Backend unit、integration 與 e2e 的 pytest 設定集中在 `scripts/dev-test.sh`；CI、precommit full mode 與 pre-push 共用這個入口。
 
 文件維護規則：
 

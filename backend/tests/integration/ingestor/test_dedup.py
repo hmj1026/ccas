@@ -30,14 +30,6 @@ async def _create_test_session():
     return engine, factory
 
 
-def _mock_settings(staging_dir: str):
-    settings = MagicMock()
-    settings.gmail_credentials_path = "/fake/creds.json"
-    settings.gmail_token_path = "/fake/token.json"
-    settings.staging_dir = staging_dir
-    return settings
-
-
 def _message_with(attachment_id: str) -> GmailMessage:
     """Construct a GmailMessage whose single PDF attachment mimics Gmail's
     behaviour: ``attachmentId`` is regenerated on each API call (we vary it),
@@ -72,6 +64,7 @@ class TestIngestDedupeStability:
         mock_load_creds,
         mock_build_service,
         mock_to_thread,
+        ingestion_settings_factory,
     ):
         """第一次 ingest 後，attachment_id 旋轉，第二次仍應完全 skip。"""
         engine, factory = await _create_test_session()
@@ -87,7 +80,12 @@ class TestIngestDedupeStability:
                 )
                 await session.commit()
 
-                mock_get_settings.return_value = _mock_settings(tmp)
+                mock_get_settings.return_value = ingestion_settings_factory(
+                    ingest_lookback_days=120,
+                    gmail_credentials_path="/fake/creds.json",
+                    gmail_token_path="/fake/token.json",
+                    staging_dir=tmp,
+                )
                 mock_load_creds.return_value = MagicMock()
                 mock_build_service.return_value = MagicMock()
 
@@ -148,6 +146,7 @@ class TestIngestDedupeStability:
         mock_load_creds,
         mock_build_service,
         mock_to_thread,
+        ingestion_settings_factory,
     ):
         """舊資料 (gmail_part_id IS NULL) 透過 filename fallback 命中並 backfill。"""
         engine, factory = await _create_test_session()
@@ -179,7 +178,12 @@ class TestIngestDedupeStability:
                 session.add(legacy)
                 await session.commit()
 
-                mock_get_settings.return_value = _mock_settings(tmp)
+                mock_get_settings.return_value = ingestion_settings_factory(
+                    ingest_lookback_days=120,
+                    gmail_credentials_path="/fake/creds.json",
+                    gmail_token_path="/fake/token.json",
+                    staging_dir=tmp,
+                )
                 mock_load_creds.return_value = MagicMock()
                 mock_build_service.return_value = MagicMock()
 

@@ -86,15 +86,12 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen --all-extras
 
-      # Unit-only coverage gate. The floor (80) is governed by pyproject.toml's
-      # [tool.coverage.report] fail_under (SSOT); this flag is kept equal to it
-      # so the three runners (CI unit, pre-push, pyproject) never drift.
+      # scripts/dev-test.sh applies the unit-only coverage gate; keep its
+      # explicit threshold aligned with [tool.coverage.report] in pyproject.toml.
       - name: Run unit tests with coverage
         # Real ONNX fixture inference is exercised by the dedicated evaluator
         # in backend-integration-test, with its runner/CPU topology pinned.
-        run: >-
-          uv run pytest tests/unit/ -m "not live_fubon and not captcha_model"
-          --cov --cov-report=term-missing --cov-fail-under=80
+        run: ../scripts/dev-test.sh --ci --suite unit
 
   backend-integration-test:
     needs: plan
@@ -128,7 +125,7 @@ jobs:
       # model wrongly (every fixture -> the same text). On AMX hosts, preload a
       # shim that denies AMX so MLAS uses its non-AMX kernels. GITHUB_ENV makes
       # it apply to every later step, including the real-OCR integration tests.
-      # Drop once onnxruntime ships a fix (#108).
+      # Drop once onnxruntime ships a fix (#116).
       - name: Deny AMX to onnxruntime on AMX hosts (issue 108)
         run: |
           set -euo pipefail
@@ -157,6 +154,15 @@ jobs:
           # Issue #108: record the host CPU so failures can be matched to a model.
           lscpu | grep -E '^(Model name|Vendor ID|Hypervisor vendor):' || true
           echo "SIMD flags: $(grep -m1 -oE '\b(avx2|avx512[a-z_0-9]*|amx[a-z_0-9]*|avx_vnni)\b' /proc/cpuinfo | sort -u | tr '\n' ' ')"
+          # One greppable line per run: gh run view <id> --log | grep CAPTCHA_GATE
+          if [[ "${LD_PRELOAD:-}" == *issue108_noamx* ]]; then
+            amx_state="denied"
+          elif grep -qw amx_tile /proc/cpuinfo; then
+            amx_state="enabled"
+          else
+            amx_state="absent"
+          fi
+          echo "CAPTCHA_GATE host=\"$(lscpu | sed -n 's/^Model name: *//p' | head -n1)\" amx=${amx_state}"
 
           run_eval() {
             local mode="$1"
@@ -184,22 +190,17 @@ jobs:
           echo "::error::FUBON CAPTCHA evaluator failed under every CPU affinity mode"
           exit 1
 
-      # Integration-layer router coverage floor. Explicit --cov=src/ccas/api/routers
-      # targets the API router package directly (the unit-only omit list in
-      # pyproject excludes 5 routers from the *unit* gate; here they are the very
-      # thing under test). Measured router coverage ~70%; floor pinned at 50 with
-      # headroom so a small regression doesn't redden CI.
+      # Integration-layer router coverage gate. The suite and its coverage
+      # target are centralized in the local backend test entry point.
       - name: Run integration tests
-        run: >-
-          uv run pytest tests/integration/ --timeout=120
-          --cov=src/ccas/api/routers --cov-report=term-missing --cov-fail-under=50
+        run: ../scripts/dev-test.sh --ci --suite integration
 
       # E2E full-pipeline state-machine tests (ingest→decrypt→parse→notify).
       # Run as a separate step (no coverage gate) so the integration router
       # coverage measurement above is not diluted by e2e runs. Shares this
       # job's uv sync + CJK fonts; Gmail/Telegram are mocked in e2e conftest.
       - name: Run e2e tests
-        run: uv run pytest tests/e2e/ -v --timeout=120
+        run: ../scripts/dev-test.sh --ci --suite e2e
 
       - name: docker-entrypoint.sh unit tests
         working-directory: ${{ github.workspace }}
@@ -232,6 +233,12 @@ jobs:
 
       - name: Pre-push ref filter regression
         run: bash tests/scripts/test_pre_push.sh
+
+      - name: Hook setup worktree regression
+        run: bash tests/scripts/test_setup_hooks.sh
+
+      - name: Hook test isolation regression
+        run: bash tests/scripts/test_hook_test_isolation.sh
 
       - name: host-services.sh unit tests
         run: ./tests/scripts/test_host_services.sh

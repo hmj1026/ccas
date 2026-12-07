@@ -92,8 +92,12 @@ class MasterKeyManager:
 
     def encrypt(self, plaintext: str) -> str:
         """Fernet 加密；回傳 base64 url-safe ciphertext。"""
-        token = self.get_fernet().encrypt(plaintext.encode("utf-8"))
+        token = self.encrypt_bytes(plaintext.encode("utf-8"))
         return token.decode("ascii")
+
+    def encrypt_bytes(self, plaintext: bytes) -> bytes:
+        """Fernet 加密 bytes，供二進位 secret 共用同一把 master key。"""
+        return self.get_fernet().encrypt(plaintext)
 
     def decrypt(self, ciphertext: str) -> str:
         """Fernet 解密；不匹配時 raise MasterKeyMismatchError。
@@ -105,11 +109,15 @@ class MasterKeyManager:
             MasterKeyMismatchError: 當前 master.key 無法解密該 ciphertext，
                 通常代表 ``data/secrets/master.key`` 與既有加密資料不同源。
         """
+        plaintext = self.decrypt_bytes(ciphertext.encode("ascii"))
+        return plaintext.decode("utf-8")
+
+    def decrypt_bytes(self, ciphertext: bytes) -> bytes:
+        """Fernet 解密 bytes；key 不匹配時回報既有的 mismatch error。"""
         try:
-            plaintext = self.get_fernet().decrypt(ciphertext.encode("ascii"))
+            return self.get_fernet().decrypt(ciphertext)
         except InvalidToken as exc:
             raise MasterKeyMismatchError(
                 "master.key 與密文不匹配，請確認 ${CCAS_DATA_LOCATION} 完整備份還原",
                 context={"key_path": str(self.master_key_path)},
             ) from exc
-        return plaintext.decode("utf-8")

@@ -498,8 +498,8 @@ class TestRealPdfFormat:
         assert total_amount == EXPECTED_UBOT_REAL_TOTAL_AMOUNT
         assert due_date == EXPECTED_UBOT_REAL_DUE_DATE
 
-    def test_degrades_to_close_date_month_when_marker_missing(self, caplog):
-        """缺『以下為您XX月份』marker 但有結帳日列時，退化以結帳日月份取帳單月份。
+    def test_degrades_to_rate_row_year_when_month_marker_missing(self, caplog):
+        """缺少月份 marker 時，從利率列取得帳單月份年份。
 
         韌性修補：避免整張帳單僅因 month marker 缺失就 ParseError 且原因不明。
         """
@@ -511,11 +511,19 @@ class TestRealPdfFormat:
         with caplog.at_level(logging.WARNING):
             billing_month, total_amount, due_date = parser._extract_summary([page])
 
-        # close date 115/01/27 → ROC 115=2026, month=01
+        # The rate row's 115/01/27 anchors ROC 115=2026, month=01.
         assert billing_month == "2026-01"
         assert total_amount == EXPECTED_UBOT_REAL_TOTAL_AMOUNT
         assert due_date == EXPECTED_UBOT_REAL_DUE_DATE
         assert "marker" in caplog.text.lower() or "月份" in caplog.text
+
+    def test_four_digit_rate_row_does_not_become_billing_month_anchor(self):
+        parser = _make_parser()
+        text = UBOT_REAL_SUMMARY_MISSING_MONTH_MARKER_TEXT.replace(
+            "115/01/27", "2026/01/27"
+        )
+
+        assert parser._extract_billing_month(text) is None
 
     def test_zero_balance_raises_parse_error(self):
         parser = _make_parser()

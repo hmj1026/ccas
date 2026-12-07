@@ -1,10 +1,6 @@
-"""PDF 解密核心邏輯的單元測試。
+"""PDF 解密核心邏輯的單元測試。"""
 
-解密採 temp-then-rename 原子覆寫：來源以唯讀開啟，解密結果先寫入同目錄的
-``.dec.tmp`` 暫存檔，成功後才 ``os.replace`` 換入。測試以 ``tmp_path``
-建立真實目錄，並驗證暫存檔不殘留。
-"""
-
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -12,6 +8,7 @@ import pikepdf
 import pytest
 
 from ccas.decryptor.decrypt import DecryptionError, DecryptResult, decrypt_pdf
+from ccas.storage.secrets import MasterKeyManager
 
 
 def _no_dec_tmp_residue(directory: Path) -> bool:
@@ -19,48 +16,109 @@ def _no_dec_tmp_residue(directory: Path) -> bool:
     return not any(directory.glob("*.dec.tmp"))
 
 
+@pytest.fixture
+def master_key_manager(tmp_path: Path) -> MasterKeyManager:
+    return MasterKeyManager(tmp_path / "secrets" / "master.key")
+
+
 class TestDecryptPdfUnencrypted:
     """未加密 PDF 透通的測試案例。"""
 
+    @pytest.mark.parametrize(
+        ("password", "needed_decryption"),
+        [(None, False), ("correct", True)],
+    )
     @patch("ccas.decryptor.decrypt.pikepdf")
-    def test_unencrypted_pdf_passthrough(self, mock_pikepdf, tmp_path: Path):
-        """未加密 PDF 直接透通，不拋出例外，且不殘留暫存檔。"""
-        mock_pikepdf.PasswordError = pikepdf.PasswordError
+    def test_saved_pdf_is_encrypted_with_master_key(
+        self, mock_pikepdf, password, needed_decryption, tmp_path: Path
+    ):
+        """Both passworded and unprotected statements are encrypted at rest."""
+        mock_pikepdf.PasswordError = type("PasswordError", (Exception,), {})
         pdf_path = tmp_path / "bill.pdf"
-        pdf_path.write_bytes(b"original")
+        plaintext = BytesIO()
+        with pikepdf.new() as pdf:
+            pdf.save(plaintext)
+        expected_pdf = plaintext.getvalue()
+        pdf_path.write_bytes(b"%PDF-1.7 protected source" if password else expected_pdf)
 
         mock_pdf = MagicMock()
-        mock_pdf.save.side_effect = lambda tmp: Path(tmp).write_bytes(b"decrypted")
+        mock_pdf.save.side_effect = lambda output: output.write(expected_pdf)
+        calls = {"count": 0}
+
+        def fake_open(path, password=None, **kwargs):
+            calls["count"] += 1
+            if needed_decryption and calls["count"] == 1:
+                raise mock_pikepdf.PasswordError("encrypted")
+            ctx = MagicMock()
+            ctx.__enter__ = MagicMock(return_value=mock_pdf)
+            ctx.__exit__ = MagicMock(return_value=False)
+            return ctx
+
+        mock_pikepdf.open.side_effect = fake_open
+        manager = MasterKeyManager(tmp_path / "secrets" / "master.key")
+
+        result = decrypt_pdf(pdf_path, password=password, master_key_manager=manager)
+
+        assert result == DecryptResult(needed_decryption=needed_decryption)
+        ciphertext = pdf_path.read_bytes()
+        assert not ciphertext.startswith(b"%PDF-")
+        assert manager.decrypt_bytes(ciphertext) == expected_pdf
+        files = sorted(
+            path.relative_to(tmp_path).as_posix() for path in tmp_path.rglob("*")
+        )
+        assert files == [
+            "bill.pdf",
+            "secrets",
+            "secrets/master.key",
+        ]
+
+    @patch("ccas.decryptor.decrypt.pikepdf")
+    def test_unencrypted_pdf_passthrough(
+        self, mock_pikepdf, tmp_path: Path, master_key_manager: MasterKeyManager
+    ):
+        """未加密 PDF 解密後以 ciphertext 落檔，且不殘留暫存檔。"""
+        mock_pikepdf.PasswordError = pikepdf.PasswordError
+        pdf_path = tmp_path / "bill.pdf"
+        pdf_path.write_bytes(b"%PDF-1.7 original")
+
+        mock_pdf = MagicMock()
+        mock_pdf.save.side_effect = lambda output: output.write(b"decrypted")
         mock_pikepdf.open.return_value.__enter__ = MagicMock(return_value=mock_pdf)
         mock_pikepdf.open.return_value.__exit__ = MagicMock(return_value=False)
 
-        result = decrypt_pdf(pdf_path, password=None)
+        result = decrypt_pdf(
+            pdf_path, password=None, master_key_manager=master_key_manager
+        )
 
         assert result == DecryptResult(needed_decryption=False)
-        # save() is invoked against the temp path, not the original in place.
-        save_arg = Path(mock_pdf.save.call_args.args[0])
-        assert save_arg != pdf_path
-        assert save_arg.parent == pdf_path.parent
-        assert pdf_path.read_bytes() == b"decrypted"
+        assert isinstance(mock_pdf.save.call_args.args[0], BytesIO)
+        assert master_key_manager.decrypt_bytes(pdf_path.read_bytes()) == b"decrypted"
         assert _no_dec_tmp_residue(tmp_path)
+        assert not list(tmp_path.glob(".*.tmp"))
 
     @patch("ccas.decryptor.decrypt.pikepdf")
     def test_unencrypted_pdf_with_password_still_passthrough(
-        self, mock_pikepdf, tmp_path: Path
+        self,
+        mock_pikepdf,
+        tmp_path: Path,
+        master_key_manager: MasterKeyManager,
     ):
         """未加密 PDF 即使提供密碼也直接透通。"""
         mock_pikepdf.PasswordError = pikepdf.PasswordError
         pdf_path = tmp_path / "bill.pdf"
-        pdf_path.write_bytes(b"original")
+        pdf_path.write_bytes(b"%PDF-1.7 original")
 
         mock_pdf = MagicMock()
-        mock_pdf.save.side_effect = lambda tmp: Path(tmp).write_bytes(b"x")
+        mock_pdf.save.side_effect = lambda output: output.write(b"x")
         mock_pikepdf.open.return_value.__enter__ = MagicMock(return_value=mock_pdf)
         mock_pikepdf.open.return_value.__exit__ = MagicMock(return_value=False)
 
-        result = decrypt_pdf(pdf_path, password="unused")
+        result = decrypt_pdf(
+            pdf_path, password="unused", master_key_manager=master_key_manager
+        )
 
         assert result == DecryptResult(needed_decryption=False)
+        assert master_key_manager.decrypt_bytes(pdf_path.read_bytes()) == b"x"
         assert _no_dec_tmp_residue(tmp_path)
 
 
@@ -68,16 +126,18 @@ class TestDecryptPdfEncrypted:
     """加密 PDF 解密的測試案例。"""
 
     @patch("ccas.decryptor.decrypt.pikepdf")
-    def test_encrypted_pdf_correct_password(self, mock_pikepdf, tmp_path: Path):
+    def test_encrypted_pdf_correct_password(
+        self, mock_pikepdf, tmp_path: Path, master_key_manager: MasterKeyManager
+    ):
         """以正確密碼成功解密加密 PDF（原子覆寫，無暫存殘留）。"""
         mock_pikepdf.PasswordError = type("PasswordError", (Exception,), {})
         pdf_path = tmp_path / "encrypted.pdf"
-        pdf_path.write_bytes(b"original")
+        pdf_path.write_bytes(b"%PDF-1.7 original")
 
         # First open (no password) raises PasswordError
         # Second open (with password) succeeds
         mock_pdf = MagicMock()
-        mock_pdf.save.side_effect = lambda tmp: Path(tmp).write_bytes(b"decrypted")
+        mock_pdf.save.side_effect = lambda output: output.write(b"decrypted")
         call_count = {"n": 0}
 
         def fake_open(path, password=None, **kwargs):
@@ -91,20 +151,23 @@ class TestDecryptPdfEncrypted:
 
         mock_pikepdf.open.side_effect = fake_open
 
-        result = decrypt_pdf(pdf_path, password="correct")
+        result = decrypt_pdf(
+            pdf_path, password="correct", master_key_manager=master_key_manager
+        )
 
         assert result == DecryptResult(needed_decryption=True)
-        save_arg = Path(mock_pdf.save.call_args.args[0])
-        assert save_arg != pdf_path
-        assert pdf_path.read_bytes() == b"decrypted"
+        assert isinstance(mock_pdf.save.call_args.args[0], BytesIO)
+        assert master_key_manager.decrypt_bytes(pdf_path.read_bytes()) == b"decrypted"
         assert _no_dec_tmp_residue(tmp_path)
 
     @patch("ccas.decryptor.decrypt.pikepdf")
-    def test_encrypted_pdf_wrong_password(self, mock_pikepdf, tmp_path: Path):
+    def test_encrypted_pdf_wrong_password(
+        self, mock_pikepdf, tmp_path: Path, master_key_manager: MasterKeyManager
+    ):
         """以錯誤密碼解密失敗，拋出 DecryptionError。"""
         mock_pikepdf.PasswordError = type("PasswordError", (Exception,), {})
         pdf_path = tmp_path / "encrypted.pdf"
-        pdf_path.write_bytes(b"original")
+        pdf_path.write_bytes(b"%PDF-1.7 original")
 
         def fake_open(path, password=None, **kwargs):
             raise mock_pikepdf.PasswordError("bad password")
@@ -112,15 +175,19 @@ class TestDecryptPdfEncrypted:
         mock_pikepdf.open.side_effect = fake_open
 
         with pytest.raises(DecryptionError, match="Invalid password"):
-            decrypt_pdf(pdf_path, password="wrong")
+            decrypt_pdf(
+                pdf_path, password="wrong", master_key_manager=master_key_manager
+            )
         assert _no_dec_tmp_residue(tmp_path)
 
     @patch("ccas.decryptor.decrypt.pikepdf")
-    def test_encrypted_pdf_no_password(self, mock_pikepdf, tmp_path: Path):
+    def test_encrypted_pdf_no_password(
+        self, mock_pikepdf, tmp_path: Path, master_key_manager: MasterKeyManager
+    ):
         """加密 PDF 無密碼可用時拋出 DecryptionError。"""
         mock_pikepdf.PasswordError = type("PasswordError", (Exception,), {})
         pdf_path = tmp_path / "encrypted.pdf"
-        pdf_path.write_bytes(b"original")
+        pdf_path.write_bytes(b"%PDF-1.7 original")
 
         def fake_open(path, password=None, **kwargs):
             raise mock_pikepdf.PasswordError("encrypted")
@@ -128,7 +195,7 @@ class TestDecryptPdfEncrypted:
         mock_pikepdf.open.side_effect = fake_open
 
         with pytest.raises(DecryptionError, match="Password not found in settings"):
-            decrypt_pdf(pdf_path, password=None)
+            decrypt_pdf(pdf_path, password=None, master_key_manager=master_key_manager)
         assert _no_dec_tmp_residue(tmp_path)
 
 
@@ -136,17 +203,27 @@ class TestDecryptPdfSaveFailureIsAtomic:
     """save() I/O 失敗時例外傳播且不損毀原檔、不殘留暫存檔。"""
 
     @patch("ccas.decryptor.decrypt.pikepdf")
-    def test_save_oserror_propagates_and_no_residue(self, mock_pikepdf, tmp_path: Path):
-        """save() 拋 OSError 時，例外向上傳播（未被吞掉），原檔保留、無暫存殘留。"""
+    def test_save_oserror_propagates_and_no_residue(
+        self, mock_pikepdf, tmp_path: Path, master_key_manager: MasterKeyManager
+    ):
+        """save() failure leaves no plaintext temp file and preserves the source."""
         mock_pikepdf.PasswordError = type("PasswordError", (Exception,), {})
         pdf_path = tmp_path / "bill.pdf"
-        pdf_path.write_bytes(b"original-bytes")
+        source = BytesIO()
+        with pikepdf.new() as source_pdf:
+            source_pdf.add_blank_page()
+            source_pdf.save(
+                source,
+                encryption=pikepdf.Encryption(owner="owner", user="bank-password"),
+            )
+        source_bytes = source.getvalue()
+        pdf_path.write_bytes(source_bytes)
 
         mock_pdf = MagicMock()
 
-        def boom_save(tmp_target):
-            # Simulate a mid-save crash: partial write to the temp file, then fail.
-            Path(tmp_target).write_bytes(b"partial")
+        def boom_save(output):
+            # Simulate a mid-save crash after producing partial plaintext in memory.
+            output.write(b"partial")
             raise OSError("disk full")
 
         mock_pdf.save.side_effect = boom_save
@@ -154,9 +231,10 @@ class TestDecryptPdfSaveFailureIsAtomic:
         mock_pikepdf.open.return_value.__exit__ = MagicMock(return_value=False)
 
         with pytest.raises(OSError, match="disk full"):
-            decrypt_pdf(pdf_path, password=None)
+            decrypt_pdf(pdf_path, password=None, master_key_manager=master_key_manager)
 
         # The exception must NOT be silently swallowed (asserted by pytest.raises),
         # the original PDF must be intact, and no .dec.tmp residue may remain.
-        assert pdf_path.read_bytes() == b"original-bytes"
+        assert pdf_path.read_bytes() == source_bytes
         assert _no_dec_tmp_residue(tmp_path)
+        assert not list(tmp_path.glob(".*.tmp"))

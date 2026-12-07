@@ -6,6 +6,7 @@ so the SQL actually executes (cascade deletes, flush-assigned PKs, etc.).
 
 from __future__ import annotations
 
+import logging
 from dataclasses import replace
 from datetime import UTC, date, datetime
 
@@ -31,6 +32,7 @@ from ccas.storage.models import (
     Bill,
     PaymentReminder,
     ReminderBanner,
+    ReminderChannel,
     ReminderSetting,
     StagedAttachment,
     StagedAttachmentStatus,
@@ -364,6 +366,29 @@ class TestWriteParsedStatement:
         assert attachment.status == StagedAttachmentStatus.PARSED
         assert attachment.error_reason is None
 
+    async def test_first_write_persists_summary_metadata(self, db_session):
+        attachment = _make_attachment("decrypted")
+        db_session.add(attachment)
+        await db_session.flush()
+        parse_result = replace(
+            _make_parse_result(),
+            min_payment=1200,
+            closing_date=date(2026, 3, 25),
+        )
+
+        outcome = await write_parsed_statement(
+            db_session,
+            attachment,
+            parse_result,
+            file_path="/tmp/CTBC/bill.pdf",
+            force=False,
+        )
+
+        assert outcome is StatementWriteOutcome.CREATED
+        bill = (await db_session.execute(select(Bill))).scalar_one()
+        assert bill.min_payment == 1200
+        assert bill.closing_date == date(2026, 3, 25)
+
     async def test_existing_bill_is_skipped_without_force(self, db_session):
         await _seed_existing_bill(db_session)
         attachment = _make_attachment("decrypted")
@@ -377,6 +402,107 @@ class TestWriteParsedStatement:
         assert outcome is StatementWriteOutcome.SKIPPED
         assert await _bills_and_merchants(db_session) == (1, ["舊交易"])
         assert attachment.status == StagedAttachmentStatus.PARSED
+
+    @pytest.mark.parametrize(
+        "parse_result",
+        [
+            _make_parse_result(),
+            replace(
+                _make_parse_result(),
+                total_amount=1,
+                due_date=date(2026, 4, 16),
+            ),
+        ],
+        ids=["different-total", "different-due-date"],
+    )
+    async def test_collision_with_different_statement_logs_bill_mismatch(
+        self, db_session, caplog, parse_result
+    ):
+        existing_bill = await _seed_existing_bill(db_session)
+        existing_bill.file_path = "/data/staging/CTBC/msg-001_bill.pdf"
+        attachment = _make_attachment(
+            "decrypted",
+            message_id="msg-002",
+            attachment_id="att-002",
+            staged_path="/data/staging/CTBC/msg-002_bill.pdf",
+        )
+        db_session.add(attachment)
+        await db_session.flush()
+
+        with caplog.at_level(logging.WARNING, logger="ccas.parser.staging"):
+            await write_parsed_statement(
+                db_session,
+                attachment,
+                parse_result,
+                file_path="/data/staging/CTBC/msg-002_bill.pdf",
+                force=False,
+            )
+
+        warnings = [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelno == logging.WARNING
+        ]
+        assert any(
+            "CTBC" in message
+            and "2026-03" in message
+            and "existing_total=1" in message
+            and f"new_total={parse_result.total_amount}" in message
+            for message in warnings
+        )
+
+    async def test_collision_with_matching_statement_data_does_not_log_warning(
+        self, db_session, caplog
+    ):
+        existing_bill = await _seed_existing_bill(db_session)
+        existing_bill.file_path = "/data/staging/CTBC/msg-001_bill.pdf"
+        attachment = _make_attachment(
+            "decrypted",
+            message_id="msg-002",
+            attachment_id="att-002",
+            staged_path="/data/staging/CTBC/msg-002_bill.pdf",
+        )
+        db_session.add(attachment)
+        await db_session.flush()
+        parse_result = replace(_make_parse_result(), total_amount=1)
+
+        with caplog.at_level(logging.WARNING, logger="ccas.parser.staging"):
+            await write_parsed_statement(
+                db_session,
+                attachment,
+                parse_result,
+                file_path="/data/staging/CTBC/msg-002_bill.pdf",
+                force=False,
+            )
+
+        assert not [
+            record for record in caplog.records if record.levelno == logging.WARNING
+        ]
+
+    async def test_force_reparse_of_same_statement_does_not_log_mismatch(
+        self, db_session, caplog
+    ):
+        file_path = "/data/staging/CTBC/msg-001_bill.pdf"
+        existing_bill = await _seed_existing_bill(db_session)
+        existing_bill.file_path = file_path
+        attachment = _make_attachment("parsed", staged_path=file_path)
+        db_session.add(attachment)
+        await db_session.flush()
+
+        with caplog.at_level(logging.WARNING, logger="ccas.parser.staging"):
+            await write_parsed_statement(
+                db_session,
+                attachment,
+                _make_parse_result(),
+                file_path=file_path,
+                force=True,
+            )
+
+        assert not any(
+            "CTBC" in record.getMessage() and "2026-03" in record.getMessage()
+            for record in caplog.records
+            if record.levelno == logging.WARNING
+        )
 
     async def test_force_rebuilds_existing_bill(self, db_session):
         await _seed_existing_bill(db_session)
@@ -396,6 +522,82 @@ class TestWriteParsedStatement:
         bill = (await db_session.execute(select(Bill))).scalar_one()
         assert bill.total_amount == 12345
         assert attachment.status == StagedAttachmentStatus.PARSED
+
+    async def test_force_reparse_persists_metadata_for_existing_bill(self, db_session):
+        await _seed_existing_bill(db_session)
+        attachment = _make_attachment("parsed")
+        db_session.add(attachment)
+        await db_session.flush()
+        parse_result = replace(
+            _make_parse_result(),
+            min_payment=1200,
+            closing_date=date(2026, 3, 25),
+        )
+
+        outcome = await write_parsed_statement(
+            db_session, attachment, parse_result, file_path=None, force=True
+        )
+
+        assert outcome is StatementWriteOutcome.REBUILT
+        bill = (await db_session.execute(select(Bill))).scalar_one()
+        assert bill.min_payment == 1200
+        assert bill.closing_date == date(2026, 3, 25)
+
+    async def test_force_preserves_custom_reminder_setting(self, db_session):
+        old_bill = await _seed_existing_bill(db_session)
+        old_bill_id = old_bill.id
+        # 另一張較晚建立的帳單佔住下一個 id，確保重建後的帳單不會沿用舊 id。
+        db_session.add(
+            Bill(
+                bank_code="CTBC",
+                billing_month="2026-04",
+                total_amount=1,
+                due_date=date(2026, 5, 15),
+            )
+        )
+        db_session.add(
+            ReminderSetting(
+                bill_id=old_bill_id,
+                enabled=False,
+                days_before=[7, 2],
+                channel=ReminderChannel.BOTH,
+            )
+        )
+        attachment = _make_attachment("parsed")
+        db_session.add(attachment)
+        await db_session.flush()
+
+        await write_parsed_statement(
+            db_session, attachment, _make_parse_result(), file_path=None, force=True
+        )
+
+        new_bill = (
+            await db_session.execute(
+                select(Bill).where(Bill.billing_month == "2026-03")
+            )
+        ).scalar_one()
+        settings = (await db_session.execute(select(ReminderSetting))).scalars().all()
+        assert new_bill.id != old_bill_id
+        assert len(settings) == 1
+        assert settings[0].bill_id == new_bill.id
+        assert settings[0].enabled is False
+        assert settings[0].days_before == [7, 2]
+        assert settings[0].channel == ReminderChannel.BOTH
+
+    async def test_force_without_reminder_setting_creates_none(self, db_session):
+        await _seed_existing_bill(db_session)
+        attachment = _make_attachment("parsed")
+        db_session.add(attachment)
+        await db_session.flush()
+
+        await write_parsed_statement(
+            db_session, attachment, _make_parse_result(), file_path=None, force=True
+        )
+
+        count = await db_session.scalar(
+            select(func.count()).select_from(ReminderSetting)
+        )
+        assert count == 0
 
     async def test_force_without_existing_bill_creates(self, db_session):
         attachment = _make_attachment("parse_failed")

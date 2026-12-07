@@ -12,10 +12,10 @@ import re
 import shutil
 from dataclasses import replace
 from datetime import date
-from pathlib import Path
 
 from PIL import Image
 
+from ccas.parser.base import PdfInput
 from ccas.parser.result import ParseResult, finalize_parse_result
 
 logger = logging.getLogger(__name__)
@@ -71,7 +71,7 @@ def extract_text_from_image(
 
 
 def extract_text_from_pdf(
-    pdf_path: Path,
+    pdf_path: PdfInput,
     *,
     lang: str = "chi_tra",
     resolution: int = 300,

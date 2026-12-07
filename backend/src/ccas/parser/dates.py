@@ -21,6 +21,12 @@ _ROC_YEAR_LIMIT = 200
 _MMDD_PATTERN = re.compile(r"^(\d{2})/(\d{2})$")
 """補零的 ``MM/DD``；表格欄位使用的嚴格格式。"""
 
+_LABELLED_CLOSING_DATE_VALUE = re.compile(
+    r"(?P<date>(?:[0-9]{4}|[0-9]{2,3})/[0-9]{1,2}/[0-9]{1,2})"
+    r"(?=$|[ \t\r\n，,。；;：:])"
+)
+_MIN_STATEMENT_ROC_YEAR = 50
+
 
 def resolve_year(month: int, billing_year: int, billing_month_num: int) -> int:
     """省略年份的交易月份 → 西元年。"""
@@ -78,5 +84,35 @@ def parse_slash_date(
     try:
         year, month, day = (int(p) for p in parts)
         return date(to_ad_year(year), month, day)
+    except ValueError:
+        return None
+
+
+def parse_labelled_closing_date(text: str, label: str) -> date | None:
+    """Extract a same-line labelled closing date in ROC or Gregorian format.
+
+    ROC dates follow the statement-era range (50–199) used by this parser;
+    Gregorian dates must contain exactly four year digits. The complete date
+    token is validated so malformed or partial values return ``None``.
+    """
+    label_pattern = re.compile(
+        rf"{re.escape(label)}[：:]?[ \t]*{_LABELLED_CLOSING_DATE_VALUE.pattern}"
+    )
+    match = label_pattern.search(text)
+    if match is None:
+        return None
+
+    raw_date = match.group("date")
+    year_text, month_text, day_text = raw_date.split("/")
+    year = int(year_text)
+    if len(year_text) in (2, 3):
+        if not _MIN_STATEMENT_ROC_YEAR <= year < _ROC_YEAR_LIMIT:
+            return None
+        year += ROC_OFFSET
+    elif len(year_text) != 4:
+        return None
+
+    try:
+        return date(year, int(month_text), int(day_text))
     except ValueError:
         return None

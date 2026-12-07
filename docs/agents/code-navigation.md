@@ -9,6 +9,7 @@ This project is indexed by GitNexus as **ccas**. Use the GitNexus MCP tools to u
 - Before modifying a function, class, or method, run `gitnexus_impact({target: "symbolName", direction: "upstream"})` and report the blast radius (direct callers, affected processes, risk level) to the user. Markdown, config, and other non-symbol changes are exempt.
 - Before committing, run `gitnexus_detect_changes()` to verify that changes affect only expected symbols and execution flows. This is an advisory check; no repository hook enforces it.
 - Warn the user before proceeding when impact analysis returns HIGH or CRITICAL risk.
+- When the GitNexus MCP server is unavailable, list the callers with `cx references --name <symbol>` and report both checks as `NOT_RUN`.
 - When exploring unfamiliar code, use `gitnexus_query({query: "concept"})` to find execution flows instead of grepping. It returns process-grouped results ranked by relevance.
 - When you need full context on a specific symbol — callers, callees, which execution flows it participates in — use `gitnexus_context({name: "symbolName"})`.
 
@@ -53,12 +54,26 @@ checks the full backend with pyright; unrelated unfinished tests still affect
 that check. Auto-fix covers staged Python files only and stops when those files
 also contain unstaged changes, preserving the index/worktree boundary.
 
+Pull requests target `develop`, so a worktree for new work starts from
+`develop`. Agent worktree isolation may start from the default branch `master`
+instead:
+
+- Create the worktree with an explicit base (for example
+  `--base-branch develop`), or
+- rebase before opening the pull request:
+  `git rebase --onto develop <master-commit> <branch>`.
+
+Check at branch creation: `git merge-base develop HEAD` must equal
+`git rev-parse develop`.
+
 ## Repository precommit runner
 
 `precommit.config.json` declares the existing backend/frontend commands for the
 updated dhpk precommit runner. Its `lint_fix` stage uses the repository's
-read-only lint/type checks; full mode also builds the frontend. Fast mode skips
-that build. Native Git hooks and CI retain their own additional gates.
+read-only lint/type checks; full mode also builds the frontend and runs the
+backend integration and e2e suites through `scripts/dev-test.sh`. Fast mode
+skips the build and those suites; backend unit tests remain in `test_unit`.
+Native Git hooks and CI retain their own additional gates.
 
 Use a dhpk runner with repository-config support. An older installed runner
 that reports no steps has not verified this project; update through the normal

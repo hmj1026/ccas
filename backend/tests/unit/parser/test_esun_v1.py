@@ -5,6 +5,7 @@ using text fixtures, not real PDFs.
 """
 
 from datetime import date
+from pathlib import Path
 from typing import cast
 from unittest.mock import MagicMock, patch
 
@@ -38,6 +39,35 @@ def _make_parser():
     from ccas.parser.banks.esun_v1 import EsunV1Parser
 
     return EsunV1Parser()
+
+
+ESUN_2026_OCT_REPORTER_TEXT = (
+    "玉山 信用卡帳單\n"
+    "親愛的 [NAME] 您好：\n"
+    "這是您 2026年10月 信用卡帳單，感謝您使用電子帳單讓地球更美麗，\n"
+    "敬祝招財納福，Smile每一天！ 12,345 元\n"
+    "12,345 元 123,456 元\n"
+    "2026/12/07 7.88%\n"
+    "1,234 元 至 2026/12\n"
+    "2026/11/21 12,345 / 123,456 元\n"
+    "繳款幣別 上期未繳餘額 本期新增款項 本期應繳總金額 本期最低應繳金額\n"
+    "TWD 0 12,345 12,345 1,234\n"
+    "※2026/10/17起，紙本帳單當期臺幣應繳總金額為「無需繳款」或「1,234元（含）以下」，將以「郵簡專函」寄送。\n"
+    "本期應繳總金額： TWD 12,345\n"
+    "11/06 感謝您辦理本行自動轉帳繳款！ TWD -12,345\n"
+    "09/29 11/21 蘋果電腦－台灣－ＥＣ－分期 分12期之第12期 TWD 12,345 TWD 1,234\n"
+    "11/21 11/21 e point折抵消費 TWD -1,234\n"
+)
+
+
+def _parse_synthetic_text(parser, text: str):
+    mock_pdf = MagicMock()
+    mock_pdf.pages = [make_mock_page(text)]
+    mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
+    mock_pdf.__exit__ = MagicMock(return_value=False)
+
+    with patch("pdfplumber.open", return_value=mock_pdf):
+        return parser.parse(Path("synthetic-esun.pdf"))
 
 
 # -- _identify tests --
@@ -360,6 +390,96 @@ class TestParse:
         assert result.total_amount == EXPECTED_ESUN_TOTAL_AMOUNT
         assert result.due_date == EXPECTED_ESUN_DUE_DATE
         assert len(result.transactions) == 3
+
+    def test_reporter_sample_parses_with_footnote(self):
+        result = _parse_synthetic_text(_make_parser(), ESUN_2026_OCT_REPORTER_TEXT)
+
+        assert result.billing_month == "2026-10"
+        assert result.due_date == date(2026, 12, 7)
+        assert result.total_amount == 12345
+
+    @pytest.mark.parametrize(
+        ("summary_row", "expected_total"),
+        [
+            ("TWD 1,000 12,345 13,345 1,234", 13345),
+            ("TWD 1,234,567 2 1,234,569 100", 1234569),
+        ],
+    )
+    def test_total_uses_summary_table_total_due_column_when_label_is_missing(
+        self, summary_row, expected_total
+    ):
+        text = ESUN_2026_OCT_REPORTER_TEXT.replace(
+            "TWD 0 12,345 12,345 1,234", summary_row
+        ).replace("本期應繳總金額： TWD 12,345\n", "")
+
+        result = _parse_synthetic_text(_make_parser(), text)
+
+        assert result.total_amount == expected_total
+
+    def test_summary_table_accepts_negative_previous_balance(self):
+        text = ESUN_2026_OCT_REPORTER_TEXT.replace(
+            "TWD 0 12,345 12,345 1,234", "TWD -500 1,000 500 100"
+        ).replace("本期應繳總金額： TWD 12,345\n", "")
+
+        result = _parse_synthetic_text(_make_parser(), text)
+
+        assert result.total_amount == 500
+
+    def test_footnote_with_zero_total_raises_zero_balance_parse_error(self):
+        text = ESUN_2026_OCT_REPORTER_TEXT.replace(
+            "TWD 0 12,345 12,345 1,234", "TWD 0 0 0 0"
+        ).replace("本期應繳總金額： TWD 12,345", "本期應繳總金額： TWD 0")
+
+        with pytest.raises(ParseError, match="zero-balance historical bill"):
+            _parse_synthetic_text(_make_parser(), text)
+
+    def test_footnote_without_extractable_total_raises_zero_balance_parse_error(
+        self,
+    ):
+        text = (
+            "這是您 2026年10月 信用卡帳單\n"
+            "※紙本帳單當期臺幣應繳總金額為「無需繳款」或「1,234元（含）以下」，將以郵簡專函寄送。"
+        )
+
+        with pytest.raises(ParseError, match="zero-balance historical bill"):
+            _parse_synthetic_text(_make_parser(), text)
+
+    @pytest.mark.parametrize(
+        ("due_line", "expected_due_date"),
+        [
+            ("115/04/07 7.88%", date(2026, 4, 7)),
+            ("2026/12/07 7.88%", date(2026, 12, 7)),
+        ],
+    )
+    def test_parse_accepts_roc_and_gregorian_unlabeled_due_dates(
+        self, due_line, expected_due_date
+    ):
+        text = ESUN_2026_OCT_REPORTER_TEXT.replace(
+            "2026/12/07 7.88%", due_line
+        ).replace("無需繳款", "免郵寄")
+
+        result = _parse_synthetic_text(_make_parser(), text)
+
+        assert result.due_date == expected_due_date
+
+    def test_installment_and_refund_rows_parse_correct_amount_and_merchant(self):
+        result = _parse_synthetic_text(
+            _make_parser(), ESUN_2026_OCT_REPORTER_TEXT.replace("無需繳款", "免郵寄")
+        )
+
+        installment = next(txn for txn in result.transactions if txn.amount == 1234)
+        refund = next(txn for txn in result.transactions if txn.amount == -1234)
+        payment = next(
+            txn
+            for txn in result.transactions
+            if txn.merchant == "感謝您辦理本行自動轉帳繳款！"
+        )
+
+        assert len(result.transactions) == 3
+        assert "TWD 12,345" not in installment.merchant
+        assert installment.merchant == "蘋果電腦－台灣－ＥＣ－分期 分12期之第12期"
+        assert refund.merchant == "e point折抵消費"
+        assert payment.amount == -12345
 
 
 # -- Real PDF format tests (ROC year + TWD prefix + multi-page identify) --

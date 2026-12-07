@@ -216,6 +216,8 @@ async def test_bill_projection_does_not_expose_secrets_in_bank_name(
         bank_code="CTBC",
         billing_month="2026-03",
         total_amount=1234,
+        min_payment=None,
+        closing_date=None,
         due_date=date(2026, 4, 15),
         is_paid=False,
         file_path="/srv/ccas/private/statement.pdf",

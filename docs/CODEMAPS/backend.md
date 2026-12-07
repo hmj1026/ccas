@@ -147,7 +147,8 @@ Health:
 | Group | Key Fields |
 |-------|-----------|
 | Database | `database_url`, `staging_dir` |
-| Gmail | `gmail_credentials_path`, `gmail_token_path`, `public_base_url`（callback effective path: `/api/setup/gmail/callback`） |
+| Ingestion | `ingest_lookback_days` (default `120`; `0` disables unscoped date filtering) |
+| Gmail | `gmail_credentials_path`, `gmail_token_path`, `public_base_url`（OAuth redirect path: `/setup/gmail/callback`; backend API route: `/api/setup/gmail/callback`） |
 | Telegram | `telegram_bot_token`, `telegram_chat_id`, `telegram_allowed_chat_ids` |
 | API | `api_token`, `api_token_path`, `api_token_version_path`, `api_host`, `api_port`, `api_session_cookie_name`, `api_session_max_age`, `api_cookie_secure`, `frontend_origins` |
 | Agent | `agent_write_enabled` (default false; no write tools currently exposed) |
@@ -206,7 +207,10 @@ dictionary. CLI/MCP still serialize only `payload`, preserving existing money an
 `rest_items`. Native integer amounts and PDF availability stay together; the web list and
 payment-status update share one native-to-response mapping. Agent callers serialize only
 `payload`, retaining Money, card validation and reconciliation identity without exposing
-PDF paths or availability. Payment updates do not acquire Agent-only validation after commit.
+PDF paths or availability. Bill responses include `bank_code`, `bank_name`, `billing_month`,
+`total_amount`, nullable `min_payment`, nullable `closing_date`, `due_date`, `is_paid`,
+`created_at`, `card_last4s` and `reconciliation_key`; unknown summary metadata is serialized
+as null. Payment updates do not acquire Agent-only validation after commit.
 
 Agent `budget_status` accepts optional `month` (`YYYY-MM`) and returns `assessment`
 only for a requested billing month (`budget_basis=current_settings`). Its optional
