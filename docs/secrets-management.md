@@ -23,9 +23,24 @@ entrypoint 首次啟動會自動產生 `master.key`，權限為 `0600`。既有�
 `/setup/secrets` 寫入 PDF 密碼時，後端會用 `master.key` 加密後存進 `bank_secrets`。
 DB 內不會保存明文密碼。
 
-Decrypt stage 解開銀行 PDF 密碼後，會在記憶體中讀取解密結果，並以同一把
-`master.key` 加密後原子寫回 staging。解析與帳單 PDF 下載會在記憶體解密；staging
-不會保存解密後的帳單明文 PDF。
+Decrypt stage 解開銀行 PDF 密碼後，解密結果只存在記憶體中，再以同一把
+`master.key` 加密後原子寫回 staging。完成 decrypt stage 的 PDF 在 staging 內是
+Fernet 密文；解析與帳單 PDF 下載會在記憶體解密。
+
+這項保護有明確邊界：
+
+- Ingestion 到 decrypt stage 之間，Statement attachment 會以銀行寄來的原貌存於
+  staging；通常有銀行密碼，有時沒有密碼。`decrypt_failed` 的附件也維持原貌，尚未
+  進入 at-rest 加密階段。
+- FUBON 手動 staging fallback 會把操作人員放入 manual-staging 的 PDF 移到
+  `staging/FUBON/`。該檔案在下一次 converter 執行前維持放入時的狀態；entrypoint
+  下次啟動時會轉換未加密 PDF，密碼保護 PDF 則留給 decrypt stage。
+- OCR 使用 pytesseract 時，轉出的頁面影像與辨識文字會在執行期間寫入系統暫存目錄，
+  正常結束後會移除；若程序被強制終止，暫存檔可能殘留。`parser/ocr.py` 與
+  `banks/ctbc_v1.py` 都會走這段 OCR。需要降低此風險時，操作人員可將服務使用的系統
+  暫存目錄設在 tmpfs；Docker Compose 不會替你設定此項。
+- Converter 會列出舊版留下的 dot-prefixed `*.tmp` staging 檔供操作人員檢查，但不會
+  自動刪除；這些檔案可能含有舊版解密時寫出的明文 PDF。
 
 遺失 `master.key` 後，即使 SQLite DB 還在，既有 `bank_secrets` 與已儲存的帳單 PDF
 都無法解密。系統會明確回報 `master.key` 與加密資料不匹配，而不是把它誤判為 PDF
@@ -100,9 +115,11 @@ docker compose -f docker-compose.yml start
 
 還原時，解壓同一份 data 目錄並使用同一份 `.env` 啟動即可。只還原 SQLite、不還原
 `secrets/master.key` 會造成 DB 內的 PDF 密碼密文、`token.json` /
-`credentials.json` 加密 OAuth 憑證與 staging 中已加密的帳單 PDF 無法解密。沒有
-`master.key` 的資料目錄備份不再含有可直接閱讀的帳單內容；若金鑰遺失，已儲存 PDF
-只能重新匯入，資料庫內已解析的帳單與交易仍可使用。
+`credentials.json` 加密 OAuth 憑證與已通過 decrypt stage 的 staging PDF 無法解密。
+這些 PDF 只能重新匯入；資料庫內已解析的 Bills 與 Transactions 仍可使用，但資料庫
+本身不加密，這些資料可由 SQLite 備份直接讀取。未通過 decrypt stage、處於
+`decrypt_failed` 或尚未轉換的 FUBON 手動 staging 檔案仍依上述邊界以原貌保存；因此，
+沒有 `master.key` 的 data 目錄備份仍可能含有可讀的 Statement attachment。
 
 > **金鑰分離備援**：`data/` 同時存放「加密後的 OAuth 憑證」與會解密它們的
 > `secrets/master.key`。把整個 `data/` 打包外送（雲端硬碟、第三方備份）時，

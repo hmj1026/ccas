@@ -20,6 +20,12 @@ class InMemoryPdf(BytesIO):
         super().__init__(content)
         self.name = name
 
+    def __repr__(self) -> str:
+        return self.name
+
+    def __str__(self) -> str:
+        return self.name
+
 
 type PdfInput = Path | InMemoryPdf
 

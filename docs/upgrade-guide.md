@@ -25,8 +25,21 @@ curl -fsS http://localhost:${CCAS_PORT:-8080}/api/health
 ```
 
 **alembic migration 會在 backend 容器啟動時自動執行**（entrypoint 已內建），不需手動跑。
-entrypoint 也會自動將既有 staging 明文帳單 PDF 轉成 `master.key` 密文；若轉換失敗，
-backend 會停止啟動並在日誌列出失敗檔案。
+entrypoint 也會執行 staging PDF converter：未加密且可直接開啟的 PDF 會轉成
+`master.key` 密文，仍有銀行密碼的 PDF 會保留給 decrypt stage。退出碼 1 代表 key 或
+I/O 安全檢查失敗，backend 會停止啟動；退出碼 2 代表有無法辨識或損毀的 PDF，entrypoint
+會列出檔名並警告，但仍繼續啟動。
+
+at-rest 加密只涵蓋成功通過 decrypt stage 的 PDF。Ingestion 到 decrypt 之前，附件仍在
+staging 以銀行寄來的原貌存放（通常有銀行密碼，有時未加密）；`decrypt_failed` 附件
+亦維持原貌。FUBON manual-staging fallback 移入 `staging/FUBON/` 的檔案，會留在該處
+直到下一次 converter 執行。OCR 期間 pytesseract 會把頁面影像與辨識文字寫入系統 temp，
+正常結束後清除，但程序被強制終止時可能殘留；操作人員可把服務 temp 目錄設在 tmpfs。
+Converter 會列出舊版留下的 dot-prefixed `*.tmp` staging 檔供操作人員檢查，但不會
+自動刪除；它們可能包含舊版解密時產生的明文 PDF。
+因此，沒有 `master.key` 的 data 目錄備份不會讀取已通過 decrypt stage 的 PDF，但仍可能
+含有 decrypt 前或尚未轉換的 Statement attachment。資料庫本身不加密，解析後的 Bills
+與 Transactions 仍以明文存放。
 
 ---
 
@@ -44,14 +57,21 @@ cd /path/to/ccas
 git fetch --tags
 git checkout v0.14.1    # 改成目標 tag
 
+# 先停止服務；converter 沒有鎖，不能和 decrypt stage 同時執行
+uv run --directory backend --no-sync supervisorctl \
+  -c "${XDG_STATE_HOME:-${HOME}/.local/state}/supervisord/supervisord.conf" stop all
+
 cd backend
 uv sync --frozen --extra supervisor
-# 將升級前 staging 內的明文帳單 PDF 轉成 master.key 密文；可安全重複執行
+# 轉換未加密的 legacy staging PDF；可安全重複執行
 uv run python -m ccas.tools.encrypt_statement_pdfs
 cd ..
 
+# converter 完成後才重新啟動服務
+uv run --directory backend --no-sync supervisorctl \
+  -c "${XDG_STATE_HOME:-${HOME}/.local/state}/supervisord/supervisord.conf" start all
+
 # Redis：systemd / brew / daemonize，見 non-docker-agent-host.md
-./scripts/host-services.sh --driver=supervisord install all
 ./scripts/host-services.sh --driver=supervisord smoke all
 
 # Grok／Cursor：安裝 mcp-http（install all 已含）後把 host 指到 URL

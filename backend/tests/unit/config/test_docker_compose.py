@@ -56,3 +56,10 @@ def test_statement_pdf_migration_runs_in_both_docker_entrypoints() -> None:
 
     assert source_entrypoint == image_entrypoint
     assert "uv run python -m ccas.tools.encrypt_statement_pdfs" in source_entrypoint
+    assert "conversion_status=$?" in source_entrypoint
+    assert '"${conversion_status}" -eq 2' in source_entrypoint
+    assert (
+        "Some staged PDFs were skipped as unrecognised or corrupt: %s"
+        in source_entrypoint
+    )
+    assert "line#unrecognized: " in source_entrypoint

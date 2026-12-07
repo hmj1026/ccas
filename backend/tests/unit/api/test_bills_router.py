@@ -1,5 +1,6 @@
 """Bills router 單元測試。"""
 
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -8,7 +9,8 @@ import pytest
 from fastapi import HTTPException
 
 from ccas.api.routers.bills import _resolve_bill_pdf_path
-from ccas.storage.secrets import MasterKeyManager
+from ccas.storage.secrets import MasterKeyManager, MasterKeyMismatchError
+from ccas.storage.statement_pdfs import InvalidStatementPdfError
 
 
 class TestResolveBillPdfPath:
@@ -32,6 +34,31 @@ class TestResolveBillPdfPath:
 
         with pytest.raises(HTTPException) as exc_info:
             _resolve_bill_pdf_path(str(outside_pdf), str(allowed_root))
+        assert exc_info.value.status_code == 404
+
+    def test_rebases_path_from_different_environment(self, tmp_path: Path):
+        """Docker 環境下，以本機路徑儲存的 file_path 應自動 rebase。"""
+        docker_staging = tmp_path / "data" / "staging"
+        bill_dir = docker_staging / "CTBC"
+        bill_dir.mkdir(parents=True)
+        pdf = bill_dir / "abc123_bill.pdf"
+        pdf.write_bytes(b"%PDF-1.4 test")
+
+        local_path = "/home/dev/ccas/backend/data/staging/CTBC/abc123_bill.pdf"
+
+        result = _resolve_bill_pdf_path(local_path, str(docker_staging))
+
+        assert result == pdf.resolve()
+
+    def test_rebase_rejects_when_rebased_file_missing(self, tmp_path: Path):
+        """Rebase 後檔案不存在時應回傳 404。"""
+        docker_staging = tmp_path / "data" / "staging"
+        docker_staging.mkdir(parents=True)
+
+        local_path = "/home/dev/ccas/backend/data/staging/CTBC/missing.pdf"
+
+        with pytest.raises(HTTPException) as exc_info:
+            _resolve_bill_pdf_path(local_path, str(docker_staging))
         assert exc_info.value.status_code == 404
 
 
@@ -98,33 +125,109 @@ async def test_download_wrong_master_key_returns_explicit_error(
     with pytest.raises(HTTPException) as exc_info:
         await bills.download_bill_pdf(42, AsyncMock())
 
-    assert exc_info.value.status_code == 500
-    assert "master.key" in exc_info.value.detail
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.detail == "Stored statement PDF is unavailable."
+    assert "reader.key" not in exc_info.value.detail
 
-    def test_rebases_path_from_different_environment(self, tmp_path: Path):
-        """Docker 環境下，以本機路徑儲存的 file_path
-        應自動 rebase 到目前 staging_dir。
-        """
-        docker_staging = tmp_path / "data" / "staging"
-        bill_dir = docker_staging / "CTBC"
-        bill_dir.mkdir(parents=True)
-        pdf = bill_dir / "abc123_bill.pdf"
-        pdf.write_bytes(b"%PDF-1.4 test")
 
-        # Simulate a path stored when running locally under a different root
-        local_path = "/home/dev/ccas/backend/data/staging/CTBC/abc123_bill.pdf"
+async def test_download_reads_and_decrypts_in_worker_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ccas.api.routers import bills
 
-        result = _resolve_bill_pdf_path(local_path, str(docker_staging))
+    staging_root = tmp_path / "staging"
+    bill_dir = staging_root / "CTBC"
+    bill_dir.mkdir(parents=True)
+    pdf_path = bill_dir / "bill.pdf"
+    pdf_path.write_bytes(b"%PDF-1.7\nsynthetic statement\n")
+    manager = MasterKeyManager(tmp_path / "master.key")
+    monkeypatch.setattr(
+        bills,
+        "get_settings",
+        lambda: SimpleNamespace(
+            staging_dir=str(staging_root), master_key_manager=manager
+        ),
+    )
+    monkeypatch.setattr(
+        bills,
+        "_get_bill_or_404",
+        AsyncMock(return_value=SimpleNamespace(file_path=str(pdf_path))),
+    )
+    calls: list[object] = []
 
-        assert result == pdf.resolve()
+    async def run_in_thread(function, *args, **kwargs):
+        calls.append(function)
+        return function(*args, **kwargs)
 
-    def test_rebase_rejects_when_rebased_file_missing(self, tmp_path: Path):
-        """Rebase 後檔案不存在時應回傳 404。"""
-        docker_staging = tmp_path / "data" / "staging"
-        docker_staging.mkdir(parents=True)
+    monkeypatch.setattr(asyncio, "to_thread", run_in_thread)
 
-        local_path = "/home/dev/ccas/backend/data/staging/CTBC/missing.pdf"
+    response = await bills.download_bill_pdf(42, AsyncMock())
 
-        with pytest.raises(HTTPException) as exc_info:
-            _resolve_bill_pdf_path(local_path, str(docker_staging))
-        assert exc_info.value.status_code == 404
+    assert response.body == pdf_path.read_bytes()
+    assert calls == [bills.read_statement_pdf]
+
+
+@pytest.mark.parametrize(
+    ("failure", "status", "detail"),
+    [
+        (
+            MasterKeyMismatchError("wrong key path is secret"),
+            503,
+            "Stored statement PDF is unavailable.",
+        ),
+        (
+            InvalidStatementPdfError("HTML body is secret"),
+            422,
+            "Stored statement PDF is invalid.",
+        ),
+        (
+            FileNotFoundError("/secret/staging/missing.pdf"),
+            404,
+            "Stored statement PDF is unavailable.",
+        ),
+        (
+            OSError("/secret/staging/permission denied"),
+            503,
+            "Stored statement PDF could not be read.",
+        ),
+    ],
+)
+async def test_download_handles_stored_file_errors_without_leaking_details(
+    failure: Exception,
+    status: int,
+    detail: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from ccas.api.routers import bills
+
+    staging_root = tmp_path / "staging"
+    bill_dir = staging_root / "CTBC"
+    bill_dir.mkdir(parents=True)
+    pdf_path = bill_dir / "bill.pdf"
+    pdf_path.write_bytes(b"placeholder")
+    monkeypatch.setattr(
+        bills,
+        "get_settings",
+        lambda: SimpleNamespace(
+            staging_dir=str(staging_root), master_key_manager=object()
+        ),
+    )
+    monkeypatch.setattr(
+        bills,
+        "_get_bill_or_404",
+        AsyncMock(return_value=SimpleNamespace(file_path=str(pdf_path))),
+    )
+    monkeypatch.setattr(
+        bills, "read_statement_pdf", lambda *_: (_ for _ in ()).throw(failure)
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await bills.download_bill_pdf(42, AsyncMock())
+
+    assert exc_info.value.status_code == status
+    assert exc_info.value.detail == detail
+    assert "/secret" not in exc_info.value.detail
+    assert "wrong key path" not in exc_info.value.detail
+    assert caplog.records

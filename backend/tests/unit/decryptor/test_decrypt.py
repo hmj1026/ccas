@@ -39,7 +39,7 @@ class TestDecryptPdfUnencrypted:
         with pikepdf.new() as pdf:
             pdf.save(plaintext)
         expected_pdf = plaintext.getvalue()
-        pdf_path.write_bytes(b"protected source" if password else expected_pdf)
+        pdf_path.write_bytes(b"%PDF-1.7 protected source" if password else expected_pdf)
 
         mock_pdf = MagicMock()
         mock_pdf.save.side_effect = lambda output: output.write(expected_pdf)
@@ -79,7 +79,7 @@ class TestDecryptPdfUnencrypted:
         """未加密 PDF 解密後以 ciphertext 落檔，且不殘留暫存檔。"""
         mock_pikepdf.PasswordError = pikepdf.PasswordError
         pdf_path = tmp_path / "bill.pdf"
-        pdf_path.write_bytes(b"original")
+        pdf_path.write_bytes(b"%PDF-1.7 original")
 
         mock_pdf = MagicMock()
         mock_pdf.save.side_effect = lambda output: output.write(b"decrypted")
@@ -106,7 +106,7 @@ class TestDecryptPdfUnencrypted:
         """未加密 PDF 即使提供密碼也直接透通。"""
         mock_pikepdf.PasswordError = pikepdf.PasswordError
         pdf_path = tmp_path / "bill.pdf"
-        pdf_path.write_bytes(b"original")
+        pdf_path.write_bytes(b"%PDF-1.7 original")
 
         mock_pdf = MagicMock()
         mock_pdf.save.side_effect = lambda output: output.write(b"x")
@@ -132,7 +132,7 @@ class TestDecryptPdfEncrypted:
         """以正確密碼成功解密加密 PDF（原子覆寫，無暫存殘留）。"""
         mock_pikepdf.PasswordError = type("PasswordError", (Exception,), {})
         pdf_path = tmp_path / "encrypted.pdf"
-        pdf_path.write_bytes(b"original")
+        pdf_path.write_bytes(b"%PDF-1.7 original")
 
         # First open (no password) raises PasswordError
         # Second open (with password) succeeds
@@ -167,7 +167,7 @@ class TestDecryptPdfEncrypted:
         """以錯誤密碼解密失敗，拋出 DecryptionError。"""
         mock_pikepdf.PasswordError = type("PasswordError", (Exception,), {})
         pdf_path = tmp_path / "encrypted.pdf"
-        pdf_path.write_bytes(b"original")
+        pdf_path.write_bytes(b"%PDF-1.7 original")
 
         def fake_open(path, password=None, **kwargs):
             raise mock_pikepdf.PasswordError("bad password")
@@ -187,7 +187,7 @@ class TestDecryptPdfEncrypted:
         """加密 PDF 無密碼可用時拋出 DecryptionError。"""
         mock_pikepdf.PasswordError = type("PasswordError", (Exception,), {})
         pdf_path = tmp_path / "encrypted.pdf"
-        pdf_path.write_bytes(b"original")
+        pdf_path.write_bytes(b"%PDF-1.7 original")
 
         def fake_open(path, password=None, **kwargs):
             raise mock_pikepdf.PasswordError("encrypted")

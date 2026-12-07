@@ -14,8 +14,8 @@ from ccas.errors import DecryptError
 from ccas.storage.atomic import atomic_write_bytes
 from ccas.storage.secrets import MasterKeyManager
 from ccas.storage.statement_pdfs import (
-    is_plaintext_statement_pdf,
     is_statement_pdf_ciphertext,
+    read_statement_pdf_bytes,
 )
 
 
@@ -27,15 +27,40 @@ class DecryptionError(DecryptError):
 
 
 def _save_decrypted(
-    pdf_path: Path, password: str | None, master_key_manager: MasterKeyManager
+    pdf_path: Path,
+    pdf_source: Path | bytes,
+    password: str | None,
+    master_key_manager: MasterKeyManager,
 ) -> None:
-    """Decrypt to memory, then atomically replace staging with ciphertext."""
-    # pikepdf.open expects str | bytes for password; an empty string means
-    # "no password" and is equivalent to the prior no-arg open() call.
-    with pikepdf.open(pdf_path, password=password or "") as pdf:
+    """Decrypt PDF bytes to memory, then atomically replace staging with ciphertext."""
+    source = BytesIO(pdf_source) if isinstance(pdf_source, bytes) else pdf_source
+    with pikepdf.open(source, password=password or "") as pdf:
         plaintext = BytesIO()
         pdf.save(plaintext)
-    atomic_write_bytes(pdf_path, master_key_manager.encrypt_bytes(plaintext.getvalue()))
+    atomic_write_bytes(
+        pdf_path,
+        master_key_manager.encrypt_bytes(plaintext.getvalue()),
+        mode=0o600,
+    )
+
+
+def _load_pdf_source(
+    pdf_path: Path, master_key_manager: MasterKeyManager
+) -> tuple[Path | bytes, bool]:
+    """Peek at the file prefix; unwrap Fernet files once, otherwise keep the path."""
+    with pdf_path.open("rb") as staged_pdf:
+        prefix = staged_pdf.read(5)
+    if is_statement_pdf_ciphertext(prefix):
+        pdf_bytes, was_ciphertext = read_statement_pdf_bytes(
+            pdf_path, master_key_manager
+        )
+        return pdf_bytes, was_ciphertext
+    return pdf_path, False
+
+
+def _open_pdf(pdf_source: Path | bytes, password: str | None):
+    source = BytesIO(pdf_source) if isinstance(pdf_source, bytes) else pdf_source
+    return pikepdf.open(source, password=password or "")
 
 
 @dataclass(frozen=True)
@@ -74,16 +99,19 @@ def decrypt_pdf_multi(
         DecryptionError: 密碼缺漏或全部錯誤導致無法解密。
         FileNotFoundError: PDF 檔案不存在。
     """
-    if pdf_path.is_file():
-        content = pdf_path.read_bytes()
-        if is_statement_pdf_ciphertext(content):
-            plaintext = master_key_manager.decrypt_bytes(content)
-            if not is_plaintext_statement_pdf(plaintext):
-                raise DecryptionError("Stored statement PDF ciphertext is not a PDF")
-            return DecryptResult(needed_decryption=False)
+    pdf_source, was_ciphertext = _load_pdf_source(pdf_path, master_key_manager)
 
     try:
-        _save_decrypted(pdf_path, password=None, master_key_manager=master_key_manager)
+        with _open_pdf(pdf_source, password=None) as pdf:
+            if was_ciphertext:
+                return DecryptResult(needed_decryption=False)
+            plaintext = BytesIO()
+            pdf.save(plaintext)
+        atomic_write_bytes(
+            pdf_path,
+            master_key_manager.encrypt_bytes(plaintext.getvalue()),
+            mode=0o600,
+        )
         return DecryptResult(needed_decryption=False)
     except pikepdf.PasswordError:
         pass
@@ -93,9 +121,7 @@ def decrypt_pdf_multi(
 
     for pw in passwords:
         try:
-            _save_decrypted(
-                pdf_path, password=pw, master_key_manager=master_key_manager
-            )
+            _save_decrypted(pdf_path, pdf_source, pw, master_key_manager)
             return DecryptResult(needed_decryption=True)
         except pikepdf.PasswordError:
             continue
@@ -126,8 +152,18 @@ def decrypt_pdf(
         DecryptionError: 密碼缺漏或錯誤導致無法解密。
         FileNotFoundError: PDF 檔案不存在。
     """
+    pdf_source, was_ciphertext = _load_pdf_source(pdf_path, master_key_manager)
     try:
-        _save_decrypted(pdf_path, password=None, master_key_manager=master_key_manager)
+        with _open_pdf(pdf_source, password=None) as pdf:
+            if was_ciphertext:
+                return DecryptResult(needed_decryption=False)
+            plaintext = BytesIO()
+            pdf.save(plaintext)
+        atomic_write_bytes(
+            pdf_path,
+            master_key_manager.encrypt_bytes(plaintext.getvalue()),
+            mode=0o600,
+        )
         return DecryptResult(needed_decryption=False)
     except pikepdf.PasswordError:
         pass
@@ -136,9 +172,7 @@ def decrypt_pdf(
         raise DecryptionError("Password not found in settings")
 
     try:
-        _save_decrypted(
-            pdf_path, password=password, master_key_manager=master_key_manager
-        )
+        _save_decrypted(pdf_path, pdf_source, password, master_key_manager)
         return DecryptResult(needed_decryption=True)
     except pikepdf.PasswordError as exc:
         raise DecryptionError("Invalid password") from exc

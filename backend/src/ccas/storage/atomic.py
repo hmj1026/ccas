@@ -34,6 +34,32 @@ def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> N
         mode: Optional permission bits to apply to the temp file before the
             rename (e.g. ``0o600`` for secrets).
     """
+    _atomic_write_bytes(path, data, mode=mode, expected_stat=None)
+
+
+def atomic_write_bytes_if_unchanged(
+    path: Path,
+    data: bytes,
+    *,
+    expected_stat: os.stat_result,
+    mode: int | None = None,
+) -> bool:
+    """Atomically replace *path* only if its size and mtime still match.
+
+    Returns False when the destination disappeared or changed after the caller
+    captured ``expected_stat``. The comparison happens after the temp file is
+    complete and immediately before ``os.replace``.
+    """
+    return _atomic_write_bytes(path, data, mode=mode, expected_stat=expected_stat)
+
+
+def _atomic_write_bytes(
+    path: Path,
+    data: bytes,
+    *,
+    mode: int | None,
+    expected_stat: os.stat_result | None,
+) -> bool:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = tempfile.NamedTemporaryFile(
         dir=str(path.parent),
@@ -51,7 +77,18 @@ def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> N
             tmp.close()
         if mode is not None:
             os.chmod(tmp_path, mode)
+        if expected_stat is not None:
+            try:
+                current_stat = path.stat()
+            except FileNotFoundError:
+                return False
+            if (
+                current_stat.st_size != expected_stat.st_size
+                or current_stat.st_mtime_ns != expected_stat.st_mtime_ns
+            ):
+                return False
         os.replace(tmp_path, path)
+        return True
     finally:
         tmp_path.unlink(missing_ok=True)
 

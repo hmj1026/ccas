@@ -190,9 +190,28 @@ db_bootstrap() {
   uv run alembic upgrade head
 
   printf '==> Encrypt existing staged statement PDFs\n'
-  if ! uv run python -m ccas.tools.encrypt_statement_pdfs; then
-    printf '[ERROR] staged statement PDF conversion failed; refusing to start.\n' >&2
-    exit 1
+  local conversion_output
+  local conversion_status
+  local skipped_files=""
+  if conversion_output="$(uv run python -m ccas.tools.encrypt_statement_pdfs 2>&1)"; then
+    printf '%s\n' "${conversion_output}"
+  else
+    conversion_status=$?
+    printf '%s\n' "${conversion_output}" >&2
+    if [[ "${conversion_status}" -eq 2 ]]; then
+      while IFS= read -r line; do
+        if [[ "${line}" == unrecognized:* ]]; then
+          if [[ -n "${skipped_files}" ]]; then
+            skipped_files="${skipped_files}, "
+          fi
+          skipped_files="${skipped_files}${line#unrecognized: }"
+        fi
+      done <<< "${conversion_output}"
+      printf '[WARN] Some staged PDFs were skipped as unrecognised or corrupt: %s. Continuing backend startup.\n' "${skipped_files:-see converter output above}" >&2
+    else
+      printf '[ERROR] staged statement PDF conversion could not be completed safely; refusing to start.\n' >&2
+      exit 1
+    fi
   fi
 
   printf '==> Seed bank_configs from %s\n' "${CCAS_CONFIG_DIR}"
