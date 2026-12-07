@@ -45,6 +45,33 @@ uv run alembic upgrade head
 並跳過 migration。相對路徑是以 `backend/` 為目前工作目錄解析；需要固定位置時，
 請改成絕對路徑。
 
+migration 只建立空的資料表。新資料庫接著必須依序執行下列三個 seed 命令（從
+`backend/` 目錄執行；Docker entrypoint 每次啟動也是照這個順序跑），否則銀行設定
+頁會顯示「尚未初始化銀行設定…」，Ingestion 也會以同樣提示失敗：
+
+```bash
+cd backend
+uv run python -m ccas.tools.bank_configs --apply
+uv run python -m ccas.tools.categories --apply
+uv run python -m ccas.tools.seed_bank_settings
+cd ..
+```
+
+1. `bank_configs --apply`：把 `config/banks.yaml` 與 `config/bank-code-registry.yaml`
+   同步成 `bank_configs` 資料列。重跑安全（以 YAML 為準 upsert，不會產生重複列；
+   YAML 有變更時會更新對應欄位）。
+2. `categories --apply`：把 `config/categories.yaml` 的分類關鍵字同步成 `categories`
+   資料列。重跑安全（只更新或移除來源為 `seed` 的列，使用者自行新增或修改的關鍵字
+   不會被覆蓋）。
+3. `seed_bank_settings`：為 `banks.yaml` 的每個銀行補上預設 `bank_settings`
+   （啟用）。重跑安全（既有列不會被覆寫，保留你在 `/setup/banks` 做的修改）。
+
+`scripts/setup.sh` 已執行前兩個命令；若曾跑過它，只需補第三個，重跑整組也無害。
+
+捷徑：`./scripts/host-services.sh bootstrap` 會依同一順序執行這三個命令；任一命令
+以非零狀態結束時，腳本會指名失敗的命令並以非零狀態結束。它不跑 migration，也不需要
+service manager，可重複執行。
+
 ### 2. 啟動與設定 MCP client（首選 HTTP）
 
 Grok／Cursor 家族請把 host 指到 URL，不要 spawn `ccas-mcp`。常駐用 supervisord

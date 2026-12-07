@@ -92,6 +92,20 @@ driver 支援的 capabilities 展開；systemd／launchd 不支援 `api` 與 `mc
 Linux 使用 Restart=on-failure，在 macOS 使用 KeepAlive=true 與 5 秒 throttle。
 執行多次 install 是安全的，會重新產生目前 checkout 的 definition。
 
+全新資料庫在 `alembic upgrade head` 之後，還要寫入銀行設定、分類與銀行啟用設定，
+否則銀行設定頁會顯示「尚未初始化銀行設定…」。用 `bootstrap` 一次完成：
+
+```bash
+./scripts/host-services.sh bootstrap
+```
+
+它不接受 target，也不需要 service manager；從 `backend/` 依序執行
+`uv run python -m ccas.tools.bank_configs --apply`、
+`uv run python -m ccas.tools.categories --apply`、
+`uv run python -m ccas.tools.seed_bank_settings`（與 Docker entrypoint 同順序）。
+三個 seed 都可重複執行；任一命令以非零狀態結束就停止，訊息會指名該命令，並以非零
+狀態結束。各 seed 的說明見 [`non-docker-agent-host.md`](non-docker-agent-host.md)。
+
 ## Linux：systemd user services
 
 安裝位置是：
