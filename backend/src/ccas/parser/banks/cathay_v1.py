@@ -113,14 +113,15 @@ _RE_TRANSACTION_LINE_SIMPLE = re.compile(
     re.MULTILINE,
 )
 
-# Newer Cathay rows end the TWD amount with card/code/country/currency fields;
-# an optional foreign-currency amount and date follow those fields.
+# Newer Cathay rows put the TWD amount before an optional card last4 and the
+# code/country/currency fields; optional foreign-currency amount/date follow.
 _RE_SHORT_DATE_TRANSACTION_LINE = re.compile(
     r"^\s*(\d{1,2}/\d{1,2})\s+"  # trans_date
     r"(\d{1,2}/\d{1,2})\s+"  # posting_date
     r"(.+?)\s+"  # merchant
     r"([+-]?\(?[\d,]+\)?)\s+"  # TWD amount
-    r"\d{4}\s+\d{4}\s+\S+\s+\S+"  # card, code, country, currency
+    r"(?:(\d{4})\s+)?"  # optional card last4
+    r"\d{4}\s+\S+\s+\S+"  # code, country, currency
     r"(?:\s+[\d,.]+\s+\d{1,2}/\d{1,2})?\s*$",  # optional FX amount/date
     re.MULTILINE,
 )
@@ -341,9 +342,9 @@ def _parse_transaction_row(
 ) -> TransactionItem | None:
     """Parse a single table row into a TransactionItem.
 
-    Expected columns: [trans_date (MM/DD), posting_date (MM/DD), card_last4,
-    merchant, amount]. Rows with fewer than 5 columns fall back to
-    [trans_date, merchant, amount] for 3-column tables.
+    Supports legacy columns [trans_date, posting_date, card_last4, merchant,
+    amount], newer rows with TWD amount before trailing metadata, and 3-column
+    [trans_date, merchant, amount] tables.
     """
     try:
         cells = [str(cell or "").strip() for cell in row]
@@ -352,30 +353,35 @@ def _parse_transaction_row(
             and re.fullmatch(r"\d{1,2}/\d{1,2}", cells[0])
             and re.fullmatch(r"\d{1,2}/\d{1,2}", cells[1])
             and not (cells[2].isdigit() and len(cells[2]) == 4)
-            and cells[4].isdigit()
-            and len(cells[4]) == 4
+            and (not cells[4] or (cells[4].isdigit() and len(cells[4]) == 4))
+            and cells[5].isdigit()
+            and len(cells[5]) == 4
         ):
-            raw_trans_date, raw_posting_date = cells[0], cells[1]
-            merchant, raw_amount, raw_card_last4 = cells[2], cells[3], cells[4]
-            if "繳款小計" in merchant:
-                return None
+            try:
+                amount = parse_amount_cell(cells[3])
+            except ValueError:
+                amount = None
+            if amount is not None:
+                raw_trans_date, raw_posting_date = cells[0], cells[1]
+                merchant = cells[2]
+                if "繳款小計" in merchant:
+                    return None
 
-            trans_date = _parse_mmdd(raw_trans_date, year, billing_month_num)
-            posting_date = _parse_mmdd(raw_posting_date, year, billing_month_num)
-            if trans_date is None:
-                logger.warning("跳過無法解析交易日的行: %s", cells)
-                return None
+                trans_date = _parse_mmdd(raw_trans_date, year, billing_month_num)
+                posting_date = _parse_mmdd(raw_posting_date, year, billing_month_num)
+                if trans_date is None:
+                    logger.warning("跳過無法解析交易日的行: %s", cells)
+                    return None
 
-            amount = parse_amount_cell(raw_amount)
-            if is_refund_merchant(merchant):
-                amount = -abs(amount)
-            return TransactionItem(
-                trans_date=trans_date,
-                merchant=merchant,
-                amount=amount,
-                posting_date=posting_date,
-                card_last4=raw_card_last4,
-            )
+                if is_refund_merchant(merchant):
+                    amount = -abs(amount)
+                return TransactionItem(
+                    trans_date=trans_date,
+                    merchant=merchant,
+                    amount=amount,
+                    posting_date=posting_date,
+                    card_last4=cells[4] or None,
+                )
 
         if len(cells) >= 5:
             raw_trans_date = cells[0]
@@ -529,13 +535,18 @@ def _parse_short_date_text_transaction(
     """Parse a short-date Cathay row and keep its TWD amount."""
     try:
         trans_date = _parse_mmdd(match.group(1), billing_year, billing_month_num)
+        if trans_date is None:
+            trans_date = _parse_date(match.group(1), billing_year, billing_month_num)
         posting_date = _parse_mmdd(match.group(2), billing_year, billing_month_num)
+        if posting_date is None:
+            posting_date = _parse_date(match.group(2), billing_year, billing_month_num)
         merchant = match.group(3).strip()
         if "繳款小計" in merchant:
             return None
         amount = parse_amount_cell(match.group(4))
 
         if trans_date is None:
+            logger.warning("跳過無法解析交易日的行: %s", match.group(0))
             return None
         if is_refund_merchant(merchant):
             amount = -abs(amount)
@@ -545,6 +556,7 @@ def _parse_short_date_text_transaction(
             merchant=merchant,
             amount=amount,
             posting_date=posting_date,
+            card_last4=match.group(5),
         )
     except (ValueError, IndexError):
         logger.warning("跳過無法解析的交易行: %s", match.group(0))

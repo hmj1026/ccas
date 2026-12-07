@@ -87,6 +87,15 @@ def test_non_cathay_zero_transactions_do_not_trigger_cathay_review_reason() -> N
     assert result.review_reasons == ()
 
 
+def test_cathay_zero_total_without_transactions_does_not_require_review() -> None:
+    result = finalize_parse_result(
+        _result(bank_code="CATHAY", total_amount=0, transactions=()), method="rules"
+    )
+
+    assert result.needs_review is False
+    assert result.review_reasons == ()
+
+
 def test_full_valid_result_is_acceptable_with_confidence_one() -> None:
     result = finalize_parse_result(_result(), method="ocr")
 
