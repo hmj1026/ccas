@@ -665,7 +665,7 @@ def _extract_transactions_roc(
     to inline text or an empty string.
     """
     items: list[TransactionItem] = []
-    for page in pages:
+    for page_number, page in enumerate(pages, start=1):
         text = page.extract_text() or ""
         merchant_images = _find_merchant_images(page)
         used_indices: set[int] = set()
@@ -680,7 +680,16 @@ def _extract_transactions_roc(
             if merchant_images
             else []
         )
+        if merchant_images and len(matches) != len(transaction_positions):
+            logger.warning(
+                "CTBC ROC search position count mismatch: "
+                "page=%d, matches=%d, positions=%d",
+                page_number,
+                len(matches),
+                len(transaction_positions),
+            )
 
+        unmatched_rows = 0
         for index, match in enumerate(matches):
             transaction_position = (
                 transaction_positions[index]
@@ -689,9 +698,15 @@ def _extract_transactions_roc(
             )
             inline_merchant = (match.group("description") or "").strip()
             # Inline CTBC merchant text takes precedence over an image at the same row.
-            merchant = inline_merchant or _match_merchant_to_transaction(
-                merchant_images, page, transaction_position, used_indices
-            )
+            if inline_merchant:
+                merchant = inline_merchant
+            else:
+                used_count = len(used_indices)
+                merchant = _match_merchant_to_transaction(
+                    merchant_images, page, transaction_position, used_indices
+                )
+                if merchant_images and len(used_indices) == used_count:
+                    unmatched_rows += 1
             if _is_non_transaction_merchant(merchant):
                 logger.debug(
                     "跳過非交易行（已知標題）：merchant=%s, line=%s",
@@ -702,6 +717,15 @@ def _extract_transactions_roc(
             item = _parse_roc_transaction(match, merchant=merchant)
             if item is not None:
                 items.append(item)
+        unused_images = len(merchant_images) - len(used_indices)
+        if merchant_images and (unmatched_rows or unused_images):
+            logger.warning(
+                "CTBC ROC merchant image matching incomplete: page=%d, "
+                "unmatched_rows=%d, unused_images=%d",
+                page_number,
+                unmatched_rows,
+                unused_images,
+            )
     return items
 
 
