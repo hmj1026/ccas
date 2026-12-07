@@ -7,8 +7,8 @@
 2. **End-to-end with in-memory SQLite**：``evaluate_budgets`` 端對端
    驗證 80% / 100% threshold ladder、去重、Telegram disabled 行為。
    這些案例在 ``tests/integration/`` 也有覆蓋；放在 unit 是為了讓
-   pre-push 的 ``tests/unit/ --cov-fail-under=70`` gate 也納入這支
-   核心模組的覆蓋率（不必下放到 router 層即能捕捉 evaluator regression）。
+   pre-push 的 unit coverage gate 也納入這支核心模組的覆蓋率（不必
+   下放到 router 層即能捕捉 evaluator regression）。
 """
 
 from __future__ import annotations

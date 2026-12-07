@@ -86,15 +86,12 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen --all-extras
 
-      # Unit-only coverage gate. The floor (80) is governed by pyproject.toml's
-      # [tool.coverage.report] fail_under (SSOT); this flag is kept equal to it
-      # so the three runners (CI unit, pre-push, pyproject) never drift.
+      # scripts/dev-test.sh applies the unit-only coverage gate; keep its
+      # explicit threshold aligned with [tool.coverage.report] in pyproject.toml.
       - name: Run unit tests with coverage
         # Real ONNX fixture inference is exercised by the dedicated evaluator
         # in backend-integration-test, with its runner/CPU topology pinned.
-        run: >-
-          uv run pytest tests/unit/ -m "not live_fubon and not captcha_model"
-          --cov --cov-report=term-missing --cov-fail-under=80
+        run: ../scripts/dev-test.sh --ci --suite unit
 
   backend-integration-test:
     needs: plan
@@ -193,22 +190,17 @@ jobs:
           echo "::error::FUBON CAPTCHA evaluator failed under every CPU affinity mode"
           exit 1
 
-      # Integration-layer router coverage floor. Explicit --cov=src/ccas/api/routers
-      # targets the API router package directly (the unit-only omit list in
-      # pyproject excludes 5 routers from the *unit* gate; here they are the very
-      # thing under test). Measured router coverage ~70%; floor pinned at 50 with
-      # headroom so a small regression doesn't redden CI.
+      # Integration-layer router coverage gate. The suite and its coverage
+      # target are centralized in the local backend test entry point.
       - name: Run integration tests
-        run: >-
-          uv run pytest tests/integration/ --timeout=120
-          --cov=src/ccas/api/routers --cov-report=term-missing --cov-fail-under=50
+        run: ../scripts/dev-test.sh --ci --suite integration
 
       # E2E full-pipeline state-machine tests (ingest→decrypt→parse→notify).
       # Run as a separate step (no coverage gate) so the integration router
       # coverage measurement above is not diluted by e2e runs. Shares this
       # job's uv sync + CJK fonts; Gmail/Telegram are mocked in e2e conftest.
       - name: Run e2e tests
-        run: uv run pytest tests/e2e/ -v --timeout=120
+        run: ../scripts/dev-test.sh --ci --suite e2e
 
       - name: docker-entrypoint.sh unit tests
         working-directory: ${{ github.workspace }}

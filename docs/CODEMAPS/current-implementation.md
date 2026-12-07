@@ -204,13 +204,13 @@ MCP client 的人工安裝與委託 AI 安裝步驟集中於 [`docs/mcp-installa
 
 ```bash
 ./scripts/dev-test.sh                 # backend pytest
-./scripts/dev-test.sh tests/unit/ --cov --cov-report=term-missing
+./scripts/dev-test.sh --ci            # backend CI unit, integration, and e2e suites
 ./scripts/dev-lint.sh                 # ruff + format check + pyright
 cd frontend && pnpm lint && pnpm build && pnpm test
 cd frontend && pnpm e2e              # 需要可運作的應用環境
 ```
 
-Backend unit coverage gate 目前由 `backend/pyproject.toml`、CI 與 pre-push 一致設定為 80%；integration 與 E2E 是獨立驗證層。
+Backend unit、integration 與 e2e 的 pytest 設定集中在 `scripts/dev-test.sh`；CI、precommit full mode 與 pre-push 共用這個入口。
 
 文件維護規則：
 

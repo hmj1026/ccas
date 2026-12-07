@@ -80,12 +80,12 @@ Agent 客戶端設定與已安裝 skills 不納入版控；所有開發者若要
 
 ### Pre-push hook（`scripts/pre-push.sh`）
 
-模擬完整 CI，執行完整驗證；執行 `git push` 前需先跑 `setup-hooks.sh` 安裝 hook。
+執行 `git push` 前需先跑 `setup-hooks.sh` 安裝 hook。非 ref-only push 會執行 repo、backend 與 frontend 檢查；backend 測試依 pushed refs 選擇：沒有 `backend/` 變更時執行 unit suite，有變更或無法判定 diff 時執行全部三個 CI suites。
 
 | 步驟 | 說明 |
 |------|------|
 | ruff check + format + pyright | 完整 backend 靜態分析 |
-| pytest (unit, --cov ≥ 80%) | Unit test coverage 門檻 |
+| pytest suites | backend 變更或 diff 無法判定時執行 CI 的 unit、integration、e2e suites；其他變更只執行 unit suite |
 | pnpm lint + build + test | 前端完整驗證（TypeScript 編譯含其中）|
 
 注意：
@@ -103,9 +103,9 @@ Agent 客戶端設定與已安裝 skills 不納入版控；所有開發者若要
 | Script | 用途 |
 |--------|------|
 | `dev-lint.sh` | `ruff check` + `ruff format --check` + `pyright`（後端完整靜態檢查） |
-| `dev-test.sh` | `uv run pytest "$@"`（in-memory SQLite，免 Docker / Redis） |
+| `dev-test.sh` | `uv run pytest "$@"`（預設；in-memory SQLite，免 Docker / Redis），或 `--ci [--suite unit|integration|e2e]` 執行 CI suites |
 | `pre-commit.sh` | gitleaks + ruff + pyright + eslint（針對 staged 檔案） |
-| `pre-push.sh` | 完整 CI 模擬：ruff、pytest（cov ≥ 80%）、pnpm lint/build/test |
+| `pre-push.sh` | ruff + pyright + pnpm lint/build/test；backend 沒變更時跑 unit suite，有變更或 diff 無法判定時跑三個 CI suites |
 | `setup-hooks.sh` | 安裝 git pre-commit / pre-push hooks |
 | `setup.sh` | 互動式環境初始化（依賴、`.env`、Gmail OAuth、banks.yaml 等） |
 | `pipeline.sh` | `docker compose exec backend uv run python -m ccas.pipeline "$@"` |
@@ -137,11 +137,12 @@ Agent 客戶端設定與已安裝 skills 不納入版控；所有開發者若要
 
 ```bash
 # 從專案根目錄（推薦）
-./scripts/dev-test.sh                              # 全部測試
-./scripts/dev-test.sh --cov --cov-report=term-missing  # 含 coverage
+./scripts/dev-test.sh                              # 預設 pytest 工作流程
+./scripts/dev-test.sh --ci                         # CI 的 unit、integration、e2e suites
+./scripts/dev-test.sh --ci --suite integration     # 單獨執行一個 CI suite
 ```
 
-Coverage 門檻：CI、`pre-push` hook 與 `backend/pyproject.toml` 的 `fail_under` 都是 **80%**。
+`pre-push` 會依 pushed commits 是否改動 `backend/` 選擇 unit suite 或三個 CI suites；suite 的 pytest 設定集中在 `scripts/dev-test.sh`。
 
 ### Lint & Type Check
 
@@ -169,8 +170,7 @@ uv run pyright           # type check
 
 在提交 PR 前確認：
 
-- [ ] 測試通過：`./scripts/dev-test.sh`
-- [ ] Coverage ≥ 80%：`./scripts/dev-test.sh --cov`
+- [ ] 本機完整 backend 驗證通過：`./scripts/dev-test.sh --ci`
 - [ ] Lint 通過：`./scripts/dev-lint.sh`
 - [ ] 新功能有對應的 unit / integration tests
 - [ ] Commit messages 符合 Conventional Commits 格式
