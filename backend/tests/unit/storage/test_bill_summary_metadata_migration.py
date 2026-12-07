@@ -79,7 +79,7 @@ def test_bill_summary_metadata_migration_round_trips_existing_rows(
     finally:
         engine.dispose()
 
-    command.upgrade(config, "head")
+    command.upgrade(config, _REVISION)
     columns = _columns(db_path)
     for name in ("min_payment", "closing_date"):
         assert columns[name]["nullable"] is True
@@ -94,11 +94,40 @@ def test_bill_summary_metadata_migration_round_trips_existing_rows(
     finally:
         engine.dispose()
 
+    engine = create_engine(f"sqlite:///{db_path}")
+    try:
+        with engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == _REVISION
+            )
+    finally:
+        engine.dispose()
+
     command.downgrade(config, _OLD_HEAD)
     assert "min_payment" not in _columns(db_path)
     assert "closing_date" not in _columns(db_path)
 
-    command.upgrade(config, "head")
+    engine = create_engine(f"sqlite:///{db_path}")
+    try:
+        inspector = inspect(engine)
+        unique_constraints = {
+            constraint["name"]
+            for constraint in inspector.get_unique_constraints("bills")
+        }
+        indexes = {index["name"] for index in inspector.get_indexes("bills")}
+        assert "uq_bill_bank_month" in unique_constraints
+        assert {
+            "ix_bills_billing_month",
+            "ix_bills_is_notified_false",
+            "ix_bills_is_paid_false",
+        } <= indexes
+    finally:
+        engine.dispose()
+
+    command.upgrade(config, _REVISION)
     engine = create_engine(f"sqlite:///{db_path}")
     try:
         with engine.connect() as connection:

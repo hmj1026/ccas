@@ -15,7 +15,12 @@ import pdfplumber
 import pdfplumber.page
 
 from ccas.parser.base import BankParser, ParseError
-from ccas.parser.dates import ROC_OFFSET, parse_mmdd, parse_slash_date
+from ccas.parser.dates import (
+    ROC_OFFSET,
+    parse_labelled_closing_date,
+    parse_mmdd,
+    parse_slash_date,
+)
 from ccas.parser.refund_utils import is_refund_merchant, parse_amount_cell
 from ccas.parser.registry import registry
 from ccas.parser.result import ParseResult, TransactionItem
@@ -62,10 +67,6 @@ _RE_FUBON_DUE_DATE = re.compile(
     r"繳款截止日.*\n"
     r".*?(\d{2,3})/(\d{1,2})/(\d{1,2})\s+"
     r"(\d{2,3})/(\d{1,2})/(\d{1,2})"
-)
-_RE_FUBON_CLOSING_DATE = re.compile(
-    r"帳單年月[^\n]*帳單結帳日[^\n]*繳款截止日[^\n]*\n"
-    r"[^\n]*?(\d{2,4}/\d{1,2}/\d{1,2})\s+\d{2,4}/\d{1,2}/\d{1,2}"
 )
 
 # -- Transaction patterns --
@@ -119,8 +120,20 @@ def _parse_mmdd(raw: str, billing_year: int, billing_month_num: int = 0) -> date
 
 
 def _extract_closing_date(text: str) -> date | None:
-    match = _RE_FUBON_CLOSING_DATE.search(text)
-    return _parse_date(match.group(1), 2000) if match else None
+    lines = text.splitlines()
+    for header_index, header_line in enumerate(lines[:-1]):
+        headers = header_line.split()
+        if "帳單結帳日" not in headers:
+            continue
+        values = lines[header_index + 1].split()
+        closing_column = headers.index("帳單結帳日")
+        if closing_column >= len(values):
+            continue
+        labelled_value = f"帳單結帳日 {values[closing_column]}"
+        parsed = parse_labelled_closing_date(labelled_value, "帳單結帳日")
+        if parsed is not None:
+            return parsed
+    return None
 
 
 def _extract_installment(
@@ -161,8 +174,10 @@ class FubonV1Parser(BankParser):
         """Parse Taipei Fubon Bank statement PDF into structured result."""
         with pdfplumber.open(pdf_path) as pdf:
             pages = pdf.pages
-            billing_month, total_amount, due_date = self._extract_summary(pages)
             summary_text = "\n".join(page.extract_text() or "" for page in pages)
+            billing_month, total_amount, due_date = self._extract_summary(
+                pages, full_text=summary_text
+            )
             billing_year = int(billing_month.split("-")[0])
             billing_month_num = int(billing_month.split("-")[1])
             transactions = self._extract_transactions(
@@ -183,14 +198,15 @@ class FubonV1Parser(BankParser):
         return all(kw in text for kw in _FUBON_KEYWORDS)
 
     def _extract_summary(
-        self, pages: list[pdfplumber.page.Page]
+        self, pages: list[pdfplumber.page.Page], *, full_text: str | None = None
     ) -> tuple[str, int, date]:
         """Extract billing_month, total_amount, due_date from page text.
 
         Raises:
             ParseError: If any mandatory summary field is missing.
         """
-        full_text = "\n".join(page.extract_text() or "" for page in pages)
+        if full_text is None:
+            full_text = "\n".join(page.extract_text() or "" for page in pages)
 
         billing_month = self._extract_billing_month(full_text)
         if billing_month is None:

@@ -1,4 +1,11 @@
-"""Add nullable bill minimum-payment and closing-date columns."""
+"""Add nullable Bill minimum-payment and closing-date columns.
+
+Revision ID: e91a72c4d608
+Revises: c7e2a9d4b6f1
+
+No backfill is performed, so existing rows stay NULL. Plain ``drop_column`` is
+safe because these columns have no index or trigger.
+"""
 
 from __future__ import annotations
 

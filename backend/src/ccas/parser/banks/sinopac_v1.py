@@ -15,8 +15,17 @@ import pdfplumber
 import pdfplumber.page
 
 from ccas.parser.base import BankParser, ParseError
-from ccas.parser.dates import ROC_OFFSET, parse_mmdd, parse_slash_date
-from ccas.parser.refund_utils import REFUND_LINE_PREFIXES, is_refund_merchant
+from ccas.parser.dates import (
+    ROC_OFFSET,
+    parse_labelled_closing_date,
+    parse_mmdd,
+    parse_slash_date,
+)
+from ccas.parser.refund_utils import (
+    REFUND_LINE_PREFIXES,
+    is_refund_merchant,
+    parse_optional_amount,
+)
 from ccas.parser.registry import registry
 from ccas.parser.result import ParseResult, TransactionItem
 
@@ -43,10 +52,9 @@ _RE_SUMMARY_ROW = re.compile(
     r"臺幣\s+([\d,]+)\s+([\d,]+)\s+([\d,]+)\s+([\d,]+)\s+([\d,]+)\s+([\d,]+)\s+([\d,]+)"
 )
 _RE_SINOPAC_MIN_PAYMENT = re.compile(
-    r"本期最低應繳金額[^\n]*\n[ \t]*臺幣[ \t]+"
-    r"(-?[\d,]+(?:[ \t]+-?[\d,]+)*)"
+    r"本期最低應繳金額[^\n]*\r?\n[ \t]*臺幣[ \t]+"
+    r"([+-]?[\d,]+(?:[ \t]+[+-]?[\d,]+)*)"
 )
-_RE_CLOSING_DATE = re.compile(r"(?:您的)?結帳日[：:]?\s*(\d{2,4}/\d{1,2}/\d{1,2})")
 # Zero-balance historical bills carry this marker and have no due date / amount.
 _ZERO_BALANCE_MARKER = "無需繳款"
 
@@ -130,12 +138,11 @@ def _extract_min_payment(text: str) -> int | None:
     if match is None:
         return None
     amounts = match.group(1).split()
-    return int(amounts[-1].replace(",", "")) if amounts else None
+    return parse_optional_amount(amounts[-1]) if amounts else None
 
 
 def _extract_closing_date(text: str) -> date | None:
-    match = _RE_CLOSING_DATE.search(text)
-    return _parse_date(match.group(1), 2000) if match else None
+    return parse_labelled_closing_date(text, "結帳日")
 
 
 class SinopacV1Parser(BankParser):
@@ -160,8 +167,10 @@ class SinopacV1Parser(BankParser):
         """Parse SinoPac statement PDF into structured result."""
         with pdfplumber.open(pdf_path) as pdf:
             pages = pdf.pages
-            billing_month, total_amount, due_date = self._extract_summary(pages)
             summary_text = "\n".join(page.extract_text() or "" for page in pages)
+            billing_month, total_amount, due_date = self._extract_summary(
+                pages, full_text=summary_text
+            )
             billing_year = int(billing_month.split("-")[0])
             billing_month_num = int(billing_month.split("-")[1])
             transactions = self._extract_transactions(
@@ -183,7 +192,7 @@ class SinopacV1Parser(BankParser):
         return all(kw in text for kw in _SINOPAC_KEYWORDS)
 
     def _extract_summary(
-        self, pages: list[pdfplumber.page.Page]
+        self, pages: list[pdfplumber.page.Page], *, full_text: str | None = None
     ) -> tuple[str, int, date]:
         """Extract billing_month, total_amount, due_date from page text.
 
@@ -193,7 +202,8 @@ class SinopacV1Parser(BankParser):
                 is an old no-activity bill that intentionally omits due date
                 and amount.
         """
-        full_text = "\n".join(page.extract_text() or "" for page in pages)
+        if full_text is None:
+            full_text = "\n".join(page.extract_text() or "" for page in pages)
 
         if _ZERO_BALANCE_MARKER in full_text:
             raise ParseError(

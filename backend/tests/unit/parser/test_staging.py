@@ -366,6 +366,29 @@ class TestWriteParsedStatement:
         assert attachment.status == StagedAttachmentStatus.PARSED
         assert attachment.error_reason is None
 
+    async def test_first_write_persists_summary_metadata(self, db_session):
+        attachment = _make_attachment("decrypted")
+        db_session.add(attachment)
+        await db_session.flush()
+        parse_result = replace(
+            _make_parse_result(),
+            min_payment=1200,
+            closing_date=date(2026, 3, 25),
+        )
+
+        outcome = await write_parsed_statement(
+            db_session,
+            attachment,
+            parse_result,
+            file_path="/tmp/CTBC/bill.pdf",
+            force=False,
+        )
+
+        assert outcome is StatementWriteOutcome.CREATED
+        bill = (await db_session.execute(select(Bill))).scalar_one()
+        assert bill.min_payment == 1200
+        assert bill.closing_date == date(2026, 3, 25)
+
     async def test_existing_bill_is_skipped_without_force(self, db_session):
         await _seed_existing_bill(db_session)
         attachment = _make_attachment("decrypted")

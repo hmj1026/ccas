@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import pytest
 
-from ccas.parser.refund_utils import is_refund_merchant, parse_amount_cell
+from ccas.parser.refund_utils import (
+    is_refund_merchant,
+    parse_amount_cell,
+    parse_optional_amount,
+)
 
 
 class TestIsRefundMerchant:
@@ -52,3 +56,22 @@ class TestParseAmountCell:
             parse_amount_cell("not-a-number")
         with pytest.raises(ValueError):
             parse_amount_cell("")
+
+
+class TestParseOptionalAmount:
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("1,234", 1234),
+            ("-1,234", -1234),
+            ("(1,234)", -1234),
+            (",", None),
+            ("1,23", None),
+            ("", None),
+            ("not an amount", None),
+        ],
+    )
+    def test_returns_none_for_malformed_optional_amounts(
+        self, raw: str, expected: int | None
+    ) -> None:
+        assert parse_optional_amount(raw) == expected
