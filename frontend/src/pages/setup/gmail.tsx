@@ -127,11 +127,7 @@ function GmailSetupPage() {
   const connected = statusQuery.data?.data.connected ?? false
   const grantedScopes = statusQuery.data?.data.granted_scopes ?? []
   const email = statusQuery.data?.data.email ?? null
-
-  const redirectUri =
-    typeof window !== 'undefined'
-      ? `${window.location.origin}/setup/gmail/callback`
-      : '/setup/gmail/callback'
+  const redirectUri = statusQuery.data?.data.redirect_uri ?? ''
 
   if (connected) {
     return (
@@ -180,7 +176,8 @@ function GmailSetupPage() {
           {redirectUri}
         </code>
         <p className="text-xs text-muted-foreground">
-          若 CCAS_PORT 已調整或部署於非 localhost，請以實際對外 URL 為準。
+          此值由後端的 PUBLIC_BASE_URL 設定產生，也是授權請求送給 Google
+          的 redirect_uri。
         </p>
       </StepCard>
 

@@ -29,10 +29,56 @@ beforeEach(() => {
 })
 
 describe('GmailSetupPage', () => {
+  it('shows the backend redirect URI when browser origin is different', async () => {
+    const browserOrigin = 'http://browser.example.test'
+    const redirectUri = 'https://public.example.test/setup/gmail/callback'
+    const originalLocation = window.location
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      writable: true,
+      value: { origin: browserOrigin, href: `${browserOrigin}/setup/gmail` },
+    })
+
+    try {
+      mockApiGet.mockResolvedValue({
+        success: true,
+        data: {
+          connected: false,
+          email: null,
+          granted_scopes: [],
+          redirect_uri: redirectUri,
+        },
+        message: '',
+      })
+
+      renderWithProviders(<GmailSetupPage />, {
+        initialEntries: ['/setup/gmail'],
+      })
+
+      await waitFor(() => {
+        expect(screen.getByText(redirectUri)).toBeInTheDocument()
+      })
+      expect(
+        screen.queryByText(`${browserOrigin}/setup/gmail/callback`),
+      ).not.toBeInTheDocument()
+    } finally {
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        writable: true,
+        value: originalLocation,
+      })
+    }
+  })
+
   it('shows three-step setup when not connected', async () => {
     mockApiGet.mockResolvedValue({
       success: true,
-      data: { connected: false, email: null, granted_scopes: [] },
+      data: {
+        connected: false,
+        email: null,
+        granted_scopes: [],
+        redirect_uri: 'http://localhost:8080/setup/gmail/callback',
+      },
       message: '',
     })
 
@@ -52,6 +98,7 @@ describe('GmailSetupPage', () => {
         connected: true,
         email: 'paul@example.com',
         granted_scopes: ['https://www.googleapis.com/auth/gmail.readonly'],
+        redirect_uri: 'http://localhost:8080/setup/gmail/callback',
       },
       message: '',
     })
@@ -78,12 +125,18 @@ describe('GmailSetupPage', () => {
         connected: true,
         email: 'paul@example.com',
         granted_scopes: [],
+        redirect_uri: 'http://localhost:8080/setup/gmail/callback',
       },
       message: '',
     })
     mockApiPost.mockResolvedValue({
       success: true,
-      data: { connected: false, email: null, granted_scopes: [] },
+      data: {
+        connected: false,
+        email: null,
+        granted_scopes: [],
+        redirect_uri: 'http://localhost:8080/setup/gmail/callback',
+      },
       message: '',
     })
 

@@ -407,6 +407,7 @@ class GmailConnectionStatus(BaseModel):
     connected: bool
     email: str | None = None
     granted_scopes: list[str] = []
+    redirect_uri: str
 
 
 # -- Setup: Bank management UI --

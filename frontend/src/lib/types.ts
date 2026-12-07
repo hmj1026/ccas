@@ -499,6 +499,7 @@ export interface GmailConnectionStatus {
   readonly connected: boolean
   readonly email: string | null
   readonly granted_scopes: readonly string[]
+  readonly redirect_uri: string
 }
 
 /** Gmail credentials 上傳結果。 */

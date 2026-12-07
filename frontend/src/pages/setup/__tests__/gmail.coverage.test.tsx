@@ -30,7 +30,13 @@ function statusResponse(
   return {
     success: true,
     message: '',
-    data: { connected: false, email: null, granted_scopes: [], ...overrides },
+    data: {
+      connected: false,
+      email: null,
+      granted_scopes: [],
+      redirect_uri: 'http://localhost:8080/setup/gmail/callback',
+      ...overrides,
+    },
   }
 }
 
