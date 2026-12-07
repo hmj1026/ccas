@@ -57,6 +57,10 @@ Docker Compose 啟動時會再覆寫成容器內的 `/data/` 掛載點。
 ./scripts/setup-hooks.sh
 ```
 
+安裝器會在 Git 共用 hooks 目錄建立入口，每次 commit 或 push 時會從目前 worktree
+根目錄執行該 worktree 的 hook script。既有 clone 請重新執行一次
+`./scripts/setup-hooks.sh`，以新入口取代舊 symlink。
+
 Pre-commit hook 針對 staged 檔案執行 gitleaks secret scan、ruff auto-fix、pyright、frontend ESLint。Pre-push hook 執行 backend lint/type 與 frontend lint/build/test；backend 測試在 pushed refs 沒有 `backend/` 變更時只跑 unit suite，有 backend 變更或 diff 無法判定時跑 CI 的三個 suites。需要 gitleaks：`brew install gitleaks`。
 
 常見失敗模式：
