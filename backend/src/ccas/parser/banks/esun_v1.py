@@ -9,12 +9,11 @@ from __future__ import annotations
 import logging
 import re
 from datetime import date
-from pathlib import Path
 
 import pdfplumber
 import pdfplumber.page
 
-from ccas.parser.base import BankParser, ParseError
+from ccas.parser.base import BankParser, ParseError, PdfInput
 from ccas.parser.dates import ROC_OFFSET, parse_mmdd, parse_mmdd_loose, parse_slash_date
 from ccas.parser.refund_utils import (
     is_refund_merchant,
@@ -132,7 +131,7 @@ class EsunV1Parser(BankParser):
     bank_code = "ESUN"
     version = "v1"
 
-    def can_parse(self, pdf_path: Path) -> bool:
+    def can_parse(self, pdf_path: PdfInput) -> bool:
         """Check if PDF is an E.SUN credit card statement.
 
         Scans all pages because some ESUN bills only mention "玉山銀行" on
@@ -148,7 +147,7 @@ class EsunV1Parser(BankParser):
             logger.debug("無法開啟 PDF: %s", pdf_path, exc_info=True)
             return False
 
-    def parse(self, pdf_path: Path) -> ParseResult:
+    def parse(self, pdf_path: PdfInput) -> ParseResult:
         """Parse E.SUN statement PDF into structured result."""
         with pdfplumber.open(pdf_path) as pdf:
             pages = pdf.pages

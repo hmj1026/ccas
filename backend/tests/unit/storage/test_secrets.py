@@ -67,6 +67,15 @@ class TestEncryptDecrypt:
 
         assert mgr.decrypt(ct) == plaintext
 
+    def test_encrypt_then_decrypt_roundtrip_bytes(self, tmp_path: Path) -> None:
+        mgr = MasterKeyManager(tmp_path / "master.key")
+        plaintext = b"%PDF-1.7 synthetic statement bytes"
+
+        ciphertext = mgr.encrypt_bytes(plaintext)
+
+        assert ciphertext != plaintext
+        assert mgr.decrypt_bytes(ciphertext) == plaintext
+
     def test_decrypt_with_different_key_raises_mismatch(self, tmp_path: Path) -> None:
         mgr_a = MasterKeyManager(tmp_path / "a" / "master.key")
         mgr_b = MasterKeyManager(tmp_path / "b" / "master.key")
@@ -77,6 +86,16 @@ class TestEncryptDecrypt:
 
         # Error message MUST mention master.key so operators can act on it.
         assert "master.key" in str(exc_info.value).lower()
+
+    def test_decrypt_bytes_with_different_key_raises_mismatch(
+        self, tmp_path: Path
+    ) -> None:
+        mgr_a = MasterKeyManager(tmp_path / "a" / "master.key")
+        mgr_b = MasterKeyManager(tmp_path / "b" / "master.key")
+        ciphertext = mgr_a.encrypt_bytes(b"synthetic PDF bytes")
+
+        with pytest.raises(MasterKeyMismatchError, match="master.key"):
+            mgr_b.decrypt_bytes(ciphertext)
 
     def test_get_fernet_returns_cached_instance(self, tmp_path: Path) -> None:
         mgr = MasterKeyManager(tmp_path / "master.key")

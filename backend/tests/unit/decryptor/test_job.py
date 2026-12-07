@@ -52,7 +52,7 @@ async def db_session():
 
 
 def _settings() -> SimpleNamespace:
-    return SimpleNamespace(staging_dir="/tmp/staging")
+    return SimpleNamespace(staging_dir="/tmp/staging", master_key_manager=MagicMock())
 
 
 def _make_attachment(

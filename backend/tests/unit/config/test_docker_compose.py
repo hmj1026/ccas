@@ -9,6 +9,7 @@ import pytest
 import yaml
 
 _COMPOSE_PATH = Path(__file__).resolve().parents[4] / "docker-compose.yaml"
+_REPO_ROOT = Path(__file__).resolve().parents[4]
 
 EXPECTED_SERVICES = {"backend", "worker", "scheduler", "bot", "frontend", "redis"}
 
@@ -45,3 +46,26 @@ class TestDockerComposeServices:
 
     def test_frontend_target_production(self, compose):
         assert compose["services"]["frontend"]["build"]["target"] == "production"
+
+
+def test_statement_pdf_migration_runs_in_both_docker_entrypoints() -> None:
+    source_entrypoint = (_REPO_ROOT / "scripts/docker-entrypoint.sh").read_text()
+    image_entrypoint = (
+        _REPO_ROOT / "backend/docker-image/scripts/docker-entrypoint.sh"
+    ).read_text()
+
+    assert source_entrypoint == image_entrypoint
+    assert "uv run python -m ccas.tools.encrypt_statement_pdfs" in source_entrypoint
+    assert "conversion_status=$?" in source_entrypoint
+    assert '"${conversion_status}" -eq 3' in source_entrypoint
+    assert '"${conversion_status}" -eq 4' in source_entrypoint
+    assert '"${conversion_status}" -eq 5' in source_entrypoint
+    assert '"${conversion_status}" -eq 2' not in source_entrypoint
+    assert (
+        "Some staged PDFs were skipped as unrecognised or corrupt: %s"
+        in source_entrypoint
+    )
+    assert "line#unrecognized: " in source_entrypoint
+    assert "legacy plaintext statement PDFs were left unencrypted" in source_entrypoint
+    assert "--accept-current-key" in source_entrypoint
+    assert "converter itself failed to run" in source_entrypoint

@@ -57,6 +57,33 @@ async def bank_config(db_session: AsyncSession) -> BankConfig:
     return config
 
 
+@pytest.fixture(autouse=True)
+def staged_pdf_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Put a synthetic legacy-plaintext PDF behind every staged path the tests use.
+
+    Parser intake now reads the staged file (decrypting in memory) before it calls
+    a parser, so a staged path that exists only as a database string fails the
+    read. Legacy absolute paths resolve to ``<staging>/<parent dir>/<file name>``.
+    """
+    from ccas.config import get_settings
+    from ccas.parser import intake
+
+    staging_root = tmp_path / "staged-pdfs"
+    settings = get_settings()
+    monkeypatch.setattr(settings, "staging_dir", str(staging_root))
+    monkeypatch.setattr(intake, "get_settings", lambda: settings)
+
+    for relative in (
+        "msg-001/statement.pdf",
+        "msg-002/statement.pdf",
+        "test/good.pdf",
+        "test/bad.pdf",
+    ):
+        path = staging_root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"%PDF-1.7 synthetic e2e fixture")
+
+
 @pytest.fixture
 def staging_dir(tmp_path: Path) -> str:
     """Provide a temporary staging directory for pipeline tests."""

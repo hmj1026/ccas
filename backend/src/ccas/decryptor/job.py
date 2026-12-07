@@ -97,6 +97,7 @@ async def _process_attachment(
             decrypt_pdf_multi,
             staged_path,
             passwords,
+            settings.master_key_manager,
         )
     except DecryptionError as exc:
         error_msg = (

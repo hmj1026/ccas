@@ -9,12 +9,11 @@ from __future__ import annotations
 import logging
 import re
 from datetime import date
-from pathlib import Path
 
 import pdfplumber
 import pdfplumber.page
 
-from ccas.parser.base import BankParser, ParseError
+from ccas.parser.base import BankParser, ParseError, PdfInput
 from ccas.parser.dates import (
     ROC_OFFSET,
     parse_labelled_closing_date,
@@ -153,7 +152,7 @@ class FubonV1Parser(BankParser):
     bank_code = "FUBON"
     version = "v1"
 
-    def can_parse(self, pdf_path: Path) -> bool:
+    def can_parse(self, pdf_path: PdfInput) -> bool:
         """Check if PDF is a Taipei Fubon Bank credit card statement.
 
         Scans the first 2 pages because some FUBON statements omit
@@ -170,7 +169,7 @@ class FubonV1Parser(BankParser):
             logger.debug("無法開啟 PDF: %s", pdf_path, exc_info=True)
             return False
 
-    def parse(self, pdf_path: Path) -> ParseResult:
+    def parse(self, pdf_path: PdfInput) -> ParseResult:
         """Parse Taipei Fubon Bank statement PDF into structured result."""
         with pdfplumber.open(pdf_path) as pdf:
             pages = pdf.pages

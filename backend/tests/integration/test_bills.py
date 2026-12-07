@@ -10,6 +10,7 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.storage.models import Bill
+from ccas.storage.secrets import MasterKeyManager
 from tests.integration.conftest import auth_headers, make_ctbc_bank_config
 
 
@@ -334,7 +335,8 @@ async def test_download_pdf_success(
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         pdf_path = Path(tmp_dir) / "test.pdf"
-        pdf_path.write_bytes(b"%PDF-1.4 test content")
+        plaintext = b"%PDF-1.4 test content"
+        pdf_path.write_bytes(plaintext)
         monkeypatch.setattr(get_settings(), "staging_dir", tmp_dir)
 
         bill = Bill(
@@ -350,6 +352,43 @@ async def test_download_pdf_success(
         response = await client.get(f"/api/bills/{bill.id}/pdf", headers=auth_headers())
         assert response.status_code == 200
         assert response.headers["content-type"] == "application/pdf"
+        assert response.content == plaintext
+
+
+async def test_download_pdf_success_for_encrypted_staged_pdf(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from ccas.config import get_settings
+
+    staging_root = tmp_path / "staging"
+    bank_dir = staging_root / "CTBC"
+    bank_dir.mkdir(parents=True)
+    pdf_path = bank_dir / "encrypted.pdf"
+    plaintext = b"%PDF-1.7 synthetic statement layout"
+    manager = MasterKeyManager(tmp_path / "master.key")
+    pdf_path.write_bytes(manager.encrypt_bytes(plaintext))
+    settings = get_settings()
+    monkeypatch.setattr(settings, "staging_dir", str(staging_root))
+    monkeypatch.setattr(settings, "_master_key_manager", manager)
+
+    bill = Bill(
+        bank_code="CTBC",
+        billing_month="2026-03",
+        total_amount=5000,
+        due_date=date(2026, 4, 15),
+        file_path=str(pdf_path),
+    )
+    db_session.add(bill)
+    await db_session.commit()
+
+    response = await client.get(f"/api/bills/{bill.id}/pdf", headers=auth_headers())
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/pdf"
+    assert response.content == plaintext
 
 
 async def test_download_pdf_bill_not_found(

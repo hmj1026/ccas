@@ -189,6 +189,40 @@ db_bootstrap() {
   printf '==> 套用資料庫 migration\n'
   uv run alembic upgrade head
 
+  printf '==> Encrypt existing staged statement PDFs\n'
+  local conversion_output
+  local conversion_status
+  local skipped_files=""
+  if conversion_output="$(uv run python -m ccas.tools.encrypt_statement_pdfs 2>&1)"; then
+    printf '%s\n' "${conversion_output}"
+  else
+    conversion_status=$?
+    printf '%s\n' "${conversion_output}" >&2
+    if [[ "${conversion_status}" -eq 3 ]]; then
+      printf '[ERROR] staged statement PDF conversion failed while writing or reading files; refusing to start.\n' >&2
+      exit 1
+    elif [[ "${conversion_status}" -eq 4 ]]; then
+      if [[ "${conversion_output}" == *"master.key does not match existing encrypted data"* ]]; then
+        printf '[WARN] Key guard refused conversion: legacy plaintext statement PDFs were left unencrypted because master.key does not match existing encrypted data. Restore the original master.key, or explicitly accept the current key with `uv run python -m ccas.tools.encrypt_statement_pdfs --accept-current-key`; previously encrypted PDFs and secrets will stay unreadable, so re-enter secrets and re-ingest statements. Continuing backend startup.\n' >&2
+      else
+        printf '[WARN] Key guard could not verify existing encrypted data; legacy plaintext statement PDFs were left unencrypted. Review converter details above or explicitly accept the current key only if you accept the loss of previously encrypted data. Continuing backend startup.\n' >&2
+      fi
+    elif [[ "${conversion_status}" -eq 5 ]]; then
+      while IFS= read -r line; do
+        if [[ "${line}" == unrecognized:* ]]; then
+          if [[ -n "${skipped_files}" ]]; then
+            skipped_files="${skipped_files}, "
+          fi
+          skipped_files="${skipped_files}${line#unrecognized: }"
+        fi
+      done <<< "${conversion_output}"
+      printf '[WARN] Some staged PDFs were skipped as unrecognised or corrupt: %s. Continuing backend startup.\n' "${skipped_files:-see converter output above}" >&2
+    else
+      printf '[ERROR] statement PDF converter itself failed to run (exit code %s); refusing to start.\n' "${conversion_status}" >&2
+      exit 1
+    fi
+  fi
+
   printf '==> Seed bank_configs from %s\n' "${CCAS_CONFIG_DIR}"
   if ! uv run python -m ccas.tools.bank_configs --apply; then
     printf '[ERROR] bank_configs seed failed (see stderr above)。\n' >&2

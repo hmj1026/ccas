@@ -8,7 +8,7 @@ import logging
 from pathlib import Path
 from unittest.mock import MagicMock
 
-from ccas.parser.base import BankParser, ParseError
+from ccas.parser.base import BankParser, ParseError, PdfInput
 from ccas.parser.intake import _try_parse
 from ccas.parser.result import ParseResult
 
@@ -26,10 +26,10 @@ class _FakeParser(BankParser):
         self._can_parse_result = can_parse_result
         self._parse_error = parse_error
 
-    def can_parse(self, pdf_path: Path) -> bool:
+    def can_parse(self, pdf_path: PdfInput) -> bool:
         return self._can_parse_result
 
-    def parse(self, pdf_path: Path) -> ParseResult:
+    def parse(self, pdf_path: PdfInput) -> ParseResult:
         if self._parse_error:
             raise self._parse_error
         return MagicMock(spec=ParseResult)  # type: ignore[return-value]

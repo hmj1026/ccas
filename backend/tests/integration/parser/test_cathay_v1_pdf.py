@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 from fpdf import FPDF
 
+from ccas.parser.base import InMemoryPdf
 from ccas.parser.registry import registry
 
 _COL_WIDTHS = [25, 25, 25, 60, 30]
@@ -165,6 +166,17 @@ class TestCathayV1PdfIntegration:
         assert len(result.transactions) == 3
         assert result.transactions[0].merchant == "全家便利商店"
         assert result.transactions[0].amount == 180
+
+    def test_real_parser_returns_same_result_for_path_and_in_memory_pdf(
+        self, tmp_path, cjk_font_path
+    ):
+        parser = self._get_parser()
+        pdf_path = _create_cathay_pdf(tmp_path / "cathay.pdf", cjk_font_path)
+
+        path_result = parser.parse(pdf_path)
+        memory_result = parser.parse(InMemoryPdf(pdf_path.read_bytes(), pdf_path.name))
+
+        assert memory_result == path_result
 
     def test_parse_short_date_rows_with_trailing_columns(self, tmp_path, cjk_font_path):
         parser = self._get_parser()

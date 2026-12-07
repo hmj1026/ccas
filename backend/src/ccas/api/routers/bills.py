@@ -1,9 +1,11 @@
 """Bills API：帳單列表、狀態更新、PDF 下載。"""
 
+import asyncio
+import logging
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from fastapi.responses import FileResponse
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,8 +26,11 @@ from ccas.services.schemas import AgentBill
 from ccas.storage.database import get_db_session
 from ccas.storage.models import Bill, Transaction
 from ccas.storage.queries import fetch_bank_names
+from ccas.storage.secrets import MasterKeyMismatchError
+from ccas.storage.statement_pdfs import InvalidStatementPdfError, read_statement_pdf
 
 router = APIRouter(prefix="/api/bills", tags=["bills"], route_class=AgentQueryRoute)
+logger = logging.getLogger(__name__)
 
 # 防護上限：單一帳單交易明細一次最多回傳的筆數，避免異常帳單拖垮回應。
 # 正常帳單遠低於此值；完整筆數另透過 X-Total-Count header 暴露。
@@ -227,10 +232,40 @@ async def download_bill_pdf(
     settings = get_settings()
     pdf_path = _resolve_bill_pdf_path(bill.file_path, settings.staging_dir)
 
-    return FileResponse(
-        path=pdf_path,
+    try:
+        pdf_bytes = await asyncio.to_thread(
+            read_statement_pdf, pdf_path, settings.master_key_manager
+        )
+    except MasterKeyMismatchError as exc:
+        logger.error("Stored statement PDF key mismatch")
+        raise HTTPException(
+            status_code=503,
+            detail="Stored statement PDF is unavailable.",
+        ) from exc
+    except InvalidStatementPdfError as exc:
+        logger.warning("Stored statement PDF is invalid: %s", pdf_path.name)
+        raise HTTPException(
+            status_code=422,
+            detail="Stored statement PDF is invalid.",
+        ) from exc
+    except FileNotFoundError as exc:
+        logger.warning("Stored statement PDF is missing: %s", pdf_path.name)
+        raise HTTPException(
+            status_code=404,
+            detail="Stored statement PDF is unavailable.",
+        ) from exc
+    except OSError as exc:
+        logger.error("Stored statement PDF could not be read: %s", pdf_path.name)
+        raise HTTPException(
+            status_code=503,
+            detail="Stored statement PDF could not be read.",
+        ) from exc
+
+    filename = quote(pdf_path.name, safe="")
+    return Response(
+        content=pdf_bytes,
         media_type="application/pdf",
-        filename=pdf_path.name,
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
     )
 
 

@@ -51,7 +51,7 @@ class TestDecryptFailureIsolation:
 
         from ccas.decryptor.decrypt import DecryptResult
 
-        def mock_decrypt(pdf_path, passwords):
+        def mock_decrypt(pdf_path, passwords, manager):
             if "bad.pdf" in str(pdf_path):
                 raise DecryptionError("Invalid password")
             return DecryptResult(needed_decryption=True)

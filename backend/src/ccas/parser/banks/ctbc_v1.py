@@ -11,13 +11,12 @@ from __future__ import annotations
 import logging
 import re
 from datetime import date, timedelta
-from pathlib import Path
 
 import pdfplumber
 import pdfplumber.page
 
 from ccas.parser.banks.ctbc.ocr_postprocess import normalize_ocr_merchant
-from ccas.parser.base import BankParser, ParseError
+from ccas.parser.base import BankParser, ParseError, PdfInput
 from ccas.parser.dates import (
     ROC_OFFSET,
     parse_labelled_closing_date,
@@ -126,7 +125,7 @@ class CtbcV1Parser(BankParser):
     bank_code = "CTBC"
     version = "v1"
 
-    def can_parse(self, pdf_path: Path) -> bool:
+    def can_parse(self, pdf_path: PdfInput) -> bool:
         """Check if PDF is a CTBC credit card statement."""
         try:
             with pdfplumber.open(pdf_path) as pdf:
@@ -145,7 +144,7 @@ class CtbcV1Parser(BankParser):
             logger.debug("無法開啟 PDF: %s", pdf_path, exc_info=True)
             return False
 
-    def parse(self, pdf_path: Path) -> ParseResult:
+    def parse(self, pdf_path: PdfInput) -> ParseResult:
         """Parse CTBC statement PDF into structured result."""
         with pdfplumber.open(pdf_path) as pdf:
             pages = pdf.pages

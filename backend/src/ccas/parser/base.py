@@ -4,10 +4,30 @@
 """
 
 from abc import ABC, abstractmethod
+from io import BytesIO
 from pathlib import Path
 
 from ccas.errors import ParseError as _CcasParseError
 from ccas.parser.result import ParseResult
+
+
+class InMemoryPdf(BytesIO):
+    """PDF byte stream that retains its staged filename for parser diagnostics."""
+
+    name: str
+
+    def __init__(self, content: bytes, name: str) -> None:
+        super().__init__(content)
+        self.name = name
+
+    def __repr__(self) -> str:
+        return self.name
+
+    def __str__(self) -> str:
+        return self.name
+
+
+type PdfInput = Path | InMemoryPdf
 
 
 class BankParser(ABC):
@@ -22,24 +42,24 @@ class BankParser(ABC):
     version: str
 
     @abstractmethod
-    def can_parse(self, pdf_path: Path) -> bool:
+    def can_parse(self, pdf_path: PdfInput) -> bool:
         """判斷此 parser 是否能辨識並處理指定的 PDF 檔案。
 
         僅負責格式辨識，不執行完整解析或資料持久化。
 
         Args:
-            pdf_path: 已解密 PDF 的檔案路徑。
+            pdf_path: 已解密 PDF 的檔案路徑或記憶體串流。
 
         Returns:
             True 表示此 parser 支援該格式。
         """
 
     @abstractmethod
-    def parse(self, pdf_path: Path) -> ParseResult:
+    def parse(self, pdf_path: PdfInput) -> ParseResult:
         """解析 PDF 並產出結構化帳單與交易資料。
 
         Args:
-            pdf_path: 已解密 PDF 的檔案路徑。
+            pdf_path: 已解密 PDF 的檔案路徑或記憶體串流。
 
         Returns:
             包含帳單摘要與交易明細的 ParseResult。

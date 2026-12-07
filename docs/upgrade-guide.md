@@ -25,6 +25,37 @@ curl -fsS http://localhost:${CCAS_PORT:-8080}/api/health
 ```
 
 **alembic migration 會在 backend 容器啟動時自動執行**（entrypoint 已內建），不需手動跑。
+entrypoint 也會執行 staging PDF converter：未加密且可直接開啟的 PDF 會轉成
+`master.key` 密文，仍有銀行密碼的 PDF 會保留給 decrypt stage。退出碼 3 代表轉換中的
+寫入或 I/O 失敗，backend 會停止啟動；退出碼 4 代表 key guard 拒絕轉換，entrypoint
+會警告並繼續啟動（目前金鑰缺失或無效也使用此碼）；退出碼 5 代表有無法辨識或損毀的 PDF，entrypoint 會列出檔名並警告，
+但仍繼續啟動。其他非零退出碼表示 converter 本身沒有正確執行，backend 會停止啟動。
+
+at-rest 加密只涵蓋成功通過 decrypt stage 的 PDF。Ingestion 到 decrypt 之前，附件仍在
+staging 以銀行寄來的原貌存放（通常有銀行密碼，有時未加密）；`decrypt_failed` 附件
+亦維持原貌。FUBON manual-staging fallback 移入 `staging/FUBON/` 的檔案，會留在該處
+直到下一次 converter 執行。OCR 期間 pytesseract 會把頁面影像與辨識文字寫入系統 temp，
+正常結束後清除，但程序被強制終止時可能殘留；操作人員可把服務 temp 目錄設在 tmpfs。
+Converter 會列出舊版留下的 dot-prefixed `*.tmp` staging 檔供操作人員檢查，但不會
+自動刪除；它們可能包含舊版解密時產生的明文 PDF。
+因此，沒有 `master.key` 的 data 目錄備份不會讀取已通過 decrypt stage 的 PDF，但仍可能
+含有 decrypt 前或尚未轉換的 Statement attachment。資料庫本身不加密，解析後的 Bills
+與 Transactions 仍以明文存放。
+
+若 key guard 警告 `master.key` 與既有加密資料不匹配，服務仍會啟動，讓操作人員可選擇：
+
+1. 從備份還原原本的 `${CCAS_DATA_LOCATION}/secrets/master.key`，以讀取舊帳單 PDF、銀行
+   密碼與 OAuth 憑證。
+2. 明確放棄舊密文：舊金鑰加密的 statement PDF 與 stored secrets 仍會無法讀取；重新
+   輸入銀行密碼、登入憑證與 Gmail 授權，並重新匯入 statements。停止服務以免和 decrypt
+   stage 同時讀寫 staging，進入 `backend/` 後執行：
+
+   ```bash
+   uv run python -m ccas.tools.encrypt_statement_pdfs --accept-current-key
+   ```
+
+   這會略過舊密文金鑰檢查，以目前有效的 `master.key` 加密仍在磁碟上的明文 PDF；預設
+   converter 不會隱含接受目前金鑰。此旗標不會恢復原先已加密的資料。
 
 ---
 
@@ -39,11 +70,22 @@ URL，見 [`mcp-installation.md`](mcp-installation.md)。systemd／launchd **不
 
 ```bash
 cd /path/to/ccas
+# 先停止服務；converter 沒有鎖。未啟動的 supervisord 不需 stop。
+if uv run --directory backend --no-sync supervisorctl \
+  -c "${XDG_STATE_HOME:-${HOME}/.local/state}/supervisord/supervisord.conf" pid \
+  >/dev/null 2>&1; then
+  uv run --directory backend --no-sync supervisorctl \
+    -c "${XDG_STATE_HOME:-${HOME}/.local/state}/supervisord/supervisord.conf" stop all
+fi
+
 git fetch --tags
 git checkout v0.14.1    # 改成目標 tag
 
 cd backend
 uv sync --frozen --extra supervisor
+uv run alembic upgrade head
+# 轉換未加密的 legacy staging PDF；必須在 migration 後執行
+uv run python -m ccas.tools.encrypt_statement_pdfs
 cd ..
 
 # Redis：systemd / brew / daemonize，見 non-docker-agent-host.md

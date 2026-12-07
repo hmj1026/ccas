@@ -5,7 +5,6 @@ Successful parse writes Bill + Transaction, attachment status updated.
 
 import os
 from datetime import date, datetime
-from pathlib import Path
 from unittest.mock import patch
 
 from sqlalchemy import select
@@ -15,7 +14,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from ccas.parser.base import BankParser
+from ccas.parser.base import BankParser, PdfInput
 from ccas.parser.job import run_parse_job
 from ccas.parser.registry import _ParserRegistry
 from ccas.parser.result import ParseResult, TransactionItem
@@ -38,10 +37,10 @@ class FakeUbotParser(BankParser):
     bank_code = "UBOT"
     version = "v1"
 
-    def can_parse(self, pdf_path: Path) -> bool:
+    def can_parse(self, pdf_path: PdfInput) -> bool:
         return True
 
-    def parse(self, pdf_path: Path) -> ParseResult:
+    def parse(self, pdf_path: PdfInput) -> ParseResult:
         return ParseResult(
             bank_code="UBOT",
             billing_month="2026-03",
