@@ -170,7 +170,7 @@ def test_cli_returns_nonzero_when_a_pdf_cannot_be_converted(
         lambda: SimpleNamespace(staging_dir=str(staging), master_key_manager=manager),
     )
 
-    assert tool.main([]) == 2
+    assert tool.main([]) == 5
     output = capsys.readouterr().out
     assert "unrecognized=1" in output
     assert str(staging / "broken.pdf") in output
@@ -202,7 +202,7 @@ def test_cli_returns_safety_code_when_legacy_conversion_write_fails(
         tool, "get_session_factory", lambda: _EmptySession, raising=False
     )
 
-    assert tool.main([]) == 1
+    assert tool.main([]) == 3
     output = capsys.readouterr().out
     assert "failed=1" in output
     assert "legacy.pdf" in output
@@ -244,8 +244,10 @@ def test_converter_help_documents_distinct_exit_codes() -> None:
     help_text = build_parser().format_help()
 
     assert "Exit codes" in help_text
-    assert "1" in help_text
-    assert "2" in help_text
+    assert "3" in help_text
+    assert "4" in help_text
+    assert "5" in help_text
+    assert "--accept-current-key" in help_text
 
 
 def test_key_guard_refuses_legacy_conversion_when_staged_ciphertext_mismatches(
@@ -266,9 +268,230 @@ def test_key_guard_refuses_legacy_conversion_when_staged_ciphertext_mismatches(
 
     summary = encrypt_staged_pdfs(staging, new_key)
 
-    assert summary.safe_failure_count == 1
+    assert summary.key_guard_refusal_count == 1
+    assert summary.exit_code == 4
     assert summary.encrypted_count == 0
     assert legacy_path.read_bytes() == legacy_pdf
+
+
+def test_cli_key_guard_refusal_returns_distinct_code_and_leaves_plaintext(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from types import SimpleNamespace
+
+    import ccas.tools.encrypt_statement_pdfs as tool
+
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    old_key = MasterKeyManager(tmp_path / "old.key")
+    manager = MasterKeyManager(tmp_path / "new.key")
+    manager.get_fernet()
+    (staging / "encrypted.pdf").write_bytes(
+        old_key.encrypt_bytes(b"%PDF-1.7\nexisting statement\n")
+    )
+    legacy_path = staging / "legacy.pdf"
+    legacy_pdf = _pdf_bytes()
+    legacy_path.write_bytes(legacy_pdf)
+    settings = SimpleNamespace(
+        staging_dir=str(staging),
+        master_key_manager=manager,
+        gmail_token_path=str(tmp_path / "missing-token.json"),
+        gmail_credentials_path=str(tmp_path / "missing-credentials.json"),
+    )
+    monkeypatch.setattr(tool, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        tool, "get_session_factory", lambda: _EmptySession, raising=False
+    )
+
+    code = tool.main([])
+
+    output = capsys.readouterr().out
+    assert code == 4
+    assert legacy_path.read_bytes() == legacy_pdf
+    assert "master.key does not match existing encrypted data" in output
+    assert "--accept-current-key" in output
+
+
+def test_cli_accept_current_key_converts_despite_mismatching_artifact(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from types import SimpleNamespace
+
+    import ccas.tools.encrypt_statement_pdfs as tool
+
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    old_key = MasterKeyManager(tmp_path / "old.key")
+    manager = MasterKeyManager(tmp_path / "new.key")
+    manager.get_fernet()
+    (staging / "encrypted.pdf").write_bytes(
+        old_key.encrypt_bytes(b"%PDF-1.7\nexisting statement\n")
+    )
+    legacy_path = staging / "legacy.pdf"
+    legacy_pdf = _pdf_bytes()
+    legacy_path.write_bytes(legacy_pdf)
+    settings = SimpleNamespace(
+        staging_dir=str(staging),
+        master_key_manager=manager,
+        gmail_token_path=str(tmp_path / "missing-token.json"),
+        gmail_credentials_path=str(tmp_path / "missing-credentials.json"),
+    )
+    monkeypatch.setattr(tool, "get_settings", lambda: settings)
+
+    code = tool.main(["--accept-current-key"])
+
+    assert code == 0
+    assert manager.decrypt_bytes(legacy_path.read_bytes()) == legacy_pdf
+    assert "accepting the current master.key" in capsys.readouterr().err
+
+
+def test_cli_reports_non_key_token_error_as_verification_failure(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from types import SimpleNamespace
+
+    import ccas.tools.encrypt_statement_pdfs as tool
+
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    legacy_path = staging / "legacy.pdf"
+    legacy_path.write_bytes(_pdf_bytes())
+    manager = MasterKeyManager(tmp_path / "master.key")
+    manager.get_fernet()
+    token_path = tmp_path / "token.json"
+    token_path.write_bytes(b"\xff\xfe")
+    settings = SimpleNamespace(
+        staging_dir=str(staging),
+        master_key_manager=manager,
+        gmail_token_path=str(token_path),
+        gmail_credentials_path=str(tmp_path / "missing-credentials.json"),
+    )
+    monkeypatch.setattr(tool, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        tool, "get_session_factory", lambda: _EmptySession, raising=False
+    )
+
+    code = tool.main([])
+
+    output = capsys.readouterr().out
+    assert code == 4
+    assert legacy_path.read_bytes().startswith(b"%PDF-")
+    assert "Gmail token" in output
+    assert "UnicodeDecodeError" in output
+    assert "master.key does not match existing encrypted data" not in output
+
+
+def test_cli_treats_missing_database_tables_as_no_key_artifacts(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import sqlite3
+    from types import SimpleNamespace
+
+    from sqlalchemy.exc import OperationalError
+
+    import ccas.tools.encrypt_statement_pdfs as tool
+
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    legacy_path = staging / "legacy.pdf"
+    legacy_pdf = _pdf_bytes()
+    legacy_path.write_bytes(legacy_pdf)
+    manager = MasterKeyManager(tmp_path / "master.key")
+    manager.get_fernet()
+    settings = SimpleNamespace(
+        staging_dir=str(staging),
+        master_key_manager=manager,
+        gmail_token_path=str(tmp_path / "missing-token.json"),
+        gmail_credentials_path=str(tmp_path / "missing-credentials.json"),
+    )
+
+    class MissingTablesSession(_EmptySession):
+        async def scalars(self, _statement):
+            raise OperationalError(
+                "SELECT bank_secrets.bank_code",
+                {},
+                sqlite3.OperationalError("no such table: bank_secrets"),
+            )
+
+        async def execute(self, _statement):
+            raise OperationalError(
+                "SELECT bank_login_credentials.bank_code",
+                {},
+                sqlite3.OperationalError("no such table: bank_login_credentials"),
+            )
+
+    monkeypatch.setattr(tool, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        tool, "get_session_factory", lambda: MissingTablesSession, raising=False
+    )
+
+    assert tool.main([]) == 0
+    assert manager.decrypt_bytes(legacy_path.read_bytes()) == legacy_pdf
+
+
+def test_cli_treats_missing_database_as_no_key_artifacts(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import sqlite3
+    from types import SimpleNamespace
+
+    from sqlalchemy.exc import OperationalError
+
+    import ccas.tools.encrypt_statement_pdfs as tool
+
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    legacy_path = staging / "legacy.pdf"
+    legacy_pdf = _pdf_bytes()
+    legacy_path.write_bytes(legacy_pdf)
+    manager = MasterKeyManager(tmp_path / "master.key")
+    manager.get_fernet()
+    settings = SimpleNamespace(
+        staging_dir=str(staging),
+        master_key_manager=manager,
+        gmail_token_path=str(tmp_path / "missing-token.json"),
+        gmail_credentials_path=str(tmp_path / "missing-credentials.json"),
+    )
+
+    def no_database():
+        raise OperationalError(
+            "connect",
+            {},
+            sqlite3.OperationalError("unable to open database file"),
+        )
+
+    monkeypatch.setattr(tool, "get_settings", lambda: settings)
+    monkeypatch.setattr(tool, "get_session_factory", no_database, raising=False)
+
+    assert tool.main([]) == 0
+    assert manager.decrypt_bytes(legacy_path.read_bytes()) == legacy_pdf
+
+
+def test_cli_reports_empty_master_key_without_value_error_traceback(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from types import SimpleNamespace
+
+    import ccas.tools.encrypt_statement_pdfs as tool
+
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    legacy_path = staging / "legacy.pdf"
+    legacy_pdf = _pdf_bytes()
+    legacy_path.write_bytes(legacy_pdf)
+    key_path = tmp_path / "master.key"
+    key_path.write_bytes(b"")
+    manager = MasterKeyManager(key_path)
+    settings = SimpleNamespace(staging_dir=str(staging), master_key_manager=manager)
+    monkeypatch.setattr(tool, "get_settings", lambda: settings)
+
+    code = tool.main([])
+
+    output = capsys.readouterr().out
+    assert code == 4
+    assert legacy_path.read_bytes() == legacy_pdf
+    assert "master.key is empty or invalid" in output
+    assert "Traceback" not in output
 
 
 def test_converter_requires_existing_master_key_and_does_not_create_one(
@@ -283,7 +506,8 @@ def test_converter_requires_existing_master_key_and_does_not_create_one(
 
     summary = encrypt_staged_pdfs(staging, manager)
 
-    assert summary.safe_failure_count == 1
+    assert summary.key_guard_refusal_count == 1
+    assert summary.exit_code == 4
     assert legacy_path.read_bytes() == legacy_pdf
     assert not manager.master_key_path.exists()
 
@@ -319,7 +543,7 @@ def test_cli_key_guard_checks_encrypted_gmail_token_before_conversion(
 
     code = tool.main([])
 
-    assert code == 1
+    assert code == 4
     assert legacy_path.read_bytes() == legacy_pdf
     output = capsys.readouterr().out
     assert "restore the original master.key" in output
@@ -382,7 +606,7 @@ def test_cli_key_guard_checks_bank_secret_and_login_credential_rows(
         tool, "resolve_bank_credential", decrypt_login_credential, raising=False
     )
 
-    assert tool.main([]) == 1
+    assert tool.main([]) == 4
     assert legacy_path.read_bytes() == legacy_pdf
     output = capsys.readouterr().out
     assert "restore the original master.key" in output

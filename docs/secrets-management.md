@@ -33,8 +33,10 @@ Fernet 密文；解析與帳單 PDF 下載會在記憶體解密。
   staging；通常有銀行密碼，有時沒有密碼。`decrypt_failed` 的附件也維持原貌，尚未
   進入 at-rest 加密階段。
 - FUBON 手動 staging fallback 會把操作人員放入 manual-staging 的 PDF 移到
-  `staging/FUBON/`。該檔案在下一次 converter 執行前維持放入時的狀態；entrypoint
-  下次啟動時會轉換未加密 PDF，密碼保護 PDF 則留給 decrypt stage。
+  `staging/FUBON/`。`fetch_pdf` 會回傳手動檔的 bytes，Ingestion 再寫入另一份 staged
+  attachment；手動放入的原檔沒有 `staged_attachments` row，因此 decrypt stage 不會處理
+  它。下一次 converter 會加密可直接開啟的未加密 PDF；需要銀行密碼的檔案則以銀行寄來的
+  原貌保留，並在每次 converter 執行時列為 `pending_decrypt`。
 - OCR 使用 pytesseract 時，轉出的頁面影像與辨識文字會在執行期間寫入系統暫存目錄，
   正常結束後會移除；若程序被強制終止，暫存檔可能殘留。`parser/ocr.py` 與
   `banks/ctbc_v1.py` 都會走這段 OCR。需要降低此風險時，操作人員可將服務使用的系統
@@ -43,9 +45,24 @@ Fernet 密文；解析與帳單 PDF 下載會在記憶體解密。
   自動刪除；這些檔案可能含有舊版解密時寫出的明文 PDF。
 
 遺失 `master.key` 後，即使 SQLite DB 還在，既有 `bank_secrets` 與已儲存的帳單 PDF
-都無法解密。系統會明確回報 `master.key` 與加密資料不匹配，而不是把它誤判為 PDF
-密碼錯誤。已儲存的 PDF 無法復原，只能重新匯入；資料庫內已解析的信用卡帳單與消費
-交易不受影響。
+都無法解密。converter 的 key guard 會保留尚未加密的 PDF 並警告，但不會阻止服務啟動，
+因此仍可進入設定中心處理復原。資料庫內已解析的信用卡帳單與消費交易不受影響。
+
+有兩種處理方式：
+
+1. **復原舊資料**：先停止服務，從同一份備份還原原本的
+   `${CCAS_DATA_LOCATION}/secrets/master.key`，再啟動服務。既有帳單 PDF、銀行密碼與
+   OAuth 憑證便可用原金鑰讀取。
+2. **放棄舊密文並採用目前金鑰**：已用舊金鑰加密的 statement PDF 與 stored secrets
+   會繼續無法讀取；此選擇不能復原它們。重新輸入銀行密碼、登入憑證與 Gmail 授權，並
+   重新匯入 statements。停止 decrypt stage 後，在 `backend/` 執行明確接受旗標的轉換：
+
+   ```bash
+   uv run python -m ccas.tools.encrypt_statement_pdfs --accept-current-key
+   ```
+
+   這個旗標只跳過既有密文的金鑰比對，並以目前有效的 `master.key` 加密等待轉換的明文 PDF；
+   預設執行不會接受目前金鑰。
 
 ## PDF 密碼來源優先序
 

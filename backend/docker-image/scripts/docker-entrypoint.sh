@@ -198,7 +198,16 @@ db_bootstrap() {
   else
     conversion_status=$?
     printf '%s\n' "${conversion_output}" >&2
-    if [[ "${conversion_status}" -eq 2 ]]; then
+    if [[ "${conversion_status}" -eq 3 ]]; then
+      printf '[ERROR] staged statement PDF conversion failed while writing or reading files; refusing to start.\n' >&2
+      exit 1
+    elif [[ "${conversion_status}" -eq 4 ]]; then
+      if [[ "${conversion_output}" == *"master.key does not match existing encrypted data"* ]]; then
+        printf '[WARN] Key guard refused conversion: legacy plaintext statement PDFs were left unencrypted because master.key does not match existing encrypted data. Restore the original master.key, or explicitly accept the current key with `uv run python -m ccas.tools.encrypt_statement_pdfs --accept-current-key`; previously encrypted PDFs and secrets will stay unreadable, so re-enter secrets and re-ingest statements. Continuing backend startup.\n' >&2
+      else
+        printf '[WARN] Key guard could not verify existing encrypted data; legacy plaintext statement PDFs were left unencrypted. Review converter details above or explicitly accept the current key only if you accept the loss of previously encrypted data. Continuing backend startup.\n' >&2
+      fi
+    elif [[ "${conversion_status}" -eq 5 ]]; then
       while IFS= read -r line; do
         if [[ "${line}" == unrecognized:* ]]; then
           if [[ -n "${skipped_files}" ]]; then
@@ -209,7 +218,7 @@ db_bootstrap() {
       done <<< "${conversion_output}"
       printf '[WARN] Some staged PDFs were skipped as unrecognised or corrupt: %s. Continuing backend startup.\n' "${skipped_files:-see converter output above}" >&2
     else
-      printf '[ERROR] staged statement PDF conversion could not be completed safely; refusing to start.\n' >&2
+      printf '[ERROR] statement PDF converter itself failed to run (exit code %s); refusing to start.\n' "${conversion_status}" >&2
       exit 1
     fi
   fi

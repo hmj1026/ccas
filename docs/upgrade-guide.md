@@ -26,9 +26,10 @@ curl -fsS http://localhost:${CCAS_PORT:-8080}/api/health
 
 **alembic migration 會在 backend 容器啟動時自動執行**（entrypoint 已內建），不需手動跑。
 entrypoint 也會執行 staging PDF converter：未加密且可直接開啟的 PDF 會轉成
-`master.key` 密文，仍有銀行密碼的 PDF 會保留給 decrypt stage。退出碼 1 代表 key 或
-I/O 安全檢查失敗，backend 會停止啟動；退出碼 2 代表有無法辨識或損毀的 PDF，entrypoint
-會列出檔名並警告，但仍繼續啟動。
+`master.key` 密文，仍有銀行密碼的 PDF 會保留給 decrypt stage。退出碼 3 代表轉換中的
+寫入或 I/O 失敗，backend 會停止啟動；退出碼 4 代表 key guard 拒絕轉換，entrypoint
+會警告並繼續啟動（目前金鑰缺失或無效也使用此碼）；退出碼 5 代表有無法辨識或損毀的 PDF，entrypoint 會列出檔名並警告，
+但仍繼續啟動。其他非零退出碼表示 converter 本身沒有正確執行，backend 會停止啟動。
 
 at-rest 加密只涵蓋成功通過 decrypt stage 的 PDF。Ingestion 到 decrypt 之前，附件仍在
 staging 以銀行寄來的原貌存放（通常有銀行密碼，有時未加密）；`decrypt_failed` 附件
@@ -40,6 +41,21 @@ Converter 會列出舊版留下的 dot-prefixed `*.tmp` staging 檔供操作人�
 因此，沒有 `master.key` 的 data 目錄備份不會讀取已通過 decrypt stage 的 PDF，但仍可能
 含有 decrypt 前或尚未轉換的 Statement attachment。資料庫本身不加密，解析後的 Bills
 與 Transactions 仍以明文存放。
+
+若 key guard 警告 `master.key` 與既有加密資料不匹配，服務仍會啟動，讓操作人員可選擇：
+
+1. 從備份還原原本的 `${CCAS_DATA_LOCATION}/secrets/master.key`，以讀取舊帳單 PDF、銀行
+   密碼與 OAuth 憑證。
+2. 明確放棄舊密文：舊金鑰加密的 statement PDF 與 stored secrets 仍會無法讀取；重新
+   輸入銀行密碼、登入憑證與 Gmail 授權，並重新匯入 statements。停止服務以免和 decrypt
+   stage 同時讀寫 staging，進入 `backend/` 後執行：
+
+   ```bash
+   uv run python -m ccas.tools.encrypt_statement_pdfs --accept-current-key
+   ```
+
+   這會略過舊密文金鑰檢查，以目前有效的 `master.key` 加密仍在磁碟上的明文 PDF；預設
+   converter 不會隱含接受目前金鑰。此旗標不會恢復原先已加密的資料。
 
 ---
 
@@ -54,24 +70,26 @@ URL，見 [`mcp-installation.md`](mcp-installation.md)。systemd／launchd **不
 
 ```bash
 cd /path/to/ccas
+# 先停止服務；converter 沒有鎖。未啟動的 supervisord 不需 stop。
+if uv run --directory backend --no-sync supervisorctl \
+  -c "${XDG_STATE_HOME:-${HOME}/.local/state}/supervisord/supervisord.conf" pid \
+  >/dev/null 2>&1; then
+  uv run --directory backend --no-sync supervisorctl \
+    -c "${XDG_STATE_HOME:-${HOME}/.local/state}/supervisord/supervisord.conf" stop all
+fi
+
 git fetch --tags
 git checkout v0.14.1    # 改成目標 tag
 
-# 先停止服務；converter 沒有鎖，不能和 decrypt stage 同時執行
-uv run --directory backend --no-sync supervisorctl \
-  -c "${XDG_STATE_HOME:-${HOME}/.local/state}/supervisord/supervisord.conf" stop all
-
 cd backend
 uv sync --frozen --extra supervisor
-# 轉換未加密的 legacy staging PDF；可安全重複執行
+uv run alembic upgrade head
+# 轉換未加密的 legacy staging PDF；必須在 migration 後執行
 uv run python -m ccas.tools.encrypt_statement_pdfs
 cd ..
 
-# converter 完成後才重新啟動服務
-uv run --directory backend --no-sync supervisorctl \
-  -c "${XDG_STATE_HOME:-${HOME}/.local/state}/supervisord/supervisord.conf" start all
-
 # Redis：systemd / brew / daemonize，見 non-docker-agent-host.md
+./scripts/host-services.sh --driver=supervisord install all
 ./scripts/host-services.sh --driver=supervisord smoke all
 
 # Grok／Cursor：安裝 mcp-http（install all 已含）後把 host 指到 URL
@@ -95,6 +113,13 @@ uv run --directory backend --no-sync supervisorctl \
 [`non-docker-host-services.md`](non-docker-host-services.md)。
 `host-services.sh` 不會跑 alembic；有 schema 變更時先在 `backend/` 執行
 `uv run alembic upgrade head`。v0.14.1 無資料庫 schema 變更；自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表）。
+
+升級後**不必**重跑 seed 命令，但重跑無害：已初始化的資料庫升級時沿用既有資料；只有
+全新資料庫（migration 後資料表為空）必須執行一次 `./scripts/host-services.sh bootstrap`。
+Docker 的 entrypoint 每次啟動都會重跑這些 seed；非 Docker 不會自動執行，所以若升級
+連帶更新了 `config/banks.yaml`、`config/bank-code-registry.yaml` 或
+`config/categories.yaml`（例如新增銀行或分類關鍵字），請再執行一次 `bootstrap` 讓
+變更寫入資料庫。命令與說明見 [`non-docker-agent-host.md`](non-docker-agent-host.md)。
 
 ---
 
