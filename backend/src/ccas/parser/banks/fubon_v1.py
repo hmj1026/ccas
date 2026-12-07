@@ -197,16 +197,16 @@ class FubonV1Parser(BankParser):
 
     def _extract_billing_month(self, text: str) -> str | None:
         """Extract billing month from text."""
-        # Try Western year first
-        match = _RE_BILLING_MONTH.search(text)
-        if match:
-            return f"{match.group(1)}-{int(match.group(2)):02d}"
-        # Try FUBON tabular header (most specific, avoids disclaimer false positives)
+        # The FUBON tabular header is authoritative when present.
         match = _RE_FUBON_BILLING_MONTH.search(text)
         if match:
             roc_year = int(match.group(1))
             month = int(match.group(2))
             return f"{roc_year + _ROC_OFFSET}-{month:02d}"
+        # Fall back to generic Western year-month text.
+        match = _RE_BILLING_MONTH.search(text)
+        if match:
+            return f"{match.group(1)}-{int(match.group(2)):02d}"
         # Try generic ROC year
         match = _RE_ROC_BILLING_MONTH.search(text)
         if match:

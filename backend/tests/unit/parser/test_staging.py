@@ -6,6 +6,7 @@ so the SQL actually executes (cascade deletes, flush-assigned PKs, etc.).
 
 from __future__ import annotations
 
+import logging
 from dataclasses import replace
 from datetime import UTC, date, datetime
 
@@ -378,6 +379,79 @@ class TestWriteParsedStatement:
         assert outcome is StatementWriteOutcome.SKIPPED
         assert await _bills_and_merchants(db_session) == (1, ["舊交易"])
         assert attachment.status == StagedAttachmentStatus.PARSED
+
+    @pytest.mark.parametrize(
+        "parse_result",
+        [
+            _make_parse_result(),
+            replace(
+                _make_parse_result(),
+                total_amount=1,
+                due_date=date(2026, 4, 16),
+            ),
+        ],
+        ids=["different-total", "different-due-date"],
+    )
+    async def test_collision_with_different_statement_logs_bill_mismatch(
+        self, db_session, caplog, parse_result
+    ):
+        existing_bill = await _seed_existing_bill(db_session)
+        existing_bill.file_path = "/data/staging/CTBC/msg-001_bill.pdf"
+        attachment = _make_attachment(
+            "decrypted",
+            message_id="msg-002",
+            attachment_id="att-002",
+            staged_path="/data/staging/CTBC/msg-002_bill.pdf",
+        )
+        db_session.add(attachment)
+        await db_session.flush()
+
+        with caplog.at_level(logging.WARNING, logger="ccas.parser.staging"):
+            await write_parsed_statement(
+                db_session,
+                attachment,
+                parse_result,
+                file_path="/data/staging/CTBC/msg-002_bill.pdf",
+                force=False,
+            )
+
+        warnings = [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelno == logging.WARNING
+        ]
+        assert any(
+            "CTBC" in message
+            and "2026-03" in message
+            and "existing_total=1" in message
+            and f"new_total={parse_result.total_amount}" in message
+            for message in warnings
+        )
+
+    async def test_force_reparse_of_same_statement_does_not_log_mismatch(
+        self, db_session, caplog
+    ):
+        file_path = "/data/staging/CTBC/msg-001_bill.pdf"
+        existing_bill = await _seed_existing_bill(db_session)
+        existing_bill.file_path = file_path
+        attachment = _make_attachment("parsed", staged_path=file_path)
+        db_session.add(attachment)
+        await db_session.flush()
+
+        with caplog.at_level(logging.WARNING, logger="ccas.parser.staging"):
+            await write_parsed_statement(
+                db_session,
+                attachment,
+                _make_parse_result(),
+                file_path=file_path,
+                force=True,
+            )
+
+        assert not any(
+            "CTBC" in record.getMessage() and "2026-03" in record.getMessage()
+            for record in caplog.records
+            if record.levelno == logging.WARNING
+        )
 
     async def test_force_rebuilds_existing_bill(self, db_session):
         await _seed_existing_bill(db_session)

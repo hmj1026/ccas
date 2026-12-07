@@ -4,6 +4,7 @@
 ``write_parsed_statement``：解析完成後的查重、略過或強制重建與附件狀態更新。
 """
 
+import logging
 from collections.abc import Sequence
 
 from sqlalchemy import delete as sa_delete
@@ -24,6 +25,8 @@ from ccas.storage.models import (
     StagedAttachmentStatus,
     Transaction,
 )
+
+logger = logging.getLogger(__name__)
 
 
 async def fetch_parseable_attachments(
@@ -244,7 +247,39 @@ async def write_parsed_statement(
     """
     bank_code = parse_result.bank_code
     billing_month = parse_result.billing_month
-    exists = await check_bill_exists(session, bank_code, billing_month)
+    existing_bill = (
+        await session.execute(
+            select(Bill).where(
+                Bill.bank_code == bank_code,
+                Bill.billing_month == billing_month,
+            )
+        )
+    ).scalar_one_or_none()
+    exists = existing_bill is not None
+    same_statement_reparse = (
+        force
+        and file_path is not None
+        and existing_bill is not None
+        and existing_bill.file_path == file_path
+    )
+    if (
+        existing_bill is not None
+        and not same_statement_reparse
+        and (
+            existing_bill.total_amount != parse_result.total_amount
+            or existing_bill.due_date != parse_result.due_date
+        )
+    ):
+        logger.warning(
+            "同銀行同帳單月份出現不同帳單資料：bank=%s billing_month=%s "
+            "existing_total=%s new_total=%s existing_due_date=%s new_due_date=%s",
+            bank_code,
+            billing_month,
+            existing_bill.total_amount,
+            parse_result.total_amount,
+            existing_bill.due_date,
+            parse_result.due_date,
+        )
     if exists and not force:
         outcome = StatementWriteOutcome.SKIPPED
     else:
