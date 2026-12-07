@@ -148,7 +148,7 @@ Health:
 |-------|-----------|
 | Database | `database_url`, `staging_dir` |
 | Ingestion | `ingest_lookback_days` (default `120`; `0` disables unscoped date filtering) |
-| Gmail | `gmail_credentials_path`, `gmail_token_path`, `public_base_url`（callback effective path: `/api/setup/gmail/callback`） |
+| Gmail | `gmail_credentials_path`, `gmail_token_path`, `public_base_url`（OAuth redirect path: `/setup/gmail/callback`; backend API route: `/api/setup/gmail/callback`） |
 | Telegram | `telegram_bot_token`, `telegram_chat_id`, `telegram_allowed_chat_ids` |
 | API | `api_token`, `api_token_path`, `api_token_version_path`, `api_host`, `api_port`, `api_session_cookie_name`, `api_session_max_age`, `api_cookie_secure`, `frontend_origins` |
 | Agent | `agent_write_enabled` (default false; no write tools currently exposed) |

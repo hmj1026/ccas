@@ -61,8 +61,8 @@ Cloud Console 取得 `credentials.json`，並使用 `/setup/gmail` Web flow 完�
 2. 開啟設定頁：根目錄 dev Compose 使用 `http://localhost:5173/setup/gmail`；self-build／pull-only
    使用 `http://localhost:${CCAS_PORT:-8080}/setup/gmail`
 3. 上傳從 Google Cloud Console 下載的 `credentials.json`
-4. 確認 OAuth client 的 Authorized redirect URIs 含有 `PUBLIC_BASE_URL` 加
-   `/setup/gmail/callback`（頁面顯示的值不一定相同，見下方 `redirect_uri_mismatch` 說明）
+4. 確認 OAuth client 的 Authorized redirect URIs 含有頁面顯示的 redirect URI；後端會以
+   `PUBLIC_BASE_URL` 加 `/setup/gmail/callback` 組成並回傳這個值
 5. 點「授權 Google」，在 Google consent 頁同意 Gmail 權限
 6. Google 會導回 `/setup/gmail/callback`，成功後頁面顯示 connected
 
@@ -145,12 +145,12 @@ CLI fallback 則刪除 token.json + 重跑 `gmail_auth`。
 
 ### Q: 出現 `redirect_uri_mismatch`
 
-代表 Google OAuth client 沒有加入目前 CCAS 顯示的 callback URL。回到
+代表 Google OAuth client 沒有加入 Gmail 設定頁顯示的 redirect URI。回到
 Google Cloud Console → APIs & Services → Credentials → 你的 OAuth client →
-Authorized redirect URIs，加入 `PUBLIC_BASE_URL` 加上 `/setup/gmail/callback` 的完整 URI。
+Authorized redirect URIs，加入頁面顯示的完整 URI。
 
-實際送給 Google 的是 `PUBLIC_BASE_URL` 加 `/setup/gmail/callback`；若與頁面顯示值不同，以
-`PUBLIC_BASE_URL` 為準，並讓瀏覽器 origin 與它一致（含 `127.0.0.1` 與 `localhost` 的差別）。
+這個 URI 由後端的 `PUBLIC_BASE_URL` 加 `/setup/gmail/callback` 組成；頁面顯示的值就是
+授權請求送給 Google 的值。若 URI 不正確，請確認 `PUBLIC_BASE_URL` 設定後重新載入設定頁。
 
 ---
 

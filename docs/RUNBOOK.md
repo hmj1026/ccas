@@ -180,7 +180,7 @@ docker cp backend/data/token.json ccas-backend-1:/data/token.json
 4. 確認狀態 → `GET /api/setup/gmail/status`
 
 `gmail_oauth_state` 表存放 PKCE state，redirect URI 由 `PUBLIC_BASE_URL` 組成
-`${PUBLIC_BASE_URL}/api/setup/gmail/callback`（local / docker / prod 依部署網址設定）。
+`${PUBLIC_BASE_URL}/setup/gmail/callback`（local / docker / prod 依部署網址設定）。
 
 ### Redis 連線失敗
 
