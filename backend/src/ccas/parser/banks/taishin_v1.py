@@ -96,6 +96,13 @@ _RE_TAISHIN_TXN_REAL = re.compile(
     r"\s*$",
     re.MULTILINE,
 )
+_RE_TAISHIN_AMOUNT_LIKE = re.compile(r"(?<!\w)[+-]?[\d,]+(?:\.\d+)?(?!\w)")
+_TAISHIN_SUMMARY_LABELS = (
+    "本期累計應繳金額",
+    "本期最低應繳金額",
+    "上期應繳總額",
+    "本期新增款項",
+)
 
 # 卡號末四碼:1234 or 卡號末四碼：1234
 _RE_TAISHIN_CARD_LAST4 = re.compile(r"卡號末四碼[：:]\s*(\d{4})")
@@ -373,15 +380,17 @@ def _extract_transactions_real(
 
     Processes each page line by line so we can track the currently-active
     card (header line ``(卡號末四碼:1234)``) and attach it to following
-    transaction rows. Uses :data:`_RE_TAISHIN_TXN_REAL` which tolerates
-    FX trailers and country codes after the NT amount.
+    transaction rows. Merchant-less rows use the immediately preceding line
+    as their merchant unless it is dated or a card header, then append at most
+    one eligible following line. Uses :data:`_RE_TAISHIN_TXN_REAL` which
+    tolerates FX trailers and country codes after the NT amount.
     """
     items: list[TransactionItem] = []
     for page in pages:
         text = page.extract_text() or ""
         current_card: str | None = None
-        for raw_line in text.split("\n"):
-            line = raw_line.strip()
+        lines = [raw_line.strip() for raw_line in text.split("\n")]
+        for line_index, line in enumerate(lines):
             if not line:
                 continue
 
@@ -394,7 +403,44 @@ def _extract_transactions_real(
             if match is None:
                 continue
 
-            item = _parse_taishin_real_transaction(match, current_card)
+            merchant_override: str | None = None
+            if not (match.group(3) or "").strip():
+                previous_line = lines[line_index - 1] if line_index > 0 else ""
+                if (
+                    previous_line
+                    and _RE_TAISHIN_TXN_REAL.match(previous_line) is None
+                    and _RE_TAISHIN_CARD_LAST4.search(previous_line) is None
+                ):
+                    merchant_override = previous_line
+                    following_line = (
+                        lines[line_index + 1] if line_index + 1 < len(lines) else ""
+                    )
+                    following_match = (
+                        _RE_TAISHIN_TXN_REAL.match(lines[line_index + 2])
+                        if line_index + 2 < len(lines)
+                        else None
+                    )
+                    following_line_belongs_to_next_row = (
+                        following_match is not None
+                        and not (following_match.group(3) or "").strip()
+                    )
+                    if (
+                        following_line
+                        and _RE_TAISHIN_TXN_REAL.match(following_line) is None
+                        and _RE_TAISHIN_CARD_LAST4.search(following_line) is None
+                        and _RE_TAISHIN_AMOUNT_LIKE.search(following_line) is None
+                        and not any(
+                            label in following_line for label in _TAISHIN_SUMMARY_LABELS
+                        )
+                        and not following_line_belongs_to_next_row
+                    ):
+                        merchant_override = f"{merchant_override} {following_line}"
+
+            item = _parse_taishin_real_transaction(
+                match,
+                current_card,
+                merchant=merchant_override,
+            )
             if item is not None:
                 items.append(item)
     return items
@@ -403,12 +449,14 @@ def _extract_transactions_real(
 def _parse_taishin_real_transaction(
     match: re.Match[str],
     card_last4: str | None,
+    merchant: str | None = None,
 ) -> TransactionItem | None:
     """Build a TransactionItem from a real-format regex match."""
     try:
         trans_date = _parse_date(match.group(1), 0)
         posting_date = _parse_date(match.group(2), 0)
-        merchant = (match.group(3) or "").strip()
+        merchant_text = merchant if merchant is not None else match.group(3)
+        resolved_merchant = (merchant_text or "").strip()
         amount = int(match.group(4).replace(",", ""))
     except (ValueError, IndexError):
         logger.warning("跳過無法解析的交易行: %s", match.group(0))
@@ -418,12 +466,12 @@ def _parse_taishin_real_transaction(
         return None
 
     # 退款商戶（退款/退費/退貨/沖銷…）保留為負數明細；負號金額本就由 regex 捕捉。
-    if is_refund_merchant(merchant):
+    if is_refund_merchant(resolved_merchant):
         amount = -abs(amount)
 
     return TransactionItem(
         trans_date=trans_date,
-        merchant=merchant,
+        merchant=resolved_merchant,
         amount=amount,
         posting_date=posting_date,
         card_last4=card_last4,

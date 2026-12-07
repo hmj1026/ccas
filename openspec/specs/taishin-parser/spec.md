@@ -91,6 +91,42 @@ TBD - created by archiving change add-taishin-bank-support. Update Purpose after
 - **WHEN** 呼叫 `_extract_transactions`
 - **THEN** 後續交易的 `card_last4` SHALL 為 `"1234"`
 
+#### Scenario: 包裹交易從相鄰行恢復商家與城市
+- **GIVEN** 文字含 `115/10/10 115/10/13 商家A 999 TW`、`商家B`、`115/10/10 115/10/13 9,999 TW`、`TAIPEI`、`商家C`、`115/10/28 115/10/30 999 TW`、`TAIPEI`、`115/11/03 115/11/04 商家D 99 TW`
+- **WHEN** 呼叫 `_extract_transactions`
+- **THEN** 依序產生四筆交易，`merchant` 為 `商家A`、`商家B TAIPEI`、`商家C TAIPEI`、`商家D`，`amount` 為 `999`、`9999`、`999`、`99`
+- **AND** 商家行與城市行不另外產生交易
+
+#### Scenario: 包裹商家遵循卡片 header 與後續 header 切換
+- **GIVEN** `GogoroRewards商務御璽卡 (卡號末四碼:9999)` 之後有 `商家E`、`115/10/23 115/10/27 999 TW`、`商家F`，接著出現 `遠傳 friDay 聯名鈦金卡(一卡通) (卡號末四碼:1111)` 與一筆商家文字位於交易行上的交易
+- **WHEN** 呼叫 `_extract_transactions`
+- **THEN** 包裹交易的 `merchant` 為 `商家E 商家F`、`card_last4` 為 `"9999"`；後續交易的 `card_last4` 為 `"1111"`
+
+#### Scenario: 日期行與卡片 header 不作為缺少商家的前一行
+- **GIVEN** 商家缺失的交易行前一行分別是另一筆日期交易行與 `(卡號末四碼:1234)` header
+- **WHEN** 呼叫 `_extract_transactions`
+- **THEN** 這兩筆交易的 `merchant` 都是空字串；header 後的交易仍使用 `card_last4="1234"`
+
+#### Scenario: 金額、摘要標籤與下一筆交易名稱不作為商家尾綴
+- **GIVEN** 商家缺失的交易行下一行依序含金額 `商品 123`、摘要標籤 `本期累計應繳金額`，或是該行之後緊接另一筆商家缺失的日期交易行
+- **WHEN** 呼叫 `_extract_transactions`
+- **THEN** 金額行與摘要標籤不會附加到商家；緊接下一筆商家缺失交易行的文字保留給下一筆作為商家
+
+#### Scenario: 只附加一行符合條件的後續文字
+- **GIVEN** 商家缺失的交易行前一行為 `商家A`，後續兩行依序為 `TAIPEI` 與 `商家B`
+- **WHEN** 呼叫 `_extract_transactions`
+- **THEN** 交易的 `merchant` 為 `商家A TAIPEI`，且只產生一筆交易
+
+#### Scenario: 負數交易恢復描述並保留退款判定
+- **GIVEN** `自動扣款` 緊接在 `115/10/27 115/10/27 -9,999 TW` 前，且 `退款` 緊接在金額為正的商家缺失交易行前
+- **WHEN** 呼叫 `_extract_transactions`
+- **THEN** 前者的 `merchant="自動扣款"`、`amount=-9999`；後者恢復 `merchant="退款"` 並依退款規則轉為負數
+
+#### Scenario: 交易行已有商家時不附加相鄰文字
+- **GIVEN** 文字含商家行內已有商家文字的交易，且下一行是 `TAIPEI`
+- **WHEN** 呼叫 `_extract_transactions`
+- **THEN** 交易的商家與金額維持原值，`TAIPEI` 不會附加到交易
+
 ### Requirement: parse 提取交易明細
 
 `TaishinV1Parser.parse()` SHALL 從台新帳單 PDF 提取所有消費交易明細。
