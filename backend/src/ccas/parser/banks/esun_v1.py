@@ -51,7 +51,7 @@ _RE_TOTAL_AMOUNT_REAL = re.compile(r"本期應繳總金額[：:]?\s*(?:NT\$?|TWD
 # minimum payment. The total due is the third amount following the currency.
 _RE_TOTAL_AMOUNT_REAL_TABLE = re.compile(
     r"繳款幣別\s+上期未繳餘額\s+本期新增款項\s+本期應繳總金額\s+本期最低應繳金額"
-    r"\s+TWD\s+[\d,]+\s+[\d,]+\s+([\d,]+)\s+[\d,]+"
+    r"\s+TWD\s+-?[\d,]+\s+-?[\d,]+\s+([\d,]+)\s+[\d,]+"
 )
 # Fallback: legacy synthetic formats like "本期應繳總額：NT$ 12,345".
 _RE_TOTAL_AMOUNT = re.compile(

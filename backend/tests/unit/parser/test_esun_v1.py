@@ -54,6 +54,7 @@ ESUN_2026_OCT_REPORTER_TEXT = (
     "TWD 0 12,345 12,345 1,234\n"
     "※2026/10/17起，紙本帳單當期臺幣應繳總金額為「無需繳款」或「1,234元（含）以下」，將以「郵簡專函」寄送。\n"
     "本期應繳總金額： TWD 12,345\n"
+    "11/06 感謝您辦理本行自動轉帳繳款！ TWD -12,345\n"
     "09/29 11/21 蘋果電腦－台灣－ＥＣ－分期 分12期之第12期 TWD 12,345 TWD 1,234\n"
     "11/21 11/21 e point折抵消費 TWD -1,234\n"
 )
@@ -397,12 +398,32 @@ class TestParse:
         assert result.due_date == date(2026, 12, 7)
         assert result.total_amount == 12345
 
-    def test_total_uses_summary_table_when_labeled_total_is_missing(self):
-        text = ESUN_2026_OCT_REPORTER_TEXT.replace("本期應繳總金額： TWD 12,345\n", "")
+    @pytest.mark.parametrize(
+        ("summary_row", "expected_total"),
+        [
+            ("TWD 1,000 12,345 13,345 1,234", 13345),
+            ("TWD 1,234,567 2 1,234,569 100", 1234569),
+        ],
+    )
+    def test_total_uses_summary_table_total_due_column_when_label_is_missing(
+        self, summary_row, expected_total
+    ):
+        text = ESUN_2026_OCT_REPORTER_TEXT.replace(
+            "TWD 0 12,345 12,345 1,234", summary_row
+        ).replace("本期應繳總金額： TWD 12,345\n", "")
 
         result = _parse_synthetic_text(_make_parser(), text)
 
-        assert result.total_amount == 12345
+        assert result.total_amount == expected_total
+
+    def test_summary_table_accepts_negative_previous_balance(self):
+        text = ESUN_2026_OCT_REPORTER_TEXT.replace(
+            "TWD 0 12,345 12,345 1,234", "TWD -500 1,000 500 100"
+        ).replace("本期應繳總金額： TWD 12,345\n", "")
+
+        result = _parse_synthetic_text(_make_parser(), text)
+
+        assert result.total_amount == 500
 
     def test_footnote_with_zero_total_raises_zero_balance_parse_error(self):
         text = ESUN_2026_OCT_REPORTER_TEXT.replace(
@@ -448,10 +469,17 @@ class TestParse:
 
         installment = next(txn for txn in result.transactions if txn.amount == 1234)
         refund = next(txn for txn in result.transactions if txn.amount == -1234)
+        payment = next(
+            txn
+            for txn in result.transactions
+            if txn.merchant == "感謝您辦理本行自動轉帳繳款！"
+        )
 
+        assert len(result.transactions) == 3
         assert "TWD 12,345" not in installment.merchant
         assert installment.merchant == "蘋果電腦－台灣－ＥＣ－分期 分12期之第12期"
         assert refund.merchant == "e point折抵消費"
+        assert payment.amount == -12345
 
 
 # -- Real PDF format tests (ROC year + TWD prefix + multi-page identify) --
