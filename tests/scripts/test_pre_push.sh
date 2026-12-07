@@ -4,6 +4,7 @@
 # full check suite; anything that can carry new commits still runs it.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+source "$ROOT/tests/scripts/lib/git_isolation.sh"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 cp "$ROOT/scripts/pre-push.sh" "$TMP/hook.sh"
