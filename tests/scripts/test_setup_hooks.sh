@@ -4,6 +4,12 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
+TMP_ROOT="$(cd "$TMP" && pwd -P)"
+
+# Do not let user or system Git configuration redirect fixture hooks outside
+# this disposable repository.
+export GIT_CONFIG_GLOBAL=/dev/null
+export GIT_CONFIG_NOSYSTEM=1
 
 # Git exports repository-local variables to hooks. Clear them before creating
 # the disposable repository so every git command stays inside this fixture.
@@ -62,10 +68,15 @@ resolve_hooks_dir() {
     (cd "$worktree" && cd "$hooks_path" && pwd -P)
 }
 
+# Resolve and validate the directory before the installer can write to it.
+HOOKS_DIR="$(resolve_hooks_dir "$REPO")"
+if [[ "$HOOKS_DIR" != "$TMP_ROOT"/* ]]; then
+    fail "resolved hooks directory is outside the disposable fixture: $HOOKS_DIR"
+fi
+
 # Install once from the main checkout; the shared directory is used by all
 # linked worktrees.
 install_hooks "$REPO"
-HOOKS_DIR="$(resolve_hooks_dir "$REPO")"
 
 git -C "$REPO" worktree add -q -b pre-commit-marker "$PRE_COMMIT_WT" main
 cat > "$PRE_COMMIT_WT/scripts/pre-commit.sh" <<'SH'
@@ -159,6 +170,18 @@ if ! grep -Fxq "pre-push: hook script not found: $MISSING_ROOT/scripts/pre-push.
     "$TMP/missing-output"; then
     fail 'missing hook error must name the worktree script path' "$TMP/missing-output"
 fi
+rm "$MISSING_WT/scripts/pre-commit.sh"
+if (
+    cd "$MISSING_WT"
+    "$HOOKS_DIR/pre-commit"
+) > "$TMP/missing-pre-commit-output" 2>&1; then
+    fail 'missing worktree pre-commit script must fail' "$TMP/missing-pre-commit-output"
+fi
+if ! grep -Fxq "pre-commit: hook script not found: $MISSING_ROOT/scripts/pre-commit.sh" \
+    "$TMP/missing-pre-commit-output"; then
+    fail 'missing pre-commit error must name the worktree script path' \
+        "$TMP/missing-pre-commit-output"
+fi
 
 # Recreate the old symlink installation, then upgrade from a linked worktree.
 # This also proves the installer removes links before writing entry scripts.
@@ -178,6 +201,31 @@ fi
 if ! cmp -s "$TMP/main-pre-commit.before" "$REPO/scripts/pre-commit.sh" || \
     ! cmp -s "$TMP/main-pre-push.before" "$REPO/scripts/pre-push.sh"; then
     fail 'installer must not write through old symlinks into tracked scripts'
+fi
+
+# Confirm the upgraded entries still dispatch to the linked worktrees.
+if ! (
+    cd "$PRE_COMMIT_WT"
+    "$HOOKS_DIR/pre-commit"
+) > "$TMP/upgraded-pre-commit-output" 2>&1; then
+    fail 'upgraded pre-commit entry must run' "$TMP/upgraded-pre-commit-output"
+fi
+if ! grep -Fxq 'WORKTREE_PRE_COMMIT_MARKER' "$TMP/upgraded-pre-commit-output"; then
+    fail 'upgraded pre-commit entry must run the linked worktree script' \
+        "$TMP/upgraded-pre-commit-output"
+fi
+if ! (
+    cd "$PRE_PUSH_WT"
+    printf '%s\n' 'refs/heads/upgraded local-sha refs/heads/upgraded remote-sha' | \
+        HOOK_ARGS_FILE="$TMP/upgraded-push-args" \
+        HOOK_STDIN_FILE="$TMP/upgraded-push-stdin" \
+        "$HOOKS_DIR/pre-push" origin "$TMP/origin.git"
+) > "$TMP/upgraded-pre-push-output" 2>&1; then
+    fail 'upgraded pre-push entry must run' "$TMP/upgraded-pre-push-output"
+fi
+if ! grep -Fxq 'WORKTREE_PRE_PUSH_MARKER' "$TMP/upgraded-pre-push-output"; then
+    fail 'upgraded pre-push entry must run the linked worktree script' \
+        "$TMP/upgraded-pre-push-output"
 fi
 
 echo 'PASS: hooks resolve scripts from the current worktree and preserve hook inputs/status'
