@@ -136,7 +136,9 @@ PipelineRun                  （獨立執行歷史，不與 Bill 建 FK）
 重要持久化集合：
 
 - `bills` / `transactions`：解析後的帳單與交易；金額以 NTD 整數元保存。`bills` 另保留
-  `parse_method`、`parse_confidence`、`needs_review`、`review_reasons` 解析觀測欄位。
+  nullable 的 `min_payment`、`closing_date`，以及 `parse_method`、`parse_confidence`、
+  `needs_review`、`review_reasons` 解析觀測欄位。未知摘要值為 NULL；只有強制重新解析
+  會更新既有帳單，沒有自動回填。
 - `categories`：seed 與 user keyword 分類資料；`classification_rules` 是支援 keyword/exact/regex/priority 的進階使用者規則。
 - `bank_configs` / `bank_settings`：前者是 parser／Gmail 設定，後者是使用者啟用與顯示偏好，兩者並存。
 - `staged_attachments`：來源文件、相對 staging path、處理狀態與錯誤原因；Gmail 的穩定去重鍵是 `(gmail_message_id, gmail_part_id)`。
@@ -171,7 +173,8 @@ Agent payload 與原生金額的 `rest_items`。網頁 adapter 直接映射完�
 信用卡帳單查詢同樣以不可變 `BillRead` 保存原生金額與 PDF 可用性，透過
 `BillProjection.rest_items` 供網頁使用；列表與付款狀態更新共用映射，不再拼接
 metadata。Agent 只序列化安全 `payload`，不包含 PDF 路徑或可用性；付款更新
-不在 commit 後新增 Agent 專用的卡號或月份驗證。
+不在 commit 後新增 Agent 專用的卡號或月份驗證。REST 與 Agent Bill 回應都包含 nullable
+的 `min_payment` 與 `closing_date`，未知時輸出 NULL。
 
 消費類別統計由 `services/category_spending.py` 決定：依帳單月份歸期、未分類歸入預設
 消費類別、退款以負數相抵為交易淨額。網頁 `/api/analytics/categories`、

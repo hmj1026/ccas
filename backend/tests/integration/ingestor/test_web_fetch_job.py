@@ -93,6 +93,7 @@ def _mock_settings():
     from unittest.mock import MagicMock
 
     settings = MagicMock()
+    settings.ingest_lookback_days = 120
     settings.staging_dir = "/tmp/test_web_fetch_staging"
     settings.get_bank_credential.return_value = "test-value"
     return settings

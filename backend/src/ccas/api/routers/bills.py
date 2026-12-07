@@ -46,6 +46,8 @@ def _bill_read_to_bill_item(bill: BillRead) -> BillItem:
         bank_name=bill.bank_name,
         billing_month=bill.billing_month,
         total_amount=bill.total_amount,
+        min_payment=bill.min_payment,
+        closing_date=bill.closing_date,
         due_date=bill.due_date,
         is_paid=bill.is_paid,
         pdf_url=pdf_url,

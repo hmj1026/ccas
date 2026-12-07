@@ -55,6 +55,8 @@ class BillRead(BaseModel):
     bank_name: str | None
     billing_month: str
     total_amount: int
+    min_payment: int | None = None
+    closing_date: date | None = None
     due_date: date
     is_paid: bool
     created_at: datetime
@@ -76,6 +78,8 @@ class BillRead(BaseModel):
             bank_name=bank_name,
             billing_month=bill.billing_month,
             total_amount=int(bill.total_amount),
+            min_payment=bill.min_payment,
+            closing_date=bill.closing_date,
             due_date=bill.due_date,
             is_paid=bill.is_paid,
             created_at=bill.created_at,
@@ -112,6 +116,8 @@ class BillRead(BaseModel):
                 bank_name=self.bank_name,
                 billing_month=self.billing_month,
                 total_amount=Money(currency="TWD", value=str(self.total_amount)),
+                min_payment=self.min_payment,
+                closing_date=self.closing_date,
                 due_date=self.due_date,
                 is_paid=self.is_paid,
                 created_at=self.created_at,

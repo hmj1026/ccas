@@ -234,6 +234,8 @@ class BillItem(BaseModel):
     bank_name: str | None = None
     billing_month: str
     total_amount: int
+    min_payment: int | None = None
+    closing_date: date | None = None
     due_date: date
     is_paid: bool
     pdf_url: str | None

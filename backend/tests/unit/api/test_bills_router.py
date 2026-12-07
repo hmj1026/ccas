@@ -1,6 +1,7 @@
 """Bills router 單元測試。"""
 
 import asyncio
+from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -8,9 +9,42 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import HTTPException
 
-from ccas.api.routers.bills import _resolve_bill_pdf_path
+from ccas.api.routers.bills import _bill_read_to_bill_item, _resolve_bill_pdf_path
+from ccas.services.bills import BillRead
 from ccas.storage.secrets import MasterKeyManager, MasterKeyMismatchError
 from ccas.storage.statement_pdfs import InvalidStatementPdfError
+
+
+@pytest.mark.parametrize(
+    ("min_payment", "closing_date"),
+    [(None, None), (1250, date(2026, 3, 25))],
+)
+def test_bill_response_includes_optional_summary_metadata(
+    min_payment: int | None, closing_date: date | None
+) -> None:
+    bill = BillRead(
+        id=1,
+        bank_code="CTBC",
+        bank_name="中國信託",
+        billing_month="2026-03",
+        total_amount=12345,
+        due_date=date(2026, 4, 15),
+        is_paid=False,
+        created_at=datetime(2026, 4, 1),
+        has_pdf=False,
+        min_payment=min_payment,
+        closing_date=closing_date,
+    )
+
+    item = _bill_read_to_bill_item(bill)
+
+    assert item.min_payment == min_payment
+    assert item.closing_date == closing_date
+    payload = item.model_dump(mode="json")
+    assert payload["min_payment"] == min_payment
+    assert payload["closing_date"] == (
+        closing_date.isoformat() if closing_date is not None else None
+    )
 
 
 class TestResolveBillPdfPath:

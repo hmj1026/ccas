@@ -64,8 +64,8 @@ _RE_ROC_BILLING_MONTH = re.compile(r"(\d{2,3})\s*年\s*(\d{1,2})\s*月")
 
 # "以下為您01月份之信用卡消費帳單" — billing month from 為您XX月份 marker
 _RE_UBOT_MONTH_REAL = re.compile(r"為您(\d{1,2})月份")
-# Bill closing date with interest rate: "115/01/27 2.1% 起" → ROC year anchor
-_RE_UBOT_CLOSE_DATE = re.compile(r"(\d{2,3})/(\d{1,2})/\d{1,2}\s+[\d.]+\s*%")
+# Billing-month year anchor from the rate row; it does not label a closing date.
+_RE_UBOT_CLOSE_DATE = re.compile(r"(?<!\d)(\d{2,3})/(\d{1,2})/\d{1,2}\s+[\d.]+\s*%")
 # Due date anchored by auto-debit label: "115/02/11 已申請自動轉帳"
 _RE_UBOT_DUE_REAL = re.compile(r"(\d{2,3})/(\d{1,2})/(\d{1,2})\s+已申請自動轉帳")
 # Amounts row: "6,850 6,850 4,000,000 優惠注意事項" — first column = 本期應繳總額
@@ -235,8 +235,9 @@ class UbotV1Parser(BankParser):
         """Extract billing month from text.
 
         Real UBOT PDFs encode the month as ``為您XX月份`` with the year derived
-        from the closing-date ROC year (``115/01/27 2.1% 起``). Falls back to
-        the legacy ``YYYY年MM月份`` / ``ROC年MM月`` patterns for compatibility.
+        from the ROC year in the interest-rate row (``115/01/27 2.1% 起``). The
+        row does not label a closing date. Fall back to the legacy
+        ``YYYY年MM月份`` / ``ROC年MM月`` patterns for compatibility.
         """
         month_match = _RE_UBOT_MONTH_REAL.search(text)
         close_match = _RE_UBOT_CLOSE_DATE.search(text)
@@ -258,14 +259,13 @@ class UbotV1Parser(BankParser):
 
         if close_match:
             # Degraded path: every month marker is missing (layout drift) but
-            # the closing-date row is present. Derive the billing month from the
-            # closing date's month rather than failing the whole bill with an
-            # opaque "找不到帳單月份" ParseError. group(1)=ROC year, group(2)=month.
+            # the rate row is present. Derive the billing month from its ROC
+            # year and month rather than failing with "找不到帳單月份".
             roc_year = int(close_match.group(1))
             month = int(close_match.group(2))
             ad_year = to_ad_year(roc_year)
             logger.warning(
-                "UBOT 帳單缺月份 marker，退化以結帳日月份推導帳單月份：%d-%02d",
+                "UBOT 帳單缺月份 marker，退化以利率列推導帳單月份：%d-%02d",
                 ad_year,
                 month,
             )
