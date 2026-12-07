@@ -25,6 +25,7 @@ usage() {
   cat <<'EOF'
 Usage: ./scripts/host-services.sh [--driver=systemd|launchd|supervisord] \
   <install|uninstall|status|restart|smoke> [worker|scheduler|api|mcp-http|all]
+       ./scripts/host-services.sh bootstrap
 
 Commands:
   install    Render and enable the selected services.
@@ -33,6 +34,12 @@ Commands:
   restart    Restart the selected services.
   smoke      Check Redis (when needed), service state, RQ, heartbeat, API readiness,
              and MCP HTTP 401 without a Bearer token.
+  bootstrap  Seed bank configs, categories and bank settings with uv run from
+             backend/, in the Docker entrypoint's order: ccas.tools.bank_configs
+             --apply, ccas.tools.categories --apply, ccas.tools.seed_bank_settings.
+             Run it after 'alembic upgrade head' (this script never runs alembic).
+             Takes no service argument, needs no service manager, is safe to
+             repeat, and exits non-zero naming the first failing command.
 
 The default target is all. Redis is installed and upgraded by the host package
 manager; this script never starts a private Redis process.
@@ -80,6 +87,12 @@ TARGET="${POSITIONAL[1]:-all}"
 
 case "$ACTION" in
   install|uninstall|status|restart|smoke) ;;
+  bootstrap)
+    if [[ ${#POSITIONAL[@]} -ne 1 ]]; then
+      usage >&2
+      exit 2
+    fi
+    ;;
   -h|--help|help)
     usage
     exit 0
@@ -614,6 +627,34 @@ smoke() {
   fi
   info "smoke check passed"
 }
+
+# Seed the tables an empty database needs, in the order scripts/docker-entrypoint.sh
+# db_bootstrap() runs them. Every tool is idempotent, so repeating is safe.
+# Unlike the entrypoint, seed_bank_settings is fail-hard here: an operator who
+# runs this step explicitly wants to know that the seed did not happen.
+bootstrap() {
+  local -a steps=(
+    "ccas.tools.bank_configs --apply"
+    "ccas.tools.categories --apply"
+    "ccas.tools.seed_bank_settings"
+  )
+  local step
+  [[ -n "$UV_BIN" ]] \
+    || die "uv is not on PATH; run uv sync --frozen from backend/ after installing uv"
+  [[ -d "$BACKEND_DIR" ]] || die "backend directory not found: $BACKEND_DIR"
+  for step in "${steps[@]}"; do
+    info "==> uv run python -m ${step}"
+    # shellcheck disable=SC2086 # step is a fixed, space-separated argument list
+    (cd "$BACKEND_DIR" && "$UV_BIN" run python -m $step) \
+      || die "bootstrap failed: 'uv run python -m ${step}' exited non-zero (see output above); run it from backend/ to retry"
+  done
+  info "bootstrap complete"
+}
+
+if [[ "$ACTION" == bootstrap ]]; then
+  bootstrap
+  exit 0
+fi
 
 select_driver
 assert_driver_contract

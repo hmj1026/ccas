@@ -76,6 +76,11 @@ cat > "${FAKE_BIN}/uv" <<'EOF'
 set -euo pipefail
 
 printf 'uv %s\n' "$*" >> "${FAKE_LOG:?}"
+printf 'cwd %s\n' "$PWD" >> "${FAKE_LOG:?}"
+if [[ -n "${FAKE_UV_FAIL_ON:-}" && "$*" == *"${FAKE_UV_FAIL_ON}"* ]]; then
+  printf 'fake uv: simulated failure for %s\n' "$*" >&2
+  exit 1
+fi
 
 args=("$@")
 command_index=-1
@@ -85,6 +90,10 @@ for i in "${!args[@]}"; do
     break
   fi
 done
+
+if [[ "$command_index" -lt 0 ]]; then
+  exit 0
+fi
 
 command_name="${args[$command_index]:-}"
 case "$command_name" in
@@ -361,5 +370,52 @@ run_capture bash "$SCRIPT" --driver=supervisord install worker
 assert_contains "$LAST_OUT" 'Redis did not answer PONG'
 pass 'worker install still health-checks host Redis'
 unset FAKE_REDIS_DOWN
+
+# bootstrap: seeds bank configs, categories and bank settings in the Docker
+# entrypoint's order, from backend/, without a service manager.
+BOOT_BANKS='uv run python -m ccas.tools.bank_configs --apply'
+BOOT_CATS='uv run python -m ccas.tools.categories --apply'
+BOOT_SETTINGS='uv run python -m ccas.tools.seed_bank_settings'
+
+boot_commands() {
+  grep -E '^uv run python -m ccas\.tools\.' "$FAKE_LOG" || true
+}
+
+: > "$FAKE_LOG"
+run_capture bash "$SCRIPT" bootstrap
+[[ "$LAST_RC" == 0 ]] || fail "bootstrap failed: $LAST_OUT"
+EXPECTED_ORDER="${BOOT_BANKS}
+${BOOT_CATS}
+${BOOT_SETTINGS}"
+[[ "$(boot_commands)" == "$EXPECTED_ORDER" ]] \
+  || fail "bootstrap commands out of order or missing: $(boot_commands)"
+assert_contains "$(cat "$FAKE_LOG")" "cwd ${ROOT_DIR}/backend"
+assert_not_contains "$(cat "$FAKE_LOG")" 'alembic'
+pass 'bootstrap runs the three seeders in entrypoint order from backend/'
+
+for failing in ccas.tools.bank_configs ccas.tools.categories ccas.tools.seed_bank_settings; do
+  : > "$FAKE_LOG"
+  run_capture env FAKE_UV_FAIL_ON="$failing" bash "$SCRIPT" bootstrap
+  [[ "$LAST_RC" -ne 0 ]] || fail "bootstrap should fail when $failing fails"
+  assert_contains "$LAST_OUT" "$failing"
+  assert_contains "$LAST_OUT" 'ERROR'
+done
+: > "$FAKE_LOG"
+run_capture env FAKE_UV_FAIL_ON=ccas.tools.bank_configs bash "$SCRIPT" bootstrap
+assert_not_contains "$(cat "$FAKE_LOG")" 'ccas.tools.categories'
+pass 'bootstrap exits non-zero naming the failing command and stops there'
+
+: > "$FAKE_LOG"
+run_capture bash "$SCRIPT" bootstrap
+[[ "$LAST_RC" == 0 ]] || fail "second bootstrap run failed: $LAST_OUT"
+run_capture bash "$SCRIPT" bootstrap
+[[ "$LAST_RC" == 0 ]] || fail "third bootstrap run failed: $LAST_OUT"
+pass 'bootstrap can be run repeatedly'
+
+run_capture bash "$SCRIPT" bootstrap all
+[[ "$LAST_RC" -ne 0 ]] || fail 'bootstrap should reject a service argument'
+run_capture bash "$SCRIPT" --help
+assert_contains "$LAST_OUT" 'bootstrap'
+pass 'bootstrap takes no service argument and is listed in usage'
 
 printf "\n${GREEN}All host-services tests passed.${NC}\n"

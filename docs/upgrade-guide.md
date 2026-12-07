@@ -72,6 +72,13 @@ cd ..
 `host-services.sh` 不會跑 alembic；有 schema 變更時先在 `backend/` 執行
 `uv run alembic upgrade head`。v0.14.1 無資料庫 schema 變更；自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表）。
 
+升級後**不必**重跑 seed 命令，但重跑無害：已初始化的資料庫升級時沿用既有資料；只有
+全新資料庫（migration 後資料表為空）必須執行一次 `./scripts/host-services.sh bootstrap`。
+Docker 的 entrypoint 每次啟動都會重跑這些 seed；非 Docker 不會自動執行，所以若升級
+連帶更新了 `config/banks.yaml`、`config/bank-code-registry.yaml` 或
+`config/categories.yaml`（例如新增銀行或分類關鍵字），請再執行一次 `bootstrap` 讓
+變更寫入資料庫。命令與說明見 [`non-docker-agent-host.md`](non-docker-agent-host.md)。
+
 ---
 
 ## 版本相容性政策
