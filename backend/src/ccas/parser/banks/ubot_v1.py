@@ -64,10 +64,18 @@ _RE_ROC_BILLING_MONTH = re.compile(r"(\d{2,3})\s*年\s*(\d{1,2})\s*月")
 
 # "以下為您01月份之信用卡消費帳單" — billing month from 為您XX月份 marker
 _RE_UBOT_MONTH_REAL = re.compile(r"為您(\d{1,2})月份")
-# Billing-month year anchor from the rate row; it does not label a closing date.
+# Rate-row year anchor; closing-date extraction validates its line context below.
 _RE_UBOT_CLOSE_DATE = re.compile(r"(?<!\d)(\d{2,3})/(\d{1,2})/\d{1,2}\s+[\d.]+\s*%")
 # Due date anchored by auto-debit label: "115/02/11 已申請自動轉帳"
 _RE_UBOT_DUE_REAL = re.compile(r"(\d{2,3})/(\d{1,2})/(\d{1,2})\s+已申請自動轉帳")
+# The real-layout closing date is the date at the start of the line directly
+# after the auto-debit due-date line, followed by its rate on the same line.
+_RE_UBOT_CLOSING_DATE_REAL = re.compile(
+    r"^[ \t]*\d{2,3}/\d{1,2}/\d{1,2}[ \t]+已申請自動轉帳[ \t]*\r?\n"
+    r"[ \t]*(?P<closing_date>\d{2,3}/\d{1,2}/\d{1,2})[ \t]+"
+    r"\d+(?:\.\d+)?[ \t]*%[ \t]*起[ \t]*$",
+    re.MULTILINE,
+)
 # Amounts row: "6,850 6,850 4,000,000 優惠注意事項" — first column = 本期應繳總額
 _RE_UBOT_TOTAL_REAL = re.compile(r"^([\d,]+)\s+[\d,]+\s+[\d,]+\s+優惠", re.MULTILINE)
 # Card header: "聯邦Ｍ悠遊鈦商卡 －正卡 8000"
@@ -173,7 +181,11 @@ class UbotV1Parser(BankParser):
         """Parse UBOT statement PDF into structured result."""
         with pdfplumber.open(pdf_path) as pdf:
             pages = pdf.pages
-            billing_month, total_amount, due_date = self._extract_summary(pages)
+            full_text = "\n".join(page.extract_text() or "" for page in pages)
+            billing_month, total_amount, due_date = self._extract_summary(
+                pages, full_text=full_text
+            )
+            closing_date = self._extract_closing_date(full_text)
             billing_year = int(billing_month.split("-")[0])
             billing_month_num = int(billing_month.split("-")[1])
             transactions = self._extract_transactions(
@@ -185,6 +197,7 @@ class UbotV1Parser(BankParser):
             billing_month=billing_month,
             total_amount=total_amount,
             due_date=due_date,
+            closing_date=closing_date,
             transactions=transactions,
         )
 
@@ -199,14 +212,18 @@ class UbotV1Parser(BankParser):
         return all(kw in text for kw in _UBOT_KEYWORDS_REAL)
 
     def _extract_summary(
-        self, pages: list[pdfplumber.page.Page]
+        self,
+        pages: list[pdfplumber.page.Page],
+        *,
+        full_text: str | None = None,
     ) -> tuple[str, int, date]:
         """Extract billing_month, total_amount, due_date from page text.
 
         Raises:
             ParseError: If any mandatory summary field is missing.
         """
-        full_text = "\n".join(page.extract_text() or "" for page in pages)
+        if full_text is None:
+            full_text = "\n".join(page.extract_text() or "" for page in pages)
 
         # Zero-balance historical bills show "無需繳款" and have no due_date
         # or amount; skip them as not-an-error (routed to parse_skipped by
@@ -235,9 +252,10 @@ class UbotV1Parser(BankParser):
         """Extract billing month from text.
 
         Real UBOT PDFs encode the month as ``為您XX月份`` with the year derived
-        from the ROC year in the interest-rate row (``115/01/27 2.1% 起``). The
-        row does not label a closing date. Fall back to the legacy
-        ``YYYY年MM月份`` / ``ROC年MM月`` patterns for compatibility.
+        from the ROC year in the interest-rate row (``115/01/27 2.1% 起``),
+        which is also the closing date. If that row is absent, use the due-date
+        year, adjusting for a December bill due in January. Legacy
+        ``YYYY年MM月份`` / ``ROC年MM月`` patterns remain supported.
         """
         month_match = _RE_UBOT_MONTH_REAL.search(text)
         close_match = _RE_UBOT_CLOSE_DATE.search(text)
@@ -270,7 +288,28 @@ class UbotV1Parser(BankParser):
                 month,
             )
             return f"{ad_year}-{month:02d}"
+
+        if month_match:
+            # Newer layouts expose only the month number in the header. When
+            # the rate row is missing, the auto-debit date still anchors the
+            # year (except for December bills due the following January).
+            due_date = self._extract_due_date(text)
+            if due_date is not None:
+                month = int(month_match.group(1))
+                billing_year = due_date.year - int(month > due_date.month)
+                return f"{billing_year}-{month:02d}"
         return None
+
+    def _extract_closing_date(self, text: str) -> date | None:
+        """Extract the date immediately following the real UBOT due-date row."""
+        match = _RE_UBOT_CLOSING_DATE_REAL.search(text)
+        if match is None:
+            return None
+        raw_date = match.group("closing_date")
+        roc_year = int(raw_date.split("/")[0])
+        if not 50 <= roc_year < 200:
+            return None
+        return parse_slash_date(raw_date, billing_year=0)
 
     def _extract_due_date(self, text: str) -> date | None:
         """Extract due date from text.
