@@ -66,6 +66,11 @@ instead:
 Check at branch creation: `git merge-base develop HEAD` must equal
 `git rev-parse develop`.
 
+Dependencies are installed automatically when Orca creates a worktree: the
+root `orca.yaml` runs `scripts/bootstrap-worktree.sh`. For a worktree created
+outside Orca, run `./scripts/bootstrap-worktree.sh` from the checkout before
+pushing.
+
 ## Repository precommit runner
 
 `precommit.config.json` declares the existing backend/frontend commands for the
