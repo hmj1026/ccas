@@ -174,6 +174,34 @@ if ! grep -Fxq "pre-commit: hook script not found: $MISSING_ROOT/scripts/pre-com
         "$TMP/missing-pre-commit-output"
 fi
 
+# post-merge runs after the merge is done, so a worktree whose branch has no
+# scripts/post-merge.sh must not fail; a worktree that has one runs its own.
+if [[ ! -x "$HOOKS_DIR/post-merge" ]]; then
+    fail 'installer must install the post-merge entry'
+fi
+if ! (
+    cd "$MISSING_WT"
+    "$HOOKS_DIR/post-merge" 0
+) > "$TMP/missing-post-merge-output" 2>&1; then
+    fail 'missing worktree post-merge script must not fail' "$TMP/missing-post-merge-output"
+fi
+cat > "$PRE_COMMIT_WT/scripts/post-merge.sh" <<'SH'
+#!/usr/bin/env bash
+printf 'WORKTREE_POST_MERGE_MARKER %s\n' "$1"
+SH
+chmod +x "$PRE_COMMIT_WT/scripts/post-merge.sh"
+if ! (
+    cd "$PRE_COMMIT_WT"
+    "$HOOKS_DIR/post-merge" 0
+) > "$TMP/post-merge-output" 2>&1; then
+    fail 'post-merge entry must run' "$TMP/post-merge-output"
+fi
+if ! grep -Fxq 'WORKTREE_POST_MERGE_MARKER 0' "$TMP/post-merge-output"; then
+    fail 'post-merge entry must run the worktree script with its argument' \
+        "$TMP/post-merge-output"
+fi
+rm "$PRE_COMMIT_WT/scripts/post-merge.sh"
+
 # Recreate the old symlink installation, then upgrade from a linked worktree.
 # This also proves the installer removes links before writing entry scripts.
 ln -sfn ../../scripts/pre-commit.sh "$HOOKS_DIR/pre-commit"

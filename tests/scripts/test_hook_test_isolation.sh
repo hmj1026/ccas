@@ -16,7 +16,7 @@ done <<< "$LOCAL_ENV_VARS"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-TESTS=(test_pre_push.sh test_pre_commit.sh test_setup_hooks.sh)
+TESTS=(test_pre_push.sh test_pre_commit.sh test_setup_hooks.sh test_post_merge.sh)
 FAILURES=0
 
 make_target_repo() {
