@@ -55,6 +55,8 @@ _RE_TOTAL_AMOUNT = re.compile(
 _RE_MIN_PAYMENT = re.compile(
     r"本期最低應繳(?:總額|金額)[：:]?[ \t]*(?:NT\$?[ \t]*)?([\d,]+)"
 )
+_RE_MIN_PAYMENT_LABEL = re.compile(r"新臺幣最低應繳")
+_RE_MIN_PAYMENT_AMOUNT = re.compile(r"\$[ \t]*([\d,]+)[ \t]*元")
 
 # -- ROC date support --
 
@@ -107,7 +109,21 @@ def _crop_transaction_section(text: str) -> str:
 
 def _extract_min_payment(text: str) -> int | None:
     match = _RE_MIN_PAYMENT.search(text)
-    return parse_optional_amount(match.group(1)) if match else None
+    if match is not None:
+        return parse_optional_amount(match.group(1))
+
+    # This layout prints the minimum amount, then up to two form rows, before
+    # its label. Anchor on the minimum-payment label so the total-payment block
+    # above it is never mistaken for the minimum.
+    label = _RE_MIN_PAYMENT_LABEL.search(text)
+    if label is None:
+        return None
+
+    # The amount can precede two garbled/form rows, so inspect only the three
+    # lines above this label and select the nearest currency amount there.
+    preceding_lines = text[: label.start()].splitlines()[-3:]
+    amounts = list(_RE_MIN_PAYMENT_AMOUNT.finditer("\n".join(preceding_lines)))
+    return parse_optional_amount(amounts[-1].group(1)) if amounts else None
 
 
 def _extract_closing_date(text: str) -> date | None:
@@ -143,6 +159,22 @@ _RE_SHORT_DATE_TRANSACTION_LINE = re.compile(
     r"(?:(\d{4})\s+)?"  # optional card last4
     r"\d{4}\s+\S+\s+\S+"  # code, country, currency
     r"(?:\s+[\d,.]+\s+\d{1,2}/\d{1,2})?\s*$",  # optional FX amount/date
+    re.MULTILINE,
+)
+_RE_SHORT_DATE_ROW_START = re.compile(r"^\s*\d{1,2}/\d{1,2}\s+\d{1,2}/\d{1,2}(?:\s|$)")
+_RE_SHORT_DATE_PAYMENT_LINE = re.compile(
+    r"^\s*(\d{1,2}/\d{1,2})\s+"  # trans_date
+    r"(\d{1,2}/\d{1,2})\s+"  # posting_date
+    r"(本行自動扣繳)\s+"  # merchant
+    r"(-[\d,]+)\s*$",  # signed payment amount; this row has no card digits
+    re.MULTILINE,
+)
+_RE_SHORT_DATE_FOREIGN_FEE_LINE = re.compile(
+    r"^\s*(\d{1,2}/\d{1,2})\s+"  # trans_date
+    r"(\d{1,2}/\d{1,2})\s+"  # posting_date
+    r"(國外交易手續費(?:\s+.*\S)?)\s+"  # explicit fee description
+    r"([+-]?\(?[\d,]+\)?)\s+"  # TWD fee amount
+    r"(\d{4})\s*$",  # card last4
     re.MULTILINE,
 )
 
@@ -478,20 +510,35 @@ def _extract_transactions_text(
 ) -> list[TransactionItem]:
     """Extract transactions from text lines.
 
-    Full format (date date merchant amount) is tried across all pages first;
-    only if no page yields any full-format row do we fall back to simple format
-    across all pages. The fallback guard must live OUTSIDE the page loop —
-    otherwise a multi-page bill whose first page is full-format would skip the
-    simple-format fallback on later pages and silently drop their transactions.
+    Explicit payment and foreign-fee descriptions use their own short row
+    shapes. Purchase rows retain the existing amount-plus-currency columns.
+    Unknown lines starting with two short dates emit a position-only warning.
+    If no page yields any short-date row, the parser tries the older text
+    formats across all pages. The fallback guard must live OUTSIDE the page
+    loop — otherwise a multi-page bill whose first page is full-format would
+    skip the simple-format fallback on later pages and silently drop rows.
     """
     items: list[TransactionItem] = []
-    # New Cathay rows carry trailing metadata after the TWD amount. Parse these
-    # first and return them as a complete layout so summary lines cannot be
-    # mistaken for the older date-merchant-amount text format.
-    for page in pages:
+    # The two explicit row descriptions identify short payment and fee rows.
+    # Other short-date rows must retain the purchase layout's trailing currency
+    # columns, so a numeric merchant suffix cannot be mistaken for a fee/card.
+    for page_index, page in enumerate(pages, start=1):
         raw_text = page.extract_text() or ""
         text = _crop_transaction_section(raw_text)
-        for match in _RE_SHORT_DATE_TRANSACTION_LINE.finditer(text):
+        for line_index, line in enumerate(text.splitlines(), start=1):
+            match = _RE_SHORT_DATE_PAYMENT_LINE.match(line)
+            if match is None:
+                match = _RE_SHORT_DATE_FOREIGN_FEE_LINE.match(line)
+            if match is None:
+                match = _RE_SHORT_DATE_TRANSACTION_LINE.match(line)
+            if match is None:
+                if _RE_SHORT_DATE_ROW_START.match(line):
+                    logger.warning(
+                        "忽略無法辨識的短日期交易列（頁次 %d，行次 %d）",
+                        page_index,
+                        line_index,
+                    )
+                continue
             item = _parse_short_date_text_transaction(
                 match, billing_year, billing_month_num
             )
@@ -558,7 +605,7 @@ def _parse_short_date_text_transaction(
     billing_year: int,
     billing_month_num: int = 0,
 ) -> TransactionItem | None:
-    """Parse a short-date Cathay row and keep its TWD amount."""
+    """Parse one recognized short-date Cathay row."""
     try:
         trans_date = _parse_mmdd(match.group(1), billing_year, billing_month_num)
         if trans_date is None:
@@ -582,7 +629,7 @@ def _parse_short_date_text_transaction(
             merchant=merchant,
             amount=amount,
             posting_date=posting_date,
-            card_last4=match.group(5),
+            card_last4=match.group(5) if match.re.groups >= 5 else None,
         )
     except (ValueError, IndexError):
         logger.warning("跳過無法解析的交易行: %s", match.group(0))

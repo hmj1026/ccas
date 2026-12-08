@@ -9,6 +9,12 @@ from unittest.mock import MagicMock
 import pytest
 
 from ccas.parser.banks.cathay_v1 import CathayV1Parser
+from ccas.parser.banks.cathay_v1 import (
+    _extract_closing_date as extract_cathay_closing_date,
+)
+from ccas.parser.banks.cathay_v1 import (
+    _extract_min_payment as extract_cathay_min_payment,
+)
 from ccas.parser.banks.ctbc_v1 import CtbcV1Parser
 from ccas.parser.banks.esun_v1 import EsunV1Parser
 from ccas.parser.banks.fubon_v1 import FubonV1Parser
@@ -27,6 +33,7 @@ from ccas.parser.result import ParseResult
 from .conftest import (
     CATHAY_REAL_GRID_TEXT,
     CATHAY_REAL_OLD_TEXT,
+    CATHAY_SHORT_DATE_PAYMENT_SLIP_TEXT,
     CTBC_FIRST_PAGE_TEXT,
     ESUN_REAL_PAGE0_TEXT,
     ESUN_REAL_PAGE1_TEXT,
@@ -149,6 +156,16 @@ def test_cathay_unlabelled_two_date_row_is_not_closing_date(
     assert result.closing_date is None
     assert result.needs_review is False
     assert result.parse_confidence == 1.0
+
+
+def test_cathay_short_date_payment_slip_reads_minimum_before_label() -> None:
+    assert extract_cathay_min_payment(CATHAY_SHORT_DATE_PAYMENT_SLIP_TEXT) == 1250
+    assert extract_cathay_closing_date(CATHAY_SHORT_DATE_PAYMENT_SLIP_TEXT) is None
+
+
+def test_cathay_min_payment_preserves_existing_same_line_formats() -> None:
+    assert extract_cathay_min_payment(CATHAY_REAL_OLD_TEXT) == 2715
+    assert extract_cathay_min_payment("本期最低應繳金額 NT 2,715") == 2715
 
 
 @pytest.mark.parametrize(

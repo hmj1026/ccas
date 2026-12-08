@@ -21,6 +21,7 @@ from .conftest import (
     CATHAY_REAL_GRID_TEXT,
     CATHAY_REAL_NEW_TEXT,
     CATHAY_REAL_OLD_TEXT,
+    CATHAY_SHORT_DATE_TRANSACTIONS_TEXT,
     CATHAY_SUMMARY_MISSING_DUE_DATE_TEXT,
     CATHAY_SUMMARY_MISSING_TOTAL_TEXT,
     CATHAY_TABLE_HEADER_ROW,
@@ -541,6 +542,115 @@ class TestExtractTransactionsTextMultiPage:
 
 
 class TestShortDateTextTransactions:
+    def test_unrecognized_dated_row_warns_without_text_and_keeps_neighbor_rows(
+        self, caplog
+    ):
+        pages = [
+            make_mock_page("01/02 01/03 FIRST SHOP 100 1234 5678 TW TWD\n"),
+            make_mock_page(
+                "01/03 01/04 SECOND SHOP 200 1234 5678 TW TWD\n"
+                "01/04 01/05 SECRET MERCHANT 987654 invalid fields\n"
+                "01/05 01/06 THIRD SHOP 300 1234 5678 TW TWD\n"
+            ),
+        ]
+
+        items = _extract_transactions_text(
+            cast(list[pdfplumber.page.Page], pages), 2026, 1
+        )
+
+        assert [(item.merchant, item.amount) for item in items] == [
+            ("FIRST SHOP", 100),
+            ("SECOND SHOP", 200),
+            ("THIRD SHOP", 300),
+        ]
+        assert "頁次 2" in caplog.text
+        assert "行次 2" in caplog.text
+        assert "SECRET MERCHANT" not in caplog.text
+        assert "987654" not in caplog.text
+        assert "01/04 01/05" not in caplog.text
+
+    def test_extracts_payment_purchases_and_foreign_fees_from_issue_179_sample(self):
+        items = _extract_transactions_text(
+            [make_mock_page(CATHAY_SHORT_DATE_TRANSACTIONS_TEXT)], 2026, 11
+        )
+
+        assert [
+            (
+                item.trans_date,
+                item.posting_date,
+                item.merchant,
+                item.amount,
+                item.card_last4,
+            )
+            for item in items
+        ] == [
+            (date(2026, 11, 3), date(2026, 11, 3), "本行自動扣繳", -4160, None),
+            (
+                date(2026, 10, 18),
+                date(2026, 10, 20),
+                "某某ＯＵＴＬＥＴ（餐廳",
+                2350,
+                "0000",
+            ),
+            (
+                date(2026, 10, 30),
+                date(2026, 11, 13),
+                "國外交易手續費 -SHOPAA",
+                25,
+                "0000",
+            ),
+            (
+                date(2026, 10, 30),
+                date(2026, 11, 2),
+                "SHOPSTORE* SHOPAA SUB",
+                3140,
+                "0000",
+            ),
+            (
+                date(2026, 10, 31),
+                date(2026, 11, 13),
+                "國外交易手續費 -STORE.",
+                6,
+                "0000",
+            ),
+            (date(2026, 10, 31), date(2026, 11, 2), "STORE.COM/BILL", 720, None),
+            (
+                date(2026, 11, 1),
+                date(2026, 11, 13),
+                "國外交易手續費 -STORE.",
+                2,
+                "0000",
+            ),
+            (date(2026, 11, 1), date(2026, 11, 2), "STORE.COM/BILL", 80, None),
+            (
+                date(2026, 11, 1),
+                date(2026, 11, 13),
+                "國外交易手續費 -SHOPBB",
+                4,
+                "0000",
+            ),
+            (date(2026, 11, 1), date(2026, 11, 3), "SHOPAA . SHOPBB", 540, None),
+            (
+                date(2026, 11, 5),
+                date(2026, 11, 13),
+                "國外交易手續費 -SHOPCC",
+                8,
+                "0000",
+            ),
+            (
+                date(2026, 11, 5),
+                date(2026, 11, 6),
+                "SHOPCC *SHOPAAA SUBSCR",
+                610,
+                "0000",
+            ),
+        ]
+        assert len(items) == 12
+        assert (
+            sum(item.amount for item in items if item.merchant != "本行自動扣繳")
+            == 7485
+        )
+
     @pytest.mark.parametrize("trailing_columns", ["1234 5678 TW TWD", "5678 TW TWD"])
     def test_dated_payment_subtotal_is_skipped_without_warning(
         self, trailing_columns, caplog
