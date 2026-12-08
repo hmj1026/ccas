@@ -50,6 +50,7 @@ else
 fi
 
 LOCK_DIR="$GIT_DIR_PATH/gitnexus-refresh.lock"
+LOCK_MUTEX="$GIT_DIR_PATH/gitnexus-refresh.mutex"
 LOG_FILE="$GIT_DIR_PATH/gitnexus-refresh.log"
 
 # git exports GIT_DIR and friends to hooks. The analyzer runs git itself and
@@ -58,80 +59,102 @@ LOG_FILE="$GIT_DIR_PATH/gitnexus-refresh.log"
 # shellcheck disable=SC2046
 unset $(git rev-parse --local-env-vars)
 
-# The lock is a directory (mkdir is atomic) holding the pid of the background
-# refresh. A lock without a pid belongs to a hook that is starting right now,
-# unless it is over a minute old. A lock is stale when its pid is dead; it is
-# taken over by renaming it away, which only one contender can do.
-record_lock_owner() {
-    printf '%s\n' "$1" > "$LOCK_DIR/pid" 2>/dev/null || return 1
-}
-
+# A pid directory lets tests observe a running refresh. mkdir on LOCK_MUTEX is
+# the cross-process mutex; it is taken in the hook process before the refresh
+# subprocess starts. A lock directory without a pid belongs to a hook that is
+# starting, unless it is over a minute old.
 read_lock_holder() {
     cat "$LOCK_DIR/pid" 2>/dev/null || true
 }
 
-# A lock may exist without a pid while the winning hook starts the analyzer.
-wait_for_lock_holder() {
-    local tries=0 holder
-    while [ "$tries" -lt 100 ]; do
-        holder="$(read_lock_holder)"
-        if [ -n "$holder" ]; then
-            printf '%s' "$holder"
-            return 0
-        fi
-        if [ -n "$(find "$LOCK_DIR" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
-            return 1
-        fi
-        sleep 0.01
-        tries=$((tries + 1))
-    done
-    return 1
-}
-
-lock_is_fresh() {
+lock_dir_is_fresh() {
     [ -z "$(find "$LOCK_DIR" -maxdepth 0 -mmin +1 2>/dev/null)" ]
 }
 
-acquire_lock() {
-    local holder stale
-    if mkdir "$LOCK_DIR" 2>/dev/null; then
-        return 0
-    fi
-    holder="$(read_lock_holder)"
-    if [ -z "$holder" ]; then
-        holder="$(wait_for_lock_holder)" || true
-    fi
-    if [ -n "$holder" ]; then
-        if kill -0 "$holder" 2>/dev/null; then
-            return 1
-        fi
-    elif lock_is_fresh; then
-        return 1
-    fi
-    stale="$LOCK_DIR.stale.$$"
-    mv "$LOCK_DIR" "$stale" 2>/dev/null || return 1
-    rm -rf "$stale"
-    mkdir "$LOCK_DIR" 2>/dev/null
+mutex_is_fresh() {
+    [ -z "$(find "$LOCK_MUTEX" -maxdepth 0 -mmin +1 2>/dev/null)" ]
 }
 
-if ! acquire_lock; then
+refresh_appears_running() {
+    local holder
+    if [ -d "$LOCK_DIR" ]; then
+        holder="$(read_lock_holder)"
+        if [ -n "$holder" ]; then
+            kill -0 "$holder" 2>/dev/null
+            return
+        fi
+        lock_dir_is_fresh
+        return
+    fi
+    [ -d "$LOCK_MUTEX" ] || return 1
+    holder="$(read_lock_holder)"
+    if [ -n "$holder" ]; then
+        kill -0 "$holder" 2>/dev/null
+        return
+    fi
+    mutex_is_fresh
+}
+
+clear_stale_locks() {
+    local holder
+    if [ -d "$LOCK_DIR" ]; then
+        holder="$(read_lock_holder)"
+        if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
+            return 0
+        fi
+        if [ -z "$holder" ] && lock_dir_is_fresh; then
+            return 0
+        fi
+        rm -rf "$LOCK_DIR"
+    fi
+    if [ -d "$LOCK_MUTEX" ]; then
+        holder="$(read_lock_holder)"
+        if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
+            return 0
+        fi
+        if [ -z "$holder" ] && mutex_is_fresh; then
+            return 0
+        fi
+        rm -rf "$LOCK_MUTEX"
+    fi
+}
+
+if refresh_appears_running; then
+    echo "post-merge: GitNexus index refresh already running; skipped." >&2
+    exit 0
+fi
+clear_stale_locks
+
+if ! mkdir "$LOCK_MUTEX" 2>/dev/null; then
     echo "post-merge: GitNexus index refresh already running; skipped." >&2
     exit 0
 fi
 
 (
-    trap 'rm -rf "$LOCK_DIR"' EXIT
+    trap 'rm -rf "$LOCK_MUTEX" "$LOCK_DIR"' EXIT
+    mkdir "$LOCK_DIR"
+    : > "$LOCK_DIR/ready"
     "${ANALYZE[@]}" analyze --no-stats --skip-agents-md
     status=$?
     if [ "$status" -ne 0 ]; then
         echo "post-merge: gitnexus analyze exited $status"
     fi
-) > "$LOG_FILE" 2>&1 < /dev/null &
-# Record the background subshell immediately so other hooks never treat a
-# fresh lock with a dead hook pid as stale.
-if ! record_lock_owner "$!"; then
-    rm -rf "$LOCK_DIR"
-    exit 0
+) >"$LOG_FILE" 2>&1 < /dev/null &
+refresh_pid=$!
+tries=0
+while [ ! -e "$LOCK_DIR/ready" ] && [ "$tries" -lt 100 ]; do
+    if ! kill -0 "$refresh_pid" 2>/dev/null; then
+        break
+    fi
+    sleep 0.01
+    tries=$((tries + 1))
+done
+if [ -e "$LOCK_DIR/ready" ]; then
+    printf '%s\n' "$refresh_pid" > "$LOCK_DIR/pid"
+    rm -f "$LOCK_DIR/ready"
+elif ! kill -0 "$refresh_pid" 2>/dev/null; then
+    # The worker exited before the hook could publish its pid.
+    rm -rf "$LOCK_MUTEX" "$LOCK_DIR"
 fi
 disown 2>/dev/null || true
 
