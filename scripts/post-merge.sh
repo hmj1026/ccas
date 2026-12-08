@@ -50,113 +50,93 @@ else
 fi
 
 LOCK_DIR="$GIT_DIR_PATH/gitnexus-refresh.lock"
-LOCK_MUTEX="$GIT_DIR_PATH/gitnexus-refresh.mutex"
+FLOCK_PATH="$GIT_DIR_PATH/gitnexus-refresh.flock"
 LOG_FILE="$GIT_DIR_PATH/gitnexus-refresh.log"
 
 # git exports GIT_DIR and friends to hooks. The analyzer runs git itself and
-# must resolve the repository from its working directory. Done before the lock
-# is taken so nothing slow sits between taking it and recording its owner.
+# must resolve the repository from its working directory.
 # shellcheck disable=SC2046
 unset $(git rev-parse --local-env-vars)
 
-# A pid directory lets tests observe a running refresh. mkdir on LOCK_MUTEX is
-# the cross-process mutex; it is taken in the hook process before the refresh
-# subprocess starts. A lock directory without a pid belongs to a hook that is
-# starting, unless it is over a minute old.
-read_lock_holder() {
-    cat "$LOCK_DIR/pid" 2>/dev/null || true
-}
-
-lock_dir_is_fresh() {
-    [ -z "$(find "$LOCK_DIR" -maxdepth 0 -mmin +1 2>/dev/null)" ]
-}
-
-mutex_is_fresh() {
-    [ -z "$(find "$LOCK_MUTEX" -maxdepth 0 -mmin +1 2>/dev/null)" ]
-}
-
-refresh_appears_running() {
-    local holder
-    if [ -d "$LOCK_DIR" ]; then
-        holder="$(read_lock_holder)"
-        if [ -n "$holder" ]; then
-            kill -0 "$holder" 2>/dev/null
-            return
-        fi
-        lock_dir_is_fresh
-        return
+# The directory is how callers see a refresh. It is not the mutex: a published
+# pid can be missing or already dead while analyze is still running, and the
+# next hook would start a second one. The process that runs analyze holds a
+# non-blocking flock until analyze returns.
+if [ -d "$LOCK_DIR" ]; then
+    holder="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+    if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
+        echo "post-merge: GitNexus index refresh already running; skipped." >&2
+        exit 0
     fi
-    [ -d "$LOCK_MUTEX" ] || return 1
-    holder="$(read_lock_holder)"
-    if [ -n "$holder" ]; then
-        kill -0 "$holder" 2>/dev/null
-        return
+    if [ -z "$holder" ] && [ -z "$(find "$LOCK_DIR" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
+        echo "post-merge: GitNexus index refresh already running; skipped." >&2
+        exit 0
     fi
-    mutex_is_fresh
-}
-
-clear_stale_locks() {
-    local holder
-    if [ -d "$LOCK_DIR" ]; then
-        holder="$(read_lock_holder)"
-        if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
-            return 0
-        fi
-        if [ -z "$holder" ] && lock_dir_is_fresh; then
-            return 0
-        fi
-        rm -rf "$LOCK_DIR"
-    fi
-    if [ -d "$LOCK_MUTEX" ]; then
-        holder="$(read_lock_holder)"
-        if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
-            return 0
-        fi
-        if [ -z "$holder" ] && mutex_is_fresh; then
-            return 0
-        fi
-        rm -rf "$LOCK_MUTEX"
-    fi
-}
-
-if refresh_appears_running; then
-    echo "post-merge: GitNexus index refresh already running; skipped." >&2
-    exit 0
 fi
-clear_stale_locks
 
-if ! mkdir "$LOCK_MUTEX" 2>/dev/null; then
-    echo "post-merge: GitNexus index refresh already running; skipped." >&2
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "post-merge: python3 not found; index not refreshed." >&2
     exit 0
 fi
 
+TOKEN="$(mktemp "$GIT_DIR_PATH/gitnexus-refresh.token.XXXXXX")"
 (
-    trap 'rm -rf "$LOCK_MUTEX" "$LOCK_DIR"' EXIT
-    mkdir "$LOCK_DIR"
-    : > "$LOCK_DIR/ready"
-    "${ANALYZE[@]}" analyze --no-stats --skip-agents-md
-    status=$?
-    if [ "$status" -ne 0 ]; then
-        echo "post-merge: gitnexus analyze exited $status"
-    fi
-) >"$LOG_FILE" 2>&1 < /dev/null &
+    python3 - "$FLOCK_PATH" "$LOCK_DIR" "$TOKEN" "${ANALYZE[@]}" analyze --no-stats --skip-agents-md <<'PY'
+import errno
+import fcntl
+import os
+import shutil
+import subprocess
+import sys
+
+flock_path, lock_dir, token = sys.argv[1:4]
+command = sys.argv[4:]
+fd = os.open(flock_path, os.O_CREAT | os.O_RDWR, 0o644)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError as error:
+    if error.errno not in (errno.EAGAIN, errno.EACCES):
+        raise
+    with open(token, "w", encoding="utf-8") as handle:
+        handle.write("lost\n")
+    raise SystemExit(0)
+
+if os.path.isdir(lock_dir):
+    shutil.rmtree(lock_dir)
+os.makedirs(lock_dir)
+with open(os.path.join(lock_dir, "pid"), "w", encoding="utf-8") as handle:
+    handle.write(f"{os.getpid()}\n")
+with open(token, "w", encoding="utf-8") as handle:
+    handle.write("won\n")
+try:
+    status = subprocess.call(command)
+    if status != 0:
+        print(f"post-merge: gitnexus analyze exited {status}", file=sys.stderr)
+finally:
+    shutil.rmtree(lock_dir, ignore_errors=True)
+raise SystemExit(0)
+PY
+) >>"$LOG_FILE" 2>&1 </dev/null &
 refresh_pid=$!
+outcome=""
 tries=0
-while [ ! -e "$LOCK_DIR/ready" ] && [ "$tries" -lt 100 ]; do
+while [ "$tries" -lt 500 ]; do
+    if [ -s "$TOKEN" ]; then
+        outcome="$(cat "$TOKEN")"
+        break
+    fi
     if ! kill -0 "$refresh_pid" 2>/dev/null; then
         break
     fi
     sleep 0.01
     tries=$((tries + 1))
 done
-if [ -e "$LOCK_DIR/ready" ]; then
-    printf '%s\n' "$refresh_pid" > "$LOCK_DIR/pid"
-    rm -f "$LOCK_DIR/ready"
-elif ! kill -0 "$refresh_pid" 2>/dev/null; then
-    # The worker exited before the hook could publish its pid.
-    rm -rf "$LOCK_MUTEX" "$LOCK_DIR"
-fi
+rm -f "$TOKEN"
 disown 2>/dev/null || true
 
-echo "post-merge: GitNexus index refresh started in the background (log: $LOG_FILE)"
+if [ "$outcome" = "won" ]; then
+    echo "post-merge: GitNexus index refresh started in the background (log: $LOG_FILE)"
+else
+    echo "post-merge: GitNexus index refresh already running; skipped." >&2
+fi
 exit 0
