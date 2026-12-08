@@ -14,7 +14,7 @@
 cd ~/ccas    # 你 docker-compose.yml 所在的目錄
 
 # 1) 修改 .env 的版本
-sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.15.0/' .env
+sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.15.1/' .env
 
 # 2) 拉新 image 並重啟
 docker compose -f docker-compose.yml pull
@@ -79,7 +79,7 @@ if uv run --directory backend --no-sync supervisorctl \
 fi
 
 git fetch --tags
-git checkout v0.15.0    # 改成目標 tag
+git checkout v0.15.1    # 改成目標 tag
 
 cd backend
 uv sync --frozen --extra supervisor
@@ -112,7 +112,7 @@ cd ..
 [`non-docker-agent-host.md`](non-docker-agent-host.md) 與
 [`non-docker-host-services.md`](non-docker-host-services.md)。
 `host-services.sh` 不會跑 alembic；有 schema 變更時先在 `backend/` 執行
-`uv run alembic upgrade head`。v0.15.0 含資料庫 schema 變更（`bills` 表新增可空的 `min_payment` 與 `closing_date`）；v0.14.1 無 schema 變更。自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表；v0.15.0 新增帳單繳款摘要欄位）。
+`uv run alembic upgrade head`。v0.15.0 含資料庫 schema 變更（`bills` 表新增可空的 `min_payment` 與 `closing_date`）；v0.15.1 與 v0.14.1 無 schema 變更。自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表；v0.15.0 新增帳單繳款摘要欄位）。
 
 升級後**不必**重跑 seed 命令，但重跑無害：已初始化的資料庫升級時沿用既有資料；只有
 全新資料庫（migration 後資料表為空）必須執行一次 `./scripts/host-services.sh bootstrap`。
@@ -134,6 +134,21 @@ CCAS 採 [SemVer](https://semver.org/)：
 | Major（`v0.x.x` → `v1.0.0`） | 可能 breaking change；release notes 會明示 | 升級前**閱讀 release notes**、備份 |
 
 每次 release 的詳細 changelog 見 [GitHub Releases](https://github.com/<owner>/ccas/releases)。
+
+---
+
+## v0.15.1（Patch）— 2026-12-08 — 多銀行 parser 修正、worktree 依賴 bootstrap 與 CI 強化
+
+**適用對象**：v0.15.0 升級至 v0.15.1。無資料庫 schema 變更，不需執行 migration。執行期 image 行為與 v0.15.0 相同之處為 parser 與開發流程修正；已在 v0.15.0 的部署建議升級以取得帳單解析修正。
+
+**Parser：台新、中信、永豐（#168–#171、#175）**：
+- 永豐（SINOPAC）：修正外幣帳單頁尾 trailer 列誤判為交易列。
+- 台新（TAISHIN）：保留無 merchant 文字列、從相鄰列還原 merchant、拒絕 statement 標籤／suffix 誤配為 merchant。
+- 中信（CTBC）：解析 ROC 日期列內嵌 merchant 文字；未配對列記錄於 log 方便排查。
+
+**開發流程與 CI（#174、#176、#177）**：
+- 新 worktree 以 idempotent 步驟 bootstrap Python／Node 依賴，避免乾淨 clone 缺套件。
+- 所有 shell 腳本測試改由單一 runner 執行；agent code review checklist 補上 match-list 與 silent-fallback 項目。
 
 ---
 
