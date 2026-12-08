@@ -213,4 +213,22 @@ if [ "$STARTED" != "1" ]; then
     fail "hooks started together must start exactly one refresh, got $STARTED"
 fi
 
+# 12. The pid file is a hint. A dead value must not admit another analyze
+#     while the first refresh is still inside its critical section.
+: > "$CALLS"
+: > "$HOLD"
+run_hook "$REPO" GITNEXUS_HOLD="$HOLD" \
+    || fail 'hook must exit 0 before the dead-pid probe'
+wait_until 'the guarded refresh has started' called
+wait_until 'the guarded refresh recorded a pid' lock_has_pid
+printf '999999\n' > "$LOCK_DIR/pid"
+hook "$REPO" > "$TMP/output" 2>&1 \
+    || fail 'hook must exit 0 when the published pid is dead'
+sleep 0.3
+if [ "$(call_count)" != "1" ]; then
+    fail "a dead published pid must not start a second refresh, got $(call_count)"
+fi
+rm -f "$HOLD"
+wait_until 'the guarded refresh releases the lock' lock_released
+
 echo 'PASS: post-merge refreshes the index only in an indexed main checkout, one at a time, and never fails the merge'
