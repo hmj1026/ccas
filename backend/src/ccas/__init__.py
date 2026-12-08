@@ -4,4 +4,4 @@
 並透過 Telegram Bot 推送通知。
 """
 
-__version__ = "0.15.0"
+__version__ = "0.15.1"

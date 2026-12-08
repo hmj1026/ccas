@@ -64,6 +64,19 @@ if ref_only_push "$PUSHED_REFS"; then
     exit 0
 fi
 
+MISSING_DEPENDENCIES=0
+if [ "$RUN_BACKEND" = "1" ] && [ ! -d "$REPO_ROOT/backend/.venv" ]; then
+    echo "ERROR: backend/.venv not found. Run 'scripts/bootstrap-worktree.sh' first." >&2
+    MISSING_DEPENDENCIES=1
+fi
+if [ "$RUN_FRONTEND" = "1" ] && [ ! -d "$REPO_ROOT/frontend/node_modules" ]; then
+    echo "ERROR: frontend/node_modules not found. Run 'scripts/bootstrap-worktree.sh' first." >&2
+    MISSING_DEPENDENCIES=1
+fi
+if [ "$MISSING_DEPENDENCIES" = "1" ]; then
+    exit 1
+fi
+
 echo "=== Documentation & Workflow Tool Checks ==="
 python3 "$REPO_ROOT/scripts/check_docs.py" --root "$REPO_ROOT"
 python3 -m unittest discover -s "$REPO_ROOT/tests/scripts" -p 'test_*.py'
@@ -87,10 +100,6 @@ fi
 if [ "$RUN_BACKEND" = "1" ]; then
     echo "=== Backend Checks ==="
     cd "$REPO_ROOT/backend"
-    if [ ! -d ".venv" ]; then
-        echo "ERROR: backend/.venv not found. Run 'cd backend && uv sync' first." >&2
-        exit 1
-    fi
     echo "-> ruff check"
     uv run ruff check .
     echo "-> ruff format"
@@ -109,10 +118,6 @@ fi
 if [ "$RUN_FRONTEND" = "1" ]; then
     echo "=== Frontend Checks ==="
     cd "$REPO_ROOT/frontend"
-    if [ ! -d "node_modules" ]; then
-        echo "ERROR: frontend/node_modules not found. Run 'cd frontend && pnpm install' first." >&2
-        exit 1
-    fi
     echo "-> eslint"
     pnpm run lint
     echo "-> build (tsc + vite)"

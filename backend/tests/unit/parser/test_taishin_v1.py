@@ -4,6 +4,7 @@ Tests internal methods (_identify, _extract_summary, _extract_transactions)
 using text fixtures, not real PDFs.
 """
 
+import re
 from datetime import date
 from typing import cast
 from unittest.mock import MagicMock, patch
@@ -35,6 +36,68 @@ from .conftest import (
     TAISHIN_TABLE_HEADER_ROW,
     TAISHIN_TRANSACTION_ROWS,
     make_mock_page,
+)
+
+_TAISHIN_REAL_TRANSACTION_ROW = re.compile(
+    r"^\d{3,4}/\d{2}/\d{2}\s+\d{3,4}/\d{2}/\d{2}(?:\s|$)"
+)
+# In these fixtures, genuine merchant and city text is on dated rows; remaining
+# nonempty lines are statement or transaction-table metadata.
+_TAISHIN_REAL_FIXTURE_NON_TRANSACTION_LINES = tuple(
+    line
+    for fixture_text in (TAISHIN_REAL_SUMMARY_TEXT, TAISHIN_REAL_TRANSACTIONS_TEXT)
+    for raw_line in fixture_text.splitlines()
+    if (line := raw_line.strip()) and _TAISHIN_REAL_TRANSACTION_ROW.match(line) is None
+)
+
+
+@pytest.mark.parametrize(
+    "line",
+    _TAISHIN_REAL_FIXTURE_NON_TRANSACTION_LINES,
+    ids=lambda line: line,
+)
+@pytest.mark.parametrize("position", ("before", "after"))
+def test_real_fixture_non_transaction_lines_are_not_merchant_text(line, position):
+    parser = _make_parser()
+    if position == "before":
+        text = f"{line}\n114/10/01 114/10/01 100 TW\n"
+        expected_merchant = ""
+    else:
+        text = f"商家A\n114/10/01 114/10/01 100 TW\n{line}\n"
+        expected_merchant = "商家A"
+    page = make_mock_page(text)
+
+    txns = parser._extract_transactions(
+        cast(list[pdfplumber.page.Page], [page]),
+        2025,
+    )
+
+    assert len(txns) == 1
+    assert txns[0].merchant == expected_merchant, (
+        f"fixture line {line!r} was treated as merchant text {position} the row"
+    )
+
+
+_TAISHIN_NON_MERCHANT_TEST_LINES = (
+    "本期累計應繳金額",
+    "本期最低應繳金額",
+    "上期應繳總額",
+    "本期新增款項",
+    "本期應繳總額",
+    "上期帳單結帳日",
+    "台新銀行",
+    "信用卡帳單",
+    "信用卡電子帳單",
+    "Taishin Bank Credit Card Statement",
+    "月份帳單",
+    "帳務資訊",
+    "帳 務 資 訊",
+    "帳單結帳日",
+    "繳款截止日",
+    "繳費截止日",
+    "已繳退款總額",
+    "前期餘額",
+    "循環信用利息",
 )
 
 
@@ -327,6 +390,338 @@ class TestRealPdfFormat:
 
         assert len(txns) == 1
         assert txns[0].card_last4 == "1234"
+
+    def test_real_transaction_without_merchant_before_amount(self):
+        parser = _make_parser()
+        page = make_mock_page("114/11/03 114/11/05 1,234 TW\n")
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2025,
+        )
+
+        assert len(txns) == 1
+        assert txns[0].merchant == ""
+        assert txns[0].amount == 1234
+        assert txns[0].trans_date == date(2025, 11, 3)
+        assert txns[0].posting_date == date(2025, 11, 5)
+
+    def test_real_merchantless_transaction_without_country_code_and_negative(self):
+        parser = _make_parser()
+        page = make_mock_page("114/11/03 114/11/05 123\n114/11/04 114/11/06 -45 TW\n")
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2025,
+        )
+
+        assert len(txns) == 2
+        assert [txn.merchant for txn in txns] == ["", ""]
+        assert [txn.amount for txn in txns] == [123, -45]
+
+    def test_real_merchantless_transaction_uses_active_card_last4(self):
+        parser = _make_parser()
+        page = make_mock_page(
+            "御璽卡 (卡號末四碼:5678)\n114/11/03 114/11/05 1,234 TW\n"
+        )
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2025,
+        )
+
+        assert len(txns) == 1
+        assert txns[0].merchant == ""
+        assert txns[0].card_last4 == "5678"
+
+    def test_real_block_mixes_merchant_and_merchantless_transactions(self):
+        parser = _make_parser()
+        page = make_mock_page(
+            "114/11/03 114/11/05 SHOP123 123 TW\n114/11/04 114/11/06 1,234 TW\n"
+        )
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2025,
+        )
+
+        assert len(txns) == 2
+        assert [txn.merchant for txn in txns] == ["SHOP123", ""]
+        assert sum(txn.amount for txn in txns) == 1357
+
+    def test_real_wrapped_rows_recover_merchants_and_city_suffixes(self):
+        parser = _make_parser()
+        page = make_mock_page(
+            "114/10/10 114/10/13 商家A 999 TW\n"
+            "商家B\n"
+            "114/10/10 114/10/13 9,999 TW\n"
+            "TAIPEI\n"
+            "商家C\n"
+            "114/10/28 114/10/30 999 TW\n"
+            "TAIPEI\n"
+            "114/11/03 114/11/04 商家D 99 TW\n"
+        )
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2025,
+        )
+
+        assert len(txns) == 4
+        assert [txn.merchant for txn in txns] == [
+            "商家A",
+            "商家B TAIPEI",
+            "商家C TAIPEI",
+            "商家D",
+        ]
+        assert [txn.amount for txn in txns] == [999, 9999, 999, 99]
+
+    def test_real_wrapped_merchant_tracks_card_header_and_header_switch(self):
+        parser = _make_parser()
+        page = make_mock_page(
+            "GogoroRewards商務御璽卡 (卡號末四碼:9999)\n"
+            "商家E\n"
+            "114/10/23 114/10/27 999 TW\n"
+            "商家F\n"
+            "遠傳 friDay 聯名鈦金卡(一卡通) (卡號末四碼:1111)\n"
+            "114/10/28 114/10/30 商家G 500 TW\n"
+        )
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2025,
+        )
+
+        assert len(txns) == 2
+        assert [txn.merchant for txn in txns] == ["商家E 商家F", "商家G"]
+        assert [txn.card_last4 for txn in txns] == ["9999", "1111"]
+        assert [txn.amount for txn in txns] == [999, 500]
+
+    def test_real_wrapped_row_does_not_append_amount_or_summary_line(self):
+        parser = _make_parser()
+        page = make_mock_page(
+            "商家A\n"
+            "114/10/01 114/10/01 100 TW\n"
+            "商品 123\n"
+            "114/10/02 114/10/02 商家B 200 TW\n"
+            "商家C\n"
+            "114/10/03 114/10/03 300 TW\n"
+            "本期累計應繳金額 999\n"
+        )
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2025,
+        )
+
+        assert len(txns) == 3
+        assert [txn.merchant for txn in txns] == ["商家A", "商家B", "商家C"]
+        assert [txn.amount for txn in txns] == [100, 200, 300]
+
+    def test_real_wrapped_row_appends_at_most_one_following_line(self):
+        parser = _make_parser()
+        page = make_mock_page("商家A\n114/10/01 114/10/01 100 TW\nTAIPEI\n商家B\n")
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2025,
+        )
+
+        assert len(txns) == 1
+        assert txns[0].merchant == "商家A TAIPEI"
+        assert txns[0].amount == 100
+
+    def test_real_wrapped_row_leaves_following_name_for_next_merchantless_row(self):
+        parser = _make_parser()
+        page = make_mock_page(
+            "商家A\n114/10/01 114/10/01 100 TW\n商家B\n114/10/02 114/10/02 200 TW\n"
+        )
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2025,
+        )
+
+        assert len(txns) == 2
+        assert [txn.merchant for txn in txns] == ["商家A", "商家B"]
+        assert [txn.amount for txn in txns] == [100, 200]
+
+    def test_real_wrapped_negative_row_recovers_description_and_refund_sign(self):
+        parser = _make_parser()
+        page = make_mock_page(
+            "自動扣款\n"
+            "114/10/27 114/10/27 -9,999 TW\n"
+            "退款\n"
+            "114/10/28 114/10/29 123 TW\n"
+        )
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2025,
+        )
+
+        assert len(txns) == 2
+        assert [txn.merchant for txn in txns] == ["自動扣款", "退款"]
+        assert [txn.amount for txn in txns] == [-9999, -123]
+
+    def test_real_inline_merchant_does_not_take_following_line(self):
+        parser = _make_parser()
+        page = make_mock_page(
+            "114/10/01 114/10/02 商家A 100 TW\n"
+            "TAIPEI\n"
+            "114/10/03 114/10/04 商家B 200 TW\n"
+        )
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2025,
+        )
+
+        assert len(txns) == 2
+        assert [txn.merchant for txn in txns] == ["商家A", "商家B"]
+        assert [txn.amount for txn in txns] == [100, 200]
+
+    @pytest.mark.parametrize("label", _TAISHIN_NON_MERCHANT_TEST_LINES)
+    def test_real_known_non_merchant_labels_are_not_recovered_as_names(self, label):
+        parser = _make_parser()
+        page = make_mock_page(f"{label}\n114/10/01 114/10/01 100 TW\n")
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2025,
+        )
+
+        assert len(txns) == 1
+        assert txns[0].merchant == ""
+        assert txns[0].amount == 100
+
+    @pytest.mark.parametrize("label", _TAISHIN_NON_MERCHANT_TEST_LINES)
+    def test_real_known_non_merchant_labels_are_not_appended_as_suffixes(self, label):
+        parser = _make_parser()
+        page = make_mock_page(f"商家A\n114/10/01 114/10/01 100 TW\n{label}\n")
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2025,
+        )
+
+        assert len(txns) == 1
+        assert txns[0].merchant == "商家A"
+        assert txns[0].amount == 100
+
+    @pytest.mark.parametrize(
+        "header",
+        [
+            "消費日 入帳起息日消費明細 新臺幣金額 外幣折算日 消費地 幣別 外幣金額",
+            (
+                "消費日  入帳起息日  消費明細  新臺幣金額  "
+                "外幣折算日  消費地  幣別  外幣金額"
+            ),
+            "交易日 入帳日 卡號末四碼 交易說明 金額",
+        ],
+    )
+    def test_real_column_header_is_not_recovered_as_merchant(self, header):
+        parser = _make_parser()
+        page = make_mock_page(f"{header}\n114/10/01 114/10/01 100 TW\n")
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2025,
+        )
+
+        assert len(txns) == 1
+        assert txns[0].merchant == ""
+
+    def test_real_brand_mention_in_payment_description_is_recovered_for_negative_row(
+        self,
+    ):
+        parser = _make_parser()
+        page = make_mock_page("台新銀行自動扣繳\n115/10/27 115/10/27 -9,999\n")
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2026,
+        )
+
+        assert len(txns) == 1
+        assert txns[0].merchant == "台新銀行自動扣繳"
+        assert txns[0].amount == -9999
+
+    def test_real_title_line_is_not_recovered_as_merchant(self):
+        parser = _make_parser()
+        page = make_mock_page("台新銀行\n115/10/27 115/10/27 999\n")
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2026,
+        )
+
+        assert len(txns) == 1
+        assert txns[0].merchant == ""
+
+    def test_real_interest_line_is_rejected_without_suffix_recovery(self):
+        parser = _make_parser()
+        page = make_mock_page("循環信用利息 322\n114/10/01 114/10/01 100 TW\nTAIPEI\n")
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2025,
+        )
+
+        assert len(txns) == 1
+        assert txns[0].merchant == ""
+
+    def test_real_name_with_standalone_number_is_rejected(self):
+        parser = _make_parser()
+        page = make_mock_page("商家 101\n114/10/01 114/10/01 100 TW\n")
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2025,
+        )
+
+        assert len(txns) == 1
+        assert txns[0].merchant == ""
+
+    def test_real_column_header_is_not_appended_as_suffix(self):
+        parser = _make_parser()
+        column_header = (
+            "消費日 入帳起息日消費明細 新臺幣金額 外幣折算日 消費地 幣別 外幣金額"
+        )
+        page = make_mock_page(
+            "商家A\n"
+            "114/10/01 114/10/01 100 TW\n"
+            f"{column_header}\n"
+            "114/10/02 114/10/02 200 TW\n"
+        )
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2025,
+        )
+
+        assert len(txns) == 2
+        assert [txn.merchant for txn in txns] == ["商家A", ""]
+        assert [txn.amount for txn in txns] == [100, 200]
+
+    def test_real_wrapped_name_rule_keeps_fx_fragment_and_summary_label(self):
+        parser = _make_parser()
+        page = make_mock_page(
+            "114/10/01 114/10/01 商家A 100 TW\n"
+            "0103 GB GBP 87.78\n"
+            "114/10/02 114/10/02 200 TW\n"
+            "本期累計應繳金額\n"
+            "114/10/03 114/10/03 300 TW\n"
+        )
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2025,
+        )
+
+        assert len(txns) == 3
+        assert [txn.merchant for txn in txns] == ["商家A", "", ""]
+        assert [txn.amount for txn in txns] == [100, 200, 300]
 
 
 # -- Helper-function unit tests (added for branch coverage) --

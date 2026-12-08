@@ -78,7 +78,8 @@ _TRANSACTION_HEADER_KEYWORDS_REAL = ("入帳", "臺幣金額")
 _RE_SINOPAC_REAL_TXN = re.compile(
     r"^(\d{1,2}/\d{1,2})\s+(\d{1,2}/\d{1,2})\s+"
     r"(?:(\d{4})\s+)?"  # optional card_last4
-    r"(.+?)\s+(-?[\d,]+)\s*$",
+    r"(.+?)\s+(-?[\d,]+)"
+    r"(?:\s+\d{1,2}/\d{1,2}\s+[A-Z]{3}[\d,]+\.\d{2})?\s*$",
     re.MULTILINE,
 )
 

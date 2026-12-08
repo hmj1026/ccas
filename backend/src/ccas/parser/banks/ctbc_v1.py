@@ -48,7 +48,11 @@ _RE_BILLING_LINE_ROC = re.compile(r"^(\d{3})\s+(\d{2})\s+\d+\s*/\s*\d+", re.MULT
 _RE_ROC_DATE = re.compile(r"(\d{3})/(\d{2})/(\d{2})")
 _RE_DOLLAR_AMOUNT = re.compile(r"\$\s*([\d,]+)")
 _RE_TRANSACTION_LINE_ROC = re.compile(
-    r"(\d{3}/\d{2}/\d{2})\s+(\d{3}/\d{2}/\d{2})\s+([\d,]+)\s+(\d{4})\s+([A-Z]{2,4})"
+    r"(?P<trans_date>\d{3}/\d{2}/\d{2})\s+"
+    r"(?P<posting_date>\d{3}/\d{2}/\d{2})\s+"
+    r"(?:(?P<description>.*?)\s+)?"
+    r"(?P<amount>[\d,]+)\s+(?P<card_last4>\d{4})\s+"
+    r"(?P<currency>[A-Z]{2,4})"
 )
 
 # Garbled font detection: PDFs with embedded/non-unicode fonts produce (cid:N) tokens
@@ -574,7 +578,7 @@ def _find_merchant_images(
     """Find merchant name images in the transaction area.
 
     CTBC PDFs render merchant names as images at x ~ 125.
-    Returns a list of image bounding boxes sorted by y position.
+    Returns image bounding boxes in stable top-to-bottom order for row matching.
     """
     return sorted(
         [
@@ -583,7 +587,7 @@ def _find_merchant_images(
             if _MERCHANT_IMG_X0_MIN < float(img["x0"]) < _MERCHANT_IMG_X0_MAX
             and float(img["width"]) > _MERCHANT_IMG_MIN_WIDTH
         ],
-        key=lambda img: float(img["top"]),
+        key=lambda img: (float(img["top"]), float(img["x0"])),
     )
 
 
@@ -621,20 +625,31 @@ def _ocr_merchant_image(
 def _match_merchant_to_transaction(
     merchant_images: list[dict[str, float]],
     page: pdfplumber.page.Page,
+    transaction_position: dict[str, float] | None,
     used_indices: set[int],
 ) -> str:
-    """Assign the next unused merchant image to a transaction.
-
-    Merchant images and transaction lines appear in the same top-to-bottom
-    order, so we assign them sequentially by encounter order.
-    """
-    if not merchant_images:
+    """Assign an unused merchant image overlapping a transaction's y position."""
+    if not merchant_images or transaction_position is None:
         return ""
 
+    row_top = float(transaction_position["top"])
+    row_bottom = float(transaction_position["bottom"])
+    row_center = (row_top + row_bottom) / 2
+    candidates: list[tuple[float, int]] = []
     for i, img in enumerate(merchant_images):
-        if i not in used_indices:
-            used_indices.add(i)
-            return _ocr_merchant_image(page, img)
+        if i in used_indices:
+            continue
+
+        image_top = float(img["top"])
+        image_bottom = float(img.get("bottom", image_top + float(img.get("height", 0))))
+        if min(row_bottom, image_bottom) > max(row_top, image_top):
+            image_center = (image_top + image_bottom) / 2
+            candidates.append((abs(row_center - image_center), i))
+
+    if candidates:
+        _, image_index = min(candidates)
+        used_indices.add(image_index)
+        return _ocr_merchant_image(page, merchant_images[image_index])
 
     return ""
 
@@ -644,20 +659,54 @@ def _extract_transactions_roc(
 ) -> list[TransactionItem]:
     """Extract transactions from text lines in ROC date format.
 
-    Pattern: 'YYY/MM/DD YYY/MM/DD AMOUNT CARD4 CURRENCY'
+    Pattern: 'YYY/MM/DD YYY/MM/DD [DESCRIPTION] AMOUNT CARD4 CURRENCY'.
     Merchant names are extracted via OCR from embedded images when
-    tesseract is available; otherwise falls back to empty string.
+    tesseract is available and inline text is absent; otherwise falls back
+    to inline text or an empty string.
     """
     items: list[TransactionItem] = []
-    for page in pages:
+    for page_number, page in enumerate(pages, start=1):
         text = page.extract_text() or ""
         merchant_images = _find_merchant_images(page)
         used_indices: set[int] = set()
-
-        for match in _RE_TRANSACTION_LINE_ROC.finditer(text):
-            merchant = _match_merchant_to_transaction(
-                merchant_images, page, used_indices
+        matches = list(_RE_TRANSACTION_LINE_ROC.finditer(text))
+        transaction_positions = (
+            page.search(
+                _RE_TRANSACTION_LINE_ROC,
+                regex=True,
+                return_chars=False,
+                return_groups=False,
             )
+            if merchant_images
+            else []
+        )
+        if merchant_images and len(matches) != len(transaction_positions):
+            logger.warning(
+                "CTBC ROC search position count mismatch: "
+                "page=%d, matches=%d, positions=%d",
+                page_number,
+                len(matches),
+                len(transaction_positions),
+            )
+
+        unmatched_rows = 0
+        for index, match in enumerate(matches):
+            transaction_position = (
+                transaction_positions[index]
+                if index < len(transaction_positions)
+                else None
+            )
+            inline_merchant = (match.group("description") or "").strip()
+            # Inline CTBC merchant text takes precedence over an image at the same row.
+            if inline_merchant:
+                merchant = inline_merchant
+            else:
+                used_count = len(used_indices)
+                merchant = _match_merchant_to_transaction(
+                    merchant_images, page, transaction_position, used_indices
+                )
+                if merchant_images and len(used_indices) == used_count:
+                    unmatched_rows += 1
             if _is_non_transaction_merchant(merchant):
                 logger.debug(
                     "跳過非交易行（已知標題）：merchant=%s, line=%s",
@@ -668,6 +717,15 @@ def _extract_transactions_roc(
             item = _parse_roc_transaction(match, merchant=merchant)
             if item is not None:
                 items.append(item)
+        unused_images = len(merchant_images) - len(used_indices)
+        if merchant_images and (unmatched_rows or unused_images):
+            logger.warning(
+                "CTBC ROC merchant image matching incomplete: page=%d, "
+                "unmatched_rows=%d, unused_images=%d",
+                page_number,
+                unmatched_rows,
+                unused_images,
+            )
     return items
 
 
@@ -678,11 +736,11 @@ def _parse_roc_transaction(
 ) -> TransactionItem | None:
     """Parse a single ROC-format transaction line."""
     try:
-        raw_trans = match.group(1)
-        raw_posting = match.group(2)
-        raw_amount = match.group(3)
-        card_last4 = match.group(4)
-        # group(5) is currency code (TW, US, etc.) -- not stored separately
+        raw_trans = match.group("trans_date")
+        raw_posting = match.group("posting_date")
+        raw_amount = match.group("amount")
+        card_last4 = match.group("card_last4")
+        # Currency code (TW, US, etc.) is not stored separately.
 
         ty, tm, td = raw_trans.split("/")
         trans_date = _roc_to_date(int(ty), int(tm), int(td))
@@ -692,7 +750,8 @@ def _parse_roc_transaction(
 
         # 退款保留為負數明細（與 refund_policy 一致）。ROC 行 regex 的金額僅含
         # 數字，故負數化完全依 OCR 商戶名是否為退款措辭判定（-abs 防重複負數化）。
-        merchant_name = normalize_ocr_merchant(merchant)
+        inline_merchant = (match.group("description") or "").strip()
+        merchant_name = normalize_ocr_merchant(inline_merchant or merchant)
         amount = parse_amount_cell(raw_amount)
         if is_refund_merchant(merchant_name):
             amount = -abs(amount)

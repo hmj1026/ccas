@@ -202,9 +202,10 @@ jobs:
       - name: Run e2e tests
         run: ../scripts/dev-test.sh --ci --suite e2e
 
-      - name: docker-entrypoint.sh unit tests
+      # Every tests/scripts/test_*.sh marked "# requires-backend-env".
+      - name: Shell script tests (backend environment)
         working-directory: ${{ github.workspace }}
-        run: ./tests/scripts/test_entrypoint.sh
+        run: bash tests/scripts/run_shell_tests.sh backend
 
   scripts-checks:
     name: Scripts & Env Sync Checks
@@ -222,26 +223,13 @@ jobs:
       - name: backend/docker-image SSOT sync
         run: ./scripts/sync-docker-image-assets.sh --check
 
-      - name: check-env.sh unit tests
-        run: ./tests/scripts/test_check_env.sh
-
       - name: CI tooling regression
         run: python3 -m unittest discover -s tests/scripts -p 'test_*.py'
 
-      - name: Pre-commit scope regression
-        run: bash tests/scripts/test_pre_commit.sh
-
-      - name: Pre-push ref filter regression
-        run: bash tests/scripts/test_pre_push.sh
-
-      - name: Hook setup worktree regression
-        run: bash tests/scripts/test_setup_hooks.sh
-
-      - name: Hook test isolation regression
-        run: bash tests/scripts/test_hook_test_isolation.sh
-
-      - name: host-services.sh unit tests
-        run: ./tests/scripts/test_host_services.sh
+      # Every tests/scripts/test_*.sh without the backend marker. A new test
+      # file is picked up here without editing this workflow.
+      - name: Shell script tests (standalone)
+        run: bash tests/scripts/run_shell_tests.sh standalone
 
   frontend-lint-test:
     needs: plan
