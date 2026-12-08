@@ -26,6 +26,7 @@ from ccas.api.schemas import (
     YearCompareItem,
     YearMetricLiteral,
 )
+from ccas.shared.payment_rows import exclude_payment_rows_condition
 from ccas.storage.database import get_db_session
 from ccas.storage.models import Bill, Transaction
 from ccas.storage.queries import fetch_bank_names
@@ -52,6 +53,11 @@ async def compare_banks(
     stmt = (
         select(Bill.bank_code, func.coalesce(func.sum(Transaction.amount), 0))
         .join(Transaction, Transaction.bill_id == Bill.id)
+        .where(
+            exclude_payment_rows_condition(
+                Bill.bank_code, Transaction.merchant, Transaction.amount
+            )
+        )
         .group_by(Bill.bank_code)
         .order_by(func.sum(Transaction.amount).desc())
     )
@@ -90,6 +96,11 @@ async def compare_years(
     stmt = (
         select(year_expr, agg)
         .join(Transaction, Transaction.bill_id == Bill.id)
+        .where(
+            exclude_payment_rows_condition(
+                Bill.bank_code, Transaction.merchant, Transaction.amount
+            )
+        )
         .group_by(year_expr)
         .order_by(year_expr.asc())
     )
@@ -132,6 +143,11 @@ async def top_merchants(
             func.count(Transaction.id).label("cnt"),
         )
         .join(Bill, Transaction.bill_id == Bill.id)
+        .where(
+            exclude_payment_rows_condition(
+                Bill.bank_code, Transaction.merchant, Transaction.amount
+            )
+        )
         .group_by(Transaction.merchant)
         .order_by(func.sum(Transaction.amount).desc())
         .limit(limit)

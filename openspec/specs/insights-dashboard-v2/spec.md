@@ -5,7 +5,7 @@ TBD - created by archiving change bills-management-and-insights. Update Purpose 
 ## Requirements
 ### Requirement: GET /api/analytics/compare/banks 銀行對比
 
-系統 SHALL 提供 `GET /api/analytics/compare/banks?year=&month=` 端點，回傳指定年月各銀行的金額與筆數（GROUP BY bank_code）。Response SHALL 為陣列：`[{bank_code, bank_name, total}, ...]`（`total` 為 NTD 整數元，不乘 100），按 total DESC 排序。
+系統 SHALL 提供 `GET /api/analytics/compare/banks?year=&month=` 端點，回傳指定年月各銀行的金額（GROUP BY bank_code）。Response SHALL 為陣列：`[{bank_code, bank_name, total}, ...]`（`total` 為 NTD 整數元，不乘 100），按 total DESC 排序。`total` SHALL 排除已辨識的帳單繳款列，退款仍以負數抵減。
 
 #### Scenario: 月度銀行對比
 
@@ -31,14 +31,14 @@ TBD - created by archiving change bills-management-and-insights. Update Purpose 
 - **WHEN** `GET /api/analytics/compare/years` 不帶 metric
 - **THEN** SHALL 回近 5 年總金額；若資料不足 5 年（如僅 2 年）則 SHALL 僅回實際有資料的年份
 
-#### Scenario: metric=count 改回筆數
+#### Scenario: 年度總額與筆數排除帳單繳款列
 
-- **WHEN** `GET /api/analytics/compare/years?metric=count`
-- **THEN** values SHALL 為各年交易筆數
+- **WHEN** `GET /api/analytics/compare/years?metric=total|count`
+- **THEN** `total` SHALL 為排除帳單繳款列後的各年交易總額，`count` SHALL 為排除帳單繳款列後的各年交易筆數
 
 ### Requirement: GET /api/analytics/top-merchants 商家排行
 
-系統 SHALL 提供 `GET /api/analytics/top-merchants?limit=&period=year|month&offset_months=` 端點，回傳指定 period 內金額最高的商家排行（GROUP BY description）。預設 limit=10、period=month、offset_months=0（當月）。Response 為 `[{merchant, total, count}, ...]`（`total` 為 NTD 整數元，不乘 100）。
+系統 SHALL 提供 `GET /api/analytics/top-merchants?limit=&period=year|month&offset_months=` 端點，回傳指定 period 內金額最高的商家排行（GROUP BY description）。預設 limit=10、period=month、offset_months=0（當月）。Response 為 `[{merchant, total, count}, ...]`（`total` 為 NTD 整數元，不乘 100）；`total` 與 `count` SHALL 都排除已辨識的帳單繳款列，退款仍以負數影響商家總額。
 
 #### Scenario: 預設取當月 top 10
 
