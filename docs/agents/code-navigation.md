@@ -3,6 +3,8 @@
 This project is indexed by GitNexus as **ccas**. Use the GitNexus MCP tools to understand code, assess impact, and navigate safely; index statistics are intentionally not cached in this file.
 
 > If any GitNexus tool warns the index is stale, run `npx gitnexus analyze --no-stats --skip-agents-md` in terminal first.
+>
+> The MCP server reads the index of the main checkout. The `post-merge` hook (`scripts/post-merge.sh`, installed by `scripts/setup-hooks.sh`) refreshes it in the background after every merge or pull there; its output goes to `.git/gitnexus-refresh.log`. Running `analyze` inside a linked worktree does not update what the MCP tools see. Set `REFRESH_GITNEXUS=0` to skip the refresh for one command.
 
 ## Recommended Checks
 
