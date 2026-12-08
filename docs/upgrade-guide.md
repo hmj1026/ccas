@@ -580,8 +580,7 @@ force 重新解析。
 **適用對象**：v0.3.x 升級至 v0.4.0。
 
 **新增功能**：
-- 退款 / 沖銷明細統一跨行偵測（`ccas.parser.refund_utils`）；前期帳單繳款列另由
-  `ccas.shared.payment_rows` 精確辨識，不改變退款分類
+- 退款 / 沖銷明細統一跨行偵測（`ccas.parser.refund_utils`）
 - OAuth credentials（`token.json` / `credentials.json`）**現已於磁碟上以 Fernet + `master.key` 加密存放**（非明文）
 - 原子寫入保護（PDF 解密、staged 檔、機密寫入皆採 temp→`os.replace`）
 - 登入端點速率限制

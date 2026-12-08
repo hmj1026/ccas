@@ -5,7 +5,7 @@ TBD - created by archiving change harden-bill-parsing-pipeline. Update Purpose a
 ## Requirements
 ### Requirement: 解析結果攜帶方法與信心欄位
 
-系統 SHALL 讓 `ParseResult`（及其序列化後的帳單資料）攜帶 `parse_method`（值為 `rules`｜`ocr`｜`llm`）與 `parse_confidence`（0.0～1.0 浮點數）欄位。OCR/LLM 候選共用 `0.85` 作為「信心足夠」的固定契約閾值，只有 `parse_confidence >= 0.85` 且 `needs_review=False` 的候選可成為最終結果；現行 rules intake 不執行這項品質評估。適用交叉檢查的 `check_score = 通過檢查數 / 適用檢查總數`（有交易時檢查非帳單繳款列的明細加總、可判定時檢查日期區間、有末四碼時檢查格式；日期與卡號檢查仍涵蓋全部交易；沒有適用檢查時為 `1.0`）。評分 SHALL 以小數點後兩位的 decimal `ROUND_HALF_UP` 規則計算 `field_score = 有效必要帳單欄位數 / 4`（`bank_code`、`billing_month`、`total_amount`、`due_date`）與 `0.7 * field_score + 0.3 * check_score`。帳單繳款列依共享的銀行、修剪後完整商家文字與負金額判定表排除於明細加總；退款仍以負數抵減加總。必要欄位或適用交叉檢查無法通過時仍須標記 `needs_review` 與原因。規則解析的 `ParseResult` SHALL 維持 `parse_method="rules"`、`parse_confidence=1.0` 預設值。
+系統 SHALL 讓 `ParseResult`（及其序列化後的帳單資料）攜帶 `parse_method`（值為 `rules`｜`ocr`｜`llm`）與 `parse_confidence`（0.0～1.0 浮點數）欄位。所有路徑共用 `0.85` 作為「信心足夠」的固定契約閾值：只有 `parse_confidence >= 0.85` 且 `needs_review=False` 的候選可成為最終結果。信心分數 SHALL 以可重現的欄位證據計算：`field_score = 有效必要帳單欄位數 / 4`（`bank_code`、`billing_month`、`total_amount`、`due_date`），`check_score = 通過的適用交叉檢查數 / 適用交叉檢查總數`（適用檢查包含有交易時的明細加總、可判定時的日期區間與有末四碼時的格式；沒有適用檢查時為 `1.0`），最後以小數點後兩位的 decimal `ROUND_HALF_UP` 規則四捨五入 `0.7 * field_score + 0.3 * check_score`；必要欄位或交叉檢查無法通過時仍須依結果標記 `needs_review` 與原因。既有規則解析（未經 OCR／LLM）在所有必要欄位及交叉檢查通過時 SHALL 產生 `parse_method="rules"`、`parse_confidence=1.0` 作為預設值。明細加總 SHALL 排除帳單繳款列：僅當銀行代碼、修剪後完整商家文字及負金額符合共享判定表時，才識別為帳單繳款列。退款仍以負數計入明細加總；日期區間與卡號格式檢查仍涵蓋全部交易。
 
 #### Scenario: 既有規則解析的預設值
 

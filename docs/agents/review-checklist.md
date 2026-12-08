@@ -33,7 +33,7 @@ Action: read each commit message. Report any that has a subject line only, or wh
 
 Trigger: the diff changes which rows or values a parser emits, for example it stores a row kind that was skipped before.
 
-Action: inspect the actual consumers: the spending sums in `backend/src/ccas/storage/queries.py`, `backend/src/ccas/services/category_spending.py`, and `backend/src/ccas/api/routers/analytics_v2.py`, plus the parse-quality assessment in `backend/src/ccas/parser/result.py`. The assessment runs on OCR/LLM candidates; rules-path results are not assessed by intake. Confirm recognized payment rows are excluded from spending sums and the assessment's amount sum, while refunds still reduce totals and date/card checks still cover every row. Payment rows remain in parser output for transaction lists and reconciliation. Report `needs_review` and reasons for the applicable OCR/LLM candidate; a correctly parsed statement should not be flagged only because it contains a payment row.
+Action: find what consumes that output and check each consumer against the new rows. The consumers today are the spending sums (`backend/src/ccas/storage/queries.py`, `backend/src/ccas/services/category_spending.py`, `backend/src/ccas/api/routers/analytics_v2.py`), which add up Transaction amounts, and the parse-quality assessment (`assess_parse_result` in `backend/src/ccas/parser/result.py`), which runs on OCR/LLM candidates only and compares the Transaction sum with the statement total. Report any consumer whose result changes because of the new rows unless the diff handles it. A row that is neither spending nor a refund, such as a payment of the previous statement, belongs in `backend/src/ccas/shared/payment_rows.py`.
 
 ## Task briefs
 

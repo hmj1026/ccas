@@ -41,7 +41,7 @@ TBD - created by archiving change add-sinopac-bank-support. Update Purpose after
 
 ### Requirement: parse 提取交易明細
 
-`SinopacV1Parser.parse()` SHALL 將已辨識的消費、退款、回饋及繳款交易列保留在 `ParseResult.transactions`。現有 `_is_refund_row` 關鍵字與負值判斷 SHALL 將退款／回饋／自扣列的金額正規化為負數，不得因此丟棄交易列；此行為不變。帳單繳款列仍供交易列表與對帳使用，消費彙總及適用的解析品質加總則依共享 payment-row 判定排除。
+`SinopacV1Parser.parse()` SHALL 從永豐帳單 PDF 提取所有**消費**交易明細，並 MUST NOT 將退款、退費、沖銷、取消授權等負值或回補類行納入 `ParseResult.transactions`。退款行的識別 SHALL 以「merchant 前綴或全字命中 refund keyword」或「amount < 0」或「原始行首含 `(-)` / 全形 `－` 標記」任一條件成立為判準。
 
 #### Scenario: 成功提取多筆消費
 
@@ -58,23 +58,23 @@ TBD - created by archiving change add-sinopac-bank-support. Update Purpose after
 - **WHEN** parser 處理該行
 - **THEN** `transactions` SHALL 包含 `merchant="SHOP TOKYO"`、`amount=1234` 且 `card_last4` 為 `None` 的 `TransactionItem`
 
-#### Scenario: 退款 keyword 行保留為負數交易
+#### Scenario: 退款 keyword 行被過濾
 
-- **GIVEN** PDF 文字含有效交易列 `"05/10 05/11 退款-網路購物 1,234"`
+- **GIVEN** PDF 文字含 `"05/10 退款-網路購物 -1,234"`
 - **WHEN** parser 處理該行
-- **THEN** 該 row SHALL 出現在 `transactions` 且 `amount=-1234`
+- **THEN** 該 row SHALL NOT 出現在 `transactions`
 
-#### Scenario: 負金額行保留為負數交易
+#### Scenario: 負金額行被過濾
 
-- **GIVEN** PDF 文字含有效交易列 `"05/12 05/13 7-ELEVEN -120"`
+- **GIVEN** PDF 文字含 `"05/12 7-ELEVEN -120"`
 - **WHEN** parser 處理該行
-- **THEN** 該 row SHALL 出現在 `transactions` 且 `amount=-120`
+- **THEN** 該 row SHALL NOT 出現在 `transactions`
 
-#### Scenario: 行首負號標記保留為負數交易
+#### Scenario: 行首 `(-)` 標記行被過濾
 
-- **GIVEN** `_is_refund_row` 收到 raw line `"-05/15 XX商店 500"`
+- **GIVEN** PDF 文字含 `"(-)05/15 XX商店 500"`
 - **WHEN** parser 處理該行
-- **THEN** 該列若被交易版面解析，SHALL 保留在 `transactions` 並以負數金額表示
+- **THEN** 該 row SHALL NOT 出現在 `transactions`
 
 #### Scenario: 正常消費不被誤殺
 
