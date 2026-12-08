@@ -639,6 +639,19 @@ UBOT_REAL_SUMMARY_TEXT = (
     "6,850 115/07/28 止\n"
 )
 
+# De-identified November real-layout summary extracted from the issue evidence.
+UBOT_REAL_NOVEMBER_SUMMARY_TEXT = (
+    "親愛的王○○卡友您好!\n"
+    "以下為您11月份之信用卡消費帳單：\n"
+    "8,350 8,350 6,204,917 優惠注意事項\n"
+    "115/12/12 已申請自動轉帳\n"
+    "115/11/27 3.4% 起\n"
+    "5,140 3,820\n"
+    "5,140 6.80% 起\n"
+    "8,350 116/05/28 止\n"
+    "[帳號省略] 聯邦銀行/[帳號省略]\n"
+)
+
 # Marker-degraded real summary: missing the `以下為您XX月份` marker but still
 # carries the closing-date row (`115/01/27 2.1% 起`). The parser must fall back
 # to the closing-date month instead of raising an opaque ParseError.

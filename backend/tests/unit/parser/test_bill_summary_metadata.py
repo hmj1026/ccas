@@ -128,8 +128,8 @@ def _replace_page_texts(
             UbotV1Parser(),
             (UBOT_REAL_SUMMARY_TEXT, UBOT_REAL_TRANSACTIONS_TEXT),
             None,
-            None,
-            id="ubot-interest-rate-row-is-not-a-closing-date",
+            date(2026, 1, 27),
+            id="ubot-interest-rate-row-closing-date",
         ),
     ],
 )
