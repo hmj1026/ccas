@@ -52,25 +52,39 @@ fi
 LOCK_DIR="$GIT_DIR_PATH/gitnexus-refresh.lock"
 LOG_FILE="$GIT_DIR_PATH/gitnexus-refresh.log"
 
-if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-    holder="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
-    if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
-        echo "post-merge: GitNexus index refresh already running (pid $holder); skipped." >&2
-        exit 0
-    fi
-    # The process that took the lock is gone; take it over.
-    rm -rf "$LOCK_DIR"
-    mkdir "$LOCK_DIR" 2>/dev/null || exit 0
-fi
-
 # git exports GIT_DIR and friends to hooks. The analyzer runs git itself and
-# must resolve the repository from its working directory.
+# must resolve the repository from its working directory. Done before the lock
+# is taken so nothing slow sits between taking it and recording its owner.
 # shellcheck disable=SC2046
 unset $(git rev-parse --local-env-vars)
 
+# The lock is a directory (mkdir is atomic) holding the pid of the background
+# refresh. A lock without a pid belongs to a hook that is starting right now,
+# unless it is over a minute old. A lock is stale when its pid is dead; it is
+# taken over by renaming it away, which only one contender can do.
+acquire_lock() {
+    local holder stale
+    mkdir "$LOCK_DIR" 2>/dev/null && return 0
+    holder="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+    if [ -n "$holder" ]; then
+        if kill -0 "$holder" 2>/dev/null; then
+            return 1
+        fi
+    elif [ -z "$(find "$LOCK_DIR" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
+        return 1
+    fi
+    stale="$LOCK_DIR.stale.$$"
+    mv "$LOCK_DIR" "$stale" 2>/dev/null || return 1
+    rm -rf "$stale"
+    mkdir "$LOCK_DIR" 2>/dev/null
+}
+
+if ! acquire_lock; then
+    echo "post-merge: GitNexus index refresh already running; skipped." >&2
+    exit 0
+fi
+
 (
-    # $BASHPID needs bash 4; macOS ships 3.2. A child's $PPID is this subshell.
-    sh -c 'echo "$PPID"' > "$LOCK_DIR/pid"
     trap 'rm -rf "$LOCK_DIR"' EXIT
     "${ANALYZE[@]}" analyze --no-stats --skip-agents-md
     status=$?
@@ -78,6 +92,9 @@ unset $(git rev-parse --local-env-vars)
         echo "post-merge: gitnexus analyze exited $status"
     fi
 ) > "$LOG_FILE" 2>&1 < /dev/null &
+# $! is the background subshell. If it has already finished and removed the
+# lock, the write fails and there is nothing left to record.
+printf '%s\n' "$!" > "$LOCK_DIR/pid" 2>/dev/null || true
 disown 2>/dev/null || true
 
 echo "post-merge: GitNexus index refresh started in the background (log: $LOG_FILE)"
