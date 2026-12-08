@@ -112,6 +112,8 @@ Parser 對外只需要 `BankParser.can_parse()` 與 `BankParser.parse()`，回�
 
 解析流程會先依 `bank_configs.active_parser_version` 排候選，再以 `can_parse()` 判斷格式，成功後才建立資料庫資料。每筆 PDF 的同步解析工作放入 thread，並受 `PDF_PARSE_TIMEOUT_SECONDS` 保護；逾時會標成 `parse_failed`，worker 可繼續下一筆。
 
+`assess_parse_result()` 為 OCR/LLM 候選執行解析品質檢查；規則 parser 的 intake 路徑目前不執行這項評估。明細加總只計入非帳單繳款列，日期區間與卡號末四碼檢查仍涵蓋全部交易。已辨識的帳單繳款列仍保留在 `Transaction`。
+
 Ingestor 同時支援兩種帳單來源：一般 Gmail MIME PDF attachment，以及從 Gmail HTML 內連結觸發的 web-fetch。web-fetch 目前實作 FUBON，透過 fetcher registry、銀行登入憑證、captcha OCR／可選 LLM fallback 取得 PDF；來源記錄在 `staged_attachments.source_type`。
 
 兩種來源共用 `ingestor.lifecycle` 的逐筆持久化：去重、舊資料 part-id 回填、取得
@@ -177,7 +179,7 @@ metadata。Agent 只序列化安全 `payload`，不包含 PDF 路徑或可用性
 的 `min_payment` 與 `closing_date`，未知時輸出 NULL。
 
 消費類別統計由 `services/category_spending.py` 決定：依帳單月份歸期、未分類歸入預設
-消費類別、退款以負數相抵為交易淨額。網頁 `/api/analytics/categories`、
+消費類別、退款以負數相抵為交易淨額，已辨識的帳單繳款列則不計入消費總和。網頁 `/api/analytics/categories`、
 `/categories/compare` 與 Telegram `/category` 只是呈現層 adapter。銀行應繳總額
 （趨勢、銀行比較）仍以 `Bill.total_amount` 加總，屬於不同指標。
 
@@ -194,7 +196,7 @@ CLI 與 MCP tool 透過 `services.query_outcome.require_tool_result()` 共用人
 
 預算查詢、本期單筆查詢與排程共用 `budget_assessment.assess_budgets()`，按帳單月份
 批次彙總消費，並以整數交叉相乘判斷閾值；顯示百分比的取整不影響達標判斷。
-退款抵減且允許負淨消費；非正額預算顯示 0% 且不達標。查詢仍包含停用預算，
+退款抵減且允許負淨消費，已辨識的帳單繳款列不計入彙總；非正額預算顯示 0% 且不達標。查詢仍包含停用預算，
 排程只處理啟用且金額為正的預算。告警兩階（設定閾值、100%）、去重與傳送由
 排程持有；未通知紀錄只有目前仍達精確門檻才補推，既有紀錄不回溯刪除。
 

@@ -19,7 +19,7 @@ TBD - created by archiving change harden-bill-parsing-pipeline. Update Purpose a
 
 ### Requirement: LLM 輸出需通過 schema 與交叉檢查才可採用
 
-系統 SHALL 讓 LLM 參考路徑的輸出先通過 `parse-result-schema` 定義的 schema 驗證，再通過交叉檢查（明細加總 vs 帳單欄位、日期區間合理性、末四碼格式），並且必須滿足全域採用閘門：`parse_confidence >= 0.85` 且 `needs_review=False`。任一項未通過，該輸出 SHALL 保留為候選、不得寫入 `Bill`/`Transaction` 正式欄位，並只能標記為 `needs_review`。
+系統 SHALL 讓 LLM 參考路徑的輸出先通過 `parse-result-schema` 定義的 schema 驗證，再通過交叉檢查（排除帳單繳款列後的明細加總 vs 帳單欄位、日期區間合理性、末四碼格式；日期與卡號檢查仍涵蓋全部交易），並且必須滿足全域採用閘門：`parse_confidence >= 0.85` 且 `needs_review=False`。任一項未通過，該輸出 SHALL 保留為候選、不得寫入 `Bill`/`Transaction` 正式欄位，並只能標記為 `needs_review`。帳單繳款列依 `ccas.shared.payment_rows` 的精確銀行、商家與負金額條件辨識；退款仍抵減加總。
 
 #### Scenario: LLM 輸出通過驗證
 

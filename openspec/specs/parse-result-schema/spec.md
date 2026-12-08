@@ -5,7 +5,7 @@ TBD - created by archiving change harden-bill-parsing-pipeline. Update Purpose a
 ## Requirements
 ### Requirement: 解析結果攜帶方法與信心欄位
 
-系統 SHALL 讓 `ParseResult`（及其序列化後的帳單資料）攜帶 `parse_method`（值為 `rules`｜`ocr`｜`llm`）與 `parse_confidence`（0.0～1.0 浮點數）欄位。所有路徑共用 `0.85` 作為「信心足夠」的固定契約閾值：只有 `parse_confidence >= 0.85` 且 `needs_review=False` 的候選可成為最終結果。信心分數 SHALL 以可重現的欄位證據計算：`field_score = 有效必要帳單欄位數 / 4`（`bank_code`、`billing_month`、`total_amount`、`due_date`），`check_score = 通過的適用交叉檢查數 / 適用交叉檢查總數`（適用檢查包含有交易時的明細加總、可判定時的日期區間與有末四碼時的格式；沒有適用檢查時為 `1.0`），最後以小數點後兩位的 decimal `ROUND_HALF_UP` 規則四捨五入 `0.7 * field_score + 0.3 * check_score`；必要欄位或交叉檢查無法通過時仍須依結果標記 `needs_review` 與原因。既有規則解析（未經 OCR／LLM）在所有必要欄位及交叉檢查通過時 SHALL 產生 `parse_method="rules"`、`parse_confidence=1.0` 作為預設值。
+系統 SHALL 讓 `ParseResult`（及其序列化後的帳單資料）攜帶 `parse_method`（值為 `rules`｜`ocr`｜`llm`）與 `parse_confidence`（0.0～1.0 浮點數）欄位。所有路徑共用 `0.85` 作為「信心足夠」的固定契約閾值：只有 `parse_confidence >= 0.85` 且 `needs_review=False` 的候選可成為最終結果。信心分數 SHALL 以可重現的欄位證據計算：`field_score = 有效必要帳單欄位數 / 4`（`bank_code`、`billing_month`、`total_amount`、`due_date`），`check_score = 通過的適用交叉檢查數 / 適用交叉檢查總數`（適用檢查包含有交易時的明細加總、可判定時的日期區間與有末四碼時的格式；沒有適用檢查時為 `1.0`），最後以小數點後兩位的 decimal `ROUND_HALF_UP` 規則四捨五入 `0.7 * field_score + 0.3 * check_score`；必要欄位或交叉檢查無法通過時仍須依結果標記 `needs_review` 與原因。既有規則解析（未經 OCR／LLM）在所有必要欄位及交叉檢查通過時 SHALL 產生 `parse_method="rules"`、`parse_confidence=1.0` 作為預設值。明細加總 SHALL 排除帳單繳款列：僅當銀行代碼、修剪後完整商家文字及負金額符合共享判定表時，才識別為帳單繳款列。退款仍以負數計入明細加總；日期區間與卡號格式檢查仍涵蓋全部交易。
 
 #### Scenario: 既有規則解析的預設值
 
@@ -26,10 +26,15 @@ TBD - created by archiving change harden-bill-parsing-pipeline. Update Purpose a
 
 系統 SHALL 讓解析信心低於 `0.85`、或未通過交叉檢查的結果帶有 `needs_review=True` 與非空的 `review_reasons[]`，每個原因為可讀的字串描述。
 
-#### Scenario: 交叉檢查失敗附帶原因
+#### Scenario: 非帳單繳款列的明細加總不符時附帶原因
 
-- **WHEN** 解析結果的明細加總與帳單總額欄位不一致
+- **WHEN** 排除帳單繳款列後的解析明細加總與帳單總額欄位不一致
 - **THEN** 該筆結果 SHALL 帶有 `needs_review=True`，且 `review_reasons[]` SHALL 包含描述此不一致的原因字串
+
+#### Scenario: 只有帳單繳款列且總額為零
+
+- **WHEN** 解析結果只有負數帳單繳款列且帳單總額為 `0`
+- **THEN** 明細加總檢查 SHALL 通過，該檢查不得單獨造成 `needs_review=True`
 
 #### Scenario: 通過所有檢查的結果不需審查
 

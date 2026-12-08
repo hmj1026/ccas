@@ -8,6 +8,14 @@ Trigger: the diff changes the behavior of a script, a hook, an endpoint path, or
 
 Action: search all tracked docs and code comments for mentions of it. Check each mention against the new behavior. Report any that still describe the old behavior.
 
+Dated records are not stale descriptions. A release note for a past version, a findings log, or an archived change describes what was true or observed then. Report a diff that rewrites one to match current behavior.
+
+## Scope of doc and spec edits
+
+Trigger: the diff edits `GLOSSARY.md`, `openspec/specs/`, or a doc the task did not name.
+
+Action: check each such edit against the task. Report an edit that renames an existing glossary term, that changes a spec statement the task did not need to change, or that writes current behavior into a spec where the maintainer has not decided that the behavior is intended. A spec that is wrong for a reason outside the task is reported as a follow-up, not corrected in passing.
+
 ## Match lists
 
 Trigger: the diff adds strings that production code compares input against, such as labels, keywords, or header names.
@@ -29,6 +37,18 @@ Trigger: the diff arrives as commits to be merged.
 
 Action: read each commit message. Report any that has a subject line only, or whose body restates what changed without saying why the change was needed.
 
+## Downstream checks
+
+Trigger: the diff changes which rows or values a parser emits, for example it stores a row kind that was skipped before.
+
+Action: find what consumes that output and check each consumer against the new rows. The consumers today are the spending sums (`backend/src/ccas/storage/queries.py`, `backend/src/ccas/services/category_spending.py`, `backend/src/ccas/api/routers/analytics_v2.py`), which add up Transaction amounts, and the parse-quality assessment (`assess_parse_result` in `backend/src/ccas/parser/result.py`), which runs on OCR/LLM candidates only and compares the Transaction sum with the statement total. Report any consumer whose result changes because of the new rows unless the diff handles it. A row that is neither spending nor a refund, such as a payment of the previous statement, belongs in `backend/src/ccas/shared/payment_rows.py`.
+
 ## Task briefs
 
-When a brief lists docs to update, add "and any other doc that describes this behavior" to the list.
+When a brief lists docs to update, add "and any other doc that describes this behavior as current" to the list, and say that dated records (past release notes, findings logs) and specs outside the task stay untouched.
+
+Before posting a brief, check each acceptance criterion against the current code:
+
+- Run the input the criterion describes. A criterion that says a case "still parses" or "still passes" must be true today; if it is not, the brief is asking for new behavior and must say so.
+- Read the criteria together. "X stays unchanged" and a criterion that needs X to change cannot both stand.
+- Every factual claim about the input (which column a value is in, what a code means) must be shown by the evidence in the issue. Put a claim the evidence does not show to the maintainer as a question before dispatch, not into the brief as fact.

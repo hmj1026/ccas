@@ -324,6 +324,44 @@ EXPECTED_CATHAY_REAL_NEW_MONTH = "2026-03"
 EXPECTED_CATHAY_REAL_NEW_TOTAL = 1067
 EXPECTED_CATHAY_REAL_NEW_DUE = date(2026, 4, 1)
 
+# 去識別化的 2026-11 新版短日期帳單交易區（issue #179）。
+CATHAY_SHORT_DATE_TRANSACTIONS_TEXT = (
+    "消費日 交易說明 新臺幣金額 幣別 外幣金額 折算日\n"
+    "起息日 後四碼 後四碼 國家\n"
+    "上期帳單總額 4,160\n"
+    "11/03 11/03 本行自動扣繳 -4,160\n"
+    "繳款小計 -4,160\n"
+    "10/18 10/20 某某ＯＵＴＬＥＴ（餐廳 2,350 0000 0000 TW TWD\n"
+    "10/30 11/13 國外交易手續費 -SHOPAA 25 0000\n"
+    "10/30 11/02 SHOPSTORE* SHOPAA SUB 3,140 0000 0000 US TWD 3,150.00 10/30\n"
+    "10/31 11/13 國外交易手續費 -STORE. 6 0000\n"
+    "10/31 11/02 STORE.COM/BILL 720 0000 IE TWD 680.00 11/01\n"
+    "11/01 11/13 國外交易手續費 -STORE. 2 0000\n"
+    "11/01 11/02 STORE.COM/BILL 80 0000 IE TWD 48.00 11/01\n"
+    "11/01 11/13 國外交易手續費 -SHOPBB 4 0000\n"
+    "11/01 11/03 SHOPAA . SHOPBB 540 0000 US USD 6.50 11/01\n"
+    "11/05 11/13 國外交易手續費 -SHOPCC 8 0000\n"
+    "11/05 11/06 SHOPCC *SHOPAAA SUBSCR 610 0000 0000 US USD 19.00 11/05\n"
+    "正卡本期消費 7,485\n"
+    "本期應繳總額 7,485\n"
+)
+
+# 去識別化的同張帳單繳款單文字；cid 與方框行保留原有順序（issue #179）。
+CATHAY_SHORT_DATE_PAYMENT_SLIP_TEXT = (
+    "7,485\n"
+    "(cid:000)(cid:000)...\n"
+    "$1,250元\n"
+    "(cid:000)(cid:000)...\n"
+    "□\n"
+    "新臺幣最低應繳\n"
+    "王○○\n"
+    "$7,485元\n"
+    "(cid:000)(cid:000)...\n"
+    "□\n"
+    "新臺幣應繳總額\n"
+    "115/12/01\n"
+)
+
 # Ancient（106年3月）：無「國泰」字串，僅「多利金」標記
 CATHAY_REAL_ANCIENT_TEXT = (
     "親愛的 王小明 客戶您好\n"
@@ -599,6 +637,19 @@ UBOT_REAL_SUMMARY_TEXT = (
     "5,839 8,000\n"
     "5,839 3.19% 起\n"
     "6,850 115/07/28 止\n"
+)
+
+# De-identified November real-layout summary extracted from the issue evidence.
+UBOT_REAL_NOVEMBER_SUMMARY_TEXT = (
+    "親愛的王○○卡友您好!\n"
+    "以下為您11月份之信用卡消費帳單：\n"
+    "8,350 8,350 6,204,917 優惠注意事項\n"
+    "115/12/12 已申請自動轉帳\n"
+    "115/11/27 3.4% 起\n"
+    "5,140 3,820\n"
+    "5,140 6.80% 起\n"
+    "8,350 116/05/28 止\n"
+    "[帳號省略] 聯邦銀行/[帳號省略]\n"
 )
 
 # Marker-degraded real summary: missing the `以下為您XX月份` marker but still

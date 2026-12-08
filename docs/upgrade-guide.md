@@ -14,7 +14,7 @@
 cd ~/ccas    # 你 docker-compose.yml 所在的目錄
 
 # 1) 修改 .env 的版本
-sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.15.1/' .env
+sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.15.2/' .env
 
 # 2) 拉新 image 並重啟
 docker compose -f docker-compose.yml pull
@@ -79,7 +79,7 @@ if uv run --directory backend --no-sync supervisorctl \
 fi
 
 git fetch --tags
-git checkout v0.15.1    # 改成目標 tag
+git checkout v0.15.2    # 改成目標 tag
 
 cd backend
 uv sync --frozen --extra supervisor
@@ -112,7 +112,7 @@ cd ..
 [`non-docker-agent-host.md`](non-docker-agent-host.md) 與
 [`non-docker-host-services.md`](non-docker-host-services.md)。
 `host-services.sh` 不會跑 alembic；有 schema 變更時先在 `backend/` 執行
-`uv run alembic upgrade head`。v0.15.0 含資料庫 schema 變更（`bills` 表新增可空的 `min_payment` 與 `closing_date`）；v0.15.1 與 v0.14.1 無 schema 變更。自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表；v0.15.0 新增帳單繳款摘要欄位）。
+`uv run alembic upgrade head`。v0.15.0 含資料庫 schema 變更（`bills` 表新增可空的 `min_payment` 與 `closing_date`）；v0.15.2、v0.15.1 與 v0.14.1 無 schema 變更。自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表；v0.15.0 新增帳單繳款摘要欄位）。
 
 升級後**不必**重跑 seed 命令，但重跑無害：已初始化的資料庫升級時沿用既有資料；只有
 全新資料庫（migration 後資料表為空）必須執行一次 `./scripts/host-services.sh bootstrap`。
@@ -134,6 +134,23 @@ CCAS 採 [SemVer](https://semver.org/)：
 | Major（`v0.x.x` → `v1.0.0`） | 可能 breaking change；release notes 會明示 | 升級前**閱讀 release notes**、備份 |
 
 每次 release 的詳細 changelog 見 [GitHub Releases](https://github.com/<owner>/ccas/releases)。
+
+---
+
+## v0.15.2（Patch）— 2026-12-08 — 國泰／聯邦 parser 與消費彙總修正
+
+**適用對象**：v0.15.1 升級至 v0.15.2。無資料庫 schema 變更，不需執行 migration。建議已部署 v0.15.1 的使用者升級，以修正國泰／聯邦帳單解析與儀表板消費總額計算。
+
+**Parser：國泰、聯邦（#181、#182）**：
+- 聯邦（UBOT）：萃取結帳日；修正跨年帳單日期 fallback。
+- 國泰（CATHAY）：正確解析繳款列與手續費列；維持 parser review 保證；文件補充最低應繳支援。
+
+**彙總與文件（#183、#184）**：
+- 消費／預算彙總排除繳款列，避免重複計入支出。
+- Agent review checklist 與 payment row 測試範圍文件更新。
+
+**開發體驗（#185、#186）**：
+- 主 checkout merge 後自動刷新 GitNexus 索引（本地 agent 工作流；不影響執行期 image 行為）。
 
 ---
 

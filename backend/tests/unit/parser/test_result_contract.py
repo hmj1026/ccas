@@ -79,6 +79,97 @@ def test_cross_check_failure_requires_review() -> None:
     )
 
 
+def test_payment_row_is_excluded_when_remaining_transactions_match_total() -> None:
+    result = _result(
+        bank_code="CATHAY",
+        total_amount=130,
+        transactions=(
+            TransactionItem(
+                trans_date=date(2026, 3, 8),
+                merchant="本行自動扣繳",
+                amount=-30,
+            ),
+            TransactionItem(trans_date=date(2026, 3, 9), merchant="全聯", amount=100),
+            TransactionItem(
+                trans_date=date(2026, 3, 10), merchant="便利商店", amount=50
+            ),
+            TransactionItem(
+                trans_date=date(2026, 3, 11), merchant="退款商店", amount=-20
+            ),
+        ),
+    )
+
+    assessment = finalize_parse_result(result, method="ocr")
+
+    assert assessment.needs_review is False
+    assert assessment.review_reasons == ()
+
+
+def test_payment_row_does_not_hide_a_mismatch_in_the_remaining_transactions() -> None:
+    result = _result(
+        bank_code="CATHAY",
+        total_amount=131,
+        transactions=(
+            TransactionItem(
+                trans_date=date(2026, 3, 8),
+                merchant="本行自動扣繳",
+                amount=-30,
+            ),
+            TransactionItem(trans_date=date(2026, 3, 9), merchant="全聯", amount=100),
+            TransactionItem(
+                trans_date=date(2026, 3, 10), merchant="便利商店", amount=50
+            ),
+            TransactionItem(
+                trans_date=date(2026, 3, 11), merchant="退款商店", amount=-20
+            ),
+        ),
+    )
+
+    assessment = finalize_parse_result(result, method="ocr")
+
+    assert assessment.needs_review is True
+    assert "交易明細加總與帳單總額不一致" in assessment.review_reasons
+
+
+def test_same_payment_text_under_another_bank_still_counts_in_sum_check() -> None:
+    result = _result(
+        bank_code="CTBC",
+        total_amount=100,
+        transactions=(
+            TransactionItem(
+                trans_date=date(2026, 3, 8),
+                merchant="本行自動扣繳",
+                amount=-30,
+            ),
+            TransactionItem(trans_date=date(2026, 3, 9), merchant="全聯", amount=100),
+        ),
+    )
+
+    assessment = finalize_parse_result(result, method="ocr")
+
+    assert assessment.needs_review is True
+    assert "交易明細加總與帳單總額不一致" in assessment.review_reasons
+
+
+def test_only_payment_row_with_zero_total_passes_sum_check() -> None:
+    result = _result(
+        bank_code="CATHAY",
+        total_amount=0,
+        transactions=(
+            TransactionItem(
+                trans_date=date(2026, 3, 8),
+                merchant="本行自動扣繳",
+                amount=-30,
+            ),
+        ),
+    )
+
+    assessment = finalize_parse_result(result, method="ocr")
+
+    assert assessment.needs_review is False
+    assert assessment.review_reasons == ()
+
+
 def test_cathay_nonzero_total_without_transactions_requires_review() -> None:
     result = finalize_parse_result(
         _result(bank_code="CATHAY", transactions=()), method="rules"

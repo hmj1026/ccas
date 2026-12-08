@@ -24,6 +24,7 @@ from .conftest import (
     EXPECTED_UBOT_TOTAL_AMOUNT,
     UBOT_FIRST_PAGE_TEXT,
     UBOT_NON_UBOT_PAGE_TEXT,
+    UBOT_REAL_NOVEMBER_SUMMARY_TEXT,
     UBOT_REAL_SUMMARY_MISSING_MONTH_MARKER_TEXT,
     UBOT_REAL_SUMMARY_TEXT,
     UBOT_REAL_TRANSACTIONS_TEXT,
@@ -41,6 +42,16 @@ def _make_parser():
     from ccas.parser.banks.ubot_v1 import UbotV1Parser
 
     return UbotV1Parser()
+
+
+def _parse_summary_text(parser, text: str):
+    mock_pdf = MagicMock()
+    mock_pdf.pages = [make_mock_page(text)]
+    mock_pdf.__enter__.return_value = mock_pdf
+    mock_pdf.__exit__.return_value = False
+
+    with patch("ccas.parser.banks.ubot_v1.pdfplumber.open", return_value=mock_pdf):
+        return parser.parse("synthetic-statement.pdf")
 
 
 # -- _identify tests --
@@ -488,6 +499,55 @@ class TestParse:
 
 
 class TestRealPdfFormat:
+    def test_parse_extracts_november_closing_date_from_rate_row(self):
+        result = _parse_summary_text(_make_parser(), UBOT_REAL_NOVEMBER_SUMMARY_TEXT)
+
+        assert result.billing_month == "2026-11"
+        assert result.total_amount == 8350
+        assert result.due_date == date(2026, 12, 12)
+        assert result.closing_date == date(2026, 11, 27)
+        assert result.min_payment is None
+
+    def test_parse_without_rate_row_keeps_closing_date_unknown(self):
+        text = UBOT_REAL_NOVEMBER_SUMMARY_TEXT.replace("115/11/27 3.4% 起\n", "")
+
+        result = _parse_summary_text(_make_parser(), text)
+
+        assert result.billing_month == "2026-11"
+        assert result.total_amount == 8350
+        assert result.due_date == date(2026, 12, 12)
+        assert result.closing_date is None
+        assert result.min_payment is None
+        assert result.needs_review is False
+        assert result.parse_confidence == 1.0
+
+    def test_parse_without_rate_row_wraps_december_billing_year(self):
+        text = UBOT_REAL_SUMMARY_TEXT.replace(
+            "以下為您01月份", "以下為您12月份", 1
+        ).replace("115/02/11 已申請自動轉帳", "116/01/11 已申請自動轉帳", 1)
+        text = text.replace("115/01/27 2.1% 起\n", "", 1)
+
+        result = _parse_summary_text(_make_parser(), text)
+
+        assert result.billing_month == "2026-12"
+        assert result.total_amount == EXPECTED_UBOT_REAL_TOTAL_AMOUNT
+        assert result.due_date == date(2027, 1, 11)
+        assert result.closing_date is None
+        assert result.min_payment is None
+
+    def test_parse_with_impossible_rate_row_date_keeps_closing_date_unknown(self):
+        text = UBOT_REAL_NOVEMBER_SUMMARY_TEXT.replace("115/11/27", "115/11/31")
+
+        result = _parse_summary_text(_make_parser(), text)
+
+        assert result.billing_month == "2026-11"
+        assert result.total_amount == 8350
+        assert result.due_date == date(2026, 12, 12)
+        assert result.closing_date is None
+        assert result.min_payment is None
+        assert result.needs_review is False
+        assert result.parse_confidence == 1.0
+
     def test_extracts_real_summary(self):
         parser = _make_parser()
         page = make_mock_page(UBOT_REAL_SUMMARY_TEXT)

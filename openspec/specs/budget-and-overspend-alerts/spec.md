@@ -59,7 +59,7 @@ TBD - created by archiving change bills-management-and-insights. Update Purpose 
 #### Scenario: scope=monthly_bank 僅計該銀行
 
 - **WHEN** scope="monthly_bank", scope_ref="ctbc"
-- **THEN** SHALL 僅 SUM transactions WHERE bank_code="ctbc" AND month=本月
+- **THEN** SHALL 僅 SUM transactions WHERE bank_code="ctbc" AND month=本月，並排除已辨識的帳單繳款列
 
 ### Requirement: scheduler daily budget evaluation job
 
@@ -178,7 +178,7 @@ TBD - created by archiving change bills-management-and-insights. Update Purpose 
 ### Requirement: 共用精確預算評估
 
 預算查詢與告警 SHALL 共用帳單月份的消費彙總與閾值判斷；評估歷史月份時 SHALL
-使用目前預算設定。金額為正時，達標 SHALL 以 `累計消費 × 100 >= 預算金額 × 閾值百分比`
+使用目前預算設定。所有 scope 的消費彙總 SHALL 排除依 `ccas.shared.payment_rows` 判定的帳單繳款列；未列入判定表的商家文字仍照常計入。金額為正時，達標 SHALL 以 `累計消費 × 100 >= 預算金額 × 閾值百分比`
 判斷，顯示百分比的四捨五入 SHALL NOT 改變結果。退款 SHALL 抵減累計消費，允許負淨值。
 非正額預算 SHALL 顯示 0%、判定未達標，且不觸發告警；正常建立與修改預算仍要求金額至少 1 元。
 
