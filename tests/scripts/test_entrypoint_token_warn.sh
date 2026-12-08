@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# requires-backend-env
 # Tests for scripts/docker-entrypoint.sh — API_TOKEN 長度警告（login-rate-limit P1）
 #
 # 涵蓋：
