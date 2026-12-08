@@ -542,6 +542,33 @@ class TestExtractTransactionsTextMultiPage:
 
 
 class TestShortDateTextTransactions:
+    def test_unrecognized_dated_row_warns_without_text_and_keeps_neighbor_rows(
+        self, caplog
+    ):
+        pages = [
+            make_mock_page("01/02 01/03 FIRST SHOP 100 1234 5678 TW TWD\n"),
+            make_mock_page(
+                "01/03 01/04 SECOND SHOP 200 1234 5678 TW TWD\n"
+                "01/04 01/05 SECRET MERCHANT 987654 invalid fields\n"
+                "01/05 01/06 THIRD SHOP 300 1234 5678 TW TWD\n"
+            ),
+        ]
+
+        items = _extract_transactions_text(
+            cast(list[pdfplumber.page.Page], pages), 2026, 1
+        )
+
+        assert [(item.merchant, item.amount) for item in items] == [
+            ("FIRST SHOP", 100),
+            ("SECOND SHOP", 200),
+            ("THIRD SHOP", 300),
+        ]
+        assert "頁次 2" in caplog.text
+        assert "行次 2" in caplog.text
+        assert "SECRET MERCHANT" not in caplog.text
+        assert "987654" not in caplog.text
+        assert "01/04 01/05" not in caplog.text
+
     def test_extracts_payment_purchases_and_foreign_fees_from_issue_179_sample(self):
         items = _extract_transactions_text(
             [make_mock_page(CATHAY_SHORT_DATE_TRANSACTIONS_TEXT)], 2026, 11

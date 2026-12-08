@@ -53,8 +53,7 @@ _RE_TOTAL_AMOUNT = re.compile(
     r"(?<!最低)應繳[總金][額額][：:]?\s*(?:NT\$?\s*)?([\d,]+)"
 )
 _RE_MIN_PAYMENT = re.compile(
-    r"(?:本期最低應繳(?:總額|金額)|新臺幣最低應繳)"
-    r"[：:]?[ \t]*(?:(?:NT)?\$[ \t]*)?([\d,]+)(?:元)?"
+    r"本期最低應繳(?:總額|金額)[：:]?[ \t]*(?:NT\$?[ \t]*)?([\d,]+)"
 )
 _RE_MIN_PAYMENT_LABEL = re.compile(r"新臺幣最低應繳")
 _RE_MIN_PAYMENT_AMOUNT = re.compile(r"\$[ \t]*([\d,]+)[ \t]*元")
@@ -162,6 +161,7 @@ _RE_SHORT_DATE_TRANSACTION_LINE = re.compile(
     r"(?:\s+[\d,.]+\s+\d{1,2}/\d{1,2})?\s*$",  # optional FX amount/date
     re.MULTILINE,
 )
+_RE_SHORT_DATE_ROW_START = re.compile(r"^\s*\d{1,2}/\d{1,2}\s+\d{1,2}/\d{1,2}(?:\s|$)")
 _RE_SHORT_DATE_PAYMENT_LINE = re.compile(
     r"^\s*(\d{1,2}/\d{1,2})\s+"  # trans_date
     r"(\d{1,2}/\d{1,2})\s+"  # posting_date
@@ -512,6 +512,7 @@ def _extract_transactions_text(
 
     Explicit payment and foreign-fee descriptions use their own short row
     shapes. Purchase rows retain the existing amount-plus-currency columns.
+    Unknown lines starting with two short dates emit a position-only warning.
     If no page yields any short-date row, the parser tries the older text
     formats across all pages. The fallback guard must live OUTSIDE the page
     loop — otherwise a multi-page bill whose first page is full-format would
@@ -521,16 +522,22 @@ def _extract_transactions_text(
     # The two explicit row descriptions identify short payment and fee rows.
     # Other short-date rows must retain the purchase layout's trailing currency
     # columns, so a numeric merchant suffix cannot be mistaken for a fee/card.
-    for page in pages:
+    for page_index, page in enumerate(pages, start=1):
         raw_text = page.extract_text() or ""
         text = _crop_transaction_section(raw_text)
-        for line in text.splitlines():
+        for line_index, line in enumerate(text.splitlines(), start=1):
             match = _RE_SHORT_DATE_PAYMENT_LINE.match(line)
             if match is None:
                 match = _RE_SHORT_DATE_FOREIGN_FEE_LINE.match(line)
             if match is None:
                 match = _RE_SHORT_DATE_TRANSACTION_LINE.match(line)
             if match is None:
+                if _RE_SHORT_DATE_ROW_START.match(line):
+                    logger.warning(
+                        "忽略無法辨識的短日期交易列（頁次 %d，行次 %d）",
+                        page_index,
+                        line_index,
+                    )
                 continue
             item = _parse_short_date_text_transaction(
                 match, billing_year, billing_month_num

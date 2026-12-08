@@ -163,6 +163,11 @@ def test_cathay_short_date_payment_slip_reads_minimum_before_label() -> None:
     assert extract_cathay_closing_date(CATHAY_SHORT_DATE_PAYMENT_SLIP_TEXT) is None
 
 
+def test_cathay_min_payment_preserves_existing_same_line_formats() -> None:
+    assert extract_cathay_min_payment(CATHAY_REAL_OLD_TEXT) == 2715
+    assert extract_cathay_min_payment("本期最低應繳金額 NT 2,715") == 2715
+
+
 @pytest.mark.parametrize(
     ("parser", "page_texts", "field", "label"),
     [
