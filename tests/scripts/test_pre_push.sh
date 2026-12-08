@@ -27,8 +27,11 @@ class FixtureTest(unittest.TestCase):
         self.assertTrue(True)
 PY
 cat > scripts/check_docs.py <<'PY'
-import sys
-sys.exit(0)
+import os
+from pathlib import Path
+
+with Path(os.environ["CHECK_DOCS_LOG"]).open("a") as log:
+    log.write("documentation checks started\n")
 PY
 for script in check-env-sync.sh check-csp-sync.sh sync-docker-image-assets.sh; do
     printf '#!/usr/bin/env bash\nexit 0\n' > "scripts/$script"
@@ -39,6 +42,11 @@ cat > "$TMP/bin/uv" <<'SH'
 printf '%s\n' "$*" >> "$HOOK_LOG"
 SH
 chmod +x "$TMP/bin/uv"
+cat > "$TMP/bin/pnpm" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$HOOK_LOG"
+SH
+chmod +x "$TMP/bin/pnpm"
 cat > scripts/dev-test.sh <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$SUITE_LOG"
@@ -55,8 +63,9 @@ LOCAL="$(git rev-parse HEAD)"
 git tag -a v2 -m v2
 
 run_hook() {
-    printf '%s\n' "$@" | RUN_BACKEND="${RUN_BACKEND_TEST:-0}" RUN_FRONTEND=0 \
-        HOOK_LOG="$TMP/hook.log" SUITE_LOG="$TMP/suites.log" PATH="$TMP/bin:$PATH" \
+    printf '%s\n' "$@" | RUN_BACKEND="${RUN_BACKEND_TEST:-0}" \
+        RUN_FRONTEND="${RUN_FRONTEND_TEST:-0}" HOOK_LOG="$TMP/hook.log" \
+        SUITE_LOG="$TMP/suites.log" CHECK_DOCS_LOG="$TMP/docs.log" PATH="$TMP/bin:$PATH" \
         bash "$TMP/hook.sh" > "$TMP/output" 2>&1
 }
 
@@ -80,8 +89,41 @@ expect_checks() {
     fi
 }
 
+expect_missing_dependency() {
+    local label="$1" backend="$2" frontend="$3"; shift 3
+    : > "$TMP/docs.log"
+    : > "$TMP/hook.log"
+    : > "$TMP/suites.log"
+    if RUN_BACKEND_TEST="$backend" RUN_FRONTEND_TEST="$frontend" run_hook "$@"; then
+        echo "FAIL: $label must fail before checks" >&2; cat "$TMP/output" >&2; exit 1
+    fi
+    if ! grep -Fq 'scripts/bootstrap-worktree.sh' "$TMP/output"; then
+        echo "FAIL: $label must name the bootstrap script" >&2; cat "$TMP/output" >&2; exit 1
+    fi
+    if [ -s "$TMP/docs.log" ] || [ -s "$TMP/hook.log" ] || [ -s "$TMP/suites.log" ]; then
+        echo "FAIL: $label must fail before documentation, lint, or test commands" >&2
+        cat "$TMP/output" "$TMP/docs.log" "$TMP/hook.log" "$TMP/suites.log" >&2
+        exit 1
+    fi
+}
+
+expect_frontend_disabled_without_dependencies() {
+    : > "$TMP/docs.log"
+    if ! RUN_BACKEND_TEST=0 RUN_FRONTEND_TEST=0 run_hook \
+        "refs/heads/master $LOCAL refs/heads/master $PUSHED"; then
+        echo 'FAIL: RUN_FRONTEND=0 must skip the missing frontend dependencies' >&2
+        cat "$TMP/output" >&2; exit 1
+    fi
+    if grep -Fq 'frontend/node_modules not found' "$TMP/output" || [ ! -s "$TMP/docs.log" ]; then
+        echo 'FAIL: disabled frontend checks must pass the dependency precheck and continue' >&2
+        cat "$TMP/output" "$TMP/docs.log" >&2; exit 1
+    fi
+}
+
 expect_skip 'branch deletion' "(delete) $ZERO refs/heads/old $PUSHED"
 expect_skip 'tag on pushed commit' "refs/tags/v1 $(git rev-parse v1) refs/tags/v1 $ZERO"
+RUN_FRONTEND_TEST=1 expect_skip 'ref-only push skips missing frontend dependencies' \
+    "refs/tags/v1 $(git rev-parse v1) refs/tags/v1 $ZERO"
 expect_skip 'deletion + pushed tag' \
     "(delete) $ZERO refs/heads/old $PUSHED" \
     "refs/tags/v1 $(git rev-parse v1) refs/tags/v1 $ZERO"
@@ -91,6 +133,14 @@ expect_checks 'deletion + branch push' \
     "(delete) $ZERO refs/heads/old $PUSHED" \
     "refs/heads/master $LOCAL refs/heads/master $PUSHED"
 expect_checks 'empty ref list' ''
+
+mv backend/.venv "$TMP/backend-venv"
+expect_missing_dependency 'missing backend dependencies' 1 0 \
+    "refs/heads/master $LOCAL refs/heads/master $PUSHED"
+mv "$TMP/backend-venv" backend/.venv
+expect_missing_dependency 'missing frontend dependencies' 0 1 \
+    "refs/heads/master $LOCAL refs/heads/master $PUSHED"
+expect_frontend_disabled_without_dependencies
 
 expect_suite_call() {
     local label="$1" expected="$2"; shift 2
