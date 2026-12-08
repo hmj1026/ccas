@@ -23,6 +23,12 @@ Trigger: the diff adds or changes a branch that returns an empty or default valu
 
 Action: check that each such branch logs what was skipped, or that the diff states why no log is needed. Check that the log line carries counts and positions only, never transaction or personal data. Report branches that degrade without either.
 
+## Commit messages
+
+Trigger: the diff arrives as commits to be merged.
+
+Action: read each commit message. Report any that has a subject line only, or whose body restates what changed without saying why the change was needed.
+
 ## Task briefs
 
 When a brief lists docs to update, add "and any other doc that describes this behavior" to the list.

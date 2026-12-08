@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# requires-backend-env
 # Tests for scripts/docker-entrypoint.sh
 #
 # 涵蓋：
