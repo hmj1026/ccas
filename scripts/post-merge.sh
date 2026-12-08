@@ -66,27 +66,52 @@ record_lock_owner() {
     printf '%s\n' "$1" > "$LOCK_DIR/pid" 2>/dev/null || return 1
 }
 
+read_lock_holder() {
+    cat "$LOCK_DIR/pid" 2>/dev/null || true
+}
+
+# A lock may exist without a pid while the winning hook starts the analyzer.
+wait_for_lock_holder() {
+    local tries=0 holder
+    while [ "$tries" -lt 100 ]; do
+        holder="$(read_lock_holder)"
+        if [ -n "$holder" ]; then
+            printf '%s' "$holder"
+            return 0
+        fi
+        if [ -n "$(find "$LOCK_DIR" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
+            return 1
+        fi
+        sleep 0.01
+        tries=$((tries + 1))
+    done
+    return 1
+}
+
+lock_is_fresh() {
+    [ -z "$(find "$LOCK_DIR" -maxdepth 0 -mmin +1 2>/dev/null)" ]
+}
+
 acquire_lock() {
     local holder stale
     if mkdir "$LOCK_DIR" 2>/dev/null; then
-        record_lock_owner $$
         return 0
     fi
-    holder="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+    holder="$(read_lock_holder)"
+    if [ -z "$holder" ]; then
+        holder="$(wait_for_lock_holder)" || true
+    fi
     if [ -n "$holder" ]; then
         if kill -0 "$holder" 2>/dev/null; then
             return 1
         fi
-    elif [ -z "$(find "$LOCK_DIR" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
+    elif lock_is_fresh; then
         return 1
     fi
     stale="$LOCK_DIR.stale.$$"
     mv "$LOCK_DIR" "$stale" 2>/dev/null || return 1
     rm -rf "$stale"
-    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-        return 1
-    fi
-    record_lock_owner $$
+    mkdir "$LOCK_DIR" 2>/dev/null
 }
 
 if ! acquire_lock; then
@@ -102,8 +127,12 @@ fi
         echo "post-merge: gitnexus analyze exited $status"
     fi
 ) > "$LOG_FILE" 2>&1 < /dev/null &
-# Hand the lock to the background subshell; it removes the lock on exit.
-record_lock_owner "$!" 2>/dev/null || true
+# Record the background subshell immediately so other hooks never treat a
+# fresh lock with a dead hook pid as stale.
+if ! record_lock_owner "$!"; then
+    rm -rf "$LOCK_DIR"
+    exit 0
+fi
 disown 2>/dev/null || true
 
 echo "post-merge: GitNexus index refresh started in the background (log: $LOG_FILE)"
