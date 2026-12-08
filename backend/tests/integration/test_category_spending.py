@@ -152,3 +152,53 @@ async def test_compare_includes_previous_only_category(
         "交通": (300, None),
         "旅遊": (0, 4000),
     }
+
+
+async def test_payment_rows_are_excluded_from_category_sum_queries(
+    db_session: AsyncSession,
+) -> None:
+    bill = Bill(
+        bank_code="CATHAY",
+        billing_month=MONTH,
+        total_amount=130,
+        due_date=date(2026, 4, 15),
+    )
+    db_session.add(bill)
+    await db_session.flush()
+    db_session.add_all(
+        [
+            Transaction(
+                bill_id=bill.id,
+                trans_date=date(2026, 3, 2),
+                merchant="咖啡店",
+                amount=100,
+                category="餐飲",
+            ),
+            Transaction(
+                bill_id=bill.id,
+                trans_date=date(2026, 3, 3),
+                merchant="咖啡店",
+                amount=50,
+                category="餐飲",
+            ),
+            Transaction(
+                bill_id=bill.id,
+                trans_date=date(2026, 3, 4),
+                merchant="咖啡店退款",
+                amount=-20,
+                category="餐飲",
+            ),
+            Transaction(
+                bill_id=bill.id,
+                trans_date=date(2026, 3, 5),
+                merchant="本行自動扣繳",
+                amount=-30,
+                category="餐飲",
+            ),
+        ]
+    )
+    await db_session.commit()
+
+    # Purchases and refund total 130; the payment would lower the raw sum to 100.
+    assert await category_totals(db_session, month=MONTH) == [("餐飲", 130)]
+    assert await category_totals_by_month(db_session, [MONTH]) == {MONTH: {"餐飲": 130}}

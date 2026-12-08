@@ -178,6 +178,7 @@ source tree and the central as-built document for exact current boundaries.
 | `outbox.py` | `Outbox`, `PaymentReminderClaim`, `BudgetAlertsClaim`, `ParseFailureClaim` | Notification delivery: persist claim before send, release on explicit rejection, hold unconfirmed outcomes for review |
 | `scheduler` | `__main__.py`, `jobs.py`, `reminders.py`, `budget_evaluator.py` | Daily pipeline, reminders, budget evaluation and heartbeat |
 | `storage` | `models.py`, `database.py`, `queries.py`, `secrets.py` | ORM models, async sessions, queries and encrypted secrets |
+| `shared` | `payment_rows.py` | One exact bank/merchant table, Python predicate and SQL exclusion condition for recognized payment rows; imported by parser and spending queries |
 | `budget_assessment` | `budget_assessment.py` | 帳單月份批次預算評估、顯示百分比、精確整數閾值判斷；由查詢與排程共用 |
 | `services` | `schemas.py`, `bills.py`, `transactions.py`, `budgets.py`, `pipeline.py` | Read-only agent projections shared by REST, CLI and MCP; UTC datetime, shared safe errors/month validation, requested billing-month budget assessment using current settings |
 | `mcp` | `server.py`, `http.py`, `__main__.py` | Official SDK stdio and loopback Streamable HTTP (`/mcp` on 127.0.0.1:8001) adapters sharing `create_server()`; six read-only tools; HTTP is a separate uvicorn app, not mounted on REST `create_app()` |

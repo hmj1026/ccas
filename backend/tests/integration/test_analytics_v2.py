@@ -54,6 +54,22 @@ async def _seed_bill_with_txns(
     return bill
 
 
+async def _seed_payment_rows_bill(session: AsyncSession) -> None:
+    await _seed_bank(session, "CATHAY", "國泰世華")
+    await session.commit()
+    await _seed_bill_with_txns(
+        session,
+        bank_code="CATHAY",
+        billing_month="2026-04",
+        txns=[
+            (100, "咖啡店", "餐飲"),
+            (50, "咖啡店", "餐飲"),
+            (-20, "咖啡店退款", "餐飲"),
+            (-30, "本行自動扣繳", "餐飲"),
+        ],
+    )
+
+
 class TestCompareBanks:
     async def test_empty(self, client: AsyncClient) -> None:
         resp = await client.get("/api/analytics/compare/banks", headers=auth_headers())
@@ -92,6 +108,21 @@ class TestCompareBanks:
         assert data[0]["total"] == 3000
         assert data[1]["bank_code"] == "ESUN"
         assert data[1]["total"] == 500
+
+    async def test_payment_row_is_excluded_and_refund_still_reduces_total(
+        self, client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        await _seed_payment_rows_bill(db_session)
+
+        resp = await client.get(
+            "/api/analytics/compare/banks?month=2026-04",
+            headers=auth_headers(),
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["data"] == [
+            {"bank_code": "CATHAY", "bank_name": "國泰世華", "total": 130}
+        ]
 
 
 class TestCompareYears:
@@ -143,6 +174,24 @@ class TestCompareYears:
         data = resp.json()["data"]
         assert any(row["year"] == 2026 and row["value"] == 3 for row in data)
 
+    async def test_payment_row_is_excluded_from_yearly_amount_and_count(
+        self, client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        await _seed_payment_rows_bill(db_session)
+
+        total_resp = await client.get(
+            "/api/analytics/compare/years?metric=total",
+            headers=auth_headers(),
+        )
+        count_resp = await client.get(
+            "/api/analytics/compare/years?metric=count",
+            headers=auth_headers(),
+        )
+
+        assert total_resp.status_code == count_resp.status_code == 200
+        assert total_resp.json()["data"] == [{"year": 2026, "value": 130}]
+        assert count_resp.json()["data"] == [{"year": 2026, "value": 3}]
+
 
 class TestTopMerchants:
     async def test_aggregates_and_limits(
@@ -176,6 +225,26 @@ class TestTopMerchants:
         assert data[1]["merchant"] == "STARBUCKS"
         assert data[1]["total"] == 800
         assert data[1]["count"] == 2
+
+    async def test_payment_row_is_excluded_from_merchant_totals_and_counts(
+        self, client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        await _seed_payment_rows_bill(db_session)
+
+        resp = await client.get(
+            "/api/analytics/top-merchants?period=all",
+            headers=auth_headers(),
+        )
+
+        assert resp.status_code == 200
+        rows = {item["merchant"]: item for item in resp.json()["data"]}
+        assert "本行自動扣繳" not in rows
+        assert rows["咖啡店"]["total"] == 150
+        assert rows["咖啡店"]["count"] == 2
+        assert rows["咖啡店退款"]["total"] == -20
+        assert rows["咖啡店退款"]["count"] == 1
+        assert sum(item["total"] for item in rows.values()) == 130
+        assert sum(item["count"] for item in rows.values()) == 3
 
     async def test_empty(self, client: AsyncClient) -> None:
         resp = await client.get(

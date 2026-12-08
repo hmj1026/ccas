@@ -133,6 +133,70 @@ class TestAggregateCurrentPeriods:
         assert result[budgets[2].id] == 8000  # CTBC bank
         assert result[budgets[3].id] == 0  # scope_ref 不匹配 → 0
 
+    async def test_payment_rows_are_excluded_but_refunds_reduce_each_scope(
+        self, session: AsyncSession
+    ) -> None:
+        period = "2026-06"
+        bill = Bill(
+            bank_code="CATHAY",
+            billing_month=period,
+            total_amount=130,
+            due_date=date.today(),
+            is_paid=False,
+        )
+        session.add(bill)
+        await session.flush()
+        session.add_all(
+            [
+                Transaction(
+                    bill_id=bill.id,
+                    trans_date=date.today(),
+                    merchant="咖啡店",
+                    amount=100,
+                    currency="TWD",
+                    category="餐飲",
+                ),
+                Transaction(
+                    bill_id=bill.id,
+                    trans_date=date.today(),
+                    merchant="咖啡店",
+                    amount=50,
+                    currency="TWD",
+                    category="餐飲",
+                ),
+                Transaction(
+                    bill_id=bill.id,
+                    trans_date=date.today(),
+                    merchant="咖啡店退款",
+                    amount=-20,
+                    currency="TWD",
+                    category="餐飲",
+                ),
+                Transaction(
+                    bill_id=bill.id,
+                    trans_date=date.today(),
+                    merchant=" \t本行自動扣繳\n",
+                    amount=-30,
+                    currency="TWD",
+                    category="餐飲",
+                ),
+            ]
+        )
+        budgets = [
+            _budget(BudgetScope.MONTHLY_TOTAL, None),
+            _budget(BudgetScope.MONTHLY_CATEGORY, "餐飲"),
+            _budget(BudgetScope.MONTHLY_BANK, "CATHAY"),
+        ]
+        session.add_all(budgets)
+        await session.commit()
+
+        result = await aggregate_current_periods(session, budgets, period)
+
+        # 100 + 50 - 20 = 130; the -30 payment would make the raw sum 100.
+        assert result[budgets[0].id] == 130  # monthly_total
+        assert result[budgets[1].id] == 130  # monthly_category
+        assert result[budgets[2].id] == 130  # monthly_bank
+
     async def test_query_count_bounded_regardless_of_budget_count(
         self, session: AsyncSession
     ) -> None:

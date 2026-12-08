@@ -33,7 +33,7 @@ Action: read each commit message. Report any that has a subject line only, or wh
 
 Trigger: the diff changes which rows or values a parser emits, for example it stores a row kind that was skipped before.
 
-Action: find what consumes that output. Run the parse-quality assessment (`assess_parse_result` in `backend/src/ccas/parser/result.py`) on the result the new fixture produces, and report `needs_review` and its reasons before and after the diff. Report a diff that leaves or puts a correctly parsed statement in `needs_review`. A passing parser test does not show this: the assessment compares the sum of all Transactions with the statement total.
+Action: find what consumes that output and check each consumer against the new rows. The consumers today are the spending sums (`backend/src/ccas/storage/queries.py`, `backend/src/ccas/services/category_spending.py`, `backend/src/ccas/api/routers/analytics_v2.py`), which add up Transaction amounts, and the parse-quality assessment (`assess_parse_result` in `backend/src/ccas/parser/result.py`), which runs on OCR/LLM candidates only and compares the Transaction sum with the statement total. Report any consumer whose result changes because of the new rows unless the diff handles it. A row that is neither spending nor a refund, such as a payment of the previous statement, belongs in `backend/src/ccas/shared/payment_rows.py`.
 
 ## Task briefs
 

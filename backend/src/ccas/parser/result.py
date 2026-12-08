@@ -11,6 +11,8 @@ from decimal import ROUND_HALF_UP, Decimal
 from enum import StrEnum
 from typing import Literal
 
+from ccas.shared.payment_rows import is_payment_row
+
 ParseMethod = Literal["rules", "ocr", "llm"]
 PARSE_CONFIDENCE_THRESHOLD = 0.85
 _CONFIDENCE_QUANTUM = Decimal("0.01")
@@ -129,7 +131,12 @@ def _applicable_checks(result: ParseResult) -> tuple[int, int, tuple[str, ...]]:
 
     if result.transactions:
         total += 1
-        if sum(item.amount for item in result.transactions) == result.total_amount:
+        spending_amount = sum(
+            item.amount
+            for item in result.transactions
+            if not is_payment_row(result.bank_code, item.merchant, item.amount)
+        )
+        if spending_amount == result.total_amount:
             passed += 1
         else:
             reasons.append("交易明細加總與帳單總額不一致")
