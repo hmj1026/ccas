@@ -97,6 +97,10 @@ _RE_TAISHIN_TXN_REAL = re.compile(
     re.MULTILINE,
 )
 _RE_TAISHIN_AMOUNT_LIKE = re.compile(r"(?<!\w)[+-]?[\d,]+(?:\.\d+)?(?!\w)")
+_RE_TAISHIN_MONTHLY_STATEMENT_TITLE = re.compile(r"\d{2,4}年\d{1,2}月信用卡電子帳單")
+_RE_TAISHIN_STATEMENT_GREETING = re.compile(
+    r"親愛的[^，,]+您好[，,]以下是您\d{1,2}月份的信用卡帳單"
+)
 _TAISHIN_TITLE_LINES = (
     "台新銀行",
     "信用卡帳單",
@@ -132,13 +136,19 @@ _TAISHIN_REAL_TRANSACTION_HEADER_LABELS = (
 
 
 def _is_taishin_summary_line(line: str) -> bool:
-    """Check exact statement titles or caption labels, ignoring extracted spacing."""
+    """Check statement titles, greetings, or caption labels after removing spacing."""
     normalized_line = re.sub(r"\s+", "", line)
-    return any(
-        normalized_line == re.sub(r"\s+", "", title) for title in _TAISHIN_TITLE_LINES
-    ) or any(
-        re.sub(r"\s+", "", label) in normalized_line
-        for label in _TAISHIN_SUMMARY_LABELS
+    return (
+        any(
+            normalized_line == re.sub(r"\s+", "", title)
+            for title in _TAISHIN_TITLE_LINES
+        )
+        or any(
+            re.sub(r"\s+", "", label) in normalized_line
+            for label in _TAISHIN_SUMMARY_LABELS
+        )
+        or _RE_TAISHIN_MONTHLY_STATEMENT_TITLE.fullmatch(normalized_line) is not None
+        or (_RE_TAISHIN_STATEMENT_GREETING.fullmatch(normalized_line) is not None)
     )
 
 
@@ -437,13 +447,13 @@ def _extract_transactions_real(
     Processes each page line by line so we can track the currently-active
     card (header line ``(卡號末四碼:1234)``) and attach it to following
     transaction rows. Merchant-less rows use the preceding line only when it
-    passes the shared merchant-text predicate: title lines must match exactly
-    after whitespace normalization, caption labels match by substring, and
-    amount-like lines, card headers, dated rows, and transaction column headers
-    are rejected. A valid name may append at most one following line that
-    passes the same predicate, unless that line belongs to the next row. Uses
-    :data:`_RE_TAISHIN_TXN_REAL`, which tolerates FX trailers and country codes
-    after the NT amount.
+    passes the shared merchant-text predicate: statement titles and greetings
+    must match their full-line shapes after whitespace normalization, caption
+    labels match by substring, and amount-like lines, card headers, dated rows,
+    and transaction column headers are rejected. A valid name may append at
+    most one following line that passes the same predicate, unless that line
+    belongs to the next row. Uses :data:`_RE_TAISHIN_TXN_REAL`, which tolerates
+    FX trailers and country codes after the NT amount.
     """
     items: list[TransactionItem] = []
     for page in pages:

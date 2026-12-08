@@ -4,6 +4,7 @@ Tests internal methods (_identify, _extract_summary, _extract_transactions)
 using text fixtures, not real PDFs.
 """
 
+import re
 from datetime import date
 from typing import cast
 from unittest.mock import MagicMock, patch
@@ -36,6 +37,46 @@ from .conftest import (
     TAISHIN_TRANSACTION_ROWS,
     make_mock_page,
 )
+
+_TAISHIN_REAL_TRANSACTION_ROW = re.compile(
+    r"^\d{3,4}/\d{2}/\d{2}\s+\d{3,4}/\d{2}/\d{2}(?:\s|$)"
+)
+# In these fixtures, genuine merchant and city text is on dated rows; remaining
+# nonempty lines are statement or transaction-table metadata.
+_TAISHIN_REAL_FIXTURE_NON_TRANSACTION_LINES = tuple(
+    line
+    for fixture_text in (TAISHIN_REAL_SUMMARY_TEXT, TAISHIN_REAL_TRANSACTIONS_TEXT)
+    for raw_line in fixture_text.splitlines()
+    if (line := raw_line.strip()) and _TAISHIN_REAL_TRANSACTION_ROW.match(line) is None
+)
+
+
+@pytest.mark.parametrize(
+    "line",
+    _TAISHIN_REAL_FIXTURE_NON_TRANSACTION_LINES,
+    ids=lambda line: line,
+)
+@pytest.mark.parametrize("position", ("before", "after"))
+def test_real_fixture_non_transaction_lines_are_not_merchant_text(line, position):
+    parser = _make_parser()
+    if position == "before":
+        text = f"{line}\n114/10/01 114/10/01 100 TW\n"
+        expected_merchant = ""
+    else:
+        text = f"商家A\n114/10/01 114/10/01 100 TW\n{line}\n"
+        expected_merchant = "商家A"
+    page = make_mock_page(text)
+
+    txns = parser._extract_transactions(
+        cast(list[pdfplumber.page.Page], [page]),
+        2025,
+    )
+
+    assert len(txns) == 1
+    assert txns[0].merchant == expected_merchant, (
+        f"fixture line {line!r} was treated as merchant text {position} the row"
+    )
+
 
 _TAISHIN_NON_MERCHANT_TEST_LINES = (
     "本期累計應繳金額",
