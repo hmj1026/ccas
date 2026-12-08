@@ -8,6 +8,14 @@ Trigger: the diff changes the behavior of a script, a hook, an endpoint path, or
 
 Action: search all tracked docs and code comments for mentions of it. Check each mention against the new behavior. Report any that still describe the old behavior.
 
+Dated records are not stale descriptions. A release note for a past version, a findings log, or an archived change describes what was true or observed then. Report a diff that rewrites one to match current behavior.
+
+## Scope of doc and spec edits
+
+Trigger: the diff edits `GLOSSARY.md`, `openspec/specs/`, or a doc the task did not name.
+
+Action: check each such edit against the task. Report an edit that renames an existing glossary term, that changes a spec statement the task did not need to change, or that writes current behavior into a spec where the maintainer has not decided that the behavior is intended. A spec that is wrong for a reason outside the task is reported as a follow-up, not corrected in passing.
+
 ## Match lists
 
 Trigger: the diff adds strings that production code compares input against, such as labels, keywords, or header names.
@@ -37,7 +45,7 @@ Action: find what consumes that output and check each consumer against the new r
 
 ## Task briefs
 
-When a brief lists docs to update, add "and any other doc that describes this behavior" to the list.
+When a brief lists docs to update, add "and any other doc that describes this behavior as current" to the list, and say that dated records (past release notes, findings logs) and specs outside the task stay untouched.
 
 Before posting a brief, check each acceptance criterion against the current code:
 
