@@ -521,6 +521,20 @@ class TestRealPdfFormat:
         assert result.needs_review is False
         assert result.parse_confidence == 1.0
 
+    def test_parse_without_rate_row_wraps_december_billing_year(self):
+        text = UBOT_REAL_SUMMARY_TEXT.replace(
+            "以下為您01月份", "以下為您12月份", 1
+        ).replace("115/02/11 已申請自動轉帳", "116/01/11 已申請自動轉帳", 1)
+        text = text.replace("115/01/27 2.1% 起\n", "", 1)
+
+        result = _parse_summary_text(_make_parser(), text)
+
+        assert result.billing_month == "2026-12"
+        assert result.total_amount == EXPECTED_UBOT_REAL_TOTAL_AMOUNT
+        assert result.due_date == date(2027, 1, 11)
+        assert result.closing_date is None
+        assert result.min_payment is None
+
     def test_parse_with_impossible_rate_row_date_keeps_closing_date_unknown(self):
         text = UBOT_REAL_NOVEMBER_SUMMARY_TEXT.replace("115/11/27", "115/11/31")
 
