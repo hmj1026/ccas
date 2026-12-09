@@ -101,6 +101,37 @@ def _create_multi_page_ctbc_pdf(path: Path, font_path: Path) -> Path:
     return path
 
 
+def _create_bare_summary_ctbc_pdf(path: Path, font_path: Path) -> Path:
+    """Generate a synthetic statement with bare closing-date/payment tokens."""
+    pdf = _new_pdf(font_path)
+
+    pdf.add_page()
+    for line in [
+        "中國信託商業銀行 信用卡帳單",
+        "帳單月份：2027年03月",
+        "繳費截止日：2027/03/22",
+        "本期應繳總額：NT$ 4,870",
+        "( ) 4,870 3.9%",
+        "116/03",
+        "1,200 ( )",
+    ]:
+        pdf.cell(0, 8, line, new_x="LMARGIN", new_y="NEXT")
+
+    pdf.add_page()
+    for line in [
+        "116/03/11 6,120 4,870 0 6,120 0 +4,870",
+        "116/02/25 -6,120",
+        "116/02/04 116/02/06 91 0000 TW",
+    ]:
+        pdf.cell(0, 8, line, new_x="LMARGIN", new_y="NEXT")
+
+    pdf.add_page()
+    pdf.cell(0, 8, "$4,870( ) $1,200( )", new_x="LMARGIN", new_y="NEXT")
+
+    pdf.output(str(path))
+    return path
+
+
 class TestCtbcV1PdfIntegration:
     def _get_parser(self):
         from ccas.parser.banks.ctbc_v1 import CtbcV1Parser
@@ -143,6 +174,24 @@ class TestCtbcV1PdfIntegration:
 
         assert result.total_amount == 535
         assert len(result.transactions) == 2
+
+    def test_parse_bare_summary_fields_from_generated_pdf(
+        self, tmp_path, cjk_font_path
+    ):
+        parser = self._get_parser()
+        pdf_path = _create_bare_summary_ctbc_pdf(
+            tmp_path / "ctbc_bare_summary.pdf", cjk_font_path
+        )
+
+        result = parser.parse(pdf_path)
+
+        assert result.closing_date == date(2027, 3, 11)
+        assert result.min_payment == 1200
+        assert result.total_amount == 4870
+        assert result.due_date == date(2027, 3, 22)
+        assert len(result.transactions) == 1
+        assert result.transactions[0].trans_date == date(2027, 2, 4)
+        assert result.transactions[0].amount == 91
 
     def test_parse_result_is_frozen(self, tmp_path, cjk_font_path):
         parser = self._get_parser()
