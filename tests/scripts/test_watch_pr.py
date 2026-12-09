@@ -3,6 +3,8 @@
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
+import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -84,6 +86,35 @@ class WatchTests(unittest.TestCase):
         result, calls, _ = self.exercise([snapshot(), snapshot(checks=[])], merge=True)
         self.assertNotEqual(result, 0)
         self.assertFalse(any("merge" in c for c in calls))
+
+    def test_matching_expected_head_proceeds_to_merge(self):
+        result, calls, _ = self.exercise([snapshot(), snapshot(),
+                                         {"state": "MERGED", "headRefOid": "a" * 40}],
+                                        merge=True, expected_head="a" * 40)
+        self.assertEqual(result, 0)
+        self.assertTrue(any(c[:3] == ["gh", "pr", "merge"] for c in calls))
+
+    def test_mismatching_expected_head_is_blocked_without_merge(self):
+        result, calls, events = self.exercise([snapshot("b" * 40)], merge=True, expected_head="a" * 40)
+        self.assertEqual(result, 1)
+        self.assertTrue(events and events[0].startswith("blocked:"))
+        self.assertIn("expected head", events[0])
+        self.assertFalse(any(c[:3] == ["gh", "pr", "merge"] for c in calls))
+
+    def test_expected_head_with_unregistered_checks_waits_then_greens(self):
+        result, calls, events = self.exercise([snapshot(checks=[]), snapshot()], expected_head="a" * 40)
+        self.assertEqual(result, 0)
+        self.assertTrue(events[0].startswith("waiting:"))
+        self.assertTrue(events[-1].startswith("green:"))
+        self.assertFalse(any("merge" in c for c in calls))
+
+    def test_cli_rejects_short_or_uppercase_head(self):
+        script = str(ROOT / "scripts/watch_pr.py")
+        for bad in ("abc123", "A" * 40, "a" * 41):
+            done = subprocess.run([sys.executable, script, "1", "--repo", "o/r", "--head", bad],
+                                  capture_output=True, text=True, timeout=30)
+            self.assertEqual(done.returncode, 2, bad)
+            self.assertIn("40 lowercase hex", done.stderr)
 
     def test_timeout_does_not_mutate_workflow(self):
         ticks = iter([0, 0, 11, 11])

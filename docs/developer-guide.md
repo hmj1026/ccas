@@ -292,8 +292,10 @@ python3 scripts/ci_plan.py --base origin/develop --head HEAD
 ```bash
 python3 scripts/watch_pr.py 123 --repo hmj1026/ccas
 python3 scripts/watch_pr.py 123 --repo hmj1026/ccas --merge
+python3 scripts/watch_pr.py 123 --repo hmj1026/ccas --head "$(git rev-parse HEAD)"
 ```
 
+`--head` 接受完整 40 位小寫 SHA；若觀察一開始的 head 與之不同（例如剛推送的版本尚未生效），會直接拒絕並以非零結束。
 工具固定開始時的完整 head SHA，只在狀態改變時輸出摘要；失敗時列出可取得的失敗步驟。
 預設要求 `CI Gate` 成功，合併前重新核對狀態並使用 `--match-head-commit`。
 head 改變會停止，需重新檢驗新版本。觀察逾時回傳非零，不會自行取消或重跑：

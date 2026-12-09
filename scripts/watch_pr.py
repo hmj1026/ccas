@@ -61,9 +61,15 @@ def failure_details(snapshot, repo, run, emit):
             emit(f"failed-step details unavailable: {type(error).__name__}")
 
 
+def full_sha(value):
+    if not re.fullmatch(r"[0-9a-f]{40}", value):
+        raise argparse.ArgumentTypeError("must be 40 lowercase hex characters")
+    return value
+
+
 def watch(pr, repo, required, *, merge=False, interval=30, timeout=1800,
-          run=gh, emit=print, sleep=time.sleep, clock=time.monotonic):
-    start, expected, previous = clock(), None, None
+          run=gh, emit=print, sleep=time.sleep, clock=time.monotonic, expected_head=None):
+    start, expected, previous = clock(), expected_head, None
     view = ["gh", "pr", "view", pr, "--repo", repo, "--json", FIELDS]
     while clock() - start < timeout:
         snapshot = json.loads(run(view))
@@ -74,6 +80,9 @@ def watch(pr, repo, required, *, merge=False, interval=30, timeout=1800,
         if expected is None:
             expected = head
         if head != expected:
+            if previous is None and expected_head is not None:
+                emit(f"blocked: PR head {head} differs from expected head {expected}; start a new observation")
+                return 1
             emit("blocked: PR head changed; start a new observation")
             return 1
         if snapshot.get("state") == "MERGED":
@@ -117,6 +126,7 @@ def main():
     parser.add_argument("pr")
     parser.add_argument("--repo", required=True, help="owner/repository")
     parser.add_argument("--required-check", action="append", default=None)
+    parser.add_argument("--head", type=full_sha, help="expected 40-hex head SHA of the first observation")
     parser.add_argument("--merge", action="store_true", help="explicitly authorize merge after checks")
     parser.add_argument("--interval", type=int, default=30)
     parser.add_argument("--timeout", type=int, default=1800)
@@ -125,7 +135,7 @@ def main():
         parser.error("interval and timeout must be positive")
     try:
         return watch(args.pr, args.repo, args.required_check or ["CI Gate"],
-                     merge=args.merge, interval=args.interval, timeout=args.timeout,
+                     merge=args.merge, expected_head=args.head, interval=args.interval, timeout=args.timeout,
                      emit=lambda text: print(text, flush=True))
     except (subprocess.SubprocessError, ValueError, OSError) as error:
         print(f"blocked: gh observation failed ({type(error).__name__}); no success inferred")
