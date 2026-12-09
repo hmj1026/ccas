@@ -31,7 +31,7 @@ SQLite triggers 同步維護 `updated_at`（避開 ORM `onupdate=` 在 Core-styl
 | created_at | datetime | |
 | parse_method | str? | parser／OCR 使用方式；解析 metadata migration 後可為 NULL |
 | parse_confidence | float? | parser 對結果的信心分數 |
-| needs_review | bool? | 是否需要人工複核；CTBC 交易的商家名稱無法辨識時為 true |
+| needs_review | bool? | 是否需要人工複核；低信心、交叉檢查失敗等情況都可能觸發，CTBC 商家名稱無法辨識時也會標示 |
 | review_reasons | JSON? | 人工複核原因清單；CTBC 會記錄商家名稱無法辨識的交易筆數 |
 | **UQ** | (bank_code, billing_month) | |
 

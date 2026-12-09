@@ -196,6 +196,12 @@ def _is_non_transaction_merchant(merchant: str) -> bool:
     return any(keyword in merchant for keyword in _NON_TRANSACTION_MERCHANTS)
 
 
+def _normalize_merchant_or_placeholder(merchant: str) -> str:
+    """Normalize a merchant name and replace blank results with a placeholder."""
+    normalized = normalize_ocr_merchant(merchant)
+    return normalized if normalized.strip() else _UNREADABLE_MERCHANT_PLACEHOLDER
+
+
 def _roc_to_date(roc_year: int, month: int, day: int) -> date:
     """Convert ROC (minguo) date to Python date."""
     return date(roc_year + _ROC_OFFSET, month, day)
@@ -253,6 +259,13 @@ class CtbcV1Parser(BankParser):
             if unreadable_merchant_count
             else ()
         )
+        if unreadable_merchant_count:
+            logger.warning(
+                "CTBC transactions have unreadable merchants: "
+                "unreadable_count=%d total_transaction_count=%d",
+                unreadable_merchant_count,
+                len(transactions),
+            )
         return ParseResult(
             bank_code=self.bank_code,
             billing_month=billing_month,
@@ -495,7 +508,7 @@ def _parse_transaction_row(
 
         # 退款保留為負數明細（與 refund_policy 一致）：parse_amount_cell 先處理
         # 會計括號 / 負號編碼，再依商戶名是否為退款措辭強制負數（-abs 防重複負數化）。
-        merchant_name = normalize_ocr_merchant(merchant)
+        merchant_name = _normalize_merchant_or_placeholder(merchant)
         amount = parse_amount_cell(raw_amount)
         if is_refund_merchant(merchant_name):
             amount = -abs(amount)
@@ -811,8 +824,6 @@ def _extract_transactions_roc(
                     match.group(0),
                 )
                 continue
-            if not merchant.strip():
-                merchant = _UNREADABLE_MERCHANT_PLACEHOLDER
             item = _parse_roc_transaction(match, merchant=merchant)
             if item is not None:
                 items.append(item)
@@ -850,7 +861,7 @@ def _parse_roc_transaction(
         # 退款保留為負數明細（與 refund_policy 一致）。ROC 行 regex 的金額僅含
         # 數字，故負數化完全依 OCR 商戶名是否為退款措辭判定（-abs 防重複負數化）。
         inline_merchant = (match.group("description") or "").strip()
-        merchant_name = normalize_ocr_merchant(inline_merchant or merchant)
+        merchant_name = _normalize_merchant_or_placeholder(inline_merchant or merchant)
         amount = parse_amount_cell(raw_amount)
         if is_refund_merchant(merchant_name):
             amount = -abs(amount)

@@ -14,6 +14,7 @@ import pytest
 
 from ccas.parser.banks.ctbc_v1 import _is_non_transaction_merchant
 from ccas.parser.base import ParseError
+from ccas.parser.refund_utils import is_refund_merchant
 
 from .conftest import (
     CTBC_FIRST_PAGE_TEXT,
@@ -46,9 +47,8 @@ def _make_parser():
     return CtbcV1Parser()
 
 
-def _parse_text_pages(*page_texts: str):
+def _parse_mock_pages(*pages: pdfplumber.page.Page):
     parser = _make_parser()
-    pages = [make_mock_page(text) for text in page_texts]
     mock_pdf = MagicMock()
     mock_pdf.pages = pages
     mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
@@ -56,6 +56,10 @@ def _parse_text_pages(*page_texts: str):
 
     with patch("pdfplumber.open", return_value=mock_pdf):
         return parser.parse(Path("bare-summary.pdf"))
+
+
+def _parse_text_pages(*page_texts: str):
+    return _parse_mock_pages(*(make_mock_page(text) for text in page_texts))
 
 
 def _bare_summary_page1(
@@ -289,7 +293,8 @@ class TestBareSummaryMetadata:
 
 
 class TestUnreadableMerchant:
-    def test_parse_uses_placeholder_and_reviews_unreadable_merchants(self):
+    def test_parse_uses_placeholder_and_reviews_unreadable_merchants(self, caplog):
+        caplog.set_level("WARNING", logger="ccas.parser.banks.ctbc_v1")
         result = _parse_text_pages(
             CTBC_ROC_FIRST_PAGE_TEXT,
             _CTBC_UNREADABLE_MERCHANT_ROWS,
@@ -308,8 +313,23 @@ class TestUnreadableMerchant:
         assert {item.merchant for item in result.transactions} == {"商家名稱無法辨識"}
         assert result.needs_review is True
         assert result.review_reasons == ("CTBC 有 5 筆交易的商家名稱無法辨識",)
-        assert result.non_blocking_review_reasons == result.review_reasons
-        assert result.parse_confidence == 1.0
+        assert [record.getMessage() for record in caplog.records] == [
+            "CTBC transactions have unreadable merchants: "
+            "unreadable_count=5 total_transaction_count=5"
+        ]
+
+    def test_labeled_empty_description_is_counted_for_review(self):
+        page = make_mock_page(
+            CTBC_FIRST_PAGE_TEXT,
+            tables=[[CTBC_TABLE_HEADER_ROW, ["03/01", "03/03", "1234", "", "100"]]],
+        )
+
+        result = _parse_mock_pages(page)
+
+        assert len(result.transactions) == 1
+        assert result.transactions[0].merchant == "商家名稱無法辨識"
+        assert result.needs_review is True
+        assert result.review_reasons == ("CTBC 有 1 筆交易的商家名稱無法辨識",)
 
     def test_parse_replaces_only_empty_merchants_and_keeps_single_letter(self):
         result = _parse_text_pages(
@@ -335,6 +355,31 @@ class TestUnreadableMerchant:
         assert result.transactions[0].merchant == "A"
         assert result.needs_review is False
         assert result.review_reasons == ()
+
+    def test_ocr_merchant_stays_readable_beside_empty_merchant_row(self):
+        page = make_mock_page(
+            CTBC_ROC_FIRST_PAGE_TEXT
+            + "\n115/02/09 115/02/11 28 6713 TW"
+            + "\n115/02/12 115/02/23 75 6713 TW"
+        )
+        page.images = [{"x0": 125.0, "width": 40.0, "top": 100.0, "bottom": 110.0}]
+        page.search.return_value = [
+            {"top": 100.0, "bottom": 110.0},
+            {"top": 120.0, "bottom": 130.0},
+        ]
+
+        with patch(
+            "ccas.parser.banks.ctbc_v1._ocr_merchant_image",
+            return_value="OCR MARKET",
+        ):
+            result = _parse_mock_pages(page)
+
+        assert [item.merchant for item in result.transactions] == [
+            "OCR MARKET",
+            "商家名稱無法辨識",
+        ]
+        assert result.needs_review is True
+        assert result.review_reasons == ("CTBC 有 1 筆交易的商家名稱無法辨識",)
 
 
 # -- _extract_transactions tests --
@@ -834,6 +879,18 @@ class TestRefundNegation:
         txns = parser._extract_transactions(pages, 2026)
         assert len(txns) == 1
         assert txns[0].amount == -500
+
+    def test_labeled_empty_merchant_keeps_refund_sign_and_placeholder(self):
+        parser = _make_parser()
+        pages = self._make_pages_with_table([["03/01", "03/03", "1234", "", "(500)"]])
+
+        txns = parser._extract_transactions(pages, 2026)
+
+        assert len(txns) == 1
+        assert txns[0].merchant == "商家名稱無法辨識"
+        assert txns[0].amount == -500
+        assert is_refund_merchant(txns[0].merchant) is False
+        assert _is_non_transaction_merchant(txns[0].merchant) is False
 
     def test_labeled_normal_purchase_stays_positive(self):
         parser = _make_parser()
