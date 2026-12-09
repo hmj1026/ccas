@@ -42,6 +42,7 @@ def extract_text_from_image(
     lang: str = "chi_tra",
     *,
     config: str = "--psm 7",
+    context: str | None = None,
 ) -> str:
     """Extract text from a PIL Image using tesseract OCR.
 
@@ -49,6 +50,7 @@ def extract_text_from_image(
         image: PIL Image to process.
         lang: Tesseract language code (default: Traditional Chinese).
         config: Tesseract page segmentation configuration.
+        context: Optional safe identifier to include in OCR failure logs.
 
     Returns:
         Extracted text with whitespace stripped, or empty string on failure.
@@ -65,8 +67,16 @@ def extract_text_from_image(
             config=config,
         )
         return text.strip()
-    except Exception:  # noqa: BLE001 -- OCR backends raise varied exceptions
-        logger.warning("OCR 辨識失敗", exc_info=True)
+    except Exception as exc:  # noqa: BLE001 -- OCR backends raise varied exceptions
+        if context is None:
+            logger.warning("OCR 辨識失敗", exc_info=True)
+        else:
+            logger.warning(
+                "OCR 辨識失敗: %s error_type=%s",
+                context,
+                type(exc).__name__,
+                exc_info=True,
+            )
         return ""
 
 

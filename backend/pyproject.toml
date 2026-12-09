@@ -74,6 +74,7 @@ asyncio_mode = "auto"
 markers = [
     "live_fubon: live FUBON web-fetch integration test (opt-in)",
     "captcha_model: real ddddocr/ONNX fixture regression (dedicated CI step)",
+    "real_ocr_probe: test exercises ccas.parser.ocr.is_ocr_available probe directly",
 ]
 addopts = "-m 'not live_fubon'"
 

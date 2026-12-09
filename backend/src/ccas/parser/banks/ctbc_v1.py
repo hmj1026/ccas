@@ -9,11 +9,13 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 from datetime import date, timedelta
 
 import pdfplumber
 import pdfplumber.page
+from PIL import Image
 
 from ccas.parser.banks.ctbc.ocr_postprocess import normalize_ocr_merchant
 from ccas.parser.base import BankParser, ParseError, PdfInput
@@ -21,9 +23,14 @@ from ccas.parser.dates import (
     ROC_OFFSET,
     parse_labelled_closing_date,
     parse_mmdd,
+    parse_slash_date,
 )
 from ccas.parser.ocr import extract_text_from_image, is_ocr_available
-from ccas.parser.refund_utils import is_refund_merchant, parse_amount_cell
+from ccas.parser.refund_utils import (
+    is_refund_merchant,
+    parse_amount_cell,
+    parse_optional_amount,
+)
 from ccas.parser.registry import registry
 from ccas.parser.result import ParseResult, TransactionItem
 
@@ -33,6 +40,7 @@ logger = logging.getLogger(__name__)
 
 _CTBC_KEYWORDS = ("中國信託", "信用卡")
 _CTBC_URL_MARKER = "ctbc.tw"
+_UNREADABLE_MERCHANT_PLACEHOLDER = "商家名稱無法辨識"
 
 # -- Labeled format (synthetic test PDFs) --
 
@@ -47,6 +55,20 @@ _ROC_OFFSET = ROC_OFFSET
 _RE_BILLING_LINE_ROC = re.compile(r"^(\d{3})\s+(\d{2})\s+\d+\s*/\s*\d+", re.MULTILINE)
 _RE_ROC_DATE = re.compile(r"(\d{3})/(\d{2})/(\d{2})")
 _RE_DOLLAR_AMOUNT = re.compile(r"\$\s*([\d,]+)")
+_RE_SUMMARY_ROW_CLOSING_DATE = re.compile(
+    r"^(?P<date>\d{3}/\d{2}/\d{2})[ \t]+"
+    r"(?:\d[\d,]*[ \t]+){5}\+(?P<total>\d[\d,]*)[ \t]*$",
+    re.MULTILINE,
+)
+_RE_PAGE1_MINIMUM_TOTAL_RATE = re.compile(
+    r"^\([ \t]*\)[ \t]+(?P<total>\d[\d,]*)[ \t]+[\d.]+%[ \t]*$",
+    re.MULTILINE,
+)
+_RE_PAGE1_MINIMUM_AMOUNT = re.compile(r"^[ \t]*(?P<amount>\d[\d,]*)(?=$|[ \t])")
+_RE_LAST_PAGE_MINIMUM_PAIR = re.compile(
+    r"\$[ \t]*(?P<total>\d[\d,]*)[ \t]*\([ \t]*\)[ \t]*"
+    r"\$[ \t]*(?P<minimum>\d[\d,]*)[ \t]*\([ \t]*\)"
+)
 _RE_TRANSACTION_LINE_ROC = re.compile(
     r"(?P<trans_date>\d{3}/\d{2}/\d{2})\s+"
     r"(?P<posting_date>\d{3}/\d{2}/\d{2})\s+"
@@ -69,8 +91,66 @@ _RE_PAGE1_RATE_LINE = re.compile(r"^\d{3}/\d{2}\s+([\d.]+)$", re.MULTILINE)
 _RE_ROC_YEAR_MONTH = re.compile(r"\b(\d{3})/(\d{2})\b(?!/)")
 
 
-def _extract_closing_date(text: str) -> date | None:
-    return parse_labelled_closing_date(text, "帳單結帳日")
+def _extract_closing_date(
+    text: str, total_amount: int, billing_year: int
+) -> date | None:
+    """Extract the labelled closing date or a total-checked summary-row date.
+
+    Closing date is optional metadata; absent or mismatched values remain None
+    under the #129 contract and do not need a warning log.
+    """
+    labelled_date = parse_labelled_closing_date(text, "帳單結帳日")
+    if labelled_date is not None:
+        return labelled_date
+
+    for match in _RE_SUMMARY_ROW_CLOSING_DATE.finditer(text):
+        row_total = parse_optional_amount(match.group("total"))
+        if row_total != total_amount:
+            continue
+        closing_date = parse_slash_date(match.group("date"), billing_year)
+        if closing_date is not None:
+            return closing_date
+    return None
+
+
+def _extract_min_payment(
+    first_page_text: str, last_page_text: str, total_amount: int
+) -> int | None:
+    """Extract the page-1 minimum and cross-check the last-page pair if present.
+
+    Minimum payment is optional metadata; absent or inconsistent values remain
+    None under the #129 contract and do not need a warning log.
+    """
+    lines = first_page_text.splitlines()
+    for index, line in enumerate(lines[:-1]):
+        match = _RE_PAGE1_MINIMUM_TOTAL_RATE.fullmatch(line.strip())
+        if match is None:
+            continue
+
+        summary_total = parse_optional_amount(match.group("total"))
+        if summary_total != total_amount:
+            continue
+
+        minimum_line_index = index + 1
+        if re.fullmatch(r"\d{3}/\d{2}", lines[minimum_line_index].strip()):
+            minimum_line_index += 1
+            if minimum_line_index == len(lines):
+                return None
+
+        minimum_match = _RE_PAGE1_MINIMUM_AMOUNT.match(lines[minimum_line_index])
+        if minimum_match is None:
+            return None
+        minimum = parse_optional_amount(minimum_match.group("amount"))
+        if minimum is None or minimum > total_amount:
+            return None
+
+        for pair_match in _RE_LAST_PAGE_MINIMUM_PAIR.finditer(last_page_text):
+            pair_total = parse_optional_amount(pair_match.group("total"))
+            pair_minimum = parse_optional_amount(pair_match.group("minimum"))
+            if pair_total != total_amount or pair_minimum != minimum:
+                return None
+        return minimum
+    return None
 
 
 def _is_garbled(text: str) -> bool:
@@ -118,6 +198,12 @@ def _is_non_transaction_merchant(merchant: str) -> bool:
     return any(keyword in merchant for keyword in _NON_TRANSACTION_MERCHANTS)
 
 
+def _normalize_merchant_or_placeholder(merchant: str) -> str:
+    """Normalize a merchant name and replace blank results with a placeholder."""
+    normalized = normalize_ocr_merchant(merchant)
+    return normalized if normalized.strip() else _UNREADABLE_MERCHANT_PLACEHOLDER
+
+
 def _roc_to_date(roc_year: int, month: int, day: int) -> date:
     """Convert ROC (minguo) date to Python date."""
     return date(roc_year + _ROC_OFFSET, month, day)
@@ -158,10 +244,30 @@ class CtbcV1Parser(BankParser):
             )
             billing_year = int(billing_month.split("-")[0])
             billing_month_num = int(billing_month.split("-")[1])
+            first_page_text = pages[0].extract_text() or ""
+            last_page_text = pages[-1].extract_text() or ""
+            min_payment = _extract_min_payment(
+                first_page_text, last_page_text, total_amount
+            )
             transactions = self._extract_transactions(
                 pages, billing_year, billing_month_num
             )
 
+        unreadable_merchant_count = sum(
+            item.merchant == _UNREADABLE_MERCHANT_PLACEHOLDER for item in transactions
+        )
+        review_reasons = (
+            (f"CTBC 有 {unreadable_merchant_count} 筆交易的商家名稱無法辨識",)
+            if unreadable_merchant_count
+            else ()
+        )
+        if unreadable_merchant_count:
+            logger.warning(
+                "CTBC transactions have unreadable merchants: "
+                "unreadable_count=%d total_transaction_count=%d",
+                unreadable_merchant_count,
+                len(transactions),
+            )
         return ParseResult(
             bank_code=self.bank_code,
             billing_month=billing_month,
@@ -169,7 +275,13 @@ class CtbcV1Parser(BankParser):
             due_date=due_date,
             transactions=transactions,
             due_date_estimated=due_date_estimated,
-            closing_date=_extract_closing_date(summary_text),
+            min_payment=min_payment,
+            closing_date=_extract_closing_date(
+                summary_text, total_amount, billing_year
+            ),
+            needs_review=bool(review_reasons),
+            review_reasons=review_reasons,
+            non_blocking_review_reasons=review_reasons,
         )
 
     def _identify(self, text: str) -> bool:
@@ -398,7 +510,7 @@ def _parse_transaction_row(
 
         # 退款保留為負數明細（與 refund_policy 一致）：parse_amount_cell 先處理
         # 會計括號 / 負號編碼，再依商戶名是否為退款措辭強制負數（-abs 防重複負數化）。
-        merchant_name = normalize_ocr_merchant(merchant)
+        merchant_name = _normalize_merchant_or_placeholder(merchant)
         amount = parse_amount_cell(raw_amount)
         if is_refund_merchant(merchant_name):
             amount = -abs(amount)
@@ -654,6 +766,135 @@ def _match_merchant_to_transaction(
     return ""
 
 
+def _description_cell_bbox(
+    words: list[dict[str, str | float]],
+    match: re.Match[str],
+    transaction_position: dict[str, float] | None,
+    *,
+    page_number: int,
+    row_index: int,
+) -> dict[str, float] | None:
+    """Return the textless merchant-cell crop between the posting date and amount."""
+    if transaction_position is None:
+        logger.warning(
+            "CTBC description-cell geometry unavailable: page=%d row=%d "
+            "reason=no_position",
+            page_number,
+            row_index,
+        )
+        return None
+
+    row_top = float(transaction_position["top"])
+    row_bottom = float(transaction_position["bottom"])
+    if row_bottom <= row_top:
+        logger.warning(
+            "CTBC description-cell geometry unavailable: page=%d row=%d "
+            "reason=degenerate_box",
+            page_number,
+            row_index,
+        )
+        return None
+    row_words = sorted(
+        (
+            word
+            for word in words
+            if float(word["bottom"]) > row_top and float(word["top"]) < row_bottom
+        ),
+        key=lambda word: float(word["x0"]),
+    )
+    if not row_words:
+        logger.warning(
+            "CTBC description-cell geometry unavailable: page=%d row=%d "
+            "reason=no_row_words",
+            page_number,
+            row_index,
+        )
+        return None
+    trans_date = match.group("trans_date")
+    posting_date = match.group("posting_date")
+    amount_text = match.group("amount")
+    degenerate_box = False
+
+    for trans_index, trans_word in enumerate(row_words):
+        if trans_word["text"] != trans_date:
+            continue
+        for posting_index in range(trans_index + 1, len(row_words)):
+            posting_word = row_words[posting_index]
+            if posting_word["text"] != posting_date:
+                continue
+            amount_word = next(
+                (
+                    word
+                    for word in row_words[posting_index + 1 :]
+                    if word["text"] == amount_text
+                    and float(word["x0"]) >= float(trans_word["x1"])
+                ),
+                None,
+            )
+            if amount_word is None:
+                continue
+            left = float(posting_word["x1"])
+            right = float(amount_word["x0"])
+            if right <= left:
+                degenerate_box = True
+                break
+            return {
+                "x0": left,
+                "top": row_top,
+                "x1": right,
+                "bottom": row_bottom,
+            }
+    reason = "degenerate_box" if degenerate_box else "no_row_words"
+    logger.warning(
+        "CTBC description-cell geometry unavailable: page=%d row=%d reason=%s",
+        page_number,
+        row_index,
+        reason,
+    )
+    return None
+
+
+def _scale_description_bbox(
+    page: pdfplumber.page.Page,
+    page_image: Image.Image,
+    bbox: dict[str, float],
+) -> tuple[int, int, int, int]:
+    """Scale a PDF point box into a clamped pixel box on the rendered page."""
+    page_x0, page_top, page_x1, page_bottom = page.bbox
+    scale_x = page_image.width / (page_x1 - page_x0)
+    scale_y = page_image.height / (page_bottom - page_top)
+    left = math.floor((bbox["x0"] - page_x0) * scale_x)
+    top = math.floor((bbox["top"] - page_top) * scale_y)
+    right = math.ceil((bbox["x1"] - page_x0) * scale_x)
+    bottom = math.ceil((bbox["bottom"] - page_top) * scale_y)
+    left = max(0, min(page_image.width, left))
+    top = max(0, min(page_image.height, top))
+    right = max(0, min(page_image.width, right))
+    bottom = max(0, min(page_image.height, bottom))
+    return left, top, right, bottom
+
+
+def _ocr_description_cell(
+    page_image: Image.Image,
+    pixel_bbox: tuple[int, int, int, int],
+    *,
+    page_number: int,
+    row_index: int,
+) -> str:
+    """OCR a single rendered description line, isolating failure to its row."""
+    context = f"page={page_number} row={row_index}"
+    try:
+        return extract_text_from_image(page_image.crop(pixel_bbox), context=context)
+    except Exception as exc:  # noqa: BLE001 -- preserve this transaction on OCR errors
+        logger.warning(
+            "CTBC description-cell OCR failed: %s error_type=%s",
+            context,
+            type(exc).__name__,
+            exc_info=True,
+        )
+        return ""
+
+
 def _extract_transactions_roc(
     pages: list[pdfplumber.page.Page],
 ) -> list[TransactionItem]:
@@ -662,33 +903,62 @@ def _extract_transactions_roc(
     Pattern: 'YYY/MM/DD YYY/MM/DD [DESCRIPTION] AMOUNT CARD4 CURRENCY'.
     Merchant names are extracted via OCR from embedded images when
     tesseract is available and inline text is absent; otherwise falls back
-    to inline text or an empty string.
+    to inline text or a visible placeholder when none is available.
     """
     items: list[TransactionItem] = []
+    cell_ocr_available = is_ocr_available()
     for page_number, page in enumerate(pages, start=1):
         text = page.extract_text() or ""
         merchant_images = _find_merchant_images(page)
         used_indices: set[int] = set()
         matches = list(_RE_TRANSACTION_LINE_ROC.finditer(text))
-        transaction_positions = (
-            page.search(
-                _RE_TRANSACTION_LINE_ROC,
-                regex=True,
-                return_chars=False,
-                return_groups=False,
-            )
-            if merchant_images
-            else []
+        needs_positions = bool(merchant_images) or any(
+            cell_ocr_available and not (match.group("description") or "").strip()
+            for match in matches
         )
-        if merchant_images and len(matches) != len(transaction_positions):
-            logger.warning(
-                "CTBC ROC search position count mismatch: "
-                "page=%d, matches=%d, positions=%d",
-                page_number,
-                len(matches),
-                len(transaction_positions),
-            )
+        if needs_positions:
+            try:
+                transaction_positions = page.search(
+                    _RE_TRANSACTION_LINE_ROC,
+                    regex=True,
+                    return_chars=False,
+                    return_groups=False,
+                )
+            except Exception as exc:  # noqa: BLE001 -- leave rows visible on bad text geometry
+                logger.warning(
+                    "CTBC transaction row geometry failed: page=%d error_type=%s",
+                    page_number,
+                    type(exc).__name__,
+                )
+                transaction_positions = []
+        else:
+            transaction_positions = []
+        page_cell_ocr_enabled = cell_ocr_available
+        if len(matches) != len(transaction_positions):
+            if merchant_images:
+                logger.warning(
+                    "CTBC ROC search position count mismatch: "
+                    "page=%d, matches=%d, positions=%d",
+                    page_number,
+                    len(matches),
+                    len(transaction_positions),
+                )
+            # Positions are paired with matches by index; a count mismatch
+            # would crop the wrong row, so leave the placeholders in place.
+            if cell_ocr_available and any(
+                not (match.group("description") or "").strip() for match in matches
+            ):
+                page_cell_ocr_enabled = False
+                logger.warning(
+                    "CTBC description-cell OCR skipped, position count mismatch: "
+                    "page=%d, matches=%d, positions=%d",
+                    page_number,
+                    len(matches),
+                    len(transaction_positions),
+                )
 
+        page_words: list[dict[str, str | float]] | None = None
+        page_image: Image.Image | None = None
         unmatched_rows = 0
         for index, match in enumerate(matches):
             transaction_position = (
@@ -700,6 +970,7 @@ def _extract_transactions_roc(
             # Inline CTBC merchant text takes precedence over an image at the same row.
             if inline_merchant:
                 merchant = inline_merchant
+                matched_image = False
             else:
                 used_count = len(used_indices)
                 merchant = _match_merchant_to_transaction(
@@ -707,6 +978,7 @@ def _extract_transactions_roc(
                 )
                 if merchant_images and len(used_indices) == used_count:
                     unmatched_rows += 1
+                matched_image = len(used_indices) != used_count
             if _is_non_transaction_merchant(merchant):
                 logger.debug(
                     "跳過非交易行（已知標題）：merchant=%s, line=%s",
@@ -714,6 +986,56 @@ def _extract_transactions_roc(
                     match.group(0),
                 )
                 continue
+            # Cell-OCR text intentionally skips _is_non_transaction_merchant
+            # (image-OCR text above does not): the row count must not change
+            # when OCR misreads a description as a header keyword.
+            if (
+                page_cell_ocr_enabled
+                and not inline_merchant
+                and not matched_image
+                and not merchant.strip()
+            ):
+                try:
+                    if page_words is None:
+                        page_words = page.extract_words()
+                    description_bbox = _description_cell_bbox(
+                        page_words,
+                        match,
+                        transaction_position,
+                        page_number=page_number,
+                        row_index=index + 1,
+                    )
+                except Exception as exc:  # noqa: BLE001 -- keep one bad row isolated
+                    logger.warning(
+                        "CTBC description-cell geometry failed: page=%d row=%d "
+                        "error_type=%s",
+                        page_number,
+                        index + 1,
+                        type(exc).__name__,
+                    )
+                    description_bbox = None
+                if description_bbox is not None:
+                    try:
+                        if page_image is None:
+                            page_image = page.to_image(resolution=300).original
+                        pixel_bbox = _scale_description_bbox(
+                            page, page_image, description_bbox
+                        )
+                        merchant = _ocr_description_cell(
+                            page_image,
+                            pixel_bbox,
+                            page_number=page_number,
+                            row_index=index + 1,
+                        )
+                    except Exception as exc:  # noqa: BLE001 -- keep a failed row visible
+                        logger.warning(
+                            "CTBC description-cell OCR failed: page=%d row=%d "
+                            "error_type=%s",
+                            page_number,
+                            index + 1,
+                            type(exc).__name__,
+                            exc_info=True,
+                        )
             item = _parse_roc_transaction(match, merchant=merchant)
             if item is not None:
                 items.append(item)
@@ -751,7 +1073,7 @@ def _parse_roc_transaction(
         # 退款保留為負數明細（與 refund_policy 一致）。ROC 行 regex 的金額僅含
         # 數字，故負數化完全依 OCR 商戶名是否為退款措辭判定（-abs 防重複負數化）。
         inline_merchant = (match.group("description") or "").strip()
-        merchant_name = normalize_ocr_merchant(inline_merchant or merchant)
+        merchant_name = _normalize_merchant_or_placeholder(inline_merchant or merchant)
         amount = parse_amount_cell(raw_amount)
         if is_refund_merchant(merchant_name):
             amount = -abs(amount)

@@ -10,6 +10,8 @@ from PIL import Image
 
 from ccas.parser import ocr
 
+pytestmark = pytest.mark.real_ocr_probe
+
 
 @pytest.fixture(autouse=True)
 def _reset_ocr_cache():
@@ -97,6 +99,28 @@ class TestExtractTextFromImage:
         img = Image.new("RGB", (100, 20))
         with patch("pytesseract.image_to_string", side_effect=ValueError("bad image")):
             assert ocr.extract_text_from_image(img) == ""
+
+    @patch("ccas.parser.ocr.is_ocr_available", return_value=True)
+    def test_contextual_ocr_error_log_keeps_traceback(self, mock_avail, caplog):
+        import logging
+
+        img = Image.new("RGB", (100, 20))
+        with patch(
+            "pytesseract.image_to_string",
+            side_effect=RuntimeError("sensitive OCR error"),
+        ):
+            with caplog.at_level(logging.WARNING, logger="ccas.parser.ocr"):
+                result = ocr.extract_text_from_image(img, context="page=3 row=2")
+
+        assert result == ""
+        failure_records = [
+            record for record in caplog.records if "OCR 辨識失敗" in record.getMessage()
+        ]
+        assert len(failure_records) == 1
+        assert failure_records[0].getMessage() == (
+            "OCR 辨識失敗: page=3 row=2 error_type=RuntimeError"
+        )
+        assert failure_records[0].exc_info is not None
 
 
 class TestExtractTextFromPdf:

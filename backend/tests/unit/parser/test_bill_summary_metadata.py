@@ -127,7 +127,7 @@ def _replace_page_texts(
         pytest.param(
             UbotV1Parser(),
             (UBOT_REAL_SUMMARY_TEXT, UBOT_REAL_TRANSACTIONS_TEXT),
-            None,
+            6850,
             date(2026, 1, 27),
             id="ubot-interest-rate-row-closing-date",
         ),

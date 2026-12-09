@@ -31,23 +31,25 @@ SQLite triggers 同步維護 `updated_at`（避開 ORM `onupdate=` 在 Core-styl
 | created_at | datetime | |
 | parse_method | str? | parser／OCR 使用方式；解析 metadata migration 後可為 NULL |
 | parse_confidence | float? | parser 對結果的信心分數 |
-| needs_review | bool? | 是否需要人工複核 |
-| review_reasons | JSON? | 人工複核原因清單 |
+| needs_review | bool? | 是否需要人工複核；低信心、交叉檢查失敗等情況都可能觸發，CTBC 商家名稱無法辨識時也會標示 |
+| review_reasons | JSON? | 人工複核原因清單；CTBC 會記錄商家名稱無法辨識的交易筆數 |
 | **UQ** | (bank_code, billing_month) | |
 
 #### Bank parser support for summary metadata
 
 未支援或無法從帳單文字層可靠擷取的欄位保留為 `NULL`。
 
+CTBC 會用既有 Tesseract 路徑 OCR 文字層缺少描述的渲染欄位，裁切範圍取同列入帳日右緣至金額左緣；每頁只渲染一次，再逐列裁切。裁切範圍為單行文字，描述若換行至第二行，只會辨識第一行。OCR 有文字時以清理後的文字作為商家名稱；OCR 不可用、失敗或沒有結果時，保留「商家名稱無法辨識」佔位並在 `review_reasons` 記錄未辨識筆數。只有仍有佔位商家的交易會觸發這項複核原因，該提示不降低信心分數。
+
 | 銀行 | `min_payment`（最低應繳） | `closing_date`（結帳日） |
 |------|--------------------------|--------------------------|
-| CATHAY | 支援 — 同行格式 `CATHAY_REAL_OLD_TEXT` 有「本期最低應繳總額 2,715」；也支援 `$N元` 金額列於「新臺幣最低應繳」標籤上方，見 `CATHAY_SHORT_DATE_PAYMENT_SLIP_TEXT`。 | 支援 — 只在帳單標示「帳單結帳日」時擷取；沒有標示的版面為 `NULL`。 |
-| CTBC | 不支援 — fixture 沒有最低應繳金額。 | 支援 — `CTBC_FIRST_PAGE_TEXT` 有「帳單結帳日：2026/03/25」；這是合成 fixture，沒有真實 CTBC 帳單佐證。 |
+| CATHAY | 支援 — 同行格式 `CATHAY_REAL_OLD_TEXT` 有「本期最低應繳總額 2,715」；也支援 `$N元` 金額列於「新臺幣最低應繳」標籤上方，見 `CATHAY_SHORT_DATE_PAYMENT_SLIP_TEXT`。 | 支援 — 優先擷取「帳單結帳日」標示值；未標示時取第 1 頁第一列「完整民國日期後僅接一筆金額」的日期，且須早於繳費截止日。此格式由維護者依 #191 回報者對照帳單影像的確認採納（先例：#180）。 |
+| CTBC | 支援 — page 1 `( ) <total> <rate>%` 下一行的金額，須與總額相符；最後一頁有 `$<total>( ) $<min>( )` 時也須相符。 | 支援 — 先讀「帳單結帳日」標籤，否則讀頁 2 `<日期> <五個金額> +<總額>` 列；`+` 金額須與總額相符。裸欄位位置經回報者對照渲染帳單影像確認（#192）。 |
 | ESUN | 支援 — `ESUN_REAL_PAGE1_TEXT` 與 #120 樣本有最低應繳欄位及金額。 | 不支援 — #120 樣本的 `2026/11/21` 未標示為結帳日。 |
 | FUBON | 不支援 — fixture 沒有最低應繳金額。 | 支援 — `FUBON_REAL_PAGE1_TEXT` 以「帳單結帳日」表頭及欄位位置擷取。 |
 | SINOPAC | 支援 — `SINOPAC_EXTRA_COLUMN_FIRST_PAGE_TEXT` 有「本期最低應繳金額」欄。 | 支援 — 同 fixture 有「您的結帳日 2026/03/12」。 |
 | TAISHIN | 支援 — `TAISHIN_REAL_SUMMARY_TEXT` 有「本期最低應繳金額 5,234」。 | 支援 — `TAISHIN_REAL_SUMMARY_TEXT` 有「帳單結帳日 109/01/12」。 |
-| UBOT | 不支援 — 文字層只有繳款單上的「最低應繳金額」選項標籤，沒有相鄰金額。 | 支援 — 擷取緊接「已申請自動轉帳」列、同列接著利率的民國日期；維護者已對照帳單影像確認其為結帳日。 |
+| UBOT | 支援 — 擷取頁面 1 與應繳總額同一「優惠注意事項」列的第二金額；維護者已對照帳單影像確認此未標籤位置（#190，先例：#180）。 | 支援 — 擷取緊接「已申請自動轉帳」列、同列接著利率的民國日期；維護者已對照帳單影像確認其為結帳日。 |
 
 ### transactions
 | Column | Type | Notes |

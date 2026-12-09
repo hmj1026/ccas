@@ -7,6 +7,7 @@ from datetime import date
 import pytest
 
 from ccas.parser.dates import (
+    parse_full_date_token,
     parse_labelled_closing_date,
     parse_mmdd,
     parse_mmdd_loose,
@@ -78,6 +79,18 @@ class TestParseSlashDate:
     @pytest.mark.parametrize("raw", ["02/30", "a/b", "2026", "1/2/3/4", "114/13/1"])
     def test_invalid_returns_none(self, raw: str) -> None:
         assert parse_slash_date(raw, 2026, 3) is None
+
+
+class TestParseFullDateToken:
+    def test_parses_valid_roc_date(self) -> None:
+        assert parse_full_date_token("116/06/14") == date(2027, 6, 14)
+
+    @pytest.mark.parametrize("raw", ["000/06/14", "999/06/14"])
+    def test_rejects_roc_year_outside_statement_range(self, raw: str) -> None:
+        assert parse_full_date_token(raw) is None
+
+    def test_rejects_impossible_date(self) -> None:
+        assert parse_full_date_token("116/02/30") is None
 
 
 class TestParseLabelledClosingDate:
