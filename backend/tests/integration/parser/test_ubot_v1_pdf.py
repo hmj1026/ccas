@@ -40,7 +40,11 @@ def _write_table_row(pdf: FPDF, cells: Sequence[str]) -> None:
 
 
 def _create_ubot_pdf(
-    path: Path, font_path: Path, *, include_transactions: bool = True
+    path: Path,
+    font_path: Path,
+    *,
+    include_transactions: bool = True,
+    include_page1_header_row: bool = False,
 ) -> Path:
     """Generate a synthetic UBOT statement PDF."""
     pdf = _new_pdf(font_path)
@@ -57,7 +61,16 @@ def _create_ubot_pdf(
     pdf.ln(5)
     pdf.cell(0, 8, "2026年03月份帳單", new_x="LMARGIN", new_y="NEXT")
     pdf.cell(0, 8, "繳費截止日：2026/04/18", new_x="LMARGIN", new_y="NEXT")
-    pdf.cell(0, 8, "本期應繳總額：NT$ 5,170", new_x="LMARGIN", new_y="NEXT")
+    if include_page1_header_row:
+        pdf.cell(
+            0,
+            8,
+            "9,860 9,410 3,500,000 優惠注意事項",
+            new_x="LMARGIN",
+            new_y="NEXT",
+        )
+    else:
+        pdf.cell(0, 8, "本期應繳總額：NT$ 5,170", new_x="LMARGIN", new_y="NEXT")
     pdf.ln(5)
 
     if include_transactions:
@@ -140,10 +153,29 @@ class TestUbotV1PdfIntegration:
         assert result.bank_code == "UBOT"
         assert result.billing_month == "2026-03"
         assert result.total_amount == 5170
+        assert result.min_payment is None
         assert result.due_date == date(2026, 4, 18)
+        assert result.needs_review is False
         assert len(result.transactions) == 3
         assert result.transactions[0].merchant == "7-ELEVEN"
         assert result.transactions[0].amount == 120
+
+    def test_parse_header_row_extracts_min_payment(self, tmp_path, cjk_font_path):
+        parser = self._get_parser()
+        pdf_path = _create_ubot_pdf(
+            tmp_path / "ubot_header_row.pdf",
+            cjk_font_path,
+            include_page1_header_row=True,
+        )
+
+        result = parser.parse(pdf_path)
+
+        assert result.total_amount == 9860
+        assert result.min_payment == 9410
+        assert result.due_date == date(2026, 4, 18)
+        assert result.parse_confidence == 1.0
+        assert result.needs_review is False
+        assert [item.amount for item in result.transactions] == [120, 1850, 3200]
 
     def test_parse_multi_page_pdf(self, tmp_path, cjk_font_path):
         parser = self._get_parser()
