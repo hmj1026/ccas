@@ -75,7 +75,10 @@ def _create_cathay_pdf(
 
 
 def _create_cathay_bare_closing_date_pdf(path: Path, font_path: Path) -> Path:
-    """Generate the invented, unlabeled summary values from issue #191."""
+    """Generate #191 values with 116/06/14 and rate month 116/07 unlabelled.
+
+    The due date keeps its parser-required label.
+    """
     pdf = _new_pdf(font_path)
     pdf.add_page()
 
@@ -83,9 +86,10 @@ def _create_cathay_bare_closing_date_pdf(path: Path, font_path: Path) -> Path:
         "國泰世華銀行 信用卡帳單",
         "116年06月份帳單",
         "116/06/14 150,000",
-        "14.50% 116/07",
-        "繳款截止日：116/07/05",
-        "本期應繳總額：5,730",
+        "(cid:…) 14.50% 116/07",
+        "繳款截止日：116/07/05 (cid:…)",
+        "(cid:…) 15,000",
+        "本期應繳總額：5,730 (cid:…) 150,000",
         "本期最低應繳金額：1,150",
     ):
         pdf.cell(0, 8, line, new_x="LMARGIN", new_y="NEXT")

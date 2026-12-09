@@ -41,7 +41,7 @@ SQLite triggers 同步維護 `updated_at`（避開 ORM `onupdate=` 在 Core-styl
 
 | 銀行 | `min_payment`（最低應繳） | `closing_date`（結帳日） |
 |------|--------------------------|--------------------------|
-| CATHAY | 支援 — 同行格式 `CATHAY_REAL_OLD_TEXT` 有「本期最低應繳總額 2,715」；也支援 `$N元` 金額列於「新臺幣最低應繳」標籤上方，見 `CATHAY_SHORT_DATE_PAYMENT_SLIP_TEXT`。 | 支援 — 優先擷取「帳單結帳日」標示值；未標示時取第 1 頁第一列「完整民國日期後僅接一筆金額」的日期，且須早於繳費截止日。維護者依 #191 回報者對照帳單影像的確認採納此列格式（#180）。 |
+| CATHAY | 支援 — 同行格式 `CATHAY_REAL_OLD_TEXT` 有「本期最低應繳總額 2,715」；也支援 `$N元` 金額列於「新臺幣最低應繳」標籤上方，見 `CATHAY_SHORT_DATE_PAYMENT_SLIP_TEXT`。 | 支援 — 優先擷取「帳單結帳日」標示值；未標示時取第 1 頁第一列「完整民國日期後僅接一筆金額」的日期，且須早於繳費截止日。此格式由維護者依 #191 回報者對照帳單影像的確認採納（先例：#180）。 |
 | CTBC | 不支援 — fixture 沒有最低應繳金額。 | 支援 — `CTBC_FIRST_PAGE_TEXT` 有「帳單結帳日：2026/03/25」；這是合成 fixture，沒有真實 CTBC 帳單佐證。 |
 | ESUN | 支援 — `ESUN_REAL_PAGE1_TEXT` 與 #120 樣本有最低應繳欄位及金額。 | 不支援 — #120 樣本的 `2026/11/21` 未標示為結帳日。 |
 | FUBON | 不支援 — fixture 沒有最低應繳金額。 | 支援 — `FUBON_REAL_PAGE1_TEXT` 以「帳單結帳日」表頭及欄位位置擷取。 |

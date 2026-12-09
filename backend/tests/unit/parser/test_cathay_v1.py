@@ -4,6 +4,7 @@ Tests internal methods (_identify, _extract_summary, _extract_transactions)
 using text fixtures, not real PDFs.
 """
 
+import logging
 from datetime import date
 from typing import cast
 from unittest.mock import MagicMock, patch
@@ -110,6 +111,75 @@ class TestExtractClosingDate:
         )
 
         assert result is None
+
+    @pytest.mark.parametrize(
+        ("candidate_line", "due_date"),
+        [
+            ("000/06/14 150,000", date(2027, 7, 5)),
+            ("999/06/14 150,000", date(2999, 7, 5)),
+        ],
+    )
+    def test_rejects_roc_years_outside_statement_range(self, candidate_line, due_date):
+        result = _extract_closing_date(
+            candidate_line,
+            page1_text=candidate_line,
+            due_date=due_date,
+        )
+
+        assert result is None
+
+    @pytest.mark.parametrize(
+        "candidate_line",
+        [
+            "116/06/14\n150,000",
+            "text 116/06/14 150,000",
+        ],
+    )
+    def test_rejects_date_split_from_amount_or_prefixed_line(self, candidate_line):
+        result = _extract_closing_date(
+            candidate_line,
+            page1_text=candidate_line,
+            due_date=date(2027, 7, 5),
+        )
+
+        assert result is None
+
+    def test_rejected_first_candidate_prevents_using_later_valid_line(self):
+        page1_text = "116/07/06 150,000\n116/06/14 150,000"
+
+        result = _extract_closing_date(
+            page1_text,
+            page1_text=page1_text,
+            due_date=date(2027, 7, 5),
+        )
+
+        assert result is None
+
+    def test_split_label_does_not_supply_a_closing_date(self):
+        page1_text = "帳單結帳日\n108/05/15"
+
+        result = _extract_closing_date(
+            page1_text,
+            page1_text=page1_text,
+            due_date=date(2019, 6, 1),
+        )
+
+        assert result is None
+
+    def test_logs_rejected_candidate_without_statement_values(self, caplog):
+        candidate_line = "116/07/06 150,000"
+
+        with caplog.at_level(logging.DEBUG, logger="ccas.parser.banks.cathay_v1"):
+            result = _extract_closing_date(
+                candidate_line,
+                page1_text=candidate_line,
+                due_date=date(2027, 7, 5),
+            )
+
+        assert result is None
+        assert "fallback candidate rejected" in caplog.text
+        assert "116/07/06" not in caplog.text
+        assert "150,000" not in caplog.text
 
     def test_ignores_month_only_token_and_dates_outside_page_one(self):
         summary_text = (

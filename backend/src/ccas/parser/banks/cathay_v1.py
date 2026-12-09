@@ -148,8 +148,13 @@ def _extract_closing_date(
     if match is None:
         return None
 
-    candidate = parse_slash_date(match.group(1), due_date.year)
-    return candidate if candidate is not None and candidate < due_date else None
+    candidate = parse_labelled_closing_date(
+        f"帳單結帳日：{match.group(1)}", "帳單結帳日"
+    )
+    if candidate is None or candidate >= due_date:
+        logger.debug("CATHAY closing-date fallback candidate rejected")
+        return None
+    return candidate
 
 
 # Text line-based transactions:
