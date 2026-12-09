@@ -146,3 +146,6 @@ scripts/verify-claude-plugins.sh
 # Tool-generated directories (auto-managed by npx/tooling, not version-controlled)
 .hyperweave/
 .reports/
+
+# Local verification scratchpads (logs, extracted packages, release archives)
+.scratchpad/
