@@ -104,7 +104,9 @@ def _extract_closing_date(
         row_total = parse_optional_amount(match.group("total"))
         if row_total != total_amount:
             continue
-        return parse_slash_date(match.group("date"), billing_year)
+        closing_date = parse_slash_date(match.group("date"), billing_year)
+        if closing_date is not None:
+            return closing_date
     return None
 
 
@@ -126,7 +128,13 @@ def _extract_min_payment(
         if summary_total != total_amount:
             continue
 
-        minimum_match = _RE_PAGE1_MINIMUM_AMOUNT.match(lines[index + 1])
+        minimum_line_index = index + 1
+        if re.fullmatch(r"\d{3}/\d{2}", lines[minimum_line_index].strip()):
+            minimum_line_index += 1
+            if minimum_line_index == len(lines):
+                return None
+
+        minimum_match = _RE_PAGE1_MINIMUM_AMOUNT.match(lines[minimum_line_index])
         if minimum_match is None:
             return None
         minimum = parse_optional_amount(minimum_match.group("amount"))

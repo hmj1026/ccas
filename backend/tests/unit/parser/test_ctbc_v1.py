@@ -59,18 +59,20 @@ def _parse_text_pages(*page_texts: str):
 
 
 def _bare_summary_page1(
-    payment_line: str = "1,200 ( )", marker_line: str = "( ) 4,870 3.9%"
+    payment_line: str = "1,200 ( )",
+    marker_line: str = "( ) 4,870 3.9%",
+    intervening_lines: tuple[str, ...] = ("116/03",),
 ) -> str:
-    return "\n".join(
-        [
-            "中國信託商業銀行 信用卡帳單",
-            "帳單月份：2027年03月",
-            "繳費截止日：2027/03/22",
-            "本期應繳總額：NT$ 4,870",
-            marker_line,
-            payment_line,
-        ]
-    )
+    lines = [
+        "中國信託商業銀行 信用卡帳單",
+        "帳單月份：2027年03月",
+        "繳費截止日：2027/03/22",
+        "本期應繳總額：NT$ 4,870",
+        marker_line,
+        *intervening_lines,
+        payment_line,
+    ]
+    return "\n".join(lines)
 
 
 _BARE_SUMMARY_ROW = "116/03/11 6,120 4,870 0 6,120 0 +4,870"
@@ -181,6 +183,17 @@ class TestBareSummaryMetadata:
         assert result.needs_review is False
         assert result.parse_confidence == 1.0
 
+    def test_impossible_summary_date_does_not_block_later_matching_row(self):
+        impossible_row = _BARE_SUMMARY_ROW.replace("116/03/11", "116/02/31")
+
+        result = _parse_text_pages(
+            _bare_summary_page1(),
+            f"{impossible_row}\n{_BARE_SUMMARY_ROW}",
+            "$4,870( ) $1,200( )",
+        )
+
+        assert result.closing_date == date(2027, 3, 11)
+
     @pytest.mark.parametrize(
         ("page1", "last_page"),
         [
@@ -206,9 +219,64 @@ class TestBareSummaryMetadata:
         assert result.parse_confidence == 1.0
 
     def test_minimum_payment_is_accepted_without_last_page_pair(self):
-        result = _parse_text_pages(_bare_summary_page1(), _BARE_TRANSACTION_PAGE, "")
+        result = _parse_text_pages(
+            _bare_summary_page1(intervening_lines=()),
+            _BARE_TRANSACTION_PAGE,
+            "",
+        )
 
         assert result.min_payment == 1200
+
+    def test_minimum_payment_is_accepted_after_rate_month_line(self):
+        result = _parse_text_pages(
+            _bare_summary_page1(),
+            _BARE_TRANSACTION_PAGE,
+            "$4,870( ) $1,200( )",
+        )
+
+        assert result.min_payment == 1200
+
+    def test_one_intervening_non_year_month_line_leaves_minimum_null(self):
+        result = _parse_text_pages(
+            _bare_summary_page1(intervening_lines=("116/03/11",)),
+            _BARE_TRANSACTION_PAGE,
+            "$4,870( ) $1,200( )",
+        )
+
+        assert result.min_payment is None
+
+    def test_two_intervening_lines_leave_minimum_null(self):
+        result = _parse_text_pages(
+            _bare_summary_page1(intervening_lines=("116/03", "116/03")),
+            _BARE_TRANSACTION_PAGE,
+            "$4,870( ) $1,200( )",
+        )
+
+        assert result.min_payment is None
+
+    def test_minimum_above_total_is_rejected_without_last_page_pair(self):
+        result = _parse_text_pages(
+            _bare_summary_page1(payment_line="4,900 ( )"),
+            _BARE_TRANSACTION_PAGE,
+            "",
+        )
+
+        assert result.min_payment is None
+
+    def test_last_page_total_must_match_parsed_total(self):
+        result = _parse_text_pages(
+            _bare_summary_page1(),
+            _BARE_TRANSACTION_PAGE,
+            "$4,869( ) $1,200( )",
+        )
+
+        assert result.min_payment is None
+
+    def test_one_page_statement_accepts_page1_minimum_without_pair(self):
+        result = _parse_text_pages(_bare_summary_page1())
+
+        assert result.min_payment == 1200
+        assert result.total_amount == 4870
 
 
 # -- _extract_transactions tests --

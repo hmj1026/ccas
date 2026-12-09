@@ -112,6 +112,7 @@ def _create_bare_summary_ctbc_pdf(path: Path, font_path: Path) -> Path:
         "繳費截止日：2027/03/22",
         "本期應繳總額：NT$ 4,870",
         "( ) 4,870 3.9%",
+        "116/03",
         "1,200 ( )",
     ]:
         pdf.cell(0, 8, line, new_x="LMARGIN", new_y="NEXT")
