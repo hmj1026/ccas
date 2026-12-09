@@ -88,6 +88,31 @@ def parse_slash_date(
         return None
 
 
+def parse_full_date_token(raw_date: str) -> date | None:
+    """Parse a complete ROC or Gregorian date token, otherwise return ``None``.
+
+    ROC years follow the statement-era range (50–199); Gregorian years must
+    contain exactly four digits.
+    """
+    match = _LABELLED_CLOSING_DATE_VALUE.fullmatch(raw_date)
+    if match is None:
+        return None
+
+    year_text, month_text, day_text = match.group("date").split("/")
+    year = int(year_text)
+    if len(year_text) in (2, 3):
+        if not _MIN_STATEMENT_ROC_YEAR <= year < _ROC_YEAR_LIMIT:
+            return None
+        year += ROC_OFFSET
+    elif len(year_text) != 4:
+        return None
+
+    try:
+        return date(year, int(month_text), int(day_text))
+    except ValueError:
+        return None
+
+
 def parse_labelled_closing_date(text: str, label: str) -> date | None:
     """Extract a same-line labelled closing date in ROC or Gregorian format.
 
@@ -102,17 +127,4 @@ def parse_labelled_closing_date(text: str, label: str) -> date | None:
     if match is None:
         return None
 
-    raw_date = match.group("date")
-    year_text, month_text, day_text = raw_date.split("/")
-    year = int(year_text)
-    if len(year_text) in (2, 3):
-        if not _MIN_STATEMENT_ROC_YEAR <= year < _ROC_YEAR_LIMIT:
-            return None
-        year += ROC_OFFSET
-    elif len(year_text) != 4:
-        return None
-
-    try:
-        return date(year, int(month_text), int(day_text))
-    except ValueError:
-        return None
+    return parse_full_date_token(match.group("date"))

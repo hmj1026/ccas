@@ -16,6 +16,7 @@ import pdfplumber.page
 from ccas.parser.base import BankParser, ParseError, PdfInput
 from ccas.parser.dates import (
     ROC_OFFSET,
+    parse_full_date_token,
     parse_labelled_closing_date,
     parse_mmdd,
     parse_slash_date,
@@ -70,6 +71,10 @@ _RE_ROC_DUE_DATE_PAREN = re.compile(
 )
 # 真實 PDF（112+）：`帳款將於 115/04/01 (遇假日順延)` 或 `帳款將於 108/6/1 自013-...`
 _RE_ROC_DUE_DATE_DEBIT = re.compile(r"帳款將於\s*(\d{2,3})/(\d{1,2})/(\d{1,2})")
+_RE_ROC_CLOSING_DATE_LINE = re.compile(
+    r"^[ \t]*(\d{3}/\d{1,2}/\d{1,2})[ \t]+(?:\d{1,3}(?:,\d{3})+|\d+)[ \t]*$",
+    re.MULTILINE,
+)
 _RE_ROC_BILLING_MONTH = re.compile(r"(\d{2,3})\s*年\s*(\d{1,2})\s*月")
 # 真實 PDF：`以下為您108年5月份的信用卡電子帳單`
 _RE_ROC_BILLING_MONTH_REAL = re.compile(r"以下為您(\d{2,3})年(\d{1,2})月份")
@@ -126,8 +131,29 @@ def _extract_min_payment(text: str) -> int | None:
     return parse_optional_amount(amounts[-1].group(1)) if amounts else None
 
 
-def _extract_closing_date(text: str) -> date | None:
-    return parse_labelled_closing_date(text, "帳單結帳日")
+def _extract_closing_date(
+    text: str,
+    *,
+    page1_text: str | None = None,
+    due_date: date | None = None,
+) -> date | None:
+    labelled_date = parse_labelled_closing_date(text, "帳單結帳日")
+    if labelled_date is not None:
+        return labelled_date
+
+    # Closing date is optional metadata; unverified candidates remain absent.
+    if page1_text is None or due_date is None:
+        return None
+
+    match = _RE_ROC_CLOSING_DATE_LINE.search(page1_text)
+    if match is None:
+        return None
+
+    candidate = parse_full_date_token(match.group(1))
+    if candidate is None or candidate >= due_date:
+        logger.debug("CATHAY closing-date fallback candidate rejected")
+        return None
+    return candidate
 
 
 # Text line-based transactions:
@@ -215,7 +241,9 @@ class CathayV1Parser(BankParser):
         """Parse Cathay United Bank statement PDF into structured result."""
         with pdfplumber.open(pdf_path) as pdf:
             pages = pdf.pages
-            summary_text = "\n".join(page.extract_text() or "" for page in pages)
+            page_texts = [page.extract_text() or "" for page in pages]
+            summary_text = "\n".join(page_texts)
+            page1_text = page_texts[0] if page_texts else ""
             billing_month, total_amount, due_date = self._extract_summary(
                 pages, full_text=summary_text
             )
@@ -232,7 +260,9 @@ class CathayV1Parser(BankParser):
             due_date=due_date,
             transactions=transactions,
             min_payment=_extract_min_payment(summary_text),
-            closing_date=_extract_closing_date(summary_text),
+            closing_date=_extract_closing_date(
+                summary_text, page1_text=page1_text, due_date=due_date
+            ),
         )
 
     def _identify(self, text: str) -> bool:
