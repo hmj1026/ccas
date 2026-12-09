@@ -1257,9 +1257,12 @@ class TestExtractTransactionsRoc:
         ]
         caplog.set_level("WARNING", logger="ccas.parser.banks.ctbc_v1")
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2025
-        )
+        # Pin OCR availability: the geometry warning is only emitted when the
+        # description-cell OCR path runs, and CI has no tesseract binary.
+        with patch("ccas.parser.banks.ctbc_v1.is_ocr_available", return_value=True):
+            txns = parser._extract_transactions(
+                cast(list[pdfplumber.page.Page], [page]), 2025
+            )
 
         assert [txn.merchant for txn in txns] == [
             "INLINE MARKET",
