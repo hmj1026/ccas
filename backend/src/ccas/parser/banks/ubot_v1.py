@@ -78,6 +78,10 @@ _RE_UBOT_CLOSING_DATE_REAL = re.compile(
 )
 # Amounts row: "6,850 6,850 4,000,000 優惠注意事項" — first column = 本期應繳總額
 _RE_UBOT_TOTAL_REAL = re.compile(r"^([\d,]+)\s+[\d,]+\s+[\d,]+\s+優惠", re.MULTILINE)
+_RE_UBOT_MIN_PAYMENT_REAL = re.compile(
+    r"^(?P<total>[\d,]+)\s+(?P<min_payment>[\d,]+)(?:\s+[\d,]+)*\s+優惠",
+    re.MULTILINE,
+)
 # Card header: "聯邦Ｍ悠遊鈦商卡 －正卡 8000"
 _RE_UBOT_CARD_HEADER = re.compile(r"聯邦[^\n]*?卡\s*－正卡\s*(\d{3,4})")
 # Real transaction line: "12/30 12/26 merchant ... -?amount"; tolerates
@@ -185,6 +189,7 @@ class UbotV1Parser(BankParser):
             billing_month, total_amount, due_date = self._extract_summary(
                 pages, full_text=full_text
             )
+            min_payment = self._extract_min_payment(full_text)
             closing_date = self._extract_closing_date(full_text)
             billing_year = int(billing_month.split("-")[0])
             billing_month_num = int(billing_month.split("-")[1])
@@ -196,6 +201,7 @@ class UbotV1Parser(BankParser):
             bank_code=self.bank_code,
             billing_month=billing_month,
             total_amount=total_amount,
+            min_payment=min_payment,
             due_date=due_date,
             closing_date=closing_date,
             transactions=transactions,
@@ -355,6 +361,18 @@ class UbotV1Parser(BankParser):
         if not match:
             return None
         return int(match.group(1).replace(",", ""))
+
+    def _extract_min_payment(self, text: str) -> int | None:
+        """Extract UBOT's unlabelled minimum payment from the page-1 header row."""
+        match = _RE_UBOT_MIN_PAYMENT_REAL.search(text)
+        if match is None:
+            return None
+
+        total_amount = int(match.group("total").replace(",", ""))
+        min_payment = int(match.group("min_payment").replace(",", ""))
+        if min_payment > total_amount:
+            return None
+        return min_payment
 
     def _extract_transactions(
         self,

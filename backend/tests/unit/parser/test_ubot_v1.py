@@ -130,6 +130,43 @@ class TestTotalAmountMinimumDueGuard:
         assert parser._extract_total_amount("本期應繳總額：NT$ 6,530\n") == 6530
 
 
+class TestMinPayment:
+    def test_extracts_second_amount_from_real_header_row(self):
+        parser = _make_parser()
+        text = "9,860 9,410 3,500,000 優惠注意事項\n"
+
+        assert parser._extract_min_payment(text) == 9410
+
+    def test_equal_header_amounts_keep_minimum_equal_to_total(self):
+        parser = _make_parser()
+        text = "9,860 9,860 3,500,000 優惠注意事項\n"
+
+        assert parser._extract_min_payment(text) == 9860
+
+    def test_two_amounts_before_header_anchor_are_enough(self):
+        parser = _make_parser()
+        text = "9,860 9,410 優惠注意事項\n"
+
+        assert parser._extract_min_payment(text) == 9410
+
+    def test_missing_header_row_returns_none(self):
+        parser = _make_parser()
+
+        assert parser._extract_min_payment("沒有優惠列\n") is None
+
+    def test_header_row_with_fewer_than_two_amounts_returns_none(self):
+        parser = _make_parser()
+        text = "9,860 優惠注意事項\n"
+
+        assert parser._extract_min_payment(text) is None
+
+    def test_second_header_amount_greater_than_total_returns_none(self):
+        parser = _make_parser()
+        text = "9,860 9,861 3,500,000 優惠注意事項\n"
+
+        assert parser._extract_min_payment(text) is None
+
+
 # -- _extract_transactions tests --
 
 
@@ -506,7 +543,7 @@ class TestRealPdfFormat:
         assert result.total_amount == 8350
         assert result.due_date == date(2026, 12, 12)
         assert result.closing_date == date(2026, 11, 27)
-        assert result.min_payment is None
+        assert result.min_payment == 8350
 
     def test_parse_without_rate_row_keeps_closing_date_unknown(self):
         text = UBOT_REAL_NOVEMBER_SUMMARY_TEXT.replace("115/11/27 3.4% 起\n", "")
@@ -517,7 +554,7 @@ class TestRealPdfFormat:
         assert result.total_amount == 8350
         assert result.due_date == date(2026, 12, 12)
         assert result.closing_date is None
-        assert result.min_payment is None
+        assert result.min_payment == 8350
         assert result.needs_review is False
         assert result.parse_confidence == 1.0
 
@@ -533,7 +570,7 @@ class TestRealPdfFormat:
         assert result.total_amount == EXPECTED_UBOT_REAL_TOTAL_AMOUNT
         assert result.due_date == date(2027, 1, 11)
         assert result.closing_date is None
-        assert result.min_payment is None
+        assert result.min_payment == 6850
 
     def test_parse_with_impossible_rate_row_date_keeps_closing_date_unknown(self):
         text = UBOT_REAL_NOVEMBER_SUMMARY_TEXT.replace("115/11/27", "115/11/31")
@@ -544,7 +581,7 @@ class TestRealPdfFormat:
         assert result.total_amount == 8350
         assert result.due_date == date(2026, 12, 12)
         assert result.closing_date is None
-        assert result.min_payment is None
+        assert result.min_payment == 8350
         assert result.needs_review is False
         assert result.parse_confidence == 1.0
 
