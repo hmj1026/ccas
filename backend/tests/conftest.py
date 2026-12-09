@@ -11,14 +11,22 @@ from ccas.config import Settings
 
 
 @pytest.fixture(autouse=True)
-def _pin_ctbc_ocr_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Pin CTBC OCR availability to the CI default (no tesseract).
+def _pin_ocr_unavailable(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pin OCR availability to the CI default (no tesseract).
 
-    ``is_ocr_available()`` probes the host PATH, so a test that forgets to patch
-    it takes a different CTBC path on a developer machine than in CI. Tests that
-    need the OCR path must patch ``ccas.parser.banks.ctbc_v1.is_ocr_available``
-    to ``True`` explicitly; that patch overrides this default.
+    ``is_ocr_available()`` probes the host PATH, so unpatched tests would take a
+    different code path on a developer machine than in CI; mark tests that
+    exercise the probe itself with ``real_ocr_probe`` to opt out. A test opting
+    into the OCR path must also patch the functions that run tesseract
+    (``extract_text_from_image``, and ``_ocr_page_full`` in ``ctbc_v1``),
+    because pinning availability to ``True`` alone still reaches the host
+    binary.
     """
+    if request.node.get_closest_marker("real_ocr_probe") is not None:
+        return
+    monkeypatch.setattr("ccas.parser.ocr.is_ocr_available", lambda: False, raising=True)
     monkeypatch.setattr(
         "ccas.parser.banks.ctbc_v1.is_ocr_available", lambda: False, raising=True
     )

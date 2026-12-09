@@ -10,6 +10,8 @@ from PIL import Image
 
 from ccas.parser import ocr
 
+pytestmark = pytest.mark.real_ocr_probe
+
 
 @pytest.fixture(autouse=True)
 def _reset_ocr_cache():
