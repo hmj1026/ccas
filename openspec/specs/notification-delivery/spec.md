@@ -36,7 +36,7 @@
 
 #### Scenario: Telegram 權杖或聊天室 ID 未設定
 
-- **WHEN** Telegram Bot 權杖或聊天室 ID 任一未設定，且有待投遞事件
+- **WHEN** Telegram token 或 chat ID 任一未設定，且有待投遞事件
 - **THEN** 系統 SHALL 略過投遞、不呼叫 Telegram 且不建立認領；設定補齊後，該事件 SHALL 仍可由後續符合條件的執行認領
 
 ### Requirement: 既有紀錄相容
@@ -50,8 +50,8 @@
 
 #### Scenario: 升級前的解析失敗不重新通知
 
-- **WHEN** 升級前已存在狀態為 `parse_failed` 的帳單附件
-- **THEN** 系統 SHALL 回填解析失敗通知時間，並在後續通知查詢中排除該附件
+- **WHEN** 升級遷移執行時，既有 `status = 'parse_failed'` 的帳單附件尚無解析失敗通知時間
+- **THEN** 遷移 SHALL 將其解析失敗通知時間回填為遷移時間，之後的通知查詢 SHALL 排除 `failure_notified_at` 非空的附件
 
 #### Scenario: 預算告警沿用已通知旗標
 
@@ -60,5 +60,5 @@
 
 #### Scenario: 未確認狀態不擴充批次統計
 
-- **WHEN** Telegram 投遞結果未確認，或送達後確認提交失敗
+- **WHEN** Telegram 投遞結果未確認、送達後確認提交失敗，或先前執行留有待確認認領
 - **THEN** 系統 SHALL 保留認領供內部查核且 SHALL NOT 自動重送；notify stage SHALL 將未確認結果計入既有失敗統計，`NotifySummary` SHALL 維持 `sent_count`、`failed_count` 與 `errors` 欄位，不新增未確認狀態欄位
