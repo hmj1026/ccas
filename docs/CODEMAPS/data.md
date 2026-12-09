@@ -47,7 +47,7 @@ SQLite triggers 同步維護 `updated_at`（避開 ORM `onupdate=` 在 Core-styl
 | FUBON | 不支援 — fixture 沒有最低應繳金額。 | 支援 — `FUBON_REAL_PAGE1_TEXT` 以「帳單結帳日」表頭及欄位位置擷取。 |
 | SINOPAC | 支援 — `SINOPAC_EXTRA_COLUMN_FIRST_PAGE_TEXT` 有「本期最低應繳金額」欄。 | 支援 — 同 fixture 有「您的結帳日 2026/03/12」。 |
 | TAISHIN | 支援 — `TAISHIN_REAL_SUMMARY_TEXT` 有「本期最低應繳金額 5,234」。 | 支援 — `TAISHIN_REAL_SUMMARY_TEXT` 有「帳單結帳日 109/01/12」。 |
-| UBOT | 不支援 — 文字層只有繳款單上的「最低應繳金額」選項標籤，沒有相鄰金額。 | 支援 — 擷取緊接「已申請自動轉帳」列、同列接著利率的民國日期；維護者已對照帳單影像確認其為結帳日。 |
+| UBOT | 支援 — 擷取頁面 1 與應繳總額同一「優惠注意事項」列的第二金額；維護者已對照帳單影像確認此未標籤位置（#190，先例：#180）。 | 支援 — 擷取緊接「已申請自動轉帳」列、同列接著利率的民國日期；維護者已對照帳單影像確認其為結帳日。 |
 
 ### transactions
 | Column | Type | Notes |
