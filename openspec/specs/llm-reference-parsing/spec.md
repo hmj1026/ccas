@@ -5,31 +5,31 @@ TBD - created by archiving change harden-bill-parsing-pipeline. Update Purpose a
 ## Requirements
 ### Requirement: LLM 參考路徑預設關閉，且由獨立開關控制
 
-系統 SHALL 提供設定項 `BILL_PARSE_LLM_REFERENCE_ENABLED`（預設 `False`），只有在此開關開啟時才會對規則／OCR 失敗或低信心的帳單呼叫 LLM 參考路徑；此開關關閉時規則／OCR route 仍須繼續。
+系統 SHALL 提供設定項 `BILL_PARSE_LLM_REFERENCE_ENABLED`（預設 `False`），只有在此開關開啟時，規則／OCR 候選未通過 `parse-result-schema` 定義的全域採用閘門或解析失敗後，才呼叫 LLM 參考路徑；通過閘門的候選（包括僅帶非阻擋審查原因者）SHALL 停止後續路徑。此開關關閉時規則／OCR route 仍須繼續。
 
 #### Scenario: 開關關閉時不呼叫 LLM
 
-- **WHEN** `BILL_PARSE_LLM_REFERENCE_ENABLED=False` 且某筆帳單規則解析失敗或 OCR 候選低於 `0.85`
-- **THEN** 系統 SHALL 不對外發起任何 LLM 呼叫，該筆帳單直接依既有失敗路徑處理（標記 `parse_failed` 或 `needs_review`）
+- **WHEN** `BILL_PARSE_LLM_REFERENCE_ENABLED=False` 且某筆帳單規則／OCR 解析失敗或候選未通過全域採用閘門
+- **THEN** 系統 SHALL 不對外發起任何 LLM 呼叫；若沒有任何候選通過閘門，intake SHALL 將附件標記為 `parse_failed` 並記錄錯誤原因，且不得將被拒絕的候選寫入 `Bill`／`Transaction`
 
-#### Scenario: 開關開啟時才於信心不足時觸發
+#### Scenario: 開關開啟時於採用閘門未通過時觸發
 
-- **WHEN** `BILL_PARSE_LLM_REFERENCE_ENABLED=True` 且規則／OCR 解析信心低於 `0.85` 或失敗
+- **WHEN** `BILL_PARSE_LLM_REFERENCE_ENABLED=True` 且規則／OCR 解析失敗或候選未通過 `parse-result-schema` 的全域採用閘門
 - **THEN** 系統 SHALL 呼叫 LLM 參考路徑取得候選解析結果
 
 ### Requirement: LLM 輸出需通過 schema 與交叉檢查才可採用
 
-系統 SHALL 讓 LLM 參考路徑的輸出先通過 `parse-result-schema` 定義的 schema 驗證，再通過交叉檢查（排除帳單繳款列後的明細加總 vs 帳單欄位、日期區間合理性、末四碼格式；日期與卡號檢查仍涵蓋全部交易），並且必須滿足全域採用閘門：`parse_confidence >= 0.85` 且 `needs_review=False`。任一項未通過，該輸出 SHALL 保留為候選、不得寫入 `Bill`/`Transaction` 正式欄位，並只能標記為 `needs_review`。帳單繳款列依 `ccas.shared.payment_rows` 的精確銀行、商家與負金額條件辨識；退款仍抵減加總。
+系統 SHALL 讓 LLM 參考路徑的輸出先通過 `parse-result-schema` 定義的 schema 驗證及交叉檢查（排除帳單繳款列後的明細加總 vs 帳單欄位、日期區間合理性、末四碼格式；日期與卡號檢查仍涵蓋全部交易），並且必須通過 `parse-result-schema` 定義的全域採用閘門。未通過閘門的輸出 SHALL 保留為候選且不得寫入 `Bill`／`Transaction` 正式欄位；若所有路徑皆無候選通過閘門，intake SHALL 將附件標記為 `parse_failed` 並記錄錯誤原因。帳單繳款列依 `ccas.shared.payment_rows` 的精確銀行、商家與負金額條件辨識；退款仍抵減加總。
 
 #### Scenario: LLM 輸出通過驗證
 
-- **WHEN** LLM 參考路徑回傳的結構化資料通過 schema 驗證與全部交叉檢查，且 `parse_confidence >= 0.85`、`needs_review=False`
+- **WHEN** LLM 參考路徑回傳的結構化資料通過 schema 驗證、全部交叉檢查及全域採用閘門
 - **THEN** 系統 SHALL 將其視為 `parse_method="llm"` 的正式解析結果並寫入
 
 #### Scenario: LLM 輸出未通過驗證
 
 - **WHEN** LLM 參考路徑回傳的資料未通過交叉檢查（例如明細加總與帳單總額不符）
-- **THEN** 系統 SHALL 拒絕將其寫入正式帳務欄位，改標記該帳單 `needs_review=True` 並記錄原因
+- **THEN** 系統 SHALL 拒絕將其寫入正式帳務欄位並保留為未採用候選；若無其他候選通過閘門，intake SHALL 將附件標記為 `parse_failed` 並記錄錯誤原因，不得建立帶有該候選欄位的 `Bill`
 
 ### Requirement: 沿用既有雲端憑證，不新增第二組秘密
 
