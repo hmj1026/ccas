@@ -61,7 +61,7 @@ TBD - created by archiving change gmail-ingestor. Update Purpose after archive.
 
 ### Requirement: 附件層級審查狀態與帳單層級審查狀態為不同粒度
 
-`StagedAttachment` 的 `status=manual_review_needed`（重試耗盡後由 worker 批次標記）與 `error_reason`（單一目前值的自由文字欄位）SHALL 只代表「ingestion／重試層級」需要人工介入的狀態，SHALL 不與 `Bill` 上新增的 `needs_review`/`review_reasons[]`（解析結果層級的審查旗標與原因，見 `parse-result-schema`）互相覆寫、合併或共用同一個欄位。帳單審查原因可反映解析信心、交叉檢查或須保留給使用者檢視的非阻擋警示。兩者屬於不同粒度，須各自獨立記錄與查詢；`error_reason` 不被當作重試歷史資料庫。
+`StagedAttachment` 的 `status=manual_review_needed`（重試耗盡後由 worker 批次標記）與 `error_reason`（單一目前值的自由文字欄位）SHALL 只代表「ingestion／重試層級」需要人工介入的狀態，SHALL 不與 `Bill` 上新增的 `needs_review`/`review_reasons[]`（解析結果層級的審查旗標與原因，見 `parse-result-schema`）互相覆寫、合併或共用同一個欄位。被持久化的 `Bill` 已通過全域採用閘門，因此其 `review_reasons[]` 若非空，內容只能是非阻擋審查原因，不會包含低信心或交叉檢查失敗原因。兩者屬於不同粒度，須各自獨立記錄與查詢；`error_reason` 不被當作重試歷史資料庫。
 
 #### Scenario: 只有附件層級需要人工介入
 

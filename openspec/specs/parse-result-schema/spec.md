@@ -24,7 +24,7 @@ TBD - created by archiving change harden-bill-parsing-pipeline. Update Purpose a
 
 ### Requirement: 需要人工審查的解析結果附帶原因清單
 
-系統 SHALL 讓解析信心低於 `0.85`、未通過交叉檢查，或 parser 判定需要向使用者顯示但不質疑解析欄位的可見性警示的結果帶有 `needs_review=True` 與非空的 `review_reasons[]`，每個原因為可讀的字串描述。Parser SHALL 將可由此候選採用的非阻擋原因標記於 `non_blocking_review_reasons`；此標記用於全域採用閘門，不取代或隱藏 `review_reasons[]`。非阻擋審查原因是 parser 提供、需保留給使用者檢視但不要求另一解析候選的警示；目前範例為 CTBC 無法辨識一筆交易的商家名稱。非阻擋原因不降低信心分數；若結果另有低信心或交叉檢查等阻擋原因，則不通過全域採用閘門。被採用的結果 SHALL 將 `needs_review` 與 `review_reasons[]` 持久化至 `Bill`。
+系統 SHALL 讓解析信心低於 `0.85`、未通過交叉檢查，或 parser 附加非阻擋審查原因的結果帶有 `needs_review=True` 與非空的 `review_reasons[]`，每個原因為可讀的字串描述。Parser SHALL 將可由此候選採用的非阻擋審查原因標記於 `non_blocking_review_reasons`；此標記用於全域採用閘門，不取代或隱藏 `review_reasons[]`。非阻擋審查原因是 parser 提供、需保留給使用者檢視但不質疑解析欄位且不要求另一解析候選的原因；目前範例為 CTBC 無法辨識一筆交易的商家名稱。非阻擋審查原因本身不降低信心分數；若結果另有低信心或交叉檢查等阻擋原因，則不通過全域採用閘門。被採用的結果 SHALL 將 `needs_review` 與 `review_reasons[]` 持久化至 `Bill`。
 
 #### Scenario: 非帳單繳款列的明細加總不符時附帶原因
 
@@ -46,19 +46,20 @@ TBD - created by archiving change harden-bill-parsing-pipeline. Update Purpose a
 - **WHEN** 候選的 `parse_confidence` 為 `0.83`，且沒有其他更高信心候選
 - **THEN** 該筆結果 SHALL 帶有 `needs_review=True`，且 `review_reasons[]` SHALL 包含可讀的低信心原因
 
-#### Scenario: 無審查原因且信心達標時通過採用閘門
+#### Scenario: 無審查原因且信心達標時通過全域採用閘門
 
 - **WHEN** 候選的 `parse_confidence` 在 `0.0`～`1.0` 範圍內且至少為 `0.85`，`needs_review=False` 且 `review_reasons[]` 為空
 - **THEN** 該候選 SHALL 通過全域採用閘門
 
 #### Scenario: 僅有非阻擋審查原因時保留旗標但不降低信心
 
-- **WHEN** parser 為結果標記一個非阻擋可見性警示，例如 CTBC 有一筆交易的商家名稱無法辨識，且必要欄位與適用交叉檢查皆有效
-- **THEN** 該筆結果 SHALL 保留 `needs_review=True` 與 `review_reasons[]`，`parse_confidence` SHALL 依欄位與交叉檢查證據計算而不因該警示降低，並將相同原因標記於 `non_blocking_review_reasons`
+- **WHEN** parser 為結果標記一個非阻擋審查原因，例如 CTBC 有一筆交易的商家名稱無法辨識，且必要欄位與適用交叉檢查皆有效
+- **THEN** 該筆結果 SHALL 保留 `needs_review=True` 與 `review_reasons[]`，`parse_confidence` SHALL 依欄位與交叉檢查證據計算而不因該非阻擋審查原因降低，並將相同原因標記於 `non_blocking_review_reasons`
+- **AND** 該候選 SHALL 通過全域採用閘門
 
-#### Scenario: 非阻擋原因與阻擋原因並存時不通過採用閘門
+#### Scenario: 非阻擋審查原因與其他審查原因並存時不通過全域採用閘門
 
-- **WHEN** 結果同時有非阻擋可見性警示及低信心或交叉檢查失敗原因
+- **WHEN** 結果同時有非阻擋審查原因及低信心或交叉檢查失敗原因
 - **THEN** `review_reasons[]` 不等於 `non_blocking_review_reasons`，該候選 SHALL 不通過全域採用閘門
 
 #### Scenario: 非阻擋審查原因隨採用結果持久化
