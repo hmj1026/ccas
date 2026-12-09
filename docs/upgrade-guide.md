@@ -14,7 +14,7 @@
 cd ~/ccas    # 你 docker-compose.yml 所在的目錄
 
 # 1) 修改 .env 的版本
-sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.15.3/' .env
+sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.16.0/' .env
 
 # 2) 拉新 image 並重啟
 docker compose -f docker-compose.yml pull
@@ -79,7 +79,7 @@ if uv run --directory backend --no-sync supervisorctl \
 fi
 
 git fetch --tags
-git checkout v0.15.3    # 改成目標 tag
+git checkout v0.16.0    # 改成目標 tag
 
 cd backend
 uv sync --frozen --extra supervisor
@@ -112,7 +112,7 @@ cd ..
 [`non-docker-agent-host.md`](non-docker-agent-host.md) 與
 [`non-docker-host-services.md`](non-docker-host-services.md)。
 `host-services.sh` 不會跑 alembic；有 schema 變更時先在 `backend/` 執行
-`uv run alembic upgrade head`。v0.15.0 含資料庫 schema 變更（`bills` 表新增可空的 `min_payment` 與 `closing_date`）；v0.15.3、v0.15.2、v0.15.1 與 v0.14.1 無 schema 變更。自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表；v0.15.0 新增帳單繳款摘要欄位）。
+`uv run alembic upgrade head`。v0.15.0 含資料庫 schema 變更（`bills` 表新增可空的 `min_payment` 與 `closing_date`）；v0.16.0、v0.15.3、v0.15.2、v0.15.1 與 v0.14.1 無 schema 變更。自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表；v0.15.0 新增帳單繳款摘要欄位）。
 
 升級後**不必**重跑 seed 命令，但重跑無害：已初始化的資料庫升級時沿用既有資料；只有
 全新資料庫（migration 後資料表為空）必須執行一次 `./scripts/host-services.sh bootstrap`。
@@ -134,6 +134,26 @@ CCAS 採 [SemVer](https://semver.org/)：
 | Major（`v0.x.x` → `v1.0.0`） | 可能 breaking change；release notes 會明示 | 升級前**閱讀 release notes**、備份 |
 
 每次 release 的詳細 changelog 見 [GitHub Releases](https://github.com/<owner>/ccas/releases)。
+
+---
+
+## v0.16.0（Minor）— 2026-12-09 — 中信、國泰、聯邦結帳日、最低應繳與商店名稱
+
+**適用對象**：v0.15.3 升級至 v0.16.0。無資料庫 schema 變更，不需執行 migration。建議已部署的使用者升級，以補上中信、國泰、聯邦帳單先前留空的結帳日、最低應繳或商店名稱。
+
+**Parser：中信（#195、#198、#203）**：
+- 標籤缺漏時，從穩定的裸欄位讀取結帳日與最低應繳，並略過最低應繳前的利率有效月份。
+- 商店名稱空白或無法辨識時保留該筆交易，並以 placeholder 標記，不因此降低 parser confidence。
+- tesseract 可用時，對描繪後的說明儲存格做 OCR 補回商店說明；只讀換行說明的第一行。tesseract 不可用、辨識為空或失敗時，仍保留 placeholder。
+
+**Parser：國泰、聯邦（#196、#197）**：
+- 國泰：文字層沒有結帳日標籤時，採用第一頁、繳款日前、已驗證的日期與金額列。
+- 聯邦：從表頭「優惠注意事項」列讀取最低應繳，並與總額使用同一列，避免相鄰數字列錯位。
+
+**規格與開發流程（#201、#202、#206、#207）**：
+- 對齊 parser fallback、通知交付與 parse review 規格。
+- `watch_pr` 可釘住預期的 head SHA。
+- 測試固定 OCR 是否可用，不再依賴本機是否安裝 tesseract。
 
 ---
 
