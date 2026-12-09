@@ -62,6 +62,58 @@ def _parse_text_pages(*page_texts: str):
     return _parse_mock_pages(*(make_mock_page(text) for text in page_texts))
 
 
+def _set_roc_row_geometry(
+    page: MagicMock,
+    rows: list[tuple[str, str, str]],
+) -> None:
+    positions: list[dict[str, float]] = []
+    words: list[dict[str, str | float]] = []
+    for row_index, (trans_date, posting_date, amount) in enumerate(rows):
+        top = 100.0 + row_index * 20.0
+        positions.append({"top": top, "bottom": top + 12.0})
+        words.extend(
+            [
+                {
+                    "text": trans_date,
+                    "x0": 10.0,
+                    "x1": 40.0,
+                    "top": top + 2.0,
+                    "bottom": top + 10.0,
+                },
+                {
+                    "text": posting_date,
+                    "x0": 50.0,
+                    "x1": 80.0,
+                    "top": top + 2.0,
+                    "bottom": top + 10.0,
+                },
+                {
+                    "text": amount,
+                    "x0": 130.0,
+                    "x1": 145.0,
+                    "top": top + 2.0,
+                    "bottom": top + 10.0,
+                },
+                {
+                    "text": "6713",
+                    "x0": 155.0,
+                    "x1": 175.0,
+                    "top": top + 2.0,
+                    "bottom": top + 10.0,
+                },
+                {
+                    "text": "TW",
+                    "x0": 180.0,
+                    "x1": 195.0,
+                    "top": top + 2.0,
+                    "bottom": top + 10.0,
+                },
+            ]
+        )
+    page.search.return_value = positions
+    page.extract_words.return_value = words
+
+
 def _bare_summary_page1(
     payment_line: str = "1,200 ( )",
     marker_line: str = "( ) 4,870 3.9%",
@@ -355,6 +407,178 @@ class TestUnreadableMerchant:
         assert result.transactions[0].merchant == "A"
         assert result.needs_review is False
         assert result.review_reasons == ()
+
+    def test_ocr_recovers_missing_descriptions_and_crops_between_row_words(self):
+        page = make_mock_page(
+            CTBC_ROC_FIRST_PAGE_TEXT + "\n" + _CTBC_UNREADABLE_MERCHANT_ROWS
+        )
+        row_words = [
+            ("116/02/04", "116/02/06", "91"),
+            ("116/02/04", "116/02/06", "52"),
+            ("116/02/06", "116/02/08", "188"),
+            ("116/02/06", "116/02/08", "201"),
+            ("116/02/08", "116/02/10", "63"),
+        ]
+        _set_roc_row_geometry(page, row_words)
+        recognized_names = ["全中商店", "乙商店", "丙商店", "丁商店", "戊商店"]
+        cleaned_names = ["全聯商店", "乙商店", "丙商店", "丁商店", "戊商店"]
+
+        with (
+            patch("ccas.parser.banks.ctbc_v1.is_ocr_available", return_value=True),
+            patch(
+                "ccas.parser.banks.ctbc_v1.extract_text_from_image",
+                side_effect=recognized_names,
+            ) as ocr_text,
+        ):
+            result = _parse_mock_pages(page)
+
+        assert [item.merchant for item in result.transactions] == cleaned_names
+        assert [item.amount for item in result.transactions] == [91, 52, 188, 201, 63]
+        assert [item.card_last4 for item in result.transactions] == ["0000"] * 5
+        assert [item.trans_date for item in result.transactions] == [
+            date(2027, 2, 4),
+            date(2027, 2, 4),
+            date(2027, 2, 6),
+            date(2027, 2, 6),
+            date(2027, 2, 8),
+        ]
+        assert result.needs_review is False
+        assert result.review_reasons == ()
+        assert ocr_text.call_count == len(row_words)
+        assert [call.args[0] for call in page.crop.call_args_list] == [
+            (80.0, 100.0 + i * 20.0, 130.0, 112.0 + i * 20.0)
+            for i in range(len(row_words))
+        ]
+
+    def test_empty_ocr_results_keep_placeholders_and_count_only_unreadable_rows(self):
+        rows = [
+            "115/02/09 115/02/11 28 6713 TW",
+            "115/02/12 115/02/23 75 6713 TW",
+            "115/02/15 115/02/23 228 6713 TW",
+        ]
+        page = make_mock_page(CTBC_ROC_FIRST_PAGE_TEXT + "\n" + "\n".join(rows))
+        _set_roc_row_geometry(
+            page,
+            [
+                ("115/02/09", "115/02/11", "28"),
+                ("115/02/12", "115/02/23", "75"),
+                ("115/02/15", "115/02/23", "228"),
+            ],
+        )
+
+        with (
+            patch("ccas.parser.banks.ctbc_v1.is_ocr_available", return_value=True),
+            patch(
+                "ccas.parser.banks.ctbc_v1.extract_text_from_image",
+                side_effect=["Recovered name", "", "   "],
+            ),
+        ):
+            result = _parse_mock_pages(page)
+
+        assert [item.merchant for item in result.transactions] == [
+            "Recovered name",
+            "商家名稱無法辨識",
+            "商家名稱無法辨識",
+        ]
+        assert result.needs_review is True
+        assert result.review_reasons == ("CTBC 有 2 筆交易的商家名稱無法辨識",)
+
+    def test_ocr_unavailable_keeps_placeholder_without_rendering(self):
+        page = make_mock_page(
+            CTBC_ROC_FIRST_PAGE_TEXT + "\n115/02/09 115/02/11 28 6713 TW"
+        )
+        _set_roc_row_geometry(page, [("115/02/09", "115/02/11", "28")])
+
+        with (
+            patch("ccas.parser.banks.ctbc_v1.is_ocr_available", return_value=False),
+            patch("ccas.parser.banks.ctbc_v1.extract_text_from_image") as ocr_text,
+        ):
+            result = _parse_mock_pages(page)
+
+        assert result.transactions[0].merchant == "商家名稱無法辨識"
+        assert result.review_reasons == ("CTBC 有 1 筆交易的商家名稱無法辨識",)
+        page.crop.assert_not_called()
+        ocr_text.assert_not_called()
+
+    def test_ocr_failure_is_logged_and_does_not_block_later_rows(self, caplog):
+        rows = [
+            "115/02/09 115/02/11 28 6713 TW",
+            "115/02/12 115/02/23 75 6713 TW",
+        ]
+        page = make_mock_page(CTBC_ROC_FIRST_PAGE_TEXT + "\n" + "\n".join(rows))
+        _set_roc_row_geometry(
+            page,
+            [
+                ("115/02/09", "115/02/11", "28"),
+                ("115/02/12", "115/02/23", "75"),
+            ],
+        )
+        caplog.set_level("WARNING", logger="ccas.parser.banks.ctbc_v1")
+
+        with (
+            patch("ccas.parser.banks.ctbc_v1.is_ocr_available", return_value=True),
+            patch(
+                "ccas.parser.banks.ctbc_v1.extract_text_from_image",
+                side_effect=[RuntimeError("synthetic OCR failure"), "Recovered name"],
+            ),
+        ):
+            result = _parse_mock_pages(page)
+
+        assert [item.merchant for item in result.transactions] == [
+            "商家名稱無法辨識",
+            "Recovered name",
+        ]
+        assert result.review_reasons == ("CTBC 有 1 筆交易的商家名稱無法辨識",)
+        failure_messages = [
+            record.getMessage()
+            for record in caplog.records
+            if "description-cell OCR failed" in record.getMessage()
+        ]
+        assert failure_messages == [
+            "CTBC description-cell OCR failed: page=1 row=1 error_type=RuntimeError"
+        ]
+
+    def test_inline_description_does_not_trigger_cell_ocr(self):
+        page = make_mock_page(
+            CTBC_ROC_FIRST_PAGE_TEXT + "\n115/02/09 115/02/11 A 28 6713 TW"
+        )
+
+        with patch("ccas.parser.banks.ctbc_v1.extract_text_from_image") as ocr_text:
+            result = _parse_mock_pages(page)
+
+        assert result.transactions[0].merchant == "A"
+        ocr_text.assert_not_called()
+        page.crop.assert_not_called()
+
+    def test_matched_merchant_image_does_not_trigger_cell_ocr(self):
+        page = make_mock_page(
+            CTBC_ROC_FIRST_PAGE_TEXT + "\n115/02/09 115/02/11 28 6713 TW"
+        )
+        page.images = [
+            {
+                "x0": 125.0,
+                "x1": 155.0,
+                "width": 40.0,
+                "top": 100.0,
+                "bottom": 110.0,
+            }
+        ]
+        page.search.return_value = [{"top": 100.0, "bottom": 112.0}]
+
+        with (
+            patch("ccas.parser.banks.ctbc_v1.is_ocr_available", return_value=True),
+            patch(
+                "ccas.parser.banks.ctbc_v1.extract_text_from_image",
+                return_value="Image merchant",
+            ) as ocr_text,
+        ):
+            result = _parse_mock_pages(page)
+
+        assert result.transactions[0].merchant == "Image merchant"
+        assert result.needs_review is False
+        assert ocr_text.call_count == 1
+        page.crop.assert_called_once_with((125.0, 100.0, 155.0, 110.0))
+        page.extract_words.assert_not_called()
 
     def test_ocr_merchant_stays_readable_beside_empty_merchant_row(self):
         page = make_mock_page(

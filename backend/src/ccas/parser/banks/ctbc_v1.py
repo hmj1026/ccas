@@ -704,31 +704,39 @@ def _find_merchant_images(
 def _ocr_merchant_image(
     page: pdfplumber.page.Page,
     img_bbox: dict[str, float],
+    *,
+    context: str | None = None,
 ) -> str:
-    """Crop a merchant image region and OCR it.
+    """Crop a merchant region and OCR it.
 
     Returns the raw recognized text, or empty string on failure. Merchant-name
     normalization is applied once downstream in ``_parse_roc_transaction`` via
     the unified ``normalize_ocr_merchant`` (single SSOT in ``ocr_postprocess``).
     """
-    if not is_ocr_available():
-        return ""
-
     try:
+        if not is_ocr_available():
+            return ""
         x0 = float(img_bbox["x0"])
         top = float(img_bbox["top"])
         x1 = float(img_bbox["x1"])
         bottom = float(img_bbox["bottom"])
         cropped = page.crop((x0, top, x1, bottom))
         pil_image = cropped.to_image(resolution=300).original
-        return extract_text_from_image(pil_image)
-    except (ValueError, AttributeError, OSError):
-        logger.warning(
-            "商戶圖片 OCR 失敗: x=%.0f y=%.0f",
-            img_bbox["x0"],
-            img_bbox["top"],
-            exc_info=True,
-        )
+        return extract_text_from_image(pil_image, context=context)
+    except Exception as exc:  # noqa: BLE001 -- isolate a malformed crop or OCR row
+        if context is not None:
+            logger.warning(
+                "CTBC description-cell OCR failed: %s error_type=%s",
+                context,
+                type(exc).__name__,
+            )
+        else:
+            logger.warning(
+                "CTBC merchant-image OCR failed: x=%s y=%s error_type=%s",
+                img_bbox.get("x0"),
+                img_bbox.get("top"),
+                type(exc).__name__,
+            )
         return ""
 
 
@@ -764,6 +772,59 @@ def _match_merchant_to_transaction(
     return ""
 
 
+def _description_cell_bbox(
+    page: pdfplumber.page.Page,
+    match: re.Match[str],
+    transaction_position: dict[str, float] | None,
+) -> dict[str, float] | None:
+    """Return the textless merchant-cell crop between the posting date and amount."""
+    if transaction_position is None:
+        return None
+
+    row_top = float(transaction_position["top"])
+    row_bottom = float(transaction_position["bottom"])
+    row_words = sorted(
+        (
+            word
+            for word in page.extract_words()
+            if float(word["bottom"]) > row_top and float(word["top"]) < row_bottom
+        ),
+        key=lambda word: float(word["x0"]),
+    )
+    trans_date = match.group("trans_date")
+    posting_date = match.group("posting_date")
+    amount_text = match.group("amount")
+
+    for trans_index, trans_word in enumerate(row_words):
+        if trans_word["text"] != trans_date:
+            continue
+        for posting_index in range(trans_index + 1, len(row_words)):
+            posting_word = row_words[posting_index]
+            if posting_word["text"] != posting_date:
+                continue
+            amount_word = next(
+                (
+                    word
+                    for word in row_words[posting_index + 1 :]
+                    if word["text"] == amount_text
+                    and float(word["x0"]) >= float(posting_word["x1"])
+                ),
+                None,
+            )
+            if amount_word is None:
+                continue
+            left = float(posting_word["x1"])
+            right = float(amount_word["x0"])
+            if right > left and row_bottom > row_top:
+                return {
+                    "x0": left,
+                    "top": row_top,
+                    "x1": right,
+                    "bottom": row_bottom,
+                }
+    return None
+
+
 def _extract_transactions_roc(
     pages: list[pdfplumber.page.Page],
 ) -> list[TransactionItem]:
@@ -780,16 +841,26 @@ def _extract_transactions_roc(
         merchant_images = _find_merchant_images(page)
         used_indices: set[int] = set()
         matches = list(_RE_TRANSACTION_LINE_ROC.finditer(text))
-        transaction_positions = (
-            page.search(
-                _RE_TRANSACTION_LINE_ROC,
-                regex=True,
-                return_chars=False,
-                return_groups=False,
-            )
-            if merchant_images
-            else []
+        needs_positions = bool(merchant_images) or any(
+            not (match.group("description") or "").strip() for match in matches
         )
+        if needs_positions:
+            try:
+                transaction_positions = page.search(
+                    _RE_TRANSACTION_LINE_ROC,
+                    regex=True,
+                    return_chars=False,
+                    return_groups=False,
+                )
+            except Exception as exc:  # noqa: BLE001 -- leave rows visible on bad text geometry
+                logger.warning(
+                    "CTBC transaction row geometry failed: page=%d error_type=%s",
+                    page_number,
+                    type(exc).__name__,
+                )
+                transaction_positions = []
+        else:
+            transaction_positions = []
         if merchant_images and len(matches) != len(transaction_positions):
             logger.warning(
                 "CTBC ROC search position count mismatch: "
@@ -810,6 +881,7 @@ def _extract_transactions_roc(
             # Inline CTBC merchant text takes precedence over an image at the same row.
             if inline_merchant:
                 merchant = inline_merchant
+                matched_image = False
             else:
                 used_count = len(used_indices)
                 merchant = _match_merchant_to_transaction(
@@ -817,6 +889,7 @@ def _extract_transactions_roc(
                 )
                 if merchant_images and len(used_indices) == used_count:
                     unmatched_rows += 1
+                matched_image = len(used_indices) != used_count
             if _is_non_transaction_merchant(merchant):
                 logger.debug(
                     "跳過非交易行（已知標題）：merchant=%s, line=%s",
@@ -824,6 +897,26 @@ def _extract_transactions_roc(
                     match.group(0),
                 )
                 continue
+            if not inline_merchant and not matched_image and not merchant.strip():
+                try:
+                    description_bbox = _description_cell_bbox(
+                        page, match, transaction_position
+                    )
+                except Exception as exc:  # noqa: BLE001 -- keep one bad row isolated
+                    logger.warning(
+                        "CTBC description-cell geometry failed: page=%d row=%d "
+                        "error_type=%s",
+                        page_number,
+                        index + 1,
+                        type(exc).__name__,
+                    )
+                    description_bbox = None
+                if description_bbox is not None:
+                    merchant = _ocr_merchant_image(
+                        page,
+                        description_bbox,
+                        context=f"page={page_number} row={index + 1}",
+                    )
             item = _parse_roc_transaction(match, merchant=merchant)
             if item is not None:
                 items.append(item)
