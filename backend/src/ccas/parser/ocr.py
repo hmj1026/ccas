@@ -72,7 +72,10 @@ def extract_text_from_image(
             logger.warning("OCR 辨識失敗", exc_info=True)
         else:
             logger.warning(
-                "OCR 辨識失敗: %s error_type=%s", context, type(exc).__name__
+                "OCR 辨識失敗: %s error_type=%s",
+                context,
+                type(exc).__name__,
+                exc_info=True,
             )
         return ""
 
