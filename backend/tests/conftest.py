@@ -10,6 +10,20 @@ import pytest
 from ccas.config import Settings
 
 
+@pytest.fixture(autouse=True)
+def _pin_ctbc_ocr_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin CTBC OCR availability to the CI default (no tesseract).
+
+    ``is_ocr_available()`` probes the host PATH, so a test that forgets to patch
+    it takes a different CTBC path on a developer machine than in CI. Tests that
+    need the OCR path must patch ``ccas.parser.banks.ctbc_v1.is_ocr_available``
+    to ``True`` explicitly; that patch overrides this default.
+    """
+    monkeypatch.setattr(
+        "ccas.parser.banks.ctbc_v1.is_ocr_available", lambda: False, raising=True
+    )
+
+
 @pytest.fixture
 def ingestion_settings_factory() -> Callable[..., Settings]:
     """Build real Settings independently of dotenv and host env.
