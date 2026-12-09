@@ -11,7 +11,10 @@ from unittest.mock import MagicMock, patch
 import pdfplumber.page
 import pytest
 
-from ccas.parser.banks.cathay_v1 import _extract_transactions_text
+from ccas.parser.banks.cathay_v1 import (
+    _extract_closing_date,
+    _extract_transactions_text,
+)
 from ccas.parser.base import ParseError
 
 from .conftest import (
@@ -50,6 +53,76 @@ def _make_parser():
     from ccas.parser.banks.cathay_v1 import CathayV1Parser
 
     return CathayV1Parser()
+
+
+class TestExtractClosingDate:
+    def test_labelled_closing_date_stays_first(self):
+        summary_text = "帳單結帳日：116/06/12\n116/06/14\n繳款截止日：116/07/05"
+
+        result = _extract_closing_date(
+            summary_text,
+            page1_text="116/06/14 150,000\n繳款截止日：116/07/05",
+            due_date=date(2027, 7, 5),
+        )
+
+        assert result == date(2027, 6, 12)
+
+    def test_uses_first_verified_date_and_amount_line_on_page_one(self):
+        page1_text = "116/06/14 150,000\n14.50% 116/07\n繳款截止日：116/07/05"
+
+        result = _extract_closing_date(
+            page1_text,
+            page1_text=page1_text,
+            due_date=date(2027, 7, 5),
+        )
+
+        assert result == date(2027, 6, 14)
+
+    @pytest.mark.parametrize("first_date", ["116/07/05", "116/07/06"])
+    def test_rejects_first_date_equal_to_or_later_than_due_date(self, first_date):
+        page1_text = f"{first_date} 150,000\n繳款截止日：116/07/05"
+
+        result = _extract_closing_date(
+            page1_text,
+            page1_text=page1_text,
+            due_date=date(2027, 7, 5),
+        )
+
+        assert result is None
+
+    @pytest.mark.parametrize(
+        ("candidate_line", "due_date", "due_text"),
+        [
+            ("112/03/15 112/04/01", date(2023, 4, 1), "112/04/01"),
+            ("116/06/14", date(2027, 7, 5), "116/07/05"),
+            ("116/06/14 closing", date(2027, 7, 5), "116/07/05"),
+        ],
+    )
+    def test_rejects_lines_without_one_date_followed_by_one_amount(
+        self, candidate_line, due_date, due_text
+    ):
+        page1_text = f"{candidate_line}\n繳款截止日：{due_text}"
+
+        result = _extract_closing_date(
+            page1_text,
+            page1_text=page1_text,
+            due_date=due_date,
+        )
+
+        assert result is None
+
+    def test_ignores_month_only_token_and_dates_outside_page_one(self):
+        summary_text = (
+            "利率 14.50% 116/07\n繳款截止日：116/07/05\n第二頁日期：116/06/14"
+        )
+
+        result = _extract_closing_date(
+            summary_text,
+            page1_text="利率 14.50% 116/07",
+            due_date=date(2027, 7, 5),
+        )
+
+        assert result is None
 
 
 # -- _identify tests --
@@ -453,6 +526,9 @@ class TestParse:
         assert result.total_amount == EXPECTED_CATHAY_TOTAL_AMOUNT
         assert result.due_date == EXPECTED_CATHAY_DUE_DATE
         assert len(result.transactions) == 3
+        assert result.closing_date is None
+        assert result.needs_review is False
+        assert result.parse_confidence == 1.0
 
 
 # -- Real PDF format tests --

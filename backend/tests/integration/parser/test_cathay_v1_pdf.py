@@ -74,6 +74,26 @@ def _create_cathay_pdf(
     return path
 
 
+def _create_cathay_bare_closing_date_pdf(path: Path, font_path: Path) -> Path:
+    """Generate the invented, unlabeled summary values from issue #191."""
+    pdf = _new_pdf(font_path)
+    pdf.add_page()
+
+    for line in (
+        "國泰世華銀行 信用卡帳單",
+        "116年06月份帳單",
+        "116/06/14 150,000",
+        "14.50% 116/07",
+        "繳款截止日：116/07/05",
+        "本期應繳總額：5,730",
+        "本期最低應繳金額：1,150",
+    ):
+        pdf.cell(0, 8, line, new_x="LMARGIN", new_y="NEXT")
+
+    pdf.output(str(path))
+    return path
+
+
 def _create_cathay_short_date_pdf(path: Path, font_path: Path) -> Path:
     """Generate a synthetic Cathay statement with short dates and trailing columns."""
     pdf = _new_pdf(font_path)
@@ -166,6 +186,28 @@ class TestCathayV1PdfIntegration:
         assert len(result.transactions) == 3
         assert result.transactions[0].merchant == "全家便利商店"
         assert result.transactions[0].amount == 180
+        assert result.closing_date is None
+        assert result.needs_review is False
+        assert result.parse_confidence == 1.0
+
+    def test_parse_uses_first_unlabelled_full_date_on_page_one(
+        self, tmp_path, cjk_font_path
+    ):
+        parser = self._get_parser()
+        pdf_path = _create_cathay_bare_closing_date_pdf(
+            tmp_path / "cathay-bare-closing-date.pdf", cjk_font_path
+        )
+
+        result = parser.parse(pdf_path)
+
+        assert result.billing_month == "2027-06"
+        assert result.closing_date == date(2027, 6, 14)
+        assert result.due_date == date(2027, 7, 5)
+        assert result.total_amount == 5730
+        assert result.min_payment == 1150
+        assert result.transactions == ()
+        assert result.needs_review is False
+        assert result.parse_confidence == 1.0
 
     def test_real_parser_returns_same_result_for_path_and_in_memory_pdf(
         self, tmp_path, cjk_font_path
