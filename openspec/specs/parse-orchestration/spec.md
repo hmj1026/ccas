@@ -23,16 +23,16 @@ TBD - created by archiving change parser-engine. Update Purpose after archive.
 
 ### Requirement: 所有 parser 失敗時標記為 `parse_failed`
 
-系統 SHALL 保留既有候選規則 parser 的排序與逐一嘗試行為；當所有候選規則 parser 都無法成功解析時，SHALL 先嘗試掃描件 OCR fallback，若 OCR 仍失敗且 LLM 參考路徑已開啟，才嘗試 LLM。只有所有已啟用的解析路徑都無法產出有效帳單欄位時，才將附件標記為 `parse_failed` 並保存錯誤原因；零額歷史帳單的既有 `parse_skipped` 行為維持不變。
+系統 SHALL 保留既有候選規則 parser 的排序與逐一嘗試行為；當規則候選未通過全域採用閘門時，SHALL 先嘗試掃描件 OCR fallback，若 OCR 仍失敗或候選未通過全域採用閘門且 LLM 參考路徑已開啟，才嘗試 LLM。只有所有已啟用的解析路徑都沒有候選通過全域採用閘門時，才將附件標記為 `parse_failed` 並保存錯誤原因；零額歷史帳單的既有 `parse_skipped` 行為維持不變。
 
 #### Scenario: 規則 parser 全部失敗時進入 OCR fallback
 
-- **WHEN** 某個 staged attachment 經過所有候選規則 parser 後仍無法成功解析
+- **WHEN** 某個 staged attachment 經過所有候選規則 parser 後仍沒有候選通過全域採用閘門
 - **THEN** 系統 SHALL 嘗試掃描件 OCR fallback，不得立即沿用舊的 `parse_failed` 終點
 
 #### Scenario: 所有可用 fallback 都失敗時標記 `parse_failed`
 
-- **WHEN** 候選規則 parser、OCR，以及（若開啟的）LLM 參考路徑都無法產出有效帳單欄位
+- **WHEN** 候選規則 parser、OCR，以及（若開啟的）LLM 參考路徑都沒有候選通過全域採用閘門
 - **THEN** 系統 SHALL 將附件標記為 `parse_failed` 並保存錯誤原因，且不得讓 pipeline 因單一附件中斷
 
 ### Requirement: Force 模式繞過 parse 去重
@@ -52,32 +52,42 @@ TBD - created by archiving change parser-engine. Update Purpose after archive.
 
 ### Requirement: Hybrid 路由順序為 rules → ocr →（可選）llm
 
-系統 SHALL 依序嘗試：既有規則解析（不變的候選 parser 排序與 fallback 行為）、掃描件 OCR fallback（見 `parser-ocr`）、以及在 `BILL_PARSE_LLM_REFERENCE_ENABLED=True` 時的 LLM 參考路徑（見 `llm-reference-parsing`）。「信心足夠」統一指 `parse_confidence >= 0.85` 且 `needs_review=False`（見 `parse-result-schema`）。任一步驟成功且信心足夠 SHALL 停止後續步驟；每一步驟失敗 SHALL 落到下一步驟，而非直接中止整個 batch。
+系統 SHALL 依序嘗試：既有規則解析（不變的候選 parser 排序與 fallback 行為）、掃描件 OCR fallback（見 `parser-ocr`）、以及在 `BILL_PARSE_LLM_REFERENCE_ENABLED=True` 時的 LLM 參考路徑（見 `llm-reference-parsing`）。候選是否可採用 SHALL 依 `parse-result-schema` 的全域採用閘門判定；通過全域採用閘門 SHALL 停止後續 fallback，即使候選帶有可保留給使用者檢視的非阻擋審查原因。未通過全域採用閘門的候選 SHALL 保留為候選並落到下一步驟，不得因此中止整個 batch。
 
-#### Scenario: 規則解析成功時不觸發 OCR 或 LLM
+#### Scenario: 規則解析成功且無審查原因時不觸發 OCR 或 LLM
 
-- **WHEN** 既有規則解析成功，`parse_confidence >= 0.85` 且 `needs_review=False`
+- **WHEN** 既有規則解析成功、`parse_confidence >= 0.85`、`needs_review=False` 且 `review_reasons[]` 為空
 - **THEN** 系統 SHALL 不嘗試 OCR 或 LLM 參考路徑
 
-#### Scenario: 規則產出候選但信心不足時進入 OCR
+#### Scenario: 規則結果僅帶非阻擋審查原因時不進入 OCR
 
-- **WHEN** 規則 parser 產出欄位候選，但 `parse_confidence < 0.85` 或結果帶有 `needs_review=True`
-- **THEN** 系統 SHALL 將規則結果保留為候選，繼續執行 OCR fallback；在 OCR 尚未產出足夠信心的結果前，不得把該規則結果視為最終結果
+- **WHEN** 規則 parser 產生 `parse_confidence >= 0.85` 的結果，`needs_review=True`，且 `review_reasons[]` 與非空的 `non_blocking_review_reasons` 集合相同
+- **THEN** 系統 SHALL 將規則結果作為最終結果、不嘗試 OCR 或 LLM，並保留 Bill 的 `needs_review=True` 與 `review_reasons[]`
 
-#### Scenario: 規則失敗、OCR 成功
+#### Scenario: 非阻擋審查原因與阻擋原因並存時進入 OCR
 
-- **WHEN** 規則解析失敗，且掃描件 OCR fallback 成功擷取出有效欄位、`parse_confidence >= 0.85` 且 `needs_review=False`
+- **WHEN** 規則結果同時包含 parser 標記的非阻擋審查原因及其他審查原因，例如交叉檢查失敗
+- **THEN** 該結果 SHALL 不通過全域採用閘門，系統 SHALL 將其保留為候選並繼續執行 OCR fallback
+
+#### Scenario: 規則候選未通過全域採用閘門時進入 OCR
+
+- **WHEN** 規則 parser 產出欄位候選，但 `parse_confidence < 0.85` 或結果未通過 `parse-result-schema` 的全域採用閘門
+- **THEN** 系統 SHALL 將規則結果保留為候選，繼續執行 OCR fallback；在候選通過全域採用閘門前，不得將它視為最終結果
+
+#### Scenario: 規則失敗、OCR 候選通過全域採用閘門
+
+- **WHEN** 規則解析失敗，且掃描件 OCR fallback 成功擷取出有效欄位並通過 `parse-result-schema` 的全域採用閘門
 - **THEN** 系統 SHALL 採用 OCR 結果，`parse_method="ocr"`，且不觸發 LLM（即使 LLM 開關已開啟）
 
-#### Scenario: OCR 產出候選但信心仍不足時才進入 LLM
+#### Scenario: OCR 候選未通過全域採用閘門時才進入 LLM
 
-- **WHEN** 規則結果失敗或信心不足，OCR 產出欄位候選但 `parse_confidence < 0.85` 或帶有 `needs_review=True`，且 `BILL_PARSE_LLM_REFERENCE_ENABLED=True`
-- **THEN** 系統 SHALL 將 OCR 結果保留為候選並嘗試 LLM；LLM 輸出仍須通過 `llm-reference-parsing` 的 schema 與交叉檢查閘門
+- **WHEN** 規則結果失敗或信心不足，OCR 產出欄位候選但未通過 `parse-result-schema` 的全域採用閘門，且 `BILL_PARSE_LLM_REFERENCE_ENABLED=True`
+- **THEN** 系統 SHALL 將 OCR 結果保留為候選並嘗試 LLM；LLM 輸出仍須通過 `llm-reference-parsing` 定義的 schema 驗證與交叉檢查，且通過全域採用閘門
 
 #### Scenario: 規則與 OCR 皆失敗、LLM 開啟時才嘗試 LLM
 
 - **WHEN** 規則解析與 OCR fallback 皆失敗，且 `BILL_PARSE_LLM_REFERENCE_ENABLED=True`
-- **THEN** 系統 SHALL 嘗試 LLM 參考路徑，其輸出需通過 `llm-reference-parsing` 的驗證閘門才可採用
+- **THEN** 系統 SHALL 嘗試 LLM 參考路徑，其輸出需通過 `llm-reference-parsing` 定義的 schema 與交叉檢查，並通過全域採用閘門才可採用
 
 ### Requirement: 關閉所有 LLM 時，規則與 OCR 仍可獨立完成完整流程
 
@@ -96,5 +106,6 @@ TBD - created by archiving change parser-engine. Update Purpose after archive.
 #### Scenario: LLM 關閉且候選仍低信心時不呼叫 LLM
 
 - **WHEN** `BILL_PARSE_LLM_REFERENCE_ENABLED=False`，且規則／OCR 只產出 `parse_confidence=0.83` 的候選
-- **THEN** 系統 SHALL 不呼叫 LLM，將結果標記 `needs_review=True` 或依既有失敗路徑標記 `parse_failed`，並 SHALL 讓 pipeline 繼續至 `notify` 階段
+- **THEN** 系統 SHALL 不呼叫 LLM，將附件標記為 `parse_failed` 並保存錯誤原因；未通過全域採用閘門的候選 SHALL 不得寫入 `Bill` 或 `Transaction`
+- **AND** pipeline SHALL 繼續至 `notify` 階段
 
