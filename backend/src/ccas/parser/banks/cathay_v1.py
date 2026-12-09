@@ -16,6 +16,7 @@ import pdfplumber.page
 from ccas.parser.base import BankParser, ParseError, PdfInput
 from ccas.parser.dates import (
     ROC_OFFSET,
+    parse_full_date_token,
     parse_labelled_closing_date,
     parse_mmdd,
     parse_slash_date,
@@ -148,9 +149,7 @@ def _extract_closing_date(
     if match is None:
         return None
 
-    candidate = parse_labelled_closing_date(
-        f"帳單結帳日：{match.group(1)}", "帳單結帳日"
-    )
+    candidate = parse_full_date_token(match.group(1))
     if candidate is None or candidate >= due_date:
         logger.debug("CATHAY closing-date fallback candidate rejected")
         return None
