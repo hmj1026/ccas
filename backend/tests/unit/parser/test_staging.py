@@ -280,6 +280,37 @@ class TestCreateBillAndTransactions:
         assert foreign.installment_current == 2
         assert foreign.installment_total == 12
 
+    async def test_persists_unreadable_merchant_review_with_transaction(
+        self, db_session
+    ):
+        reason = "CTBC 有 1 筆交易的商家名稱無法辨識"
+        result = replace(
+            _make_parse_result(),
+            needs_review=True,
+            review_reasons=(reason,),
+            transactions=(
+                TransactionItem(
+                    trans_date=date(2026, 3, 1),
+                    posting_date=date(2026, 3, 3),
+                    merchant="商家名稱無法辨識",
+                    amount=91,
+                    card_last4="0000",
+                ),
+            ),
+        )
+
+        bill = await create_bill_and_transactions(db_session, result)
+        transactions = (
+            (await db_session.execute(select(Transaction).order_by(Transaction.id)))
+            .scalars()
+            .all()
+        )
+
+        assert bill.needs_review is True
+        assert bill.review_reasons == [reason]
+        assert len(transactions) == 1
+        assert transactions[0].merchant == "商家名稱無法辨識"
+
     async def test_file_path_optional(self, db_session):
         parse_result = _make_parse_result()
 

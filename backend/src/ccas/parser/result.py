@@ -70,6 +70,7 @@ class ParseResult:
         parse_confidence: 0.0～1.0 的可重現解析信心分數。
         needs_review: 是否需要人工審查。
         review_reasons: 觸發人工審查的可讀原因。
+        non_blocking_review_reasons: 可持續顯示給人工審查、但不需另一解析候選的原因。
     """
 
     bank_code: str
@@ -84,6 +85,7 @@ class ParseResult:
     review_reasons: tuple[str, ...] = ()
     min_payment: int | None = None
     closing_date: date | None = None
+    non_blocking_review_reasons: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -177,7 +179,8 @@ def assess_parse_result(result: ParseResult) -> ParseAssessment:
         _CONFIDENCE_QUANTUM, rounding=ROUND_HALF_UP
     )
 
-    reasons = list(check_reasons)
+    reasons = list(result.review_reasons)
+    reasons.extend(check_reasons)
     field_names = ("bank_code", "billing_month", "total_amount", "due_date")
     reasons.extend(
         f"必要欄位 {name} 無效"
@@ -193,7 +196,7 @@ def assess_parse_result(result: ParseResult) -> ParseAssessment:
         field_score=float(field_score),
         check_score=float(check_score),
         parse_confidence=float(confidence),
-        needs_review=bool(reasons),
+        needs_review=bool(reasons) or result.needs_review,
         review_reasons=tuple(dict.fromkeys(reasons)),
     )
 
@@ -215,12 +218,22 @@ def finalize_parse_result(
 
 
 def is_parse_result_acceptable(result: ParseResult) -> bool:
-    """Return whether a candidate may become formal bill data."""
+    """Return whether a confident candidate may become bill data.
+
+    Parser-marked non-blocking review reasons remain visible after persistence,
+    while any other review reason continues to require another candidate.
+    """
+    review_reasons = set(result.review_reasons)
+    non_blocking_reasons = set(result.non_blocking_review_reasons)
+    review_is_persistable = (not result.needs_review and not review_reasons) or (
+        result.needs_review
+        and bool(non_blocking_reasons)
+        and review_reasons == non_blocking_reasons
+    )
     return (
         0.0 <= result.parse_confidence <= 1.0
         and result.parse_confidence >= PARSE_CONFIDENCE_THRESHOLD
-        and result.needs_review is False
-        and not result.review_reasons
+        and review_is_persistable
     )
 
 

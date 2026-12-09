@@ -79,6 +79,38 @@ def test_cross_check_failure_requires_review() -> None:
     )
 
 
+def test_parser_review_reason_survives_finalization_and_is_persistable() -> None:
+    reason = "CTBC 有 1 筆交易的商家名稱無法辨識"
+    result = _result(
+        needs_review=True,
+        review_reasons=(reason,),
+        non_blocking_review_reasons=(reason,),
+    )
+
+    finalized = finalize_parse_result(result, method="rules")
+
+    assert finalized.parse_confidence == 1.0
+    assert finalized.needs_review is True
+    assert finalized.review_reasons == (reason,)
+    assert is_parse_result_acceptable(finalized) is True
+
+
+def test_non_blocking_reason_does_not_override_an_assessment_failure() -> None:
+    reason = "CTBC 有 1 筆交易的商家名稱無法辨識"
+    result = _result(
+        total_amount=101,
+        needs_review=True,
+        review_reasons=(reason,),
+        non_blocking_review_reasons=(reason,),
+    )
+
+    finalized = finalize_parse_result(result, method="rules")
+
+    assert finalized.needs_review is True
+    assert len(finalized.review_reasons) == 2
+    assert is_parse_result_acceptable(finalized) is False
+
+
 def test_payment_row_is_excluded_when_remaining_transactions_match_total() -> None:
     result = _result(
         bank_code="CATHAY",

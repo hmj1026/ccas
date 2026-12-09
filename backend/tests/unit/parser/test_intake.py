@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from dataclasses import replace
 from datetime import date
 from io import BytesIO
 from pathlib import Path
@@ -469,6 +470,32 @@ class TestProcessOneParseOutcomes:
 
         assert calls == []
         assert persist.writes
+
+    async def test_reviewable_rules_result_is_persisted_without_ocr(self) -> None:
+        base = _make_parse_result()
+        reason = "CTBC 有 1 筆交易的商家名稱無法辨識"
+        result = replace(
+            base,
+            total_amount=150,
+            transactions=(replace(base.transactions[0], merchant="商家名稱無法辨識"),),
+            needs_review=True,
+            review_reasons=(reason,),
+            non_blocking_review_reasons=(reason,),
+        )
+        registry = _ParserRegistry()
+        registry.register(FakeParser("CTBC", "v1", result))
+        calls: list[str] = []
+        intake, _cfg, persist = _make_intake(
+            registry=registry, ocr_fallback=FakeOcrFallback(None, calls)
+        )
+        summary = ParseSummary()
+
+        await intake.process_one(AsyncMock(), _make_attachment(), summary, None)
+
+        assert calls == []
+        assert summary.parsed_count == 1
+        assert persist.writes[-1].result.needs_review is True
+        assert persist.writes[-1].result.review_reasons == (reason,)
 
     async def test_low_confidence_rules_result_reaches_ocr(self) -> None:
         low = _make_parse_result()

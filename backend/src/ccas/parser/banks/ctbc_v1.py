@@ -38,6 +38,7 @@ logger = logging.getLogger(__name__)
 
 _CTBC_KEYWORDS = ("中國信託", "信用卡")
 _CTBC_URL_MARKER = "ctbc.tw"
+_UNREADABLE_MERCHANT_PLACEHOLDER = "商家名稱無法辨識"
 
 # -- Labeled format (synthetic test PDFs) --
 
@@ -195,6 +196,12 @@ def _is_non_transaction_merchant(merchant: str) -> bool:
     return any(keyword in merchant for keyword in _NON_TRANSACTION_MERCHANTS)
 
 
+def _normalize_merchant_or_placeholder(merchant: str) -> str:
+    """Normalize a merchant name and replace blank results with a placeholder."""
+    normalized = normalize_ocr_merchant(merchant)
+    return normalized if normalized.strip() else _UNREADABLE_MERCHANT_PLACEHOLDER
+
+
 def _roc_to_date(roc_year: int, month: int, day: int) -> date:
     """Convert ROC (minguo) date to Python date."""
     return date(roc_year + _ROC_OFFSET, month, day)
@@ -244,6 +251,21 @@ class CtbcV1Parser(BankParser):
                 pages, billing_year, billing_month_num
             )
 
+        unreadable_merchant_count = sum(
+            item.merchant == _UNREADABLE_MERCHANT_PLACEHOLDER for item in transactions
+        )
+        review_reasons = (
+            (f"CTBC 有 {unreadable_merchant_count} 筆交易的商家名稱無法辨識",)
+            if unreadable_merchant_count
+            else ()
+        )
+        if unreadable_merchant_count:
+            logger.warning(
+                "CTBC transactions have unreadable merchants: "
+                "unreadable_count=%d total_transaction_count=%d",
+                unreadable_merchant_count,
+                len(transactions),
+            )
         return ParseResult(
             bank_code=self.bank_code,
             billing_month=billing_month,
@@ -255,6 +277,9 @@ class CtbcV1Parser(BankParser):
             closing_date=_extract_closing_date(
                 summary_text, total_amount, billing_year
             ),
+            needs_review=bool(review_reasons),
+            review_reasons=review_reasons,
+            non_blocking_review_reasons=review_reasons,
         )
 
     def _identify(self, text: str) -> bool:
@@ -483,7 +508,7 @@ def _parse_transaction_row(
 
         # 退款保留為負數明細（與 refund_policy 一致）：parse_amount_cell 先處理
         # 會計括號 / 負號編碼，再依商戶名是否為退款措辭強制負數（-abs 防重複負數化）。
-        merchant_name = normalize_ocr_merchant(merchant)
+        merchant_name = _normalize_merchant_or_placeholder(merchant)
         amount = parse_amount_cell(raw_amount)
         if is_refund_merchant(merchant_name):
             amount = -abs(amount)
@@ -747,7 +772,7 @@ def _extract_transactions_roc(
     Pattern: 'YYY/MM/DD YYY/MM/DD [DESCRIPTION] AMOUNT CARD4 CURRENCY'.
     Merchant names are extracted via OCR from embedded images when
     tesseract is available and inline text is absent; otherwise falls back
-    to inline text or an empty string.
+    to inline text or a visible placeholder when none is available.
     """
     items: list[TransactionItem] = []
     for page_number, page in enumerate(pages, start=1):
@@ -836,7 +861,7 @@ def _parse_roc_transaction(
         # 退款保留為負數明細（與 refund_policy 一致）。ROC 行 regex 的金額僅含
         # 數字，故負數化完全依 OCR 商戶名是否為退款措辭判定（-abs 防重複負數化）。
         inline_merchant = (match.group("description") or "").strip()
-        merchant_name = normalize_ocr_merchant(inline_merchant or merchant)
+        merchant_name = _normalize_merchant_or_placeholder(inline_merchant or merchant)
         amount = parse_amount_cell(raw_amount)
         if is_refund_merchant(merchant_name):
             amount = -abs(amount)
