@@ -77,9 +77,9 @@ _RE_UBOT_CLOSING_DATE_REAL = re.compile(
     re.MULTILINE,
 )
 # Amounts row: "6,850 6,850 4,000,000 優惠注意事項" — first column = 本期應繳總額
-_RE_UBOT_TOTAL_REAL = re.compile(r"^([\d,]+)\s+[\d,]+\s+[\d,]+\s+優惠", re.MULTILINE)
-_RE_UBOT_MIN_PAYMENT_REAL = re.compile(
-    r"^(?P<total>[\d,]+)\s+(?P<min_payment>[\d,]+)(?:\s+[\d,]+)*\s+優惠",
+_RE_UBOT_TOTAL_REAL = re.compile(
+    r"^(?P<total>[\d,]+)(?P<separator_1>\s+)(?P<min_payment>[\d,]+)"
+    r"(?P<separator_2>\s+)[\d,]+(?P<separator_3>\s+)優惠",
     re.MULTILINE,
 )
 # Card header: "聯邦Ｍ悠遊鈦商卡 －正卡 8000"
@@ -351,7 +351,7 @@ class UbotV1Parser(BankParser):
         """
         match = _RE_UBOT_TOTAL_REAL.search(text)
         if match:
-            return int(match.group(1).replace(",", ""))
+            return int(match.group("total").replace(",", ""))
 
         match = _RE_TOTAL_AMOUNT_EXACT.search(text)
         if match:
@@ -364,13 +364,26 @@ class UbotV1Parser(BankParser):
 
     def _extract_min_payment(self, text: str) -> int | None:
         """Extract UBOT's unlabelled minimum payment from the page-1 header row."""
-        match = _RE_UBOT_MIN_PAYMENT_REAL.search(text)
+        match = _RE_UBOT_TOTAL_REAL.search(text)
         if match is None:
+            return None
+
+        separators = (
+            match.group("separator_1"),
+            match.group("separator_2"),
+            match.group("separator_3"),
+        )
+        if any(
+            not all(char in " \t" for char in separator) for separator in separators
+        ):
             return None
 
         total_amount = int(match.group("total").replace(",", ""))
         min_payment = int(match.group("min_payment").replace(",", ""))
         if min_payment > total_amount:
+            logger.debug(
+                "UBOT header-row minimum payment ignored because it exceeds total"
+            )
             return None
         return min_payment
 
