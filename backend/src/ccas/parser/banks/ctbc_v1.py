@@ -21,9 +21,14 @@ from ccas.parser.dates import (
     ROC_OFFSET,
     parse_labelled_closing_date,
     parse_mmdd,
+    parse_slash_date,
 )
 from ccas.parser.ocr import extract_text_from_image, is_ocr_available
-from ccas.parser.refund_utils import is_refund_merchant, parse_amount_cell
+from ccas.parser.refund_utils import (
+    is_refund_merchant,
+    parse_amount_cell,
+    parse_optional_amount,
+)
 from ccas.parser.registry import registry
 from ccas.parser.result import ParseResult, TransactionItem
 
@@ -47,6 +52,20 @@ _ROC_OFFSET = ROC_OFFSET
 _RE_BILLING_LINE_ROC = re.compile(r"^(\d{3})\s+(\d{2})\s+\d+\s*/\s*\d+", re.MULTILINE)
 _RE_ROC_DATE = re.compile(r"(\d{3})/(\d{2})/(\d{2})")
 _RE_DOLLAR_AMOUNT = re.compile(r"\$\s*([\d,]+)")
+_RE_SUMMARY_ROW_CLOSING_DATE = re.compile(
+    r"^(?P<date>\d{3}/\d{2}/\d{2})[ \t]+"
+    r"(?:\d[\d,]*[ \t]+){5}\+(?P<total>\d[\d,]*)[ \t]*$",
+    re.MULTILINE,
+)
+_RE_PAGE1_MINIMUM_TOTAL_RATE = re.compile(
+    r"^\([ \t]*\)[ \t]+(?P<total>\d[\d,]*)[ \t]+[\d.]+%[ \t]*$",
+    re.MULTILINE,
+)
+_RE_PAGE1_MINIMUM_AMOUNT = re.compile(r"^[ \t]*(?P<amount>\d[\d,]*)(?=$|[ \t])")
+_RE_LAST_PAGE_MINIMUM_PAIR = re.compile(
+    r"\$[ \t]*(?P<total>\d[\d,]*)[ \t]*\([ \t]*\)[ \t]*"
+    r"\$[ \t]*(?P<minimum>\d[\d,]*)[ \t]*\([ \t]*\)"
+)
 _RE_TRANSACTION_LINE_ROC = re.compile(
     r"(?P<trans_date>\d{3}/\d{2}/\d{2})\s+"
     r"(?P<posting_date>\d{3}/\d{2}/\d{2})\s+"
@@ -69,8 +88,66 @@ _RE_PAGE1_RATE_LINE = re.compile(r"^\d{3}/\d{2}\s+([\d.]+)$", re.MULTILINE)
 _RE_ROC_YEAR_MONTH = re.compile(r"\b(\d{3})/(\d{2})\b(?!/)")
 
 
-def _extract_closing_date(text: str) -> date | None:
-    return parse_labelled_closing_date(text, "帳單結帳日")
+def _extract_closing_date(
+    text: str, total_amount: int, billing_year: int
+) -> date | None:
+    """Extract the labelled closing date or a total-checked summary-row date.
+
+    Closing date is optional metadata; absent or mismatched values remain None
+    under the #129 contract and do not need a warning log.
+    """
+    labelled_date = parse_labelled_closing_date(text, "帳單結帳日")
+    if labelled_date is not None:
+        return labelled_date
+
+    for match in _RE_SUMMARY_ROW_CLOSING_DATE.finditer(text):
+        row_total = parse_optional_amount(match.group("total"))
+        if row_total != total_amount:
+            continue
+        closing_date = parse_slash_date(match.group("date"), billing_year)
+        if closing_date is not None:
+            return closing_date
+    return None
+
+
+def _extract_min_payment(
+    first_page_text: str, last_page_text: str, total_amount: int
+) -> int | None:
+    """Extract the page-1 minimum and cross-check the last-page pair if present.
+
+    Minimum payment is optional metadata; absent or inconsistent values remain
+    None under the #129 contract and do not need a warning log.
+    """
+    lines = first_page_text.splitlines()
+    for index, line in enumerate(lines[:-1]):
+        match = _RE_PAGE1_MINIMUM_TOTAL_RATE.fullmatch(line.strip())
+        if match is None:
+            continue
+
+        summary_total = parse_optional_amount(match.group("total"))
+        if summary_total != total_amount:
+            continue
+
+        minimum_line_index = index + 1
+        if re.fullmatch(r"\d{3}/\d{2}", lines[minimum_line_index].strip()):
+            minimum_line_index += 1
+            if minimum_line_index == len(lines):
+                return None
+
+        minimum_match = _RE_PAGE1_MINIMUM_AMOUNT.match(lines[minimum_line_index])
+        if minimum_match is None:
+            return None
+        minimum = parse_optional_amount(minimum_match.group("amount"))
+        if minimum is None or minimum > total_amount:
+            return None
+
+        for pair_match in _RE_LAST_PAGE_MINIMUM_PAIR.finditer(last_page_text):
+            pair_total = parse_optional_amount(pair_match.group("total"))
+            pair_minimum = parse_optional_amount(pair_match.group("minimum"))
+            if pair_total != total_amount or pair_minimum != minimum:
+                return None
+        return minimum
+    return None
 
 
 def _is_garbled(text: str) -> bool:
@@ -158,6 +235,11 @@ class CtbcV1Parser(BankParser):
             )
             billing_year = int(billing_month.split("-")[0])
             billing_month_num = int(billing_month.split("-")[1])
+            first_page_text = pages[0].extract_text() or ""
+            last_page_text = pages[-1].extract_text() or ""
+            min_payment = _extract_min_payment(
+                first_page_text, last_page_text, total_amount
+            )
             transactions = self._extract_transactions(
                 pages, billing_year, billing_month_num
             )
@@ -169,7 +251,10 @@ class CtbcV1Parser(BankParser):
             due_date=due_date,
             transactions=transactions,
             due_date_estimated=due_date_estimated,
-            closing_date=_extract_closing_date(summary_text),
+            min_payment=min_payment,
+            closing_date=_extract_closing_date(
+                summary_text, total_amount, billing_year
+            ),
         )
 
     def _identify(self, text: str) -> bool:
