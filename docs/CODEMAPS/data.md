@@ -31,13 +31,15 @@ SQLite triggers 同步維護 `updated_at`（避開 ORM `onupdate=` 在 Core-styl
 | created_at | datetime | |
 | parse_method | str? | parser／OCR 使用方式；解析 metadata migration 後可為 NULL |
 | parse_confidence | float? | parser 對結果的信心分數 |
-| needs_review | bool? | 是否需要人工複核 |
-| review_reasons | JSON? | 人工複核原因清單 |
+| needs_review | bool? | 是否需要人工複核；CTBC 交易的商家名稱無法辨識時為 true |
+| review_reasons | JSON? | 人工複核原因清單；CTBC 會記錄商家名稱無法辨識的交易筆數 |
 | **UQ** | (bank_code, billing_month) | |
 
 #### Bank parser support for summary metadata
 
 未支援或無法從帳單文字層可靠擷取的欄位保留為 `NULL`。
+
+CTBC 無法讀取商家名稱的交易仍以「商家名稱無法辨識」作為商家欄位保存，並在 `review_reasons` 記錄筆數。這類提示不降低信心分數；必要欄位與交叉檢查通過時，帳單照常保存並標示為需人工複核。
 
 | 銀行 | `min_payment`（最低應繳） | `closing_date`（結帳日） |
 |------|--------------------------|--------------------------|

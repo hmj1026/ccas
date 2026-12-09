@@ -80,7 +80,16 @@ _BARE_TRANSACTION_PAGE = "\n".join(
     [
         _BARE_SUMMARY_ROW,
         "116/02/25 -6,120",
+        "116/02/04 116/02/06 A 91 0000 TW",
+    ]
+)
+_CTBC_UNREADABLE_MERCHANT_ROWS = "\n".join(
+    [
         "116/02/04 116/02/06 91 0000 TW",
+        "116/02/04 116/02/06 52 0000 TW",
+        "116/02/06 116/02/08 188 0000 TW",
+        "116/02/06 116/02/08 201 0000 TW",
+        "116/02/08 116/02/10 63 0000 TW",
     ]
 )
 
@@ -277,6 +286,55 @@ class TestBareSummaryMetadata:
 
         assert result.min_payment == 1200
         assert result.total_amount == 4870
+
+
+class TestUnreadableMerchant:
+    def test_parse_uses_placeholder_and_reviews_unreadable_merchants(self):
+        result = _parse_text_pages(
+            CTBC_ROC_FIRST_PAGE_TEXT,
+            _CTBC_UNREADABLE_MERCHANT_ROWS,
+        )
+
+        assert len(result.transactions) == 5
+        assert [item.trans_date for item in result.transactions] == [
+            date(2027, 2, 4),
+            date(2027, 2, 4),
+            date(2027, 2, 6),
+            date(2027, 2, 6),
+            date(2027, 2, 8),
+        ]
+        assert [item.amount for item in result.transactions] == [91, 52, 188, 201, 63]
+        assert [item.card_last4 for item in result.transactions] == ["0000"] * 5
+        assert {item.merchant for item in result.transactions} == {"商家名稱無法辨識"}
+        assert result.needs_review is True
+        assert result.review_reasons == ("CTBC 有 5 筆交易的商家名稱無法辨識",)
+        assert result.non_blocking_review_reasons == result.review_reasons
+        assert result.parse_confidence == 1.0
+
+    def test_parse_replaces_only_empty_merchants_and_keeps_single_letter(self):
+        result = _parse_text_pages(
+            CTBC_ROC_FIRST_PAGE_TEXT,
+            "116/02/04 116/02/06 A 91 0000 TW\n116/02/04 116/02/06 52 0000 TW",
+        )
+
+        assert len(result.transactions) == 2
+        assert [item.merchant for item in result.transactions] == [
+            "A",
+            "商家名稱無法辨識",
+        ]
+        assert result.needs_review is True
+        assert result.review_reasons == ("CTBC 有 1 筆交易的商家名稱無法辨識",)
+
+    def test_parse_with_readable_merchants_needs_no_merchant_review(self):
+        result = _parse_text_pages(
+            CTBC_ROC_FIRST_PAGE_TEXT,
+            "116/02/04 116/02/06 A 91 0000 TW",
+        )
+
+        assert len(result.transactions) == 1
+        assert result.transactions[0].merchant == "A"
+        assert result.needs_review is False
+        assert result.review_reasons == ()
 
 
 # -- _extract_transactions tests --
@@ -504,7 +562,7 @@ class TestExtractTransactionsRoc:
         assert txns[0].posting_date == date(2026, 2, 11)
         assert txns[0].amount == 28
         assert txns[0].card_last4 == "6713"
-        assert txns[0].merchant == ""
+        assert txns[0].merchant == "商家名稱無法辨識"
 
     def test_extracts_roc_transaction_with_single_character_inline_merchant(self):
         parser = _make_parser()
@@ -593,7 +651,10 @@ class TestExtractTransactionsRoc:
             cast(list[pdfplumber.page.Page], [page]), 2025
         )
 
-        assert [txn.merchant for txn in txns] == ["INLINE MARKET", ""]
+        assert [txn.merchant for txn in txns] == [
+            "INLINE MARKET",
+            "商家名稱無法辨識",
+        ]
         warnings = [
             record.getMessage()
             for record in caplog.records
@@ -618,7 +679,10 @@ class TestExtractTransactionsRoc:
                 cast(list[pdfplumber.page.Page], [page]), 2025
             )
 
-        assert [txn.merchant for txn in txns] == ["", ""]
+        assert [txn.merchant for txn in txns] == [
+            "商家名稱無法辨識",
+            "商家名稱無法辨識",
+        ]
         messages = [record.getMessage() for record in caplog.records]
         assert (
             "CTBC ROC search position count mismatch: page=1, matches=2, positions=1"
@@ -664,7 +728,7 @@ class TestExtractTransactionsRoc:
         )
 
         assert len(txns) == 1
-        assert txns[0].merchant == ""
+        assert txns[0].merchant == "商家名稱無法辨識"
         assert not [
             record
             for record in caplog.records

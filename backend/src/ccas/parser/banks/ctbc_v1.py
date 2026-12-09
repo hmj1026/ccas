@@ -38,6 +38,7 @@ logger = logging.getLogger(__name__)
 
 _CTBC_KEYWORDS = ("中國信託", "信用卡")
 _CTBC_URL_MARKER = "ctbc.tw"
+_UNREADABLE_MERCHANT_PLACEHOLDER = "商家名稱無法辨識"
 
 # -- Labeled format (synthetic test PDFs) --
 
@@ -244,6 +245,14 @@ class CtbcV1Parser(BankParser):
                 pages, billing_year, billing_month_num
             )
 
+        unreadable_merchant_count = sum(
+            item.merchant == _UNREADABLE_MERCHANT_PLACEHOLDER for item in transactions
+        )
+        review_reasons = (
+            (f"CTBC 有 {unreadable_merchant_count} 筆交易的商家名稱無法辨識",)
+            if unreadable_merchant_count
+            else ()
+        )
         return ParseResult(
             bank_code=self.bank_code,
             billing_month=billing_month,
@@ -255,6 +264,9 @@ class CtbcV1Parser(BankParser):
             closing_date=_extract_closing_date(
                 summary_text, total_amount, billing_year
             ),
+            needs_review=bool(review_reasons),
+            review_reasons=review_reasons,
+            non_blocking_review_reasons=review_reasons,
         )
 
     def _identify(self, text: str) -> bool:
@@ -747,7 +759,7 @@ def _extract_transactions_roc(
     Pattern: 'YYY/MM/DD YYY/MM/DD [DESCRIPTION] AMOUNT CARD4 CURRENCY'.
     Merchant names are extracted via OCR from embedded images when
     tesseract is available and inline text is absent; otherwise falls back
-    to inline text or an empty string.
+    to inline text or a visible placeholder when none is available.
     """
     items: list[TransactionItem] = []
     for page_number, page in enumerate(pages, start=1):
@@ -799,6 +811,8 @@ def _extract_transactions_roc(
                     match.group(0),
                 )
                 continue
+            if not merchant.strip():
+                merchant = _UNREADABLE_MERCHANT_PLACEHOLDER
             item = _parse_roc_transaction(match, merchant=merchant)
             if item is not None:
                 items.append(item)
