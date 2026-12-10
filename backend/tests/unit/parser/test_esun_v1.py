@@ -584,7 +584,7 @@ class TestIssue213TrailingMarkerAndJpySection:
                 "這是您 114年11月 信用卡帳單",
                 "2025/12/07 7.88%",
                 "繳款幣別 上期未繳餘額 本期新增款項 本期應繳總金額 本期最低應繳金額",
-                "TWD 136 2,307 -63 0",
+                "TWD 136 2,307 2,443 1,000",
                 "JPY 0.00 6,000.00 6,000.00 6,000.00",
                 "上期應繳金額： TWD 136",
                 "本期消費明細：",
@@ -593,7 +593,7 @@ class TestIssue213TrailingMarkerAndJpySection:
                 "11/21 11/21 卡一般消費１％現金回饋 TWD -16",
                 "11/17 11/20 優食－便當店 TWD 1,705 A",
                 "本期合計： TWD 2,307",
-                "本期應繳總金額： TWD -63",
+                "本期應繳總金額： TWD 2,443",
                 "上期應繳金額： JPY 0.00",
                 "本期消費明細：",
                 (
@@ -612,8 +612,8 @@ class TestIssue213TrailingMarkerAndJpySection:
         with caplog.at_level("WARNING", logger="ccas.parser.banks.esun_v1"):
             result = _parse_synthetic_text(parser, text)
 
-        assert result.total_amount == -63
-        assert result.min_payment == 0
+        assert result.total_amount == 2443
+        assert result.min_payment == 1000
         assert [t.amount for t in result.transactions] == [404, 214, -16, 1705]
 
         warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
@@ -622,3 +622,27 @@ class TestIssue213TrailingMarkerAndJpySection:
         assert "2" in warnings[0]
         for forbidden in ("SUICA", "SHIBUYA", "1,000", "5,000", "6,000"):
             assert forbidden not in warnings[0]
+
+    def test_merchant_three_letter_token_not_logged_as_foreign_currency(self, caplog):
+        parser = _make_parser()
+        page_text = "\n".join(
+            [
+                "10/26 10/29 家樂福量販店－自助 TWD 404 A",
+                "11/05 11/06 SHOP KFC 120",
+            ]
+        )
+        page = make_mock_page(page_text)
+
+        with caplog.at_level("WARNING", logger="ccas.parser.banks.esun_v1"):
+            txns = parser._extract_transactions(
+                cast(list[pdfplumber.page.Page], [page]),
+                2025,
+                11,
+            )
+
+        assert [t.amount for t in txns] == [404]
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert warnings == []
+        for msg in warnings:
+            assert "KFC" not in msg
+            assert "SHOP" not in msg
