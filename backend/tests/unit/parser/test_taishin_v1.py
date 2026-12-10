@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 import pdfplumber.page
 import pytest
 
+from ccas.parser.banks.ctbc_v1 import _UNREADABLE_MERCHANT_PLACEHOLDER
 from ccas.parser.banks.taishin_v1 import (
     _is_transaction_table,
     _parse_date,
@@ -61,7 +62,7 @@ def test_real_fixture_non_transaction_lines_are_not_merchant_text(line, position
     parser = _make_parser()
     if position == "before":
         text = f"{line}\n114/10/01 114/10/01 100 TW\n"
-        expected_merchant = ""
+        expected_merchant = _UNREADABLE_MERCHANT_PLACEHOLDER
     else:
         text = f"商家A\n114/10/01 114/10/01 100 TW\n{line}\n"
         expected_merchant = "商家A"
@@ -401,7 +402,7 @@ class TestRealPdfFormat:
         )
 
         assert len(txns) == 1
-        assert txns[0].merchant == ""
+        assert txns[0].merchant == _UNREADABLE_MERCHANT_PLACEHOLDER
         assert txns[0].amount == 1234
         assert txns[0].trans_date == date(2025, 11, 3)
         assert txns[0].posting_date == date(2025, 11, 5)
@@ -416,7 +417,10 @@ class TestRealPdfFormat:
         )
 
         assert len(txns) == 2
-        assert [txn.merchant for txn in txns] == ["", ""]
+        assert [txn.merchant for txn in txns] == [
+            _UNREADABLE_MERCHANT_PLACEHOLDER,
+            _UNREADABLE_MERCHANT_PLACEHOLDER,
+        ]
         assert [txn.amount for txn in txns] == [123, -45]
 
     def test_real_merchantless_transaction_uses_active_card_last4(self):
@@ -431,7 +435,7 @@ class TestRealPdfFormat:
         )
 
         assert len(txns) == 1
-        assert txns[0].merchant == ""
+        assert txns[0].merchant == _UNREADABLE_MERCHANT_PLACEHOLDER
         assert txns[0].card_last4 == "5678"
 
     def test_real_block_mixes_merchant_and_merchantless_transactions(self):
@@ -446,7 +450,10 @@ class TestRealPdfFormat:
         )
 
         assert len(txns) == 2
-        assert [txn.merchant for txn in txns] == ["SHOP123", ""]
+        assert [txn.merchant for txn in txns] == [
+            "SHOP123",
+            _UNREADABLE_MERCHANT_PLACEHOLDER,
+        ]
         assert sum(txn.amount for txn in txns) == 1357
 
     def test_real_wrapped_rows_recover_merchants_and_city_suffixes(self):
@@ -592,7 +599,7 @@ class TestRealPdfFormat:
         )
 
         assert len(txns) == 1
-        assert txns[0].merchant == ""
+        assert txns[0].merchant == _UNREADABLE_MERCHANT_PLACEHOLDER
         assert txns[0].amount == 100
 
     @pytest.mark.parametrize("label", _TAISHIN_NON_MERCHANT_TEST_LINES)
@@ -630,7 +637,7 @@ class TestRealPdfFormat:
         )
 
         assert len(txns) == 1
-        assert txns[0].merchant == ""
+        assert txns[0].merchant == _UNREADABLE_MERCHANT_PLACEHOLDER
 
     def test_real_brand_mention_in_payment_description_is_recovered_for_negative_row(
         self,
@@ -657,7 +664,7 @@ class TestRealPdfFormat:
         )
 
         assert len(txns) == 1
-        assert txns[0].merchant == ""
+        assert txns[0].merchant == _UNREADABLE_MERCHANT_PLACEHOLDER
 
     def test_real_interest_line_is_rejected_without_suffix_recovery(self):
         parser = _make_parser()
@@ -669,7 +676,7 @@ class TestRealPdfFormat:
         )
 
         assert len(txns) == 1
-        assert txns[0].merchant == ""
+        assert txns[0].merchant == _UNREADABLE_MERCHANT_PLACEHOLDER
 
     def test_real_name_with_standalone_number_is_rejected(self):
         parser = _make_parser()
@@ -681,7 +688,7 @@ class TestRealPdfFormat:
         )
 
         assert len(txns) == 1
-        assert txns[0].merchant == ""
+        assert txns[0].merchant == _UNREADABLE_MERCHANT_PLACEHOLDER
 
     def test_real_column_header_is_not_appended_as_suffix(self):
         parser = _make_parser()
@@ -701,7 +708,10 @@ class TestRealPdfFormat:
         )
 
         assert len(txns) == 2
-        assert [txn.merchant for txn in txns] == ["商家A", ""]
+        assert [txn.merchant for txn in txns] == [
+            "商家A",
+            _UNREADABLE_MERCHANT_PLACEHOLDER,
+        ]
         assert [txn.amount for txn in txns] == [100, 200]
 
     def test_real_wrapped_name_rule_keeps_fx_fragment_and_summary_label(self):
@@ -720,7 +730,11 @@ class TestRealPdfFormat:
         )
 
         assert len(txns) == 3
-        assert [txn.merchant for txn in txns] == ["商家A", "", ""]
+        assert [txn.merchant for txn in txns] == [
+            "商家A",
+            _UNREADABLE_MERCHANT_PLACEHOLDER,
+            _UNREADABLE_MERCHANT_PLACEHOLDER,
+        ]
         assert [txn.amount for txn in txns] == [100, 200, 300]
 
 
