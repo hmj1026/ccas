@@ -90,13 +90,18 @@ _RE_TAISHIN_TXN_REAL = re.compile(
     r"(?:(.+?)\s+)?"  # optional merchant (non-greedy)
     r"(-?[\d,]+)"  # NT amount (may be negative)
     # Optional FX trailer: " MMDD CC CUR amount.dec" (e.g. "0103 GB GBP 87.78")
-    r"(?:\s+\d{4}\s+[A-Z]{2,3}\s+[A-Z]{3}\s+[\d,]+\.[\d]+)?"
+    r"(?:\s+\d{4}\s+[A-Z]{2,3}\s+[A-Z]{3}\s+-?[\d,]+\.[\d]+)?"
     # Optional 2-3 letter country code (e.g. " TW", " IE")
     r"(?:\s+[A-Z]{2,3})?"
     r"\s*$",
     re.MULTILINE,
 )
-_RE_TAISHIN_AMOUNT_LIKE = re.compile(r"(?<!\w)[+-]?[\d,]+(?:\.\d+)?(?!\w)")
+_RE_TAISHIN_AMOUNT_LIKE = re.compile(r"(?:^|\s)[+-]?[0-9,]+(?:\.[0-9]+)?(?=$|\s)")
+_RE_TAISHIN_INTEREST_ROW = re.compile(r"^循環信用利息\s+([\d,]+)\s*$")
+_RE_TAISHIN_SPLIT_CJK_SUFFIX = re.compile(r"^[\u4e00-\u9fff](?:$|[\s/])")
+_RE_TAISHIN_DATED_ROW_PREFIX = re.compile(
+    r"^\d{2,3}/\d{1,2}/\d{1,2}\s+\d{2,3}/\d{1,2}/\d{1,2}(?:\s|$)"
+)
 _RE_TAISHIN_MONTHLY_STATEMENT_TITLE = re.compile(r"\d{2,4}年\d{1,2}月信用卡電子帳單")
 _RE_TAISHIN_STATEMENT_GREETING = re.compile(
     r"親愛的[^，,]+您好[，,]以下是您\d{1,2}月份的信用卡帳單"
@@ -221,8 +226,12 @@ class TaishinV1Parser(BankParser):
             )
             billing_year = int(billing_month.split("-")[0])
             billing_month_num = int(billing_month.split("-")[1])
+            closing_date = _extract_closing_date(summary_text)
             transactions = self._extract_transactions(
-                pages, billing_year, billing_month_num
+                pages,
+                billing_year,
+                billing_month_num,
+                closing_date=closing_date,
             )
 
         return ParseResult(
@@ -232,7 +241,7 @@ class TaishinV1Parser(BankParser):
             due_date=due_date,
             transactions=transactions,
             min_payment=_extract_min_payment(summary_text),
-            closing_date=_extract_closing_date(summary_text),
+            closing_date=closing_date,
         )
 
     def _identify(self, text: str) -> bool:
@@ -316,6 +325,8 @@ class TaishinV1Parser(BankParser):
         pages: list[pdfplumber.page.Page],
         billing_year: int,
         billing_month_num: int = 0,
+        *,
+        closing_date: date | None = None,
     ) -> tuple[TransactionItem, ...]:
         """Extract transaction items from all pages.
 
@@ -325,7 +336,9 @@ class TaishinV1Parser(BankParser):
         if items:
             return tuple(items)
 
-        items = _extract_transactions_real(pages, billing_year)
+        items = _extract_transactions_real(
+            pages, billing_year, closing_date=closing_date
+        )
         if items:
             return tuple(items)
 
@@ -441,6 +454,8 @@ def _parse_transaction_row(
 def _extract_transactions_real(
     pages: list[pdfplumber.page.Page],
     billing_year: int,
+    *,
+    closing_date: date | None = None,
 ) -> list[TransactionItem]:
     """Extract transactions from real TAISHIN PDF text format.
 
@@ -456,6 +471,7 @@ def _extract_transactions_real(
     FX trailers and country codes after the NT amount.
     """
     items: list[TransactionItem] = []
+    seen_interest = False
     for page in pages:
         text = page.extract_text() or ""
         current_card: str | None = None
@@ -469,8 +485,25 @@ def _extract_transactions_real(
                 current_card = card_match.group(1)
                 continue
 
+            if closing_date is not None and not seen_interest:
+                interest_match = _RE_TAISHIN_INTEREST_ROW.match(line)
+                if interest_match:
+                    items.append(
+                        TransactionItem(
+                            trans_date=closing_date,
+                            merchant="循環信用利息",
+                            amount=int(interest_match.group(1).replace(",", "")),
+                            posting_date=closing_date,
+                            card_last4=current_card,
+                        )
+                    )
+                    seen_interest = True
+                    continue
+
             match = _RE_TAISHIN_TXN_REAL.match(line)
             if match is None:
+                if _RE_TAISHIN_DATED_ROW_PREFIX.match(line) is not None:
+                    logger.warning("跳過無法解析的台新交易列（格式不符）")
                 continue
 
             merchant_override: str | None = None
@@ -495,7 +528,14 @@ def _extract_transactions_real(
                         _is_taishin_merchant_name_candidate(following_line)
                         and not following_line_belongs_to_next_row
                     ):
-                        merchant_override = f"{merchant_override} {following_line}"
+                        separator = (
+                            ""
+                            if _RE_TAISHIN_SPLIT_CJK_SUFFIX.match(following_line)
+                            else " "
+                        )
+                        merchant_override = (
+                            f"{merchant_override}{separator}{following_line}"
+                        )
 
             item = _parse_taishin_real_transaction(
                 match,
@@ -524,6 +564,7 @@ def _parse_taishin_real_transaction(
         return None
 
     if trans_date is None:
+        logger.warning("跳過無法解析的台新交易列（日期無效）")
         return None
 
     # 退款商戶（退款/退費/退貨/沖銷…）保留為負數明細；負號金額本就由 regex 捕捉。
