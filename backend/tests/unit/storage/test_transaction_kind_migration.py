@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 from alembic.config import Config
+from alembic.operations import Operations
 from sqlalchemy import create_engine, inspect, text
 
 from alembic import command
@@ -39,6 +40,104 @@ def _columns(db_path: Path, table: str) -> dict[str, Any]:
     engine = create_engine(f"sqlite:///{db_path}")
     try:
         return {column["name"]: column for column in inspect(engine).get_columns(table)}
+    finally:
+        engine.dispose()
+
+
+def test_transaction_kind_migration_recovers_when_ddl_already_exists(
+    alembic_scratch: tuple[Config, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, db_path = alembic_scratch
+    command.upgrade(config, _OLD_HEAD)
+
+    engine = create_engine(f"sqlite:///{db_path}")
+    try:
+        bill_table = Base.metadata.tables["bills"]
+        bill_columns = {
+            column["name"] for column in inspect(engine).get_columns("bills")
+        }
+        with engine.begin() as connection:
+            bill_id = int(
+                connection.execute(
+                    bill_table.insert()
+                    .values(
+                        **{
+                            name: value
+                            for name, value in {
+                                "bank_code": "CATHAY",
+                                "billing_month": "2026-01",
+                                "total_amount": 100,
+                                "due_date": date(2026, 2, 1),
+                                "due_date_estimated": False,
+                                "is_paid": False,
+                                "is_notified": False,
+                                "file_path": None,
+                            }.items()
+                            if name in bill_columns
+                        }
+                    )
+                    .returning(bill_table.c.id)
+                ).scalar_one()
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO transactions "
+                    "(bill_id, trans_date, merchant, amount, currency, created_at) "
+                    "VALUES (:bill_id, :trans_date, :merchant, :amount, :currency, "
+                    ":created_at)"
+                ),
+                {
+                    "bill_id": bill_id,
+                    "trans_date": date(2026, 1, 1),
+                    "merchant": "本行自動扣繳",
+                    "amount": -100,
+                    "currency": "TWD",
+                    "created_at": datetime(2026, 1, 1),
+                },
+            )
+            connection.execute(
+                text(
+                    "ALTER TABLE transactions ADD COLUMN kind VARCHAR(24) "
+                    "NOT NULL DEFAULT 'spending' CONSTRAINT ck_transactions_kind "
+                    "CHECK (kind IN ('spending', 'payment', 'installment_principal'))"
+                )
+            )
+            assert {
+                constraint["name"]
+                for constraint in inspect(connection).get_check_constraints(
+                    "transactions"
+                )
+            } >= {"ck_transactions_kind"}
+    finally:
+        engine.dispose()
+
+    batch_alter_calls: list[str] = []
+    original_batch_alter_table = Operations.batch_alter_table
+
+    def track_batch_alter_table(
+        operations: Operations, table_name: str, *args: Any, **kwargs: Any
+    ) -> Any:
+        batch_alter_calls.append(table_name)
+        return original_batch_alter_table(operations, table_name, *args, **kwargs)
+
+    monkeypatch.setattr(Operations, "batch_alter_table", track_batch_alter_table)
+    command.upgrade(config, "head")
+    assert batch_alter_calls == []
+
+    engine = create_engine(f"sqlite:///{db_path}")
+    try:
+        with engine.connect() as connection:
+            assert (
+                connection.execute(text("SELECT kind FROM transactions")).scalar_one()
+                == "payment"
+            )
+            assert {
+                constraint["name"]
+                for constraint in inspect(connection).get_check_constraints(
+                    "transactions"
+                )
+            } >= {"ck_transactions_kind"}
     finally:
         engine.dispose()
 

@@ -10,9 +10,6 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 
 from alembic import op
-
-# This migration snapshots the rules available now; later rule changes should be
-# applied to existing rows with `reclassify-transactions --apply`.
 from ccas.shared.payment_rows import classify_transaction
 
 revision: str = "f21a8c4d9b73"
@@ -22,19 +19,34 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    with op.batch_alter_table("transactions") as batch_op:
-        batch_op.add_column(
-            sa.Column(
-                "kind",
-                sa.String(length=24),
-                nullable=False,
-                server_default=sa.text("'spending'"),
-            )
-        )
-        batch_op.create_check_constraint(
-            "ck_transactions_kind",
-            "kind IN ('spending', 'payment', 'installment_principal')",
-        )
+    connection = op.get_bind()
+    inspector = sa.inspect(connection)
+    existing_columns = {
+        column["name"] for column in inspector.get_columns("transactions")
+    }
+    existing_check_constraints = {
+        constraint["name"]
+        for constraint in inspector.get_check_constraints("transactions")
+    }
+    if (
+        "kind" not in existing_columns
+        or "ck_transactions_kind" not in existing_check_constraints
+    ):
+        with op.batch_alter_table("transactions") as batch_op:
+            if "kind" not in existing_columns:
+                batch_op.add_column(
+                    sa.Column(
+                        "kind",
+                        sa.String(length=24),
+                        nullable=False,
+                        server_default=sa.text("'spending'"),
+                    )
+                )
+            if "ck_transactions_kind" not in existing_check_constraints:
+                batch_op.create_check_constraint(
+                    "ck_transactions_kind",
+                    "kind IN ('spending', 'payment', 'installment_principal')",
+                )
 
     transactions = sa.table(
         "transactions",
@@ -49,7 +61,6 @@ def upgrade() -> None:
         sa.column("id", sa.Integer()),
         sa.column("bank_code", sa.Text()),
     )
-    connection = op.get_bind()
     rows = connection.execute(
         sa.select(
             transactions.c.id,
@@ -59,6 +70,8 @@ def upgrade() -> None:
             transactions.c.kind,
         ).join(bills, transactions.c.bill_id == bills.c.id)
     ).all()
+    # This backfill snapshots the current rules; apply later changes with
+    # `reclassify-transactions --apply`.
     ids_by_kind: dict[str, list[int]] = {}
     for row in rows:
         kind = classify_transaction(row.bank_code, row.merchant, row.amount)
