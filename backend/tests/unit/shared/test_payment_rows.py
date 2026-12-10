@@ -74,7 +74,7 @@ def test_surrounding_whitespace_is_trimmed_before_matching() -> None:
         ("CATHAY", "本行自動扣繳", -30, False),
         ("CTBC", "本行自動扣繳", -30, True),
         ("CATHAY", "本行自動扣繳", 30, True),
-        ("CATHAY", "備註 本行自動扣繳", -30, True),
+        ("ESUN", "備註 感謝您辦理本行自動轉帳繳款！", -30, True),
         ("CATHAY", "\u3000\xa0本行自動扣繳\xa0\u3000", -30, False),
     ),
 )
@@ -115,3 +115,74 @@ async def test_sql_condition_requires_bank_negative_amount_and_exact_merchant(
     row_id = (await sqlite_session.execute(stmt)).scalar_one_or_none()
 
     assert (row_id is not None) is should_count
+
+
+@pytest.mark.parametrize(
+    ("merchant", "amount", "expected"),
+    (
+        ("ＣＵＢＥＡｐｐ轉帳繳款", -4061, True),
+        ("ＣＵＢＥＡｐｐ轉帳繳款", 4061, False),
+        ("帳單分期轉出款", -30080, True),
+        ("帳單分期轉出款 01/06", -30080, True),
+        ("帳單分期轉出款", 30080, False),
+        ("帳單分期 04/12", 2774, True),
+        ("帳單分期 04/12", -2774, False),
+        ("帳單分期利息 04/12", 125, False),
+        ("商店甲", 156, False),
+    ),
+)
+def test_cathay_balance_movement_rules(
+    merchant: str, amount: int, expected: bool
+) -> None:
+    assert is_payment_row("CATHAY", merchant, amount) is expected
+
+
+async def test_sql_condition_excludes_cathay_balance_movements_in_sum(
+    sqlite_session: AsyncSession,
+) -> None:
+    bill = Bill(
+        bank_code="CATHAY",
+        billing_month="2025-03",
+        total_amount=4476,
+        due_date=date(2025, 4, 1),
+    )
+    sqlite_session.add(bill)
+    await sqlite_session.flush()
+    rows = [
+        ("本行自動扣繳", -5968),
+        ("ＣＵＢＥＡｐｐ轉帳繳款", -4061),
+        ("帳單分期轉出款", -30080),
+        ("帳單分期 04/12", 2774),
+        ("帳單分期利息 04/12", 125),
+        ("商店甲", 156),
+        ("點數折抵＿商店甲", -46),
+    ]
+    sqlite_session.add_all(
+        [
+            Transaction(
+                bill_id=bill.id,
+                trans_date=date(2025, 3, 14),
+                merchant=merchant,
+                amount=amount,
+            )
+            for merchant, amount in rows
+        ]
+    )
+    await sqlite_session.commit()
+
+    stmt = (
+        select(Transaction.merchant, Transaction.amount)
+        .join(Bill, Transaction.bill_id == Bill.id)
+        .where(
+            exclude_payment_rows_condition(
+                Bill.bank_code, Transaction.merchant, Transaction.amount
+            )
+        )
+    )
+    included = (await sqlite_session.execute(stmt)).all()
+    assert sum(amount for _, amount in included) == 125 + 156 - 46
+    assert {merchant for merchant, _ in included} == {
+        "帳單分期利息 04/12",
+        "商店甲",
+        "點數折抵＿商店甲",
+    }

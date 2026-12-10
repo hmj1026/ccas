@@ -7,19 +7,42 @@ same exact bank/merchant/negative-amount table.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Final
 
 from sqlalchemy import and_, func, not_, or_
 from sqlalchemy.sql.elements import ColumnElement
 
-PAYMENT_ROW_MERCHANTS: Final[Mapping[str, str]] = MappingProxyType(
+
+@dataclass(frozen=True)
+class PaymentRowRule:
+    """Per-bank rules for rows that are balance movements rather than spending."""
+
+    exact: tuple[str, ...] = ()
+    negative_suffixes: tuple[str, ...] = ()
+    negative_prefixes: tuple[str, ...] = ()
+    positive_globs: tuple[tuple[str, re.Pattern[str]], ...] = ()
+
+
+_CATHAY_INSTALLMENT_PRINCIPAL_GLOB = "帳單分期 [0-9][0-9]/[0-9][0-9]"
+_CATHAY_INSTALLMENT_PRINCIPAL_RE = re.compile(r"帳單分期 [0-9]{2}/[0-9]{2}")
+
+PAYMENT_ROW_RULES: Final[Mapping[str, PaymentRowRule]] = MappingProxyType(
     {
-        "CATHAY": "本行自動扣繳",
-        "ESUN": "感謝您辦理本行自動轉帳繳款！",
-        "TAISHIN": "您的付款已收到，謝謝您！",
-        "SINOPAC": "永豐自扣已入帳，謝謝！",
+        "CATHAY": PaymentRowRule(
+            exact=("本行自動扣繳",),
+            negative_suffixes=("繳款",),
+            negative_prefixes=("帳單分期轉出款",),
+            positive_globs=(
+                (_CATHAY_INSTALLMENT_PRINCIPAL_GLOB, _CATHAY_INSTALLMENT_PRINCIPAL_RE),
+            ),
+        ),
+        "ESUN": PaymentRowRule(exact=("感謝您辦理本行自動轉帳繳款！",)),
+        "TAISHIN": PaymentRowRule(exact=("您的付款已收到，謝謝您！",)),
+        "SINOPAC": PaymentRowRule(exact=("永豐自扣已入帳，謝謝！",)),
     }
 )
 
@@ -33,13 +56,23 @@ _SURROUNDING_WHITESPACE = (
 
 
 def is_payment_row(bank_code: str, merchant: str, amount: int) -> bool:
-    """Return whether the exact bank, trimmed merchant, and negative amount match."""
-    expected_merchant = PAYMENT_ROW_MERCHANTS.get(bank_code)
-    return (
-        expected_merchant is not None
-        and amount < 0
-        and merchant.strip() == expected_merchant
-    )
+    """Return whether bank, trimmed merchant, and amount match a non-spending rule."""
+    rule = PAYMENT_ROW_RULES.get(bank_code)
+    if rule is None:
+        return False
+
+    trimmed = merchant.strip()
+    if amount < 0:
+        return (
+            trimmed in rule.exact
+            or trimmed.endswith(rule.negative_suffixes)
+            or trimmed.startswith(rule.negative_prefixes)
+        )
+    if amount > 0:
+        return any(
+            pattern.fullmatch(trimmed) is not None for _, pattern in rule.positive_globs
+        )
+    return False
 
 
 def exclude_payment_rows_condition(
@@ -47,14 +80,27 @@ def exclude_payment_rows_condition(
     merchant: Any,
     amount: Any,
 ) -> ColumnElement[bool]:
-    """Build a SQL condition that keeps every row except recognized payments."""
+    """Build a SQL condition that keeps every row except non-spending movements."""
     normalized_merchant = func.trim(merchant, _SURROUNDING_WHITESPACE)
-    payment_matches = [
-        and_(
-            bank_code == code,
-            normalized_merchant == expected_merchant,
-            amount < 0,
-        )
-        for code, expected_merchant in PAYMENT_ROW_MERCHANTS.items()
-    ]
-    return not_(or_(*payment_matches))
+    matches: list[ColumnElement[bool]] = []
+    for code, rule in PAYMENT_ROW_RULES.items():
+        negative_clauses = [
+            *(normalized_merchant == value for value in rule.exact),
+            *(
+                normalized_merchant.endswith(suffix, autoescape=True)
+                for suffix in rule.negative_suffixes
+            ),
+            *(
+                normalized_merchant.startswith(prefix, autoescape=True)
+                for prefix in rule.negative_prefixes
+            ),
+        ]
+        if negative_clauses:
+            matches.append(and_(bank_code == code, amount < 0, or_(*negative_clauses)))
+        if rule.positive_globs:
+            positive_clauses = [
+                normalized_merchant.op("GLOB")(glob_pattern)
+                for glob_pattern, _ in rule.positive_globs
+            ]
+            matches.append(and_(bank_code == code, amount > 0, or_(*positive_clauses)))
+    return not_(or_(*matches))

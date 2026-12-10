@@ -226,6 +226,17 @@ class TestExtractClosingDate:
 
         assert result is None
 
+    def test_uses_matching_closing_due_pair_after_earlier_pair_line(self):
+        page1_text = "112/02/16 112/03/15\n112/03/15 112/04/01\n"
+
+        result = _extract_closing_date(
+            page1_text,
+            page1_text=page1_text,
+            due_date=date(2023, 4, 1),
+        )
+
+        assert result == date(2023, 3, 15)
+
 
 # -- _identify tests --
 
@@ -983,3 +994,14 @@ class TestShortDateTextTransactions:
         )
 
         assert all(item.amount != 130000 for item in items)
+
+    def test_installment_heading_section_is_not_extracted_as_transactions(self):
+        text = (
+            "113/01/15 星巴克 120\n"
+            "帳單分期資訊\n"
+            "113/12/09 帳單分期 05-12 33,293 22,192 6.00% 1234\n"
+        )
+
+        items = _extract_transactions_text([make_mock_page(text)], 2024, 1)
+
+        assert [(item.merchant, item.amount) for item in items] == [("星巴克", 120)]

@@ -9,6 +9,20 @@ from ccas.parser.banks.cathay_v1 import (
 )
 
 
+def test_crop_removes_installment_heading_section() -> None:
+    text = (
+        "消費明細\n"
+        "01/15 星巴克 120\n"
+        "01/20 全聯 500\n"
+        "帳單分期資訊\n"
+        "帳單分期 12-12 33,293 2,774\n"
+    )
+    cropped = _crop_transaction_section(text)
+    assert "星巴克" in cropped
+    assert "全聯" in cropped
+    assert "帳單分期" not in cropped
+
+
 def test_crop_removes_installment_section() -> None:
     text = (
         "消費明細\n"
@@ -58,6 +72,7 @@ def test_crop_is_noop_when_no_anchor() -> None:
 
 
 def test_non_transaction_anchors_contains_expected_set() -> None:
+    assert "帳單分期資訊" in _NON_TRANSACTION_SECTION_ANCHORS
     assert "台端本期帳單分期未到期本金" in _NON_TRANSACTION_SECTION_ANCHORS
     assert "分期交易摘要" in _NON_TRANSACTION_SECTION_ANCHORS
     assert "紅利點數" in _NON_TRANSACTION_SECTION_ANCHORS

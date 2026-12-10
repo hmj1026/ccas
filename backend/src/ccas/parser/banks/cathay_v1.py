@@ -94,6 +94,7 @@ _TRANSACTION_HEADER_AMOUNT_KEYWORDS = ("金額", "新臺幣金額", "款項")
 # Sections that follow the consumption table and share its date+amount shape,
 # so text-line regex would otherwise mis-capture their summary rows.
 _NON_TRANSACTION_SECTION_ANCHORS = (
+    "帳單分期資訊",
     "台端本期帳單分期未到期本金",
     "分期交易摘要",
     "紅利點數",
@@ -155,17 +156,17 @@ def _extract_closing_date(
             return None
         return candidate
 
-    pair_match = _RE_ROC_CLOSING_DUE_PAIR.search(page1_text)
-    if pair_match is None:
-        return None
-
-    closing_token, due_token = pair_match.group(0).split()
-    candidate = parse_full_date_token(closing_token)
-    pair_due = parse_full_date_token(due_token)
-    if candidate is None or pair_due != due_date or candidate >= due_date:
-        logger.debug("CATHAY closing-date fallback candidate rejected")
-        return None
-    return candidate
+    for pair_match in _RE_ROC_CLOSING_DUE_PAIR.finditer(page1_text):
+        closing_token, due_token = pair_match.group(0).split()
+        pair_due = parse_full_date_token(due_token)
+        if pair_due != due_date:
+            continue
+        candidate = parse_full_date_token(closing_token)
+        if candidate is None or candidate >= due_date:
+            logger.debug("CATHAY closing-date fallback candidate rejected")
+            return None
+        return candidate
+    return None
 
 
 # Text line-based transactions:
