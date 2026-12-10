@@ -1005,3 +1005,34 @@ class TestShortDateTextTransactions:
         items = _extract_transactions_text([make_mock_page(text)], 2024, 1)
 
         assert [(item.merchant, item.amount) for item in items] == [("星巴克", 120)]
+
+    def test_extracts_descriptionless_rows_with_placeholder_and_card_last4(self):
+        text = (
+            "04/21 04/24 55 2887 TW TWD\n"
+            "05/01 05/06 1,035 2887 TW TWD\n"
+            "04/21 04/24 55 2887 8878 TW TWD\n"
+        )
+
+        items = _extract_transactions_text([make_mock_page(text)], 2019, 5)
+
+        assert [item.amount for item in items] == [55, 1035, 55]
+        assert [item.card_last4 for item in items] == ["2887", "2887", "2887"]
+        assert all(not item.merchant.isdigit() for item in items)
+
+    def test_crop_before_table_does_not_drop_rows_and_parses_lost_card_fee(self):
+        text = (
+            "紅利點數 0 0 0 0 0\n"
+            "上期帳單總額 2,192\n"
+            "05/01 05/02 國泰世華網路轉帳繳款 -2,192\n"
+            "04/28 04/29 好市多台中店 2,207 3049 TW TWD\n"
+            "05/02 05/02 掛失費 200 3049\n"
+            "04/21 04/24 55 2887 TW TWD\n"
+            "◎台端本期帳單分期未到期本金總餘額合計為新臺幣9,999元\n"
+        )
+
+        items = _extract_transactions_text([make_mock_page(text)], 2019, 5)
+
+        assert [item.amount for item in items] == [-2192, 2207, 200, 55]
+        fee_row = next(item for item in items if item.amount == 200)
+        assert fee_row.merchant == "掛失費"
+        assert fee_row.card_last4 == "3049"

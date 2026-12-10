@@ -66,6 +66,20 @@ def test_crop_removes_reward_sections() -> None:
         assert anchor not in cropped
 
 
+def test_crop_ignores_anchor_before_transaction_table() -> None:
+    text = (
+        "紅利點數 0 0 0 0 0\n"
+        "上期帳單總額 2,192\n"
+        "05/01 05/02 國泰世華網路轉帳繳款 -2,192\n"
+        "04/28 04/29 好市多台中店 2,207 3049 TW TWD\n"
+        "◎台端本期帳單分期未到期本金總餘額合計為新臺幣9,999元\n"
+    )
+    cropped = _crop_transaction_section(text)
+    assert "國泰世華網路轉帳繳款" in cropped
+    assert "好市多台中店" in cropped
+    assert "未到期本金" not in cropped
+
+
 def test_crop_is_noop_when_no_anchor() -> None:
     text = "消費明細\n01/15 星巴克 120\n01/20 全聯 500\n"
     assert _crop_transaction_section(text) == text
