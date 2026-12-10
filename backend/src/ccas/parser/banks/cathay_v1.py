@@ -82,7 +82,8 @@ _RE_ROC_BILLING_MONTH_REAL = re.compile(r"以下為您(\d{2,3})年(\d{1,2})月�
 _RE_ROC_BILLING_MONTH_HEADER = re.compile(r"信用卡帳單\s*(\d{2,3})年\s*(\d{1,2})月")
 # 真實 PDF（112+）grid 佈局：結帳日與繳款截止日並排 `112/03/15 112/04/01`
 _RE_ROC_CLOSING_DUE_PAIR = re.compile(
-    r"^(\d{2,3})/(\d{1,2})/\d{1,2}\s+(\d{2,3})/(\d{1,2})/\d{1,2}\s*$", re.MULTILINE
+    r"^(\d{2,3})/(\d{1,2})/\d{1,2}[ \t]+(\d{2,3})/(\d{1,2})/\d{1,2}[ \t]*$",
+    re.MULTILINE,
 )
 
 # -- Transaction patterns --
@@ -93,20 +94,38 @@ _TRANSACTION_HEADER_AMOUNT_KEYWORDS = ("金額", "新臺幣金額", "款項")
 # Sections that follow the consumption table and share its date+amount shape,
 # so text-line regex would otherwise mis-capture their summary rows.
 _NON_TRANSACTION_SECTION_ANCHORS = (
-    "帳單分期",
+    "帳單分期資訊",
+    "台端本期帳單分期未到期本金",
+    "分期交易摘要",
     "紅利點數",
     "優惠回饋",
     "本期回饋",
     "累積紅利",
     "循環信用",
 )
+_RE_TABLE_START_SHORT_DATE = re.compile(
+    r"^[ \t]*\d{1,2}/\d{1,2}[ \t]+\d{1,2}/\d{1,2}(?:[ \t]|$)", re.MULTILINE
+)
+
+
+def _find_transaction_table_start(text: str) -> int:
+    """Return the index where the transaction section starts on a page."""
+    candidates: list[int] = []
+    prev_balance_idx = text.find("上期帳單總額")
+    if prev_balance_idx != -1:
+        candidates.append(prev_balance_idx)
+    short_date_match = _RE_TABLE_START_SHORT_DATE.search(text)
+    if short_date_match is not None:
+        candidates.append(short_date_match.start())
+    return min(candidates) if candidates else 0
 
 
 def _crop_transaction_section(text: str) -> str:
-    """Truncate ``text`` at the first non-transaction section anchor."""
+    """Truncate ``text`` at the first non-transaction anchor after table start."""
+    table_start = _find_transaction_table_start(text)
     earliest = len(text)
     for anchor in _NON_TRANSACTION_SECTION_ANCHORS:
-        idx = text.find(anchor)
+        idx = text.find(anchor, table_start)
         if idx != -1 and idx < earliest:
             earliest = idx
     return text[:earliest]
@@ -146,32 +165,42 @@ def _extract_closing_date(
         return None
 
     match = _RE_ROC_CLOSING_DATE_LINE.search(page1_text)
-    if match is None:
-        return None
+    if match is not None:
+        candidate = parse_full_date_token(match.group(1))
+        if candidate is None or candidate >= due_date:
+            logger.debug("CATHAY closing-date fallback candidate rejected")
+            return None
+        return candidate
 
-    candidate = parse_full_date_token(match.group(1))
-    if candidate is None or candidate >= due_date:
-        logger.debug("CATHAY closing-date fallback candidate rejected")
-        return None
-    return candidate
+    for pair_match in _RE_ROC_CLOSING_DUE_PAIR.finditer(page1_text):
+        closing_token, due_token = pair_match.group(0).split()
+        pair_due = parse_full_date_token(due_token)
+        if pair_due != due_date:
+            continue
+        candidate = parse_full_date_token(closing_token)
+        if candidate is None or candidate >= due_date:
+            logger.debug("CATHAY closing-date fallback candidate rejected")
+            return None
+        return candidate
+    return None
 
 
 # Text line-based transactions:
 # YYYY/MM/DD  YYYY/MM/DD  MERCHANT  AMOUNT  (or similar)
 # Also handle MM/DD format in some layouts
 _RE_TRANSACTION_LINE = re.compile(
-    r"(\d{2,4}/\d{1,2}/\d{1,2})\s+"  # trans_date
-    r"(\d{2,4}/\d{1,2}/\d{1,2})\s+"  # posting_date
-    r"(.+?)\s+"  # merchant
-    r"([\d,]+)\s*$",  # amount
+    r"^[ \t]*(\d{2,4}/\d{1,2}/\d{1,2})[ \t]+"  # trans_date
+    r"(\d{2,4}/\d{1,2}/\d{1,2})[ \t]+"  # posting_date
+    r"(.+?)[ \t]+"  # merchant
+    r"([\d,]+)[ \t]*$",  # amount
     re.MULTILINE,
 )
 
 # Simpler line: date merchant amount (no posting date)
 _RE_TRANSACTION_LINE_SIMPLE = re.compile(
-    r"(\d{2,4}/\d{1,2}/\d{1,2})\s+"  # trans_date
-    r"(.+?)\s+"  # merchant
-    r"([\d,]+)\s*$",  # amount
+    r"^[ \t]*(\d{2,4}/\d{1,2}/\d{1,2})[ \t]+"  # trans_date
+    r"(.+?)[ \t]+"  # merchant
+    r"([\d,]+)[ \t]*$",  # amount
     re.MULTILINE,
 )
 
@@ -187,20 +216,47 @@ _RE_SHORT_DATE_TRANSACTION_LINE = re.compile(
     r"(?:\s+[\d,.]+\s+\d{1,2}/\d{1,2})?\s*$",  # optional FX amount/date
     re.MULTILINE,
 )
+_UNREADABLE_MERCHANT_PLACEHOLDER = "商家名稱無法辨識"
+
 _RE_SHORT_DATE_ROW_START = re.compile(r"^\s*\d{1,2}/\d{1,2}\s+\d{1,2}/\d{1,2}(?:\s|$)")
+_RE_SHORT_DATE_NO_MERCHANT_LINE = re.compile(
+    r"^[ \t]*(\d{1,2}/\d{1,2})[ \t]+"  # trans_date
+    r"(\d{1,2}/\d{1,2})[ \t]+"  # posting_date
+    r"([+-]?\(?[\d,]+\)?)[ \t]+"  # TWD amount
+    r"(\d{4})[ \t]+"  # card last4
+    r"(?:\d{4}[ \t]+)?"  # optional 4-digit mobile/auth code
+    r"[A-Z]{2}[ \t]+[A-Z]{3}"  # country, currency
+    r"(?:[ \t]+[\d,.]+[ \t]+\d{1,2}/\d{1,2})?[ \t]*$",  # optional FX amount/date
+    re.MULTILINE,
+)
 _RE_SHORT_DATE_PAYMENT_LINE = re.compile(
-    r"^\s*(\d{1,2}/\d{1,2})\s+"  # trans_date
-    r"(\d{1,2}/\d{1,2})\s+"  # posting_date
-    r"(本行自動扣繳)\s+"  # merchant
-    r"(-[\d,]+)\s*$",  # signed payment amount; this row has no card digits
+    r"^[ \t]*(\d{1,2}/\d{1,2})[ \t]+"  # trans_date
+    r"(\d{1,2}/\d{1,2})[ \t]+"  # posting_date
+    r"(.+?)[ \t]+"  # payment or transfer-out description
+    r"(-[\d,]+)[ \t]*$",  # signed negative amount; no trailing currency columns
+    re.MULTILINE,
+)
+_RE_SHORT_DATE_INSTALLMENT_CURRENCY_LINE = re.compile(
+    r"^[ \t]*(\d{1,2}/\d{1,2})[ \t]+"  # trans_date
+    r"(\d{1,2}/\d{1,2})[ \t]+"  # posting_date
+    r"(帳單分期(?:[ \t]+\d{1,2}/\d{1,2})?)[ \t]+"  # installment principal description
+    r"([+-]?\(?[\d,]+\)?)[ \t]+"  # TWD amount
+    r"[A-Z]{2}[ \t]+[A-Z]{3}[ \t]*$",  # country, currency without card/auth code
+    re.MULTILINE,
+)
+_RE_SHORT_DATE_INSTALLMENT_INTEREST_LINE = re.compile(
+    r"^[ \t]*(\d{1,2}/\d{1,2})[ \t]+"  # trans_date
+    r"(\d{1,2}/\d{1,2})[ \t]+"  # posting_date
+    r"(帳單分期利息(?:[ \t]+\d{1,2}/\d{1,2})?)[ \t]+"  # explicit interest description
+    r"([+-]?[\d,]+)[ \t]*$",  # TWD amount
     re.MULTILINE,
 )
 _RE_SHORT_DATE_FOREIGN_FEE_LINE = re.compile(
-    r"^\s*(\d{1,2}/\d{1,2})\s+"  # trans_date
-    r"(\d{1,2}/\d{1,2})\s+"  # posting_date
-    r"(國外交易手續費(?:\s+.*\S)?)\s+"  # explicit fee description
-    r"([+-]?\(?[\d,]+\)?)\s+"  # TWD fee amount
-    r"(\d{4})\s*$",  # card last4
+    r"^[ \t]*(\d{1,2}/\d{1,2})[ \t]+"  # trans_date
+    r"(\d{1,2}/\d{1,2})[ \t]+"  # posting_date
+    r"((?:國外交易手續費|掛失費)(?:[ \t]+.*\S)?)[ \t]+"  # explicit fee description
+    r"([+-]?\(?[\d,]+\)?)[ \t]+"  # TWD fee amount
+    r"(\d{4})[ \t]*$",  # card last4
     re.MULTILINE,
 )
 
@@ -560,7 +616,13 @@ def _extract_transactions_text(
             if match is None:
                 match = _RE_SHORT_DATE_FOREIGN_FEE_LINE.match(line)
             if match is None:
+                match = _RE_SHORT_DATE_NO_MERCHANT_LINE.match(line)
+            if match is None:
                 match = _RE_SHORT_DATE_TRANSACTION_LINE.match(line)
+            if match is None:
+                match = _RE_SHORT_DATE_INSTALLMENT_CURRENCY_LINE.match(line)
+            if match is None:
+                match = _RE_SHORT_DATE_INSTALLMENT_INTEREST_LINE.match(line)
             if match is None:
                 if _RE_SHORT_DATE_ROW_START.match(line):
                     logger.warning(
@@ -643,10 +705,16 @@ def _parse_short_date_text_transaction(
         posting_date = _parse_mmdd(match.group(2), billing_year, billing_month_num)
         if posting_date is None:
             posting_date = _parse_date(match.group(2), billing_year, billing_month_num)
-        merchant = match.group(3).strip()
-        if "繳款小計" in merchant:
-            return None
-        amount = parse_amount_cell(match.group(4))
+        if match.re is _RE_SHORT_DATE_NO_MERCHANT_LINE:
+            merchant = _UNREADABLE_MERCHANT_PLACEHOLDER
+            amount = parse_amount_cell(match.group(3))
+            card_last4: str | None = match.group(4)
+        else:
+            merchant = match.group(3).strip()
+            if "繳款小計" in merchant:
+                return None
+            amount = parse_amount_cell(match.group(4))
+            card_last4 = match.group(5) if match.re.groups >= 5 else None
 
         if trans_date is None:
             logger.warning("跳過無法解析交易日的行: %s", match.group(0))
@@ -659,7 +727,7 @@ def _parse_short_date_text_transaction(
             merchant=merchant,
             amount=amount,
             posting_date=posting_date,
-            card_last4=match.group(5) if match.re.groups >= 5 else None,
+            card_last4=card_last4,
         )
     except (ValueError, IndexError):
         logger.warning("跳過無法解析的交易行: %s", match.group(0))

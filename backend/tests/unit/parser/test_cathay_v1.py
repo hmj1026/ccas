@@ -94,7 +94,6 @@ class TestExtractClosingDate:
     @pytest.mark.parametrize(
         ("candidate_line", "due_date", "due_text"),
         [
-            ("112/03/15 112/04/01", date(2023, 4, 1), "112/04/01"),
             ("116/06/14", date(2027, 7, 5), "116/07/05"),
             ("116/06/14 closing", date(2027, 7, 5), "116/07/05"),
         ],
@@ -193,6 +192,50 @@ class TestExtractClosingDate:
         )
 
         assert result is None
+
+    def test_uses_closing_due_pair_line_on_page_one(self):
+        page1_text = "112/03/15 112/04/01\n繳款截止日：112/04/01"
+
+        result = _extract_closing_date(
+            page1_text,
+            page1_text=page1_text,
+            due_date=date(2023, 4, 1),
+        )
+
+        assert result == date(2023, 3, 15)
+
+    def test_rejects_closing_due_pair_when_closing_not_before_due(self):
+        page1_text = "112/04/02 112/04/01"
+
+        result = _extract_closing_date(
+            page1_text,
+            page1_text=page1_text,
+            due_date=date(2023, 4, 1),
+        )
+
+        assert result is None
+
+    def test_returns_none_when_no_pair_line_and_no_date_amount_line(self):
+        page1_text = "信用卡帳單 112年3月\n繳款截止日：112/04/01"
+
+        result = _extract_closing_date(
+            page1_text,
+            page1_text=page1_text,
+            due_date=date(2023, 4, 1),
+        )
+
+        assert result is None
+
+    def test_uses_matching_closing_due_pair_after_earlier_pair_line(self):
+        page1_text = "112/02/16 112/03/15\n112/03/15 112/04/01\n"
+
+        result = _extract_closing_date(
+            page1_text,
+            page1_text=page1_text,
+            due_date=date(2023, 4, 1),
+        )
+
+        assert result == date(2023, 3, 15)
 
 
 # -- _identify tests --
@@ -879,3 +922,136 @@ class TestShortDateTextTransactions:
 
         assert items == []
         assert "跳過無法解析的交易行" in caplog.text
+
+    def test_extracts_installment_principal_interest_and_regular_rows_2025_03(self):
+        page2_text = (
+            "上期帳單總額 5,968\n"
+            "03/04 03/04 本行自動扣繳 -5,968\n"
+            "繳款小計 -5,968\n"
+            "12/09 03/14 帳單分期 04/12 2,774 TW TWD\n"
+            "02/15 02/18 商店甲 156 1234 5678 TW TWD\n"
+            "02/15 02/24 點數折抵＿商店甲 -46 1234 TW TWD\n"
+            "02/28 03/14 國外交易手續費 -APPLE. 7 1234\n"
+            "02/28 03/03 APPLE.COM/BILL 490 1234 IE TWD 490.00 03/01\n"
+            "03/14 03/14 帳單分期利息 04/12 125\n"
+            "正卡本期消費 4,476\n"
+            "本期應繳總額 4,476\n"
+        )
+
+        items = _extract_transactions_text(
+            cast(list[pdfplumber.page.Page], [make_mock_page(page2_text)]),
+            2025,
+            3,
+        )
+
+        assert [item.amount for item in items] == [-5968, 2774, 156, -46, 7, 490, 125]
+        row_2774 = next(item for item in items if item.amount == 2774)
+        row_125 = next(item for item in items if item.amount == 125)
+        assert row_2774.merchant.startswith("帳單分期")
+        assert row_125.merchant.startswith("帳單分期利息")
+
+    def test_extracts_2023_04_transfer_payment_installments_without_page1_limit(self):
+        page1_text = "112/03/15 112/04/01\n130,000\n13,000\n130,000\n"
+        page2_text = (
+            "上期帳單總額 34,141\n"
+            "03/29 03/30 ＣＵＢＥＡｐｐ轉帳繳款 -4,061\n"
+            "繳款小計 -4,061\n"
+            "03/16 04/11 帳單分期轉出款 -30,080\n"
+            "03/18 03/20 商店乙 1,567 4060 TW TWD\n"
+            "02/18 04/14 樂購蝦皮－ｔｗｅｌ 02/03 717 1234 TW TWD\n"
+            "04/11 04/14 帳單分期 01/06 5,015 TW TWD\n"
+            "04/14 04/14 帳單分期利息 01/06 150\n"
+            "正卡本期消費 -11,918\n"
+            "本期應繳總額 18,162\n"
+            "● 台端本期帳單分期未到期本金總餘額合計為新臺幣25,782元，"
+            "各分期產品未到期資訊如次：\n"
+            "112/04/11 帳單分期 02-06 30,080 25,065 6.00% 1234\n"
+        )
+
+        items = _extract_transactions_text(
+            cast(
+                list[pdfplumber.page.Page],
+                [make_mock_page(page1_text), make_mock_page(page2_text)],
+            ),
+            2023,
+            4,
+        )
+
+        assert [item.amount for item in items] == [-4061, -30080, 1567, 717, 5015, 150]
+        assert all(abs(item.amount) < 100000 for item in items)
+
+    def test_fallback_does_not_turn_page1_summary_numbers_into_transactions(self):
+        page1_text = "112/03/15 112/04/01\n130,000\n13,000\n130,000\n"
+        page2_text = "本期無消費明細\n"
+
+        items = _extract_transactions_text(
+            cast(
+                list[pdfplumber.page.Page],
+                [make_mock_page(page1_text), make_mock_page(page2_text)],
+            ),
+            2023,
+            4,
+        )
+
+        assert all(item.amount != 130000 for item in items)
+
+    def test_installment_heading_section_is_not_extracted_as_transactions(self):
+        text = (
+            "113/01/15 星巴克 120\n"
+            "帳單分期資訊\n"
+            "113/12/09 帳單分期 05-12 33,293 22,192 6.00% 1234\n"
+        )
+
+        items = _extract_transactions_text([make_mock_page(text)], 2024, 1)
+
+        assert [(item.merchant, item.amount) for item in items] == [("星巴克", 120)]
+
+    def test_extracts_descriptionless_rows_with_placeholder_and_card_last4(self):
+        text = (
+            "04/21 04/24 55 2887 TW TWD\n"
+            "05/01 05/06 1,035 2887 TW TWD\n"
+            "04/21 04/24 55 2887 8878 TW TWD\n"
+        )
+
+        items = _extract_transactions_text([make_mock_page(text)], 2019, 5)
+
+        assert [item.amount for item in items] == [55, 1035, 55]
+        assert [item.card_last4 for item in items] == ["2887", "2887", "2887"]
+        assert all(not item.merchant.isdigit() for item in items)
+
+    def test_crop_before_table_does_not_drop_rows_and_parses_lost_card_fee(self):
+        text = (
+            "紅利點數 0 0 0 0 0\n"
+            "上期帳單總額 2,192\n"
+            "05/01 05/02 國泰世華網路轉帳繳款 -2,192\n"
+            "04/28 04/29 好市多台中店 2,207 3049 TW TWD\n"
+            "05/02 05/02 掛失費 200 3049\n"
+            "04/21 04/24 55 2887 TW TWD\n"
+            "◎台端本期帳單分期未到期本金總餘額合計為新臺幣9,999元\n"
+        )
+
+        items = _extract_transactions_text([make_mock_page(text)], 2019, 5)
+
+        assert [item.amount for item in items] == [-2192, 2207, 200, 55]
+        fee_row = next(item for item in items if item.amount == 200)
+        assert fee_row.merchant == "掛失費"
+        assert fee_row.card_last4 == "3049"
+
+    @pytest.mark.parametrize(
+        "summary_only_page",
+        [
+            "帳單分期資訊\n113/12/09 帳單分期 05-12 33,293 22,192 6.00% 1234\n",
+            (
+                "◎台端本期帳單分期未到期本金總餘額合計為新臺幣22,192元\n"
+                "113/12/09 帳單分期 05-12 33,293 22,192 6.00% 1234\n"
+            ),
+        ],
+    )
+    def test_summary_only_installment_page_yields_zero_transactions(
+        self, summary_only_page: str
+    ):
+        items = _extract_transactions_text(
+            [make_mock_page(summary_only_page)], 2024, 12
+        )
+
+        assert items == []
