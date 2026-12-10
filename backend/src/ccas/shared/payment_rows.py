@@ -1,122 +1,92 @@
-"""Recognition and SQL filtering for statement payment rows.
-
-Payment rows settle a previous statement. They remain transactions for lists and
-reconciliation, while spending and parse-quality sums can exclude them using the
-same exact bank/merchant/negative-amount table.
-"""
+"""Canonical bank-specific rules for transaction-kind classification."""
 
 from __future__ import annotations
 
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, Final
+from typing import Final, Literal
 
-from sqlalchemy import and_, func, not_, or_
-from sqlalchemy.sql.elements import ColumnElement
+
+class TransactionKind(StrEnum):
+    """Whether a transaction is spending, a bill payment, or installment principal."""
+
+    SPENDING = "spending"
+    PAYMENT = "payment"
+    INSTALLMENT_PRINCIPAL = "installment_principal"
 
 
 @dataclass(frozen=True)
-class PaymentRowRule:
-    """Per-bank rules for rows that are balance movements rather than spending."""
+class TransactionKindRule:
+    """A single bank, amount-sign, and normalized-merchant match."""
 
-    exact: tuple[str, ...] = ()
-    negative_suffixes: tuple[str, ...] = ()
-    negative_prefixes: tuple[str, ...] = ()
-    positive_globs: tuple[tuple[str, re.Pattern[str]], ...] = ()
+    amount_sign: Literal[-1, 1]
+    pattern: re.Pattern[str]
+    kind: TransactionKind
 
 
-_CATHAY_INSTALLMENT_PRINCIPAL_GLOB = "帳單分期 [0-9][0-9]/[0-9][0-9]"
-_CATHAY_INSTALLMENT_PRINCIPAL_RE = re.compile(r"帳單分期 [0-9]{2}/[0-9]{2}")
-_CTBC_INSTALLMENT_PRINCIPAL_EXACT_GLOB = "帳單分期"
-_CTBC_INSTALLMENT_PRINCIPAL_EXACT_RE = re.compile(r"帳單分期")
-_CTBC_INSTALLMENT_PRINCIPAL_PREFIX_GLOB = "帳單分期[^利]*"
-_CTBC_INSTALLMENT_PRINCIPAL_PREFIX_RE = re.compile(r"帳單分期[^利].*", re.DOTALL)
+def _exact(
+    value: str, kind: TransactionKind = TransactionKind.PAYMENT
+) -> TransactionKindRule:
+    return TransactionKindRule(-1, re.compile(re.escape(value)), kind)
 
-PAYMENT_ROW_RULES: Final[Mapping[str, PaymentRowRule]] = MappingProxyType(
-    {
-        "CATHAY": PaymentRowRule(
-            exact=("本行自動扣繳",),
-            negative_suffixes=("繳款",),
-            negative_prefixes=("帳單分期轉出款",),
-            positive_globs=(
-                (_CATHAY_INSTALLMENT_PRINCIPAL_GLOB, _CATHAY_INSTALLMENT_PRINCIPAL_RE),
-            ),
-        ),
-        "CTBC": PaymentRowRule(
-            positive_globs=(
-                (
-                    _CTBC_INSTALLMENT_PRINCIPAL_EXACT_GLOB,
-                    _CTBC_INSTALLMENT_PRINCIPAL_EXACT_RE,
+
+PAYMENT_ROW_RULES: Final[Mapping[str, tuple[TransactionKindRule, ...]]] = (
+    MappingProxyType(
+        {
+            "CATHAY": (
+                _exact("本行自動扣繳"),
+                TransactionKindRule(
+                    -1, re.compile(r".*繳款", re.DOTALL), TransactionKind.PAYMENT
                 ),
-                (
-                    _CTBC_INSTALLMENT_PRINCIPAL_PREFIX_GLOB,
-                    _CTBC_INSTALLMENT_PRINCIPAL_PREFIX_RE,
+                TransactionKindRule(
+                    -1,
+                    re.compile(r"帳單分期轉出款.*", re.DOTALL),
+                    TransactionKind.INSTALLMENT_PRINCIPAL,
+                ),
+                TransactionKindRule(
+                    1,
+                    re.compile(r"帳單分期 [0-9]{2}/[0-9]{2}"),
+                    TransactionKind.INSTALLMENT_PRINCIPAL,
                 ),
             ),
-        ),
-        "ESUN": PaymentRowRule(exact=("感謝您辦理本行自動轉帳繳款！",)),
-        "TAISHIN": PaymentRowRule(exact=("您的付款已收到，謝謝您！",)),
-        "SINOPAC": PaymentRowRule(exact=("永豐自扣已入帳，謝謝！",)),
-    }
+            "CTBC": (
+                TransactionKindRule(
+                    1,
+                    re.compile(r"帳單分期"),
+                    TransactionKind.INSTALLMENT_PRINCIPAL,
+                ),
+                TransactionKindRule(
+                    1,
+                    re.compile(r"帳單分期[^利].*", re.DOTALL),
+                    TransactionKind.INSTALLMENT_PRINCIPAL,
+                ),
+            ),
+            "ESUN": (_exact("感謝您辦理本行自動轉帳繳款！"),),
+            "TAISHIN": (_exact("您的付款已收到，謝謝您！"),),
+            "SINOPAC": (_exact("永豐自扣已入帳，謝謝！"),),
+        }
+    )
 )
 
-# SQLite's TRIM(X, Y) removes any leading/trailing characters found in Y. Keep
-# this set aligned with str.strip() so Python assessment and SQL filters agree.
-_SURROUNDING_WHITESPACE = (
-    " \t\n\r\v\f\x1c\x1d\x1e\x1f\x85\xa0\u1680"
-    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
-    "\u2028\u2029\u202f\u205f\u3000"
-)
 
-
-def is_payment_row(bank_code: str, merchant: str, amount: int) -> bool:
-    """Return whether bank, trimmed merchant, and amount match a non-spending rule."""
-    rule = PAYMENT_ROW_RULES.get(bank_code)
-    if rule is None:
-        return False
-
-    trimmed = merchant.strip()
+def classify_transaction(bank_code: str, merchant: str, amount: int) -> TransactionKind:
+    """Classify one parsed transaction using the canonical bank-specific rules."""
+    amount_sign: Literal[-1, 1] | None
     if amount < 0:
-        return (
-            trimmed in rule.exact
-            or trimmed.endswith(rule.negative_suffixes)
-            or trimmed.startswith(rule.negative_prefixes)
-        )
-    if amount > 0:
-        return any(
-            pattern.fullmatch(trimmed) is not None for _, pattern in rule.positive_globs
-        )
-    return False
+        amount_sign = -1
+    elif amount > 0:
+        amount_sign = 1
+    else:
+        amount_sign = None
 
+    if amount_sign is None:
+        return TransactionKind.SPENDING
 
-def exclude_payment_rows_condition(
-    bank_code: Any,
-    merchant: Any,
-    amount: Any,
-) -> ColumnElement[bool]:
-    """Build a SQL condition that keeps every row except non-spending movements."""
-    normalized_merchant = func.trim(merchant, _SURROUNDING_WHITESPACE)
-    matches: list[ColumnElement[bool]] = []
-    for code, rule in PAYMENT_ROW_RULES.items():
-        negative_clauses = [
-            *(normalized_merchant == value for value in rule.exact),
-            *(
-                normalized_merchant.endswith(suffix, autoescape=True)
-                for suffix in rule.negative_suffixes
-            ),
-            *(
-                normalized_merchant.startswith(prefix, autoescape=True)
-                for prefix in rule.negative_prefixes
-            ),
-        ]
-        if negative_clauses:
-            matches.append(and_(bank_code == code, amount < 0, or_(*negative_clauses)))
-        if rule.positive_globs:
-            positive_clauses = [
-                normalized_merchant.op("GLOB")(glob_pattern)
-                for glob_pattern, _ in rule.positive_globs
-            ]
-            matches.append(and_(bank_code == code, amount > 0, or_(*positive_clauses)))
-    return not_(or_(*matches))
+    trimmed_merchant = merchant.strip()
+    for rule in PAYMENT_ROW_RULES.get(bank_code, ()):
+        if rule.amount_sign == amount_sign and rule.pattern.fullmatch(trimmed_merchant):
+            return rule.kind
+    return TransactionKind.SPENDING

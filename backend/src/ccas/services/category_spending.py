@@ -4,7 +4,7 @@
 
 - 歸期依信用卡帳單的帳單月份（``Bill.billing_month``），不看交易日期。
 - 未分類（``category`` 為 NULL）的交易歸入預設消費類別。
-- 金額為交易淨額：退款以負數與同類別消費相抵；已辨識的前期帳單繳款列不納入彙總。
+- 金額為交易淨額：退款以負數與同類別消費相抵；帳單繳款列與分期本金不納入彙總。
 
 銀行應繳總額（``Bill.total_amount``）是另一個指標，不在此模組。
 """
@@ -17,7 +17,7 @@ from sqlalchemy import Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.constants import DEFAULT_CATEGORY
-from ccas.shared.payment_rows import exclude_payment_rows_condition
+from ccas.shared.payment_rows import TransactionKind
 from ccas.storage.models import Bill, Transaction
 
 _CATEGORY = func.coalesce(Transaction.category, DEFAULT_CATEGORY)
@@ -33,11 +33,7 @@ def _base() -> Select[tuple[str, int]]:
     return (
         select(_CATEGORY, _NET_AMOUNT)
         .join(Bill, Transaction.bill_id == Bill.id)
-        .where(
-            exclude_payment_rows_condition(
-                Bill.bank_code, Transaction.merchant, Transaction.amount
-            )
-        )
+        .where(Transaction.kind == TransactionKind.SPENDING)
     )
 
 
@@ -68,11 +64,7 @@ async def category_totals_by_month(
         select(Bill.billing_month, _CATEGORY, _NET_AMOUNT)
         .join(Bill, Transaction.bill_id == Bill.id)
         .where(Bill.billing_month.in_(list(months)))
-        .where(
-            exclude_payment_rows_condition(
-                Bill.bank_code, Transaction.merchant, Transaction.amount
-            )
-        )
+        .where(Transaction.kind == TransactionKind.SPENDING)
         .group_by(Bill.billing_month, _CATEGORY)
     )
     result: dict[str, dict[str, int]] = {}

@@ -10,6 +10,7 @@ from ccas.parser.banks.sinopac_v1 import SinopacV1Parser
 from ccas.parser.banks.taishin_v1 import TaishinV1Parser
 from ccas.parser.base import BankParser
 from ccas.parser.result import ParseResult, finalize_parse_result
+from ccas.shared.payment_rows import TransactionKind, classify_transaction
 
 from .conftest import (
     CATHAY_REAL_NEW_TEXT,
@@ -23,13 +24,6 @@ from .conftest import (
     TAISHIN_REAL_TRANSACTIONS_TEXT,
     make_mock_page,
 )
-
-_PAYMENT_MERCHANTS = {
-    "CATHAY": "本行自動扣繳",
-    "ESUN": "感謝您辦理本行自動轉帳繳款！",
-    "TAISHIN": "您的付款已收到，謝謝您！",
-    "SINOPAC": "永豐自扣已入帳，謝謝！",
-}
 
 
 def _replace_once(text: str, old: str, new: str) -> str:
@@ -64,19 +58,22 @@ def _assert_payment_row_fixture_contract(
     changed_purchase: tuple[int, str, str],
 ) -> None:
     initial = _parse_fixture(parser_module, parser, page_texts)
-    payment_merchant = _PAYMENT_MERCHANTS[initial.bank_code]
     expected_total = sum(
         transaction.amount
         for transaction in initial.transactions
-        if not (
-            transaction.merchant.strip() == payment_merchant and transaction.amount < 0
+        if classify_transaction(
+            initial.bank_code, transaction.merchant, transaction.amount
         )
+        is TransactionKind.SPENDING
     )
     reconciled_pages = update_total(page_texts, expected_total)
     reconciled = _parse_fixture(parser_module, parser, reconciled_pages)
 
     assert any(
-        transaction.merchant.strip() == payment_merchant and transaction.amount < 0
+        classify_transaction(
+            reconciled.bank_code, transaction.merchant, transaction.amount
+        )
+        is TransactionKind.PAYMENT
         for transaction in reconciled.transactions
     )
     assessed = finalize_parse_result(reconciled, method="rules")

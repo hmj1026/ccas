@@ -12,9 +12,11 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from ccas.storage.models import Base, Bill
+from ccas.shared.payment_rows import TransactionKind
+from ccas.storage.models import Base, Bill, Transaction
 
 _BACKEND_ROOT = Path(__file__).resolve().parents[2]
 _SOURCE_ROOT = _BACKEND_ROOT / "src"
@@ -33,6 +35,7 @@ _WRITE_COMMANDS = (
     "trigger-ingest",
     "retry-parse",
 )
+_MAINTENANCE_COMMANDS = ("reclassify-transactions",)
 
 
 def _database_url(db_path: Path) -> str:
@@ -163,8 +166,106 @@ def test_cli_hides_write_commands_regardless_of_flag(
     assert result.returncode == 0, result.stderr
     for command in _READ_COMMANDS:
         assert command in result.stdout
+    for command in _MAINTENANCE_COMMANDS:
+        assert command in result.stdout
     for command in _WRITE_COMMANDS:
         assert command not in result.stdout
+
+
+def test_cli_reclassifies_transactions_and_reports_changed_kinds(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "reclassify.sqlite3"
+    asyncio.run(_create_schema(db_path))
+
+    async def seed() -> None:
+        engine = create_async_engine(_database_url(db_path))
+        factory = async_sessionmaker(
+            engine, class_=AsyncSession, expire_on_commit=False
+        )
+        async with factory() as session:
+            bill = Bill(
+                bank_code="CATHAY",
+                billing_month="2026-03",
+                total_amount=100,
+                due_date=date(2026, 4, 15),
+            )
+            session.add(bill)
+            await session.flush()
+            session.add_all(
+                [
+                    Transaction(
+                        bill_id=bill.id,
+                        trans_date=date(2026, 3, 1),
+                        merchant="本行自動扣繳",
+                        amount=-30,
+                    ),
+                    Transaction(
+                        bill_id=bill.id,
+                        trans_date=date(2026, 3, 2),
+                        merchant="帳單分期 04/12",
+                        amount=50,
+                        kind=TransactionKind.PAYMENT,
+                    ),
+                    Transaction(
+                        bill_id=bill.id,
+                        trans_date=date(2026, 3, 3),
+                        merchant="咖啡店",
+                        amount=80,
+                        kind=TransactionKind.PAYMENT,
+                    ),
+                ]
+            )
+            await session.commit()
+        await engine.dispose()
+
+    asyncio.run(seed())
+
+    async def read_kinds() -> list[str]:
+        engine = create_async_engine(_database_url(db_path))
+        factory = async_sessionmaker(engine, class_=AsyncSession)
+        async with factory() as session:
+            kinds = list(
+                (
+                    await session.scalars(
+                        select(Transaction.kind).order_by(Transaction.id)
+                    )
+                ).all()
+            )
+        await engine.dispose()
+        return kinds
+
+    original_kinds = [
+        TransactionKind.SPENDING,
+        TransactionKind.PAYMENT,
+        TransactionKind.PAYMENT,
+    ]
+    expected_changes = {
+        "changed_by_transition": {
+            "spending -> payment": 1,
+            "payment -> installment_principal": 1,
+            "payment -> spending": 1,
+        },
+        "total_changed": 3,
+    }
+
+    preview = _run_cli(db_path, tmp_path, ["reclassify-transactions"])
+    assert preview.returncode == 0, preview.stderr
+    assert json.loads(preview.stdout) == expected_changes
+    assert asyncio.run(read_kinds()) == original_kinds
+
+    apply = _run_cli(db_path, tmp_path, ["reclassify-transactions", "--apply"])
+    assert apply.returncode == 0, apply.stderr
+    assert json.loads(apply.stdout) == expected_changes
+    assert asyncio.run(read_kinds()) == [
+        TransactionKind.PAYMENT,
+        TransactionKind.INSTALLMENT_PRINCIPAL,
+        TransactionKind.SPENDING,
+    ]
+
+    rerun = _run_cli(db_path, tmp_path, ["reclassify-transactions", "--apply"])
+    assert rerun.returncode == 0, rerun.stderr
+    assert json.loads(rerun.stdout)["total_changed"] == 0
 
 
 def test_cli_retries_exhausted_omits_full_pipeline_payload(tmp_path: Path) -> None:

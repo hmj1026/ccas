@@ -19,6 +19,7 @@ from typing import Any, Literal
 from sqlalchemy import (
     JSON,
     Boolean,
+    CheckConstraint,
     Date,
     DateTime,
     Float,
@@ -31,6 +32,8 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+from ccas.shared.payment_rows import TransactionKind
 
 
 def _utcnow() -> datetime:
@@ -99,6 +102,10 @@ class Transaction(Base):
 
     __tablename__ = "transactions"
     __table_args__ = (
+        CheckConstraint(
+            "kind IN ('spending', 'payment', 'installment_principal')",
+            name="ck_transactions_kind",
+        ),
         Index("ix_transactions_bill_id", "bill_id"),
         # 類別篩選 + 依交易日排序（交易列表 / 匯出）與類別彙總（analytics）熱路徑。
         Index("ix_transactions_category_trans_date", "category", "trans_date"),
@@ -117,6 +124,12 @@ class Transaction(Base):
     posting_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     merchant: Mapped[str] = mapped_column(Text, nullable=False)
     amount: Mapped[int] = mapped_column(Integer, nullable=False)
+    kind: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default=TransactionKind.SPENDING,
+        server_default=text("'spending'"),
+    )
     currency: Mapped[str] = mapped_column(Text, default="TWD")
     original_amount: Mapped[int | None] = mapped_column(Integer, nullable=True)
     card_last4: Mapped[str | None] = mapped_column(Text, nullable=True)

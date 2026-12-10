@@ -1,7 +1,8 @@
 """Credit Card Artifact System (CCAS) Agent CLI.
 
-Provides read-only structured CLI commands for external agents and manual operators,
-sharing canonical schemas and service functions with the Agent MCP server.
+Provides read-only structured queries for external agents and manual operators,
+plus local maintenance commands that require explicit write opt-in. Query commands
+share canonical schemas and service functions with the Agent MCP server.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from typing import Any, NoReturn
 
 import click
 from pydantic import BaseModel
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.services.bills import get_bill, get_payment_due, list_bills
@@ -37,6 +39,8 @@ from ccas.services.schemas import (
     TransactionsPage,
 )
 from ccas.services.transactions import query_transactions
+from ccas.shared.payment_rows import classify_transaction
+from ccas.storage.models import Bill, Transaction
 
 
 def _escape_control_chars(val: Any) -> str:
@@ -364,7 +368,7 @@ def _emit_error(payload: dict[str, Any]) -> NoReturn:
 
 @click.group(
     cls=OrderedGroup,
-    help="CCAS Agent CLI - Read-only commands for credit card artifact system.",
+    help="CCAS Agent CLI - Read-only queries and opt-in local maintenance.",
 )
 def cli() -> None:
     """Agent CLI root group."""
@@ -613,6 +617,52 @@ def pipeline_status_command(
         format_type=format_type,
         table_renderer=_render_pipeline_status_table,
     )
+
+
+async def _reclassify_transactions(
+    session: AsyncSession, *, apply_changes: bool
+) -> dict[str, int]:
+    """Preview or apply transaction kind changes, counted by kind transition."""
+    counts: dict[str, int] = {}
+    result = await session.execute(
+        select(Transaction, Bill.bank_code).join(Bill, Transaction.bill_id == Bill.id)
+    )
+    for transaction, bank_code in result:
+        kind = classify_transaction(bank_code, transaction.merchant, transaction.amount)
+        if transaction.kind != kind:
+            transition = f"{transaction.kind} -> {kind.value}"
+            counts[transition] = counts.get(transition, 0) + 1
+            if apply_changes:
+                transaction.kind = kind.value
+    if apply_changes:
+        await session.commit()
+    return counts
+
+
+@cli.command(
+    "reclassify-transactions",
+    help="Preview transaction kind changes; pass --apply to write them.",
+)
+@click.option(
+    "--apply",
+    "apply_changes",
+    is_flag=True,
+    help="Write the reclassified kinds to the database.",
+)
+def reclassify_transactions_command(apply_changes: bool) -> None:
+    counts = asyncio.run(
+        _execute_with_session(
+            lambda session: _reclassify_transactions(
+                session, apply_changes=apply_changes
+            )
+        )
+    )
+    output = {
+        "changed_by_transition": counts,
+        "total_changed": sum(counts.values()),
+    }
+    sys.stdout.write(json.dumps(output, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
 
 
 def main(args: Sequence[str] | None = None) -> None:
