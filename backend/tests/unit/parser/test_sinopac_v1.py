@@ -588,3 +588,168 @@ class TestRealTextEdges:
         parser = _make_parser()
         txns = parser._extract_transactions(self._pages("13/45 03/05 商店 100\n"), 2026)
         assert txns == ()
+
+
+class TestForeignTrailersAndSections:
+    """Tests for issue #212: 3-decimal FX trailers and skipping foreign sections."""
+
+    def _pages(self, text: str) -> list[pdfplumber.page.Page]:
+        return cast(list[pdfplumber.page.Page], [make_mock_page(text)])
+
+    @pytest.mark.parametrize(
+        ("line", "expected_amount", "expected_merchant"),
+        [
+            (
+                "03/10 03/17 3305 AMAZON CO JP 745 03/12 JPY3,716.000",
+                745,
+                "AMAZON CO JP",
+            ),
+            (
+                "03/12 03/18 3305 AMAZON CO JP 1,453 03/16 JPY7,207.000",
+                1453,
+                "AMAZON CO JP",
+            ),
+            (
+                "11/02 11/05 0813 SHOPUS 1,234 11/03 USD40.590",
+                1234,
+                "SHOPUS",
+            ),
+            (
+                "05/02 05/05 0813 SHOPUS -321 05/03 USD10.000",
+                -321,
+                "SHOPUS",
+            ),
+            (
+                "09/18 09/20 3305 SHOP JP 1,111 09/19 JPY5,000.00",
+                1111,
+                "SHOP JP",
+            ),
+            (
+                "03/10 03/17 3305 AMAZON CO JP 國外交易服務費 11",
+                11,
+                "AMAZON CO JP 國外交易服務費",
+            ),
+            (
+                "03/27 03/27 永豐自扣已入帳，謝謝！ -12,579",
+                -12579,
+                "永豐自扣已入帳，謝謝！",
+            ),
+        ],
+    )
+    def test_twd_section_rows(
+        self, line: str, expected_amount: int, expected_merchant: str
+    ):
+        parser = _make_parser()
+        text = f"臺幣\n消費日 入帳起息日 卡號末四碼 帳單說明 臺幣金額\n{line}\n"
+        txns = parser._extract_transactions(self._pages(text), 2026)
+
+        assert len(txns) == 1
+        assert txns[0].amount == expected_amount
+        assert txns[0].merchant == expected_merchant
+
+    def test_foreign_currency_section_skipped_with_warning(self, caplog):
+        parser = _make_parser()
+        text = (
+            "臺幣\n"
+            "消費日 入帳起息日 卡號末四碼 帳單說明 臺幣金額\n"
+            "03/10 03/17 3305 AMAZON CO JP 745 03/12 JPY3,716.000\n"
+            "03/10 03/17 3305 AMAZON CO JP 國外交易服務費 11\n"
+            "您的正卡，本期應繳金額合計 18,479\n"
+            "美元\n"
+            "入帳 卡號\n"
+            "消費日 帳單說明 美元金額 折算日 消費地 幣別 金額\n"
+            "起息日 末四碼\n"
+            "11/29 11/29 永豐自扣已入帳，謝謝！ -40.59\n"
+            "12/01 12/01 0305 幣倍卡國外消費回饋金入帳戶 0.80\n"
+            "03/05 03/07 0305 AMAZON.CO.JP TOKYO JP 123.45 03/06 JP JPY 18,000.00\n"
+            "您的正卡，本期應繳金額合計 0.80\n"
+        )
+        with caplog.at_level("WARNING"):
+            txns = parser._extract_transactions(self._pages(text), 2026)
+
+        assert len(txns) == 2
+        assert [t.amount for t in txns] == [745, 11]
+
+        warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warnings) == 1
+        msg = warnings[0].getMessage()
+        assert "美元" in msg
+        assert "3" in msg
+        for forbidden in (
+            "永豐自扣",
+            "幣倍卡",
+            "AMAZON.CO.JP",
+            "-40.59",
+            "0.80",
+            "123.45",
+            "18,000.00",
+        ):
+            assert forbidden not in msg
+
+    def test_foreign_currency_section_ends_at_twd_line(self, caplog):
+        parser = _make_parser()
+        text = (
+            "日圓\n"
+            "11/29 11/29 0305 SHOP JP 1,000\n"
+            "臺幣\n"
+            "03/10 03/17 3305 AMAZON CO JP 745 03/12 JPY3,716.000\n"
+        )
+        with caplog.at_level("WARNING"):
+            txns = parser._extract_transactions(self._pages(text), 2026)
+
+        assert len(txns) == 1
+        assert txns[0].amount == 745
+        warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warnings) == 1
+        assert "日圓" in warnings[0].getMessage()
+        assert "1" in warnings[0].getMessage()
+
+    @pytest.mark.parametrize(
+        "currency_label",
+        [
+            "美元",
+            "日圓",
+            "歐元",
+            "英鎊",
+            "澳幣",
+            "人民幣",
+            "港幣",
+            "加幣",
+            "新加坡幣",
+            "紐幣",
+            "瑞士法郎",
+            "泰銖",
+            "韓元",
+        ],
+    )
+    def test_all_foreign_currency_labels_skip_section(
+        self, currency_label: str, caplog
+    ):
+        parser = _make_parser()
+        text = (
+            f"{currency_label}\n"
+            "11/29 11/29 0305 SHOP FOREIGN 10.00\n"
+            "您的正卡，本期應繳金額合計 10.00\n"
+        )
+        with caplog.at_level("WARNING"):
+            txns = parser._extract_transactions(self._pages(text), 2026)
+
+        assert txns == ()
+        warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warnings) == 1
+        msg = warnings[0].getMessage()
+        assert currency_label in msg
+        assert "1" in msg
+
+    def test_foreign_section_ends_at_page_break(self):
+        parser = _make_parser()
+        page1 = make_mock_page("本期應繳金額摘要\n美元\n")
+        page2 = make_mock_page(
+            "03/10 03/17 3305 AMAZON CO JP 745 03/12 JPY3,716.000\n"
+            "03/10 03/17 3305 AMAZON CO JP 國外交易服務費 11\n"
+        )
+        pages = cast(list[pdfplumber.page.Page], [page1, page2])
+        txns = parser._extract_transactions(pages, 2026)
+
+        assert len(txns) == 2
+        assert [t.amount for t in txns] == [745, 11]

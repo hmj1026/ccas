@@ -79,9 +79,30 @@ _RE_SINOPAC_REAL_TXN = re.compile(
     r"^(\d{1,2}/\d{1,2})\s+(\d{1,2}/\d{1,2})\s+"
     r"(?:(\d{4})\s+)?"  # optional card_last4
     r"(.+?)\s+(-?[\d,]+)"
-    r"(?:\s+\d{1,2}/\d{1,2}\s+[A-Z]{3}[\d,]+\.\d{2})?\s*$",
+    r"(?:\s+\d{1,2}/\d{1,2}\s+[A-Z]{3}[\d,]+\.\d+)?\s*$",
     re.MULTILINE,
 )
+
+_FOREIGN_CURRENCY_LABELS = frozenset(
+    {
+        "美元",
+        "日圓",
+        "歐元",
+        "英鎊",
+        "澳幣",
+        "人民幣",
+        "港幣",
+        "加幣",
+        "新加坡幣",
+        "紐幣",
+        "瑞士法郎",
+        "泰銖",
+        "韓元",
+    }
+)
+_FOREIGN_SECTION_END_MARKER = "您的正卡，本期應繳金額合計"
+_TWD_SECTION_LABEL = "臺幣"
+_RE_DATED_ROW_PREFIX = re.compile(r"^\d{1,2}/\d{1,2}\s+\d{1,2}/\d{1,2}\b")
 
 # Text line-based transactions:
 # YYYY/MM/DD  YYYY/MM/DD  MERCHANT  AMOUNT  (or similar)
@@ -440,12 +461,47 @@ def _extract_transactions_text(
     items: list[TransactionItem] = []
 
     # Tier 1: real-PDF MM/DD format (covers all production SINOPAC bills).
+    foreign_currency: str | None = None
+    foreign_skipped = 0
+
+    def _flush_foreign_warning() -> None:
+        nonlocal foreign_currency, foreign_skipped
+        if foreign_currency is not None and foreign_skipped > 0:
+            logger.warning(
+                "略過永豐外幣帳單區塊 (%s): 共 %d 筆交易",
+                foreign_currency,
+                foreign_skipped,
+            )
+        foreign_currency = None
+        foreign_skipped = 0
+
     for page in pages:
         text = page.extract_text() or ""
-        for match in _RE_SINOPAC_REAL_TXN.finditer(text):
-            item = _parse_real_text_transaction(match, billing_year, billing_month_num)
-            if item is not None:
-                items.append(item)
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped in _FOREIGN_CURRENCY_LABELS:
+                _flush_foreign_warning()
+                foreign_currency = stripped
+                continue
+            if (
+                stripped == _TWD_SECTION_LABEL
+                or _FOREIGN_SECTION_END_MARKER in stripped
+            ):
+                _flush_foreign_warning()
+                continue
+            if foreign_currency is not None:
+                if _RE_DATED_ROW_PREFIX.match(stripped):
+                    foreign_skipped += 1
+                continue
+
+            match = _RE_SINOPAC_REAL_TXN.match(line)
+            if match is not None:
+                item = _parse_real_text_transaction(
+                    match, billing_year, billing_month_num
+                )
+                if item is not None:
+                    items.append(item)
+        _flush_foreign_warning()
 
     # Tier 2: legacy full format (date date merchant amount).
     if not items:
