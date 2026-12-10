@@ -108,7 +108,7 @@ CLI 直接在同一個 async process 中呼叫 orchestrator，輸出 JSON summar
 
 ## 4. Parser 與來源擴充點
 
-Parser 對外只需要 `BankParser.can_parse()` 與 `BankParser.parse()`，回傳與 ORM 無關的 `ParseResult`。`parser/banks/__init__.py` 會自動探索符合 `{bank}_v{N}.py` 的模組並註冊至 registry，目前有 7 個 v1 parser：CTBC、E.SUN、Taishin、UBOT、Cathay、SinoPac、Fubon。各 parser 只辨識欄位與日期格式；省略年份的交易日／入帳日依帳單月份補年（晚於帳單月份即屬前一年）、民國年轉換與曆日有效性集中在 `parser/dates.py`。
+Parser 對外只需要 `BankParser.can_parse()` 與 `BankParser.parse()`，接收唯讀的 `StatementPages` 並回傳與 ORM 無關的 `ParseResult`。`parser/pages.py` 提供 `StatementPage` protocol、頁面序列 `StatementPages` 與 `open_statement_pages()` pdfplumber adapter；intake 每份 PDF 只開啟一次，並讓所有候選 parser 共用同一份 pages。`parser/pages.py` 是 `ccas` production package 中唯一可 import `pdfplumber` 的 module。`parser/banks/__init__.py` 會自動探索符合 `{bank}_v{N}.py` 的模組並註冊至 registry，目前有 7 個 v1 parser：CTBC、E.SUN、Taishin、UBOT、Cathay、SinoPac、Fubon。各 parser 只辨識欄位與日期格式；省略年份的交易日／入帳日依帳單月份補年（晚於帳單月份即屬前一年）、民國年轉換與曆日有效性集中在 `parser/dates.py`。
 
 解析流程會先依 `bank_configs.active_parser_version` 排候選，再以 `can_parse()` 判斷格式，成功後才建立資料庫資料。每筆 PDF 的同步解析工作放入 thread，並受 `PDF_PARSE_TIMEOUT_SECONDS` 保護；逾時會標成 `parse_failed`，worker 可繼續下一筆。
 

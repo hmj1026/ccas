@@ -30,13 +30,10 @@ def make_mock_page(
     tables: Sequence[Sequence[Sequence[str | None]]] | None = None,
 ):
     """Create a lightweight statement page backed by fixture text and tables."""
-    page = MagicMock()
-    page.extract_text.return_value = text
-    page.extract_tables.return_value = tables or []
-    page.text.side_effect = lambda: page.extract_text() or ""
-    page.tables.side_effect = lambda: page.extract_tables() or []
-    page.extract_words.return_value = []
-    page.words.side_effect = lambda: page.extract_words()
+    page = MagicMock(spec_set=StatementPage)
+    page.text.return_value = text
+    page.tables.return_value = tables or []
+    page.words.return_value = []
     page.search.return_value = []
     page.images = []
     page.bbox = (0.0, 0.0, 595.0, 842.0)

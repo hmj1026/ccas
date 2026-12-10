@@ -154,81 +154,99 @@ def _try_parse(
     def parser_input() -> PdfInput:
         return pdf_path if pdf_bytes is None else InMemoryPdf(pdf_bytes, pdf_filename)
 
+    pdf_input = parser_input()
     try:
-        with open_statement_pages(parser_input()) as pages:
-            for parser in candidates:
-                try:
+        pages_context = open_statement_pages(pdf_input)
+        pages = pages_context.__enter__()
+    except Exception as exc:
+        exc_info = (type(exc), exc, exc.__traceback__)
+        for parser in candidates:
+            logger.debug(
+                "嘗試 parser %s/%s: %s",
+                parser.bank_code,
+                parser.version,
+                pdf_filename,
+            )
+            logger.debug("無法開啟 PDF: %s", pdf_input, exc_info=exc_info)
+            logger.debug(
+                "parser %s/%s can_parse=False: %s",
+                parser.bank_code,
+                parser.version,
+                pdf_filename,
+            )
+            errors.append(f"{parser.bank_code}/{parser.version}: can_parse=False")
+    else:
+        matched_result: ParseResult | None = None
+        for parser in candidates:
+            try:
+                logger.debug(
+                    "嘗試 parser %s/%s: %s",
+                    parser.bank_code,
+                    parser.version,
+                    pdf_filename,
+                )
+                if not parser.can_parse(pages):
                     logger.debug(
-                        "嘗試 parser %s/%s: %s",
+                        "parser %s/%s can_parse=False: %s",
                         parser.bank_code,
                         parser.version,
                         pdf_filename,
-                    )
-                    if not parser.can_parse(pages):
-                        logger.debug(
-                            "parser %s/%s can_parse=False: %s",
-                            parser.bank_code,
-                            parser.version,
-                            pdf_filename,
-                        )
-                        errors.append(
-                            f"{parser.bank_code}/{parser.version}: can_parse=False"
-                        )
-                        continue
-                    result = parser.parse(pages)
-                    logger.info(
-                        "parser 匹配成功: parser=%s/%s, bank_code=%s, pdf=%s",
-                        parser.bank_code,
-                        parser.version,
-                        parser.bank_code,
-                        pdf_filename,
-                    )
-                    return True, result, ""
-                except ParseError as exc:
-                    logger.error(
-                        "parse 失敗: parser=%s/%s, pdf=%s, error_type=ParseError, "
-                        "detail=%s",
-                        parser.bank_code,
-                        parser.version,
-                        pdf_filename,
-                        str(exc),
-                        extra={
-                            "pdf_filename": pdf_filename,
-                            "bank_code": parser.bank_code,
-                            "error_type": "ParseError",
-                            "error_detail": str(exc),
-                        },
-                    )
-                    errors.append(f"{parser.bank_code}/{parser.version}: {exc}")
-                except Exception as exc:
-                    logger.error(
-                        "parse 非預期錯誤: parser=%s/%s, pdf=%s, error_type=%s, "
-                        "detail=%s",
-                        parser.bank_code,
-                        parser.version,
-                        pdf_filename,
-                        type(exc).__name__,
-                        str(exc),
-                        exc_info=True,
-                        extra={
-                            "pdf_filename": pdf_filename,
-                            "bank_code": parser.bank_code,
-                            "error_type": type(exc).__name__,
-                            "error_detail": str(exc),
-                        },
                     )
                     errors.append(
-                        f"{parser.bank_code}/{parser.version}: 非預期錯誤 {exc}"
+                        f"{parser.bank_code}/{parser.version}: can_parse=False"
                     )
-    except Exception as exc:
-        logger.error(
-            "無法開啟 PDF 頁面: pdf=%s error_type=%s detail=%s",
-            pdf_filename,
-            type(exc).__name__,
-            str(exc),
-            exc_info=True,
-        )
-        errors.append(f"無法開啟 PDF 頁面: {exc}")
+                    continue
+                matched_result = parser.parse(pages)
+                logger.info(
+                    "parser 匹配成功: parser=%s/%s, bank_code=%s, pdf=%s",
+                    parser.bank_code,
+                    parser.version,
+                    parser.bank_code,
+                    pdf_filename,
+                )
+                break
+            except ParseError as exc:
+                logger.error(
+                    "parse 失敗: parser=%s/%s, pdf=%s, error_type=ParseError, "
+                    "detail=%s",
+                    parser.bank_code,
+                    parser.version,
+                    pdf_filename,
+                    str(exc),
+                    extra={
+                        "pdf_filename": pdf_filename,
+                        "bank_code": parser.bank_code,
+                        "error_type": "ParseError",
+                        "error_detail": str(exc),
+                    },
+                )
+                errors.append(f"{parser.bank_code}/{parser.version}: {exc}")
+            except Exception as exc:
+                logger.error(
+                    "parse 非預期錯誤: parser=%s/%s, pdf=%s, error_type=%s, detail=%s",
+                    parser.bank_code,
+                    parser.version,
+                    pdf_filename,
+                    type(exc).__name__,
+                    str(exc),
+                    exc_info=True,
+                    extra={
+                        "pdf_filename": pdf_filename,
+                        "bank_code": parser.bank_code,
+                        "error_type": type(exc).__name__,
+                        "error_detail": str(exc),
+                    },
+                )
+                errors.append(f"{parser.bank_code}/{parser.version}: 非預期錯誤 {exc}")
+
+        try:
+            pages_context.__exit__(None, None, None)
+        except Exception:
+            # A close failure must not replace the candidate result already read.
+            logger.debug("無法關閉 PDF 頁面: pdf=%s", pdf_filename, exc_info=True)
+
+        if matched_result is not None:
+            return True, matched_result, ""
 
     logger.warning(
         "所有 parser 均無法匹配: pdf=%s, 嘗試過=%s",

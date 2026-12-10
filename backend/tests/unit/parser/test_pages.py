@@ -8,6 +8,8 @@ import pytest
 
 from ccas.parser.pages import StatementPages
 
+from .conftest import make_mock_page
+
 BACKEND_ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -65,3 +67,12 @@ def test_statement_pages_are_read_only() -> None:
     assert pages.source_name == "statement.pdf"
     with pytest.raises(FrozenInstanceError):
         pages.source_name = "changed.pdf"  # type: ignore[misc]
+
+
+def test_mock_page_only_exposes_statement_page_protocol() -> None:
+    page = make_mock_page("fixture text")
+
+    assert page.text() == "fixture text"
+    assert not hasattr(page, "extract_text")
+    assert not hasattr(page, "extract_tables")
+    assert not hasattr(page, "extract_words")

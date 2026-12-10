@@ -115,9 +115,7 @@ def _set_roc_row_geometry(
             ]
         )
     page.search.return_value = positions
-    page.extract_words.return_value = words
-    page.width = 595
-    page.height = 842
+    page.words.return_value = words
     page.bbox = (0, 0, 595, 842)
     rendered_image = MagicMock()
     rendered_image.width = 595
@@ -494,8 +492,6 @@ class TestUnreadableMerchant:
                 ("115/02/15", "115/02/23", "228"),
             ],
         )
-        page.width = 595
-        page.height = 842
         page.bbox = (0, 0, 595, 842)
         rendered_image = MagicMock()
         rendered_image.width = 595
@@ -518,14 +514,14 @@ class TestUnreadableMerchant:
         ]
         assert ocr_text.call_count == 3
         page.to_image.assert_called_once_with(resolution=300)
-        page.extract_words.assert_called_once_with()
+        page.words.assert_called_once_with()
 
     def test_cell_geometry_without_row_words_logs_reason(self, caplog):
         page = make_mock_page(
             CTBC_ROC_FIRST_PAGE_TEXT + "\n115/02/09 115/02/11 28 6713 TW"
         )
         _set_roc_row_geometry(page, [("115/02/09", "115/02/11", "28")])
-        page.extract_words.return_value = []
+        page.words.return_value = []
         caplog.set_level("WARNING", logger="ccas.parser.banks.ctbc_v1")
 
         with patch("ccas.parser.banks.ctbc_v1.is_ocr_available", return_value=True):
@@ -546,7 +542,7 @@ class TestUnreadableMerchant:
             CTBC_ROC_FIRST_PAGE_TEXT + "\n115/02/09 115/02/11 28 6713 TW"
         )
         _set_roc_row_geometry(page, [("115/02/09", "115/02/11", "28")])
-        page.extract_words.return_value[2]["x0"] = 70.0
+        page.words.return_value[2]["x0"] = 70.0
         caplog.set_level("WARNING", logger="ccas.parser.banks.ctbc_v1")
 
         with patch("ccas.parser.banks.ctbc_v1.is_ocr_available", return_value=True):
@@ -613,7 +609,7 @@ class TestUnreadableMerchant:
         assert result.review_reasons == ("CTBC 有 1 筆交易的商家名稱無法辨識",)
         page.crop.assert_not_called()
         page.search.assert_not_called()
-        page.extract_words.assert_not_called()
+        page.words.assert_not_called()
         page.to_image.assert_not_called()
         ocr_text.assert_not_called()
         ocr_available.assert_called_once_with()
@@ -812,7 +808,7 @@ class TestUnreadableMerchant:
         ]
         assert result.review_reasons == ("CTBC 有 2 筆交易的商家名稱無法辨識",)
         ocr_text.assert_not_called()
-        page.extract_words.assert_not_called()
+        page.words.assert_not_called()
         page.to_image.assert_not_called()
         assert [
             record.getMessage()
@@ -871,7 +867,7 @@ class TestUnreadableMerchant:
         ocr_text.assert_not_called()
         page.crop.assert_not_called()
         page.to_image.assert_not_called()
-        page.extract_words.assert_not_called()
+        page.words.assert_not_called()
 
     def test_matched_merchant_image_does_not_trigger_cell_ocr(self):
         page = make_mock_page(
@@ -901,7 +897,7 @@ class TestUnreadableMerchant:
         assert result.needs_review is False
         assert ocr_text.call_count == 1
         page.crop.assert_called_once_with((125.0, 100.0, 155.0, 110.0))
-        page.extract_words.assert_not_called()
+        page.words.assert_not_called()
 
     def test_merchant_image_failure_keeps_legacy_warning_and_traceback(self, caplog):
         page = make_mock_page(

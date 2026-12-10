@@ -115,7 +115,7 @@ def extract_text_from_pdf(
                     page_texts.append(text.strip())
             return "\n".join(page_texts)
     except Exception:  # noqa: BLE001 -- malformed PDFs must reach orchestration
-        logger.warning("整份 PDF OCR 失敗: pdf=%s", pdf_path, exc_info=True)
+        logger.warning("整份 PDF OCR 失敗: pdf=%s", pdf_path.name, exc_info=True)
         return ""
 
 

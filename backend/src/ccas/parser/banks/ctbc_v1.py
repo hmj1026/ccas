@@ -248,8 +248,8 @@ class CtbcV1Parser(BankParser):
         )
         billing_year = int(billing_month.split("-")[0])
         billing_month_num = int(billing_month.split("-")[1])
-        first_page_text = pages[0].text() if pages else ""
-        last_page_text = pages[-1].text() if pages else ""
+        first_page_text = pages[0].text()
+        last_page_text = pages[-1].text()
         min_payment = _extract_min_payment(
             first_page_text, last_page_text, total_amount
         )
@@ -702,14 +702,14 @@ def _find_merchant_images(
                 "x0": float(img["x0"]),
                 "x1": float(img.get("x1", float(img["x0"]) + float(img["width"]))),
                 "width": float(img["width"]),
-                "top": float(img["top"]),
-                "bottom": float(img["bottom"]),
+                "top": img["top"],
+                "bottom": img["bottom"],
             }
             for img in page.images
             if _MERCHANT_IMG_X0_MIN < float(img["x0"]) < _MERCHANT_IMG_X0_MAX
             and float(img["width"]) > _MERCHANT_IMG_MIN_WIDTH
         ],
-        key=lambda img: (float(img["top"]), float(img["x0"])),
+        key=lambda img: (img["top"], img["x0"]),
     )
 
 
