@@ -1,3 +1,4 @@
+# This module is deliberately separate from test_intake.py's autouse fake-pages fixture.
 """Regression coverage for statement PDF open and close errors in intake."""
 
 from __future__ import annotations
@@ -42,6 +43,17 @@ class _SuccessfulParser(BankParser):
 
     def parse(self, pages: StatementPages) -> ParseResult:
         return self.result
+
+
+class _InterruptingParser(BankParser):
+    bank_code = "CTBC"
+    version = "v1"
+
+    def can_parse(self, pages: StatementPages) -> bool:
+        return True
+
+    def parse(self, pages: StatementPages) -> ParseResult:
+        raise KeyboardInterrupt
 
 
 def _parse_result() -> ParseResult:
@@ -105,3 +117,33 @@ def test_close_failure_does_not_discard_successful_parse(
         and record.getMessage() == "無法關閉 PDF 頁面: pdf=bill.pdf"
         for record in caplog.records
     )
+
+
+def test_keyboard_interrupt_still_closes_statement_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pages = make_statement_pages(make_mock_page("fixture"), source_name="bill.pdf")
+    closed: list[bool] = []
+    managers = []
+
+    @contextmanager
+    def closeable_pages(_pdf) -> Iterator[StatementPages]:
+        try:
+            yield pages
+        finally:
+            closed.append(True)
+
+    def open_pages(_pdf):
+        manager = closeable_pages(_pdf)
+        managers.append(manager)
+        return manager
+
+    monkeypatch.setattr(intake_module, "open_statement_pages", open_pages)
+
+    with pytest.raises(KeyboardInterrupt):
+        intake_module._try_parse(
+            [_InterruptingParser()],
+            Path("bill.pdf"),
+        )
+
+    assert closed == [True]
