@@ -20,7 +20,11 @@ from ccas.parser.dates import (
     parse_mmdd,
     parse_slash_date,
 )
-from ccas.parser.refund_utils import is_refund_merchant, parse_amount_cell
+from ccas.parser.refund_utils import (
+    is_refund_merchant,
+    parse_amount_cell,
+    parse_optional_amount,
+)
 from ccas.parser.registry import registry
 from ccas.parser.result import ParseResult, TransactionItem
 
@@ -135,6 +139,23 @@ def _extract_closing_date(text: str) -> date | None:
     return None
 
 
+def _extract_min_payment(text: str, total_amount: int) -> int | None:
+    """Extract minimum payment if the 5th summary value matches total_amount."""
+    lines = text.splitlines()
+    for header_index, header_line in enumerate(lines[:-1]):
+        if "前期應繳總額" not in header_line or "最低應繳金額" not in header_line:
+            continue
+        tokens = lines[header_index + 1].split()
+        if len(tokens) < 6:
+            continue
+        fifth = parse_optional_amount(tokens[4])
+        sixth = parse_optional_amount(tokens[5])
+        if fifth is None or sixth is None or fifth != total_amount:
+            continue
+        return sixth
+    return None
+
+
 def _extract_installment(
     merchant: str,
 ) -> tuple[str, int | None, int | None]:
@@ -190,6 +211,7 @@ class FubonV1Parser(BankParser):
             due_date=due_date,
             transactions=transactions,
             closing_date=_extract_closing_date(summary_text),
+            min_payment=_extract_min_payment(summary_text, total_amount),
         )
 
     def _identify(self, text: str) -> bool:
