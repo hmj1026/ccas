@@ -998,11 +998,13 @@ def _extract_transactions_roc(
                 if merchant_images and len(used_indices) == used_count:
                     unmatched_rows += 1
                 matched_image = len(used_indices) != used_count
-            if _is_non_transaction_merchant(merchant):
-                logger.debug(
-                    "跳過非交易行（已知標題）：merchant=%s, line=%s",
-                    merchant,
-                    match.group(0),
+            if _is_non_transaction_merchant(merchant) and not (
+                merchant.strip().startswith("帳單分期")
+            ):
+                logger.warning(
+                    "跳過非交易行（已知標題）：page=%d row=%d",
+                    page_number,
+                    index + 1,
                 )
                 continue
             # Cell-OCR text intentionally skips _is_non_transaction_merchant

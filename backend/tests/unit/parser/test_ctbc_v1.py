@@ -1609,6 +1609,28 @@ class TestExtractTransactionsRocIssue211:
 
         assert [txn.amount for txn in txns] == [150, 6226, 128]
 
+    def test_roc_installment_principal_ocr_merchant_is_not_dropped(self):
+        parser = _make_parser()
+        page = make_mock_page(
+            "\n".join(
+                [
+                    "107/05/28 107/06/08 150",
+                    "107/05/28 107/06/08 6,226",
+                ]
+            )
+        )
+
+        with patch(
+            "ccas.parser.banks.ctbc_v1._match_merchant_to_transaction",
+            side_effect=["帳分利息", "帳單分期"],
+        ):
+            txns = parser._extract_transactions(
+                cast(list[pdfplumber.page.Page], [page]), 2018
+            )
+
+        assert [txn.amount for txn in txns] == [150, 6226]
+        assert txns[1].merchant == "帳單分期"
+
 
 class TestRefundNegation:
     """CTBC 退款 / 貸方明細應保留為負數（與 refund_policy 一致）。
