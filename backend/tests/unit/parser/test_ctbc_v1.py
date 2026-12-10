@@ -4,6 +4,7 @@ Tests internal methods (_identify, _extract_summary, _extract_transactions)
 using text fixtures, not real PDFs.
 """
 
+import re
 from datetime import date
 from pathlib import Path
 from typing import cast
@@ -12,7 +13,10 @@ from unittest.mock import MagicMock, patch
 import pdfplumber.page
 import pytest
 
-from ccas.parser.banks.ctbc_v1 import _is_non_transaction_merchant
+from ccas.parser.banks.ctbc_v1 import (
+    _RE_TRANSACTION_LINE_ROC,
+    _is_non_transaction_merchant,
+)
 from ccas.parser.base import ParseError
 from ccas.parser.refund_utils import is_refund_merchant
 
@@ -1417,6 +1421,215 @@ class TestExtractTransactionsRoc:
         assert len(txns) == 2
         assert txns[0].merchant == "全聯福利中心"
         assert txns[1].merchant == "統一超商"
+
+
+class TestExtractTransactionsRocIssue211:
+    """Issue #211: ROC rows with signed amounts or optional card/country columns."""
+
+    @pytest.mark.parametrize(
+        ("line", "expected_amount", "expected_merchant", "expected_card_last4"),
+        [
+            ("115/01/15 115/01/19 109 6713 TW", 109, None, "6713"),
+            ("115/01/17 115/01/19 -109 6713 TW", -109, None, "6713"),
+            (
+                "110/07/05 110/07/07 APPLE.COM/BILL -170 0813 IE TWD -170.00",
+                -170,
+                "APPLE.COM/BILL",
+                "0813",
+            ),
+            ("110/07/08 110/07/09 -153", -153, None, None),
+            ("113/04/10 113/04/10 1,800 3283", 1800, None, "3283"),
+            ("106/11/28 107/02/09 11,604", 11604, None, None),
+            ("107/01/12 107/01/17 A 59 6149 TW", 59, "A", "6149"),
+            (
+                "118/12/05 118/12/06 SHOP -1,234 9999 NL TWD -1,234.56",
+                -1234,
+                "SHOP",
+                "9999",
+            ),
+        ],
+    )
+    def test_parses_roc_transaction_shapes(
+        self,
+        line: str,
+        expected_amount: int,
+        expected_merchant: str | None,
+        expected_card_last4: str | None,
+    ):
+        parser = _make_parser()
+        page = make_mock_page(f"{line}\n")
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]), 2026
+        )
+
+        assert len(txns) == 1
+        assert txns[0].amount == expected_amount
+        assert txns[0].currency == "TWD"
+        assert txns[0].card_last4 == expected_card_last4
+        if expected_merchant is not None:
+            assert expected_merchant in txns[0].merchant
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "115/01/28 -177",
+            "115/02/10 177 3,401 0 177 109 +3,292",
+            "115/02/28 90156xx4758x 3,292",
+        ],
+    )
+    def test_ignores_single_date_and_summary_rows(self, line: str):
+        parser = _make_parser()
+        page = make_mock_page(f"{line}\n")
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]), 2026
+        )
+
+        assert txns == ()
+
+    def test_reconciles_statement_rows_with_summary_lines_in_order(self):
+        parser = _make_parser()
+        page = make_mock_page(
+            "\n".join(
+                [
+                    "115/02/10 177 3,401 0 177 109 +3,292",
+                    "115/01/28 -177",
+                    "115/01/15 115/01/19 54 6713 TW",
+                    "115/01/16 115/01/19 195 6713 TW",
+                    "115/01/17 115/01/19 -109 6713 TW",
+                    "113/04/10 113/04/10 1,800 3283",
+                    "115/02/28 90156xx4758x 3,292",
+                ]
+            )
+        )
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]), 2026
+        )
+
+        assert [txn.amount for txn in txns] == [54, 195, -109, 1800]
+
+    @pytest.mark.parametrize(
+        ("line", "expected_amount"),
+        [
+            ("115/01/15 115/01/19 SHOP 100 6713 TW TWD", 100),
+            ("115/01/15 115/01/19 SHOP 100 6713 TW 備註", 100),
+            ("115/01/15 115/01/19 SHOP 100 6713 TW", 100),
+            ("118/12/05 118/12/06 SHOP -1,234 9999 NL TWD -1,234.56", -1234),
+        ],
+    )
+    def test_parses_roc_rows_with_tolerant_tail(self, line: str, expected_amount: int):
+        parser = _make_parser()
+        page = make_mock_page(f"{line}\n")
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]), 2026
+        )
+
+        assert len(txns) == 1
+        assert txns[0].amount == expected_amount
+        assert "SHOP" in txns[0].merchant
+
+    def test_new_roc_regex_matches_every_line_matched_by_old_regex(self):
+        old_regex = re.compile(
+            r"(?P<trans_date>\d{3}/\d{2}/\d{2})\s+"
+            r"(?P<posting_date>\d{3}/\d{2}/\d{2})\s+"
+            r"(?:(?P<description>.*?)\s+)?"
+            r"(?P<amount>[\d,]+)\s+(?P<card_last4>\d{4})\s+"
+            r"(?P<currency>[A-Z]{2,4})"
+        )
+        candidate_lines = [
+            *CTBC_ROC_TXN_PAGE_TEXT.splitlines(),
+            *_BARE_TRANSACTION_PAGE.splitlines(),
+            *_CTBC_UNREADABLE_MERCHANT_ROWS.splitlines(),
+            "116/02/04 116/02/06 A 91 0000 TW",
+            "116/02/04 116/02/06 52 0000 TW",
+            "114/09/03 114/09/05 A 123 5678 TW",
+            "114/09/03 114/09/05 INLINE MARKET 123 5678 TW",
+            "114/09/03 114/09/04 INLINE COFFEE SHOP 20 1234 TW",
+            "115/02/09 115/02/11 28 6713 TW",
+            "115/01/15 115/01/19 109 6713 TW",
+            "107/01/12 107/01/17 A 59 6149 TW",
+            "115/01/15 115/01/19 SHOP 100 6713 TW TWD",
+            "115/01/15 115/01/19 SHOP 100 6713 TW 備註",
+            "115/01/15 115/01/19 SHOP 100 6713 TW",
+        ]
+
+        for line in candidate_lines:
+            if old_regex.search(line) is not None:
+                assert _RE_TRANSACTION_LINE_ROC.search(line) is not None, line
+
+    def test_warns_on_unmatched_two_date_roc_line_without_pii(self, caplog):
+        parser = _make_parser()
+        page = make_mock_page("header\n115/01/15 115/01/19 SECRET MERCHANT NO_AMOUNT\n")
+
+        with caplog.at_level("WARNING"):
+            txns = parser._extract_transactions(
+                cast(list[pdfplumber.page.Page], [page]), 2026
+            )
+
+        assert txns == ()
+        warnings = [
+            rec.getMessage() for rec in caplog.records if rec.levelname == "WARNING"
+        ]
+        assert len(warnings) == 1
+        assert "1" in warnings[0]
+        assert "2" in warnings[0]
+        assert "SECRET" not in warnings[0]
+        assert "MERCHANT" not in warnings[0]
+        assert "NO_AMOUNT" not in warnings[0]
+
+    def test_previous_payment_single_date_row_does_not_become_transaction(self):
+        parser = _make_parser()
+        page = make_mock_page("115/01/28 -177\n110/07/08 110/07/09 -153\n")
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]), 2026
+        )
+
+        assert len(txns) == 1
+        assert txns[0].amount == -153
+
+    def test_consecutive_amount_only_rows_with_same_dates_are_all_kept(self):
+        parser = _make_parser()
+        page = make_mock_page(
+            "\n".join(
+                [
+                    "107/05/28 107/06/08 150",
+                    "107/05/28 107/06/08 6,226",
+                    "107/05/09 107/05/11 128 6149 TW",
+                ]
+            )
+        )
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]), 2018
+        )
+
+        assert [txn.amount for txn in txns] == [150, 6226, 128]
+
+    def test_roc_installment_principal_ocr_merchant_is_not_dropped(self):
+        parser = _make_parser()
+        page = make_mock_page(
+            "\n".join(
+                [
+                    "107/05/28 107/06/08 150",
+                    "107/05/28 107/06/08 6,226",
+                ]
+            )
+        )
+
+        with patch(
+            "ccas.parser.banks.ctbc_v1._match_merchant_to_transaction",
+            side_effect=["帳分利息", "帳單分期"],
+        ):
+            txns = parser._extract_transactions(
+                cast(list[pdfplumber.page.Page], [page]), 2018
+            )
+
+        assert [txn.amount for txn in txns] == [150, 6226]
+        assert txns[1].merchant == "帳單分期"
 
 
 class TestRefundNegation:

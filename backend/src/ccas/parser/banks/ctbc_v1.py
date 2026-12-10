@@ -70,11 +70,19 @@ _RE_LAST_PAGE_MINIMUM_PAIR = re.compile(
     r"\$[ \t]*(?P<minimum>\d[\d,]*)[ \t]*\([ \t]*\)"
 )
 _RE_TRANSACTION_LINE_ROC = re.compile(
-    r"(?P<trans_date>\d{3}/\d{2}/\d{2})\s+"
-    r"(?P<posting_date>\d{3}/\d{2}/\d{2})\s+"
-    r"(?:(?P<description>.*?)\s+)?"
-    r"(?P<amount>[\d,]+)\s+(?P<card_last4>\d{4})\s+"
-    r"(?P<currency>[A-Z]{2,4})"
+    r"(?P<trans_date>\d{3}/\d{2}/\d{2})[ \t]+"
+    r"(?P<posting_date>\d{3}/\d{2}/\d{2})[ \t]+"
+    r"(?:(?P<description>.+?)[ \t]+)??"
+    r"(?P<amount>-?[\d,]+)"
+    r"(?:[ \t]+(?P<card_last4>\d{4})"
+    r"(?:[ \t]+(?P<currency>[A-Z]{2,4})"
+    r"(?:[ \t]+[A-Z]{3}(?:[ \t]+-?[\d,]+(?:\.\d+)?)?)?"
+    r"(?:[ \t]+[^\n]*)?)?)?"
+    r"[ \t]*$",
+    re.MULTILINE,
+)
+_RE_TWO_ROC_DATES_LINE = re.compile(
+    r"^[ \t]*\d{3}/\d{2}/\d{2}[ \t]+\d{3}/\d{2}/\d{2}(?=$|[ \t])"
 )
 
 # Garbled font detection: PDFs with embedded/non-unicode fonts produce (cid:N) tokens
@@ -900,7 +908,7 @@ def _extract_transactions_roc(
 ) -> list[TransactionItem]:
     """Extract transactions from text lines in ROC date format.
 
-    Pattern: 'YYY/MM/DD YYY/MM/DD [DESCRIPTION] AMOUNT CARD4 CURRENCY'.
+    Pattern: 'YYY/MM/DD YYY/MM/DD [DESCRIPTION] AMOUNT [CARD4 [CURRENCY]]'.
     Merchant names are extracted via OCR from embedded images when
     tesseract is available and inline text is absent; otherwise falls back
     to inline text or a visible placeholder when none is available.
@@ -912,6 +920,17 @@ def _extract_transactions_roc(
         merchant_images = _find_merchant_images(page)
         used_indices: set[int] = set()
         matches = list(_RE_TRANSACTION_LINE_ROC.finditer(text))
+        for line_number, line in enumerate(text.splitlines(), start=1):
+            if (
+                _RE_TWO_ROC_DATES_LINE.match(line)
+                and _RE_TRANSACTION_LINE_ROC.search(line) is None
+            ):
+                logger.warning(
+                    "CTBC ROC two-date line did not match transaction pattern: "
+                    "page=%d line=%d",
+                    page_number,
+                    line_number,
+                )
         needs_positions = bool(merchant_images) or any(
             cell_ocr_available and not (match.group("description") or "").strip()
             for match in matches
@@ -979,11 +998,13 @@ def _extract_transactions_roc(
                 if merchant_images and len(used_indices) == used_count:
                     unmatched_rows += 1
                 matched_image = len(used_indices) != used_count
-            if _is_non_transaction_merchant(merchant):
-                logger.debug(
-                    "跳過非交易行（已知標題）：merchant=%s, line=%s",
-                    merchant,
-                    match.group(0),
+            if _is_non_transaction_merchant(merchant) and not (
+                merchant.strip().startswith("帳單分期")
+            ):
+                logger.warning(
+                    "跳過非交易行（已知標題）：page=%d row=%d",
+                    page_number,
+                    index + 1,
                 )
                 continue
             # Cell-OCR text intentionally skips _is_non_transaction_merchant
@@ -1070,8 +1091,8 @@ def _parse_roc_transaction(
         py_, pm, pd = raw_posting.split("/")
         posting_date = _roc_to_date(int(py_), int(pm), int(pd))
 
-        # 退款保留為負數明細（與 refund_policy 一致）。ROC 行 regex 的金額僅含
-        # 數字，故負數化完全依 OCR 商戶名是否為退款措辭判定（-abs 防重複負數化）。
+        # 退款保留為負數明細（與 refund_policy 一致）。金額本身可能帶負號，
+        # 或依 OCR/內嵌商戶名是否為退款措辭判定（-abs 防重複負數化）。
         inline_merchant = (match.group("description") or "").strip()
         merchant_name = _normalize_merchant_or_placeholder(inline_merchant or merchant)
         amount = parse_amount_cell(raw_amount)
