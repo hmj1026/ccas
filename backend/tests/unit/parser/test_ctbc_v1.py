@@ -1591,6 +1591,24 @@ class TestExtractTransactionsRocIssue211:
         assert len(txns) == 1
         assert txns[0].amount == -153
 
+    def test_consecutive_amount_only_rows_with_same_dates_are_all_kept(self):
+        parser = _make_parser()
+        page = make_mock_page(
+            "\n".join(
+                [
+                    "107/05/28 107/06/08 150",
+                    "107/05/28 107/06/08 6,226",
+                    "107/05/09 107/05/11 128 6149 TW",
+                ]
+            )
+        )
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]), 2018
+        )
+
+        assert [txn.amount for txn in txns] == [150, 6226, 128]
+
 
 class TestRefundNegation:
     """CTBC 退款 / 貸方明細應保留為負數（與 refund_policy 一致）。
