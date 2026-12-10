@@ -11,7 +11,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from enum import StrEnum
 from typing import Literal
 
-from ccas.shared.payment_rows import is_payment_row
+from ccas.shared.payment_rows import TransactionKind, classify_transaction
 
 ParseMethod = Literal["rules", "ocr", "llm"]
 PARSE_CONFIDENCE_THRESHOLD = 0.85
@@ -136,7 +136,10 @@ def _applicable_checks(result: ParseResult) -> tuple[int, int, tuple[str, ...]]:
         spending_amount = sum(
             item.amount
             for item in result.transactions
-            if not is_payment_row(result.bank_code, item.merchant, item.amount)
+            if (
+                classify_transaction(result.bank_code, item.merchant, item.amount)
+                is TransactionKind.SPENDING
+            )
         )
         if spending_amount == result.total_amount:
             passed += 1

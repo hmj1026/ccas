@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.parser.result import ParseResult, StatementWriteOutcome
 from ccas.shared.filters import apply_pipeline_filters
+from ccas.shared.payment_rows import classify_transaction
 from ccas.shared.pipeline_types import PipelineOptions
 from ccas.storage.models import (
     BankConfig,
@@ -207,6 +208,9 @@ async def create_bill_and_transactions(
             posting_date=item.posting_date,
             merchant=item.merchant,
             amount=item.amount,
+            kind=classify_transaction(
+                parse_result.bank_code, item.merchant, item.amount
+            ),
             currency=item.currency,
             original_amount=item.original_amount,
             card_last4=item.card_last4,

@@ -25,6 +25,7 @@ from ccas.parser.staging import (
     update_attachment_status,
     write_parsed_statement,
 )
+from ccas.shared.payment_rows import TransactionKind
 from ccas.shared.pipeline_types import PipelineOptions
 from ccas.storage.models import (
     BankConfig,
@@ -279,6 +280,48 @@ class TestCreateBillAndTransactions:
         assert foreign.card_last4 == "1234"
         assert foreign.installment_current == 2
         assert foreign.installment_total == 12
+
+    async def test_persists_classifier_result_for_each_transaction_kind(
+        self, db_session
+    ):
+        parse_result = ParseResult(
+            bank_code="CATHAY",
+            billing_month="2026-03",
+            total_amount=100,
+            due_date=date(2026, 4, 15),
+            transactions=(
+                TransactionItem(
+                    trans_date=date(2026, 3, 1),
+                    merchant="本行自動扣繳",
+                    amount=-30,
+                ),
+                TransactionItem(
+                    trans_date=date(2026, 3, 2),
+                    merchant="帳單分期 04/12",
+                    amount=50,
+                ),
+                TransactionItem(
+                    trans_date=date(2026, 3, 3),
+                    merchant="咖啡店",
+                    amount=80,
+                ),
+            ),
+        )
+
+        bill = await create_bill_and_transactions(db_session, parse_result)
+        rows = (
+            await db_session.execute(
+                select(Transaction)
+                .where(Transaction.bill_id == bill.id)
+                .order_by(Transaction.id)
+            )
+        ).scalars()
+
+        assert [row.kind for row in rows] == [
+            TransactionKind.PAYMENT,
+            TransactionKind.INSTALLMENT_PRINCIPAL,
+            TransactionKind.SPENDING,
+        ]
 
     async def test_persists_unreadable_merchant_review_with_transaction(
         self, db_session

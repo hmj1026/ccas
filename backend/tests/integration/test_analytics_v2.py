@@ -14,6 +14,7 @@ from datetime import date, timedelta
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ccas.shared.payment_rows import classify_transaction
 from ccas.storage.models import BankConfig, Bill, Transaction
 from tests.integration.conftest import auth_headers
 
@@ -45,6 +46,7 @@ async def _seed_bill_with_txns(
                 trans_date=date.today(),
                 merchant=merchant,
                 amount=amt,
+                kind=classify_transaction(bank_code, merchant, amt),
                 currency="TWD",
                 category=cat,
             )

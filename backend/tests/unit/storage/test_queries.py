@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+from ccas.shared.payment_rows import TransactionKind
 from ccas.storage.models import (
     BankConfig,
     Base,
@@ -178,6 +179,7 @@ class TestAggregateCurrentPeriods:
                     merchant=" \t本行自動扣繳\n",
                     amount=-30,
                     currency="TWD",
+                    kind=TransactionKind.PAYMENT,
                     category="餐飲",
                 ),
             ]

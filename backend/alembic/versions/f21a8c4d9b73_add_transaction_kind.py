@@ -1,0 +1,70 @@
+"""Persist canonical transaction classification.
+
+Revision ID: f21a8c4d9b73
+Revises: e91a72c4d608
+Create Date: 2026-12-10 00:00:00.000000
+"""
+
+from collections.abc import Sequence
+
+import sqlalchemy as sa
+
+from alembic import op
+from ccas.shared.payment_rows import classify_transaction
+
+revision: str = "f21a8c4d9b73"
+down_revision: str | Sequence[str] | None = "e91a72c4d608"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
+
+
+def upgrade() -> None:
+    with op.batch_alter_table("transactions") as batch_op:
+        batch_op.add_column(
+            sa.Column(
+                "kind",
+                sa.String(length=24),
+                nullable=False,
+                server_default=sa.text("'spending'"),
+            )
+        )
+        batch_op.create_check_constraint(
+            "ck_transactions_kind",
+            "kind IN ('spending', 'payment', 'installment_principal')",
+        )
+
+    transactions = sa.table(
+        "transactions",
+        sa.column("id", sa.Integer()),
+        sa.column("bill_id", sa.Integer()),
+        sa.column("merchant", sa.Text()),
+        sa.column("amount", sa.Integer()),
+        sa.column("kind", sa.String(length=24)),
+    )
+    bills = sa.table(
+        "bills",
+        sa.column("id", sa.Integer()),
+        sa.column("bank_code", sa.Text()),
+    )
+    connection = op.get_bind()
+    rows = connection.execute(
+        sa.select(
+            transactions.c.id,
+            bills.c.bank_code,
+            transactions.c.merchant,
+            transactions.c.amount,
+        ).join(bills, transactions.c.bill_id == bills.c.id)
+    )
+    for row in rows:
+        kind = classify_transaction(row.bank_code, row.merchant, row.amount)
+        connection.execute(
+            transactions.update()
+            .where(transactions.c.id == row.id)
+            .values(kind=kind.value)
+        )
+
+
+def downgrade() -> None:
+    with op.batch_alter_table("transactions") as batch_op:
+        batch_op.drop_constraint("ck_transactions_kind", type_="check")
+        batch_op.drop_column("kind")
