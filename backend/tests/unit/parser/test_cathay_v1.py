@@ -1036,3 +1036,22 @@ class TestShortDateTextTransactions:
         fee_row = next(item for item in items if item.amount == 200)
         assert fee_row.merchant == "掛失費"
         assert fee_row.card_last4 == "3049"
+
+    @pytest.mark.parametrize(
+        "summary_only_page",
+        [
+            "帳單分期資訊\n113/12/09 帳單分期 05-12 33,293 22,192 6.00% 1234\n",
+            (
+                "◎台端本期帳單分期未到期本金總餘額合計為新臺幣22,192元\n"
+                "113/12/09 帳單分期 05-12 33,293 22,192 6.00% 1234\n"
+            ),
+        ],
+    )
+    def test_summary_only_installment_page_yields_zero_transactions(
+        self, summary_only_page: str
+    ):
+        items = _extract_transactions_text(
+            [make_mock_page(summary_only_page)], 2024, 12
+        )
+
+        assert items == []

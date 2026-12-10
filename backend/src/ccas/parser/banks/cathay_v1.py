@@ -106,9 +106,6 @@ _NON_TRANSACTION_SECTION_ANCHORS = (
 _RE_TABLE_START_SHORT_DATE = re.compile(
     r"^[ \t]*\d{1,2}/\d{1,2}[ \t]+\d{1,2}/\d{1,2}(?:[ \t]|$)", re.MULTILINE
 )
-_RE_TABLE_START_ANY_DATE = re.compile(
-    r"^[ \t]*\d{1,4}/\d{1,2}(?:/\d{1,2})?[ \t]+", re.MULTILINE
-)
 
 
 def _find_transaction_table_start(text: str) -> int:
@@ -120,17 +117,7 @@ def _find_transaction_table_start(text: str) -> int:
     short_date_match = _RE_TABLE_START_SHORT_DATE.search(text)
     if short_date_match is not None:
         candidates.append(short_date_match.start())
-    if candidates:
-        return min(candidates)
-
-    fallback_candidates: list[int] = []
-    heading_idx = text.find("消費明細")
-    if heading_idx != -1:
-        fallback_candidates.append(heading_idx)
-    any_date_match = _RE_TABLE_START_ANY_DATE.search(text)
-    if any_date_match is not None:
-        fallback_candidates.append(any_date_match.start())
-    return min(fallback_candidates) if fallback_candidates else 0
+    return min(candidates) if candidates else 0
 
 
 def _crop_transaction_section(text: str) -> str:
