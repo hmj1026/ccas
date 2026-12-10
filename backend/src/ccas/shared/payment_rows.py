@@ -29,6 +29,10 @@ class PaymentRowRule:
 
 _CATHAY_INSTALLMENT_PRINCIPAL_GLOB = "帳單分期 [0-9][0-9]/[0-9][0-9]"
 _CATHAY_INSTALLMENT_PRINCIPAL_RE = re.compile(r"帳單分期 [0-9]{2}/[0-9]{2}")
+_CTBC_INSTALLMENT_PRINCIPAL_EXACT_GLOB = "帳單分期"
+_CTBC_INSTALLMENT_PRINCIPAL_EXACT_RE = re.compile(r"帳單分期")
+_CTBC_INSTALLMENT_PRINCIPAL_PREFIX_GLOB = "帳單分期[!利]*"
+_CTBC_INSTALLMENT_PRINCIPAL_PREFIX_RE = re.compile(r"帳單分期[^利].*")
 
 PAYMENT_ROW_RULES: Final[Mapping[str, PaymentRowRule]] = MappingProxyType(
     {
@@ -38,6 +42,18 @@ PAYMENT_ROW_RULES: Final[Mapping[str, PaymentRowRule]] = MappingProxyType(
             negative_prefixes=("帳單分期轉出款",),
             positive_globs=(
                 (_CATHAY_INSTALLMENT_PRINCIPAL_GLOB, _CATHAY_INSTALLMENT_PRINCIPAL_RE),
+            ),
+        ),
+        "CTBC": PaymentRowRule(
+            positive_globs=(
+                (
+                    _CTBC_INSTALLMENT_PRINCIPAL_EXACT_GLOB,
+                    _CTBC_INSTALLMENT_PRINCIPAL_EXACT_RE,
+                ),
+                (
+                    _CTBC_INSTALLMENT_PRINCIPAL_PREFIX_GLOB,
+                    _CTBC_INSTALLMENT_PRINCIPAL_PREFIX_RE,
+                ),
             ),
         ),
         "ESUN": PaymentRowRule(exact=("感謝您辦理本行自動轉帳繳款！",)),

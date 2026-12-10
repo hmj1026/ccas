@@ -186,3 +186,66 @@ async def test_sql_condition_excludes_cathay_balance_movements_in_sum(
         "商店甲",
         "點數折抵＿商店甲",
     }
+
+
+@pytest.mark.parametrize(
+    ("merchant", "amount", "expected"),
+    (
+        ("帳單分期", 6226, True),
+        (" 帳單分期\n", 6226, True),
+        ("帳單分期本金", 6226, True),
+        ("帳單分期", -6226, False),
+        ("帳分利息", 150, False),
+        ("帳單分期利息", 150, False),
+        ("帳單分期利息 04/12", 150, False),
+        ("退款-某商店", -109, False),
+        ("商店甲", 109, False),
+    ),
+)
+def test_ctbc_balance_movement_rules(
+    merchant: str, amount: int, expected: bool
+) -> None:
+    assert is_payment_row("CTBC", merchant, amount) is expected
+
+
+async def test_sql_condition_excludes_ctbc_installment_principal_in_sum(
+    sqlite_session: AsyncSession,
+) -> None:
+    bill = Bill(
+        bank_code="CTBC",
+        billing_month="2018-06",
+        total_amount=6267,
+        due_date=date(2018, 6, 28),
+    )
+    sqlite_session.add(bill)
+    await sqlite_session.flush()
+    rows = [
+        ("帳單分期", 6226),
+        ("帳分利息", 150),
+        ("退款", -109),
+    ]
+    sqlite_session.add_all(
+        [
+            Transaction(
+                bill_id=bill.id,
+                trans_date=date(2018, 5, 28),
+                merchant=merchant,
+                amount=amount,
+            )
+            for merchant, amount in rows
+        ]
+    )
+    await sqlite_session.commit()
+
+    stmt = (
+        select(Transaction.merchant, Transaction.amount)
+        .join(Bill, Transaction.bill_id == Bill.id)
+        .where(
+            exclude_payment_rows_condition(
+                Bill.bank_code, Transaction.merchant, Transaction.amount
+            )
+        )
+    )
+    included = (await sqlite_session.execute(stmt)).all()
+    assert sum(amount for _, amount in included) == 150 - 109
+    assert {merchant for merchant, _ in included} == {"帳分利息", "退款"}
