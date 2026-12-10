@@ -14,13 +14,34 @@ def test_crop_removes_installment_section() -> None:
         "消費明細\n"
         "01/15 星巴克 120\n"
         "01/20 全聯 500\n"
-        "帳單分期資訊\n"
-        "帳單分期 12-12 33,293 2,774\n"
+        "◎ 台端本期帳單分期未到期本金總餘額合計為新臺幣22,192元，"
+        "各分期產品未到期資訊如次：\n"
+        "消費日 分期交易摘要 分期總金額 未到期本金 總費用年百分率 卡號後四碼\n"
+        "113/12/09 帳單分期 05-12 33,293 22,192 6.00% 1234\n"
     )
     cropped = _crop_transaction_section(text)
     assert "星巴克" in cropped
     assert "全聯" in cropped
-    assert "帳單分期" not in cropped
+    assert "分期交易摘要" not in cropped
+    assert "33,293" not in cropped
+
+
+def test_crop_keeps_in_table_installment_and_crops_post_table_summary() -> None:
+    text = (
+        "03/04 03/04 本行自動扣繳 -5,968\n"
+        "12/09 03/14 帳單分期 04/12 2,774 TW TWD\n"
+        "02/15 02/18 商店甲 156 1234 5678 TW TWD\n"
+        "本期應繳總額 4,476\n"
+        "◎ 台端本期帳單分期未到期本金總餘額合計為新臺幣22,192元，"
+        "各分期產品未到期資訊如次：\n"
+        "消費日 分期交易摘要 分期總金額 未到期本金 總費用年百分率 卡號後四碼\n"
+        "113/12/09 帳單分期 05-12 33,293 22,192 6.00% 1234\n"
+    )
+    cropped = _crop_transaction_section(text)
+    assert "商店甲" in cropped
+    assert "帳單分期 04/12" in cropped
+    assert "分期交易摘要" not in cropped
+    assert "33,293" not in cropped
 
 
 def test_crop_removes_reward_sections() -> None:
@@ -37,7 +58,8 @@ def test_crop_is_noop_when_no_anchor() -> None:
 
 
 def test_non_transaction_anchors_contains_expected_set() -> None:
-    assert "帳單分期" in _NON_TRANSACTION_SECTION_ANCHORS
+    assert "台端本期帳單分期未到期本金" in _NON_TRANSACTION_SECTION_ANCHORS
+    assert "分期交易摘要" in _NON_TRANSACTION_SECTION_ANCHORS
     assert "紅利點數" in _NON_TRANSACTION_SECTION_ANCHORS
     assert "優惠回饋" in _NON_TRANSACTION_SECTION_ANCHORS
 

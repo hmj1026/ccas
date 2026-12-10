@@ -148,12 +148,12 @@ def test_parsers_extract_only_fixture_supported_summary_metadata(
     assert result.parse_confidence == 1.0
 
 
-def test_cathay_unlabelled_two_date_row_is_not_closing_date(
+def test_cathay_grid_two_date_row_extracts_closing_date(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     result = _parse_with_texts(CathayV1Parser(), (CATHAY_REAL_GRID_TEXT,), monkeypatch)
 
-    assert result.closing_date is None
+    assert result.closing_date == date(2023, 3, 15)
     assert result.needs_review is False
     assert result.parse_confidence == 1.0
 
