@@ -9,13 +9,10 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Sequence
 from datetime import date
 
-import pdfplumber
-import pdfplumber.page
-from pdfplumber.utils.exceptions import PdfminerException
-
-from ccas.parser.base import BankParser, ParseError, PdfInput
+from ccas.parser.base import BankParser, ParseError
 from ccas.parser.dates import (
     ROC_OFFSET,
     parse_mmdd,
@@ -23,6 +20,7 @@ from ccas.parser.dates import (
     parse_slash_date,
     to_ad_year,
 )
+from ccas.parser.pages import StatementPage, StatementPages
 from ccas.parser.registry import registry
 from ccas.parser.result import ParseResult, TransactionItem
 
@@ -164,38 +162,35 @@ class UbotV1Parser(BankParser):
     bank_code = "UBOT"
     version = "v1"
 
-    def can_parse(self, pdf_path: PdfInput) -> bool:
+    def can_parse(self, pages: StatementPages) -> bool:
         """Check if PDF is a UBOT credit card statement.
 
-        Scans text from all pages because newer UBOT layouts drop the legacy
-        ``聯邦銀行`` header from page 0 and only reveal card-product naming
-        on subsequent pages.
+        Scans all pages because newer UBOT layouts may omit the legacy header.
         """
         try:
-            with pdfplumber.open(pdf_path) as pdf:
-                if not pdf.pages:
-                    return False
-                text = "\n".join(page.extract_text() or "" for page in pdf.pages)
-                return self._identify(text)
-        except (OSError, PdfminerException):
-            logger.debug("Cannot open PDF: %s", pdf_path, exc_info=True)
+            if not pages:
+                return False
+            text = "\n".join(page.text() for page in pages)
+            return self._identify(text)
+        except Exception:
+            logger.debug(
+                "Cannot read statement pages: %s", pages.source_name, exc_info=True
+            )
             return False
 
-    def parse(self, pdf_path: PdfInput) -> ParseResult:
+    def parse(self, pages: StatementPages) -> ParseResult:
         """Parse UBOT statement PDF into structured result."""
-        with pdfplumber.open(pdf_path) as pdf:
-            pages = pdf.pages
-            full_text = "\n".join(page.extract_text() or "" for page in pages)
-            billing_month, total_amount, due_date = self._extract_summary(
-                pages, full_text=full_text
-            )
-            min_payment = self._extract_min_payment(full_text)
-            closing_date = self._extract_closing_date(full_text)
-            billing_year = int(billing_month.split("-")[0])
-            billing_month_num = int(billing_month.split("-")[1])
-            transactions = self._extract_transactions(
-                pages, billing_year, billing_month_num
-            )
+        full_text = "\n".join(page.text() for page in pages)
+        billing_month, total_amount, due_date = self._extract_summary(
+            pages, full_text=full_text
+        )
+        min_payment = self._extract_min_payment(full_text)
+        closing_date = self._extract_closing_date(full_text)
+        billing_year = int(billing_month.split("-")[0])
+        billing_month_num = int(billing_month.split("-")[1])
+        transactions = self._extract_transactions(
+            pages, billing_year, billing_month_num
+        )
 
         return ParseResult(
             bank_code=self.bank_code,
@@ -219,7 +214,7 @@ class UbotV1Parser(BankParser):
 
     def _extract_summary(
         self,
-        pages: list[pdfplumber.page.Page],
+        pages: Sequence[StatementPage],
         *,
         full_text: str | None = None,
     ) -> tuple[str, int, date]:
@@ -229,7 +224,7 @@ class UbotV1Parser(BankParser):
             ParseError: If any mandatory summary field is missing.
         """
         if full_text is None:
-            full_text = "\n".join(page.extract_text() or "" for page in pages)
+            full_text = "\n".join(page.text() or "" for page in pages)
 
         # Zero-balance historical bills show "無需繳款" and have no due_date
         # or amount; skip them as not-an-error (routed to parse_skipped by
@@ -389,7 +384,7 @@ class UbotV1Parser(BankParser):
 
     def _extract_transactions(
         self,
-        pages: list[pdfplumber.page.Page],
+        pages: Sequence[StatementPage],
         billing_year: int,
         billing_month_num: int = 0,
     ) -> tuple[TransactionItem, ...]:
@@ -413,14 +408,14 @@ class UbotV1Parser(BankParser):
 
 
 def _extract_transactions_table(
-    pages: list[pdfplumber.page.Page],
+    pages: Sequence[StatementPage],
     billing_year: int,
     billing_month_num: int = 0,
 ) -> list[TransactionItem]:
     """Extract transactions from tables."""
     items: list[TransactionItem] = []
     for page in pages:
-        for table in page.extract_tables():
+        for table in page.tables():
             if not _is_transaction_table(table):
                 continue
             for row in table[1:]:
@@ -516,7 +511,7 @@ def _parse_transaction_row(
 
 
 def _extract_transactions_real(
-    pages: list[pdfplumber.page.Page],
+    pages: Sequence[StatementPage],
     billing_year: int,
     billing_month_num: int = 0,
 ) -> list[TransactionItem]:
@@ -530,7 +525,7 @@ def _extract_transactions_real(
     """
     items: list[TransactionItem] = []
     for page in pages:
-        text = page.extract_text() or ""
+        text = page.text() or ""
         current_card: str | None = None
         for raw_line in text.split("\n"):
             line = raw_line.rstrip()
@@ -593,7 +588,7 @@ def _parse_ubot_real_transaction(
 
 
 def _extract_transactions_text(
-    pages: list[pdfplumber.page.Page],
+    pages: Sequence[StatementPage],
     billing_year: int,
     billing_month_num: int = 0,
 ) -> list[TransactionItem]:
@@ -604,7 +599,7 @@ def _extract_transactions_text(
     """
     items: list[TransactionItem] = []
     for page in pages:
-        text = page.extract_text() or ""
+        text = page.text() or ""
         for match in _RE_TRANSACTION_LINE.finditer(text):
             item = _parse_text_transaction(match, billing_year, billing_month_num)
             if item is not None:
@@ -612,7 +607,7 @@ def _extract_transactions_text(
 
     if not items:
         for page in pages:
-            text = page.extract_text() or ""
+            text = page.text() or ""
             for match in _RE_TRANSACTION_LINE_SIMPLE.finditer(text):
                 item = _parse_simple_text_transaction(
                     match, billing_year, billing_month_num

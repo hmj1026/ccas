@@ -1,12 +1,14 @@
 """ParseResult 與 parser contract 的單元測試。"""
 
 from datetime import date
-from pathlib import Path
 
 import pytest
 
-from ccas.parser.base import BankParser, ParseError, PdfInput
+from ccas.parser.base import BankParser, ParseError
+from ccas.parser.pages import StatementPages
 from ccas.parser.result import ParseResult, TransactionItem
+
+from .conftest import make_mock_page, make_statement_pages
 
 
 class TestTransactionItem:
@@ -139,10 +141,10 @@ class TestBankParserContract:
             bank_code = "TEST"
             version = "v1"
 
-            def can_parse(self, pdf_path: PdfInput) -> bool:
+            def can_parse(self, pages: StatementPages) -> bool:
                 return True
 
-            def parse(self, pdf_path: PdfInput) -> ParseResult:
+            def parse(self, pages: StatementPages) -> ParseResult:
                 return ParseResult(
                     bank_code="TEST",
                     billing_month="2026-01",
@@ -152,8 +154,9 @@ class TestBankParserContract:
                 )
 
         parser = ConcreteParser()
-        assert parser.can_parse(Path("/tmp/test.pdf"))
-        result = parser.parse(Path("/tmp/test.pdf"))
+        pages = make_statement_pages(make_mock_page("test"))
+        assert parser.can_parse(pages)
+        result = parser.parse(pages)
         assert result.bank_code == "TEST"
 
     def test_parse_error_exception(self) -> None:

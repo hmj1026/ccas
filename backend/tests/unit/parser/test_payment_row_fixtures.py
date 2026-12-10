@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from pathlib import Path
-from unittest.mock import MagicMock, patch
 
 from ccas.parser.banks.cathay_v1 import CathayV1Parser
 from ccas.parser.banks.esun_v1 import EsunV1Parser
@@ -23,6 +21,7 @@ from .conftest import (
     TAISHIN_REAL_SUMMARY_TEXT,
     TAISHIN_REAL_TRANSACTIONS_TEXT,
     make_mock_page,
+    make_statement_pages,
 )
 
 
@@ -39,25 +38,19 @@ def _replace_page_once(
     return tuple(updated)
 
 
-def _parse_fixture(
-    parser_module: str, parser: BankParser, page_texts: tuple[str, ...]
-) -> ParseResult:
-    pdf = MagicMock()
-    pdf.pages = [make_mock_page(text) for text in page_texts]
-    with patch(f"{parser_module}.pdfplumber.open") as open_pdf:
-        open_pdf.return_value.__enter__.return_value = pdf
-        return parser.parse(Path("real-layout-payment-row-fixture.pdf"))
+def _parse_fixture(parser: BankParser, page_texts: tuple[str, ...]) -> ParseResult:
+    pages = make_statement_pages(*(make_mock_page(text) for text in page_texts))
+    return parser.parse(pages)
 
 
 def _assert_payment_row_fixture_contract(
     *,
-    parser_module: str,
     parser: BankParser,
     page_texts: tuple[str, ...],
     update_total: Callable[[tuple[str, ...], int], tuple[str, ...]],
     changed_purchase: tuple[int, str, str],
 ) -> None:
-    initial = _parse_fixture(parser_module, parser, page_texts)
+    initial = _parse_fixture(parser, page_texts)
     expected_total = sum(
         transaction.amount
         for transaction in initial.transactions
@@ -67,7 +60,7 @@ def _assert_payment_row_fixture_contract(
         is TransactionKind.SPENDING
     )
     reconciled_pages = update_total(page_texts, expected_total)
-    reconciled = _parse_fixture(parser_module, parser, reconciled_pages)
+    reconciled = _parse_fixture(parser, reconciled_pages)
 
     assert any(
         classify_transaction(
@@ -85,7 +78,7 @@ def _assert_payment_row_fixture_contract(
         reconciled_pages, page_index, old_purchase, new_purchase
     )
     mismatched = finalize_parse_result(
-        _parse_fixture(parser_module, parser, mismatched_pages), method="rules"
+        _parse_fixture(parser, mismatched_pages), method="rules"
     )
     assert mismatched.needs_review is True
     assert "交易明細加總與帳單總額不一致" in mismatched.review_reasons
@@ -103,7 +96,6 @@ def test_cathay_real_layout_payment_row_stays_stored_and_is_excluded_from_sum() 
         )
 
     _assert_payment_row_fixture_contract(
-        parser_module="ccas.parser.banks.cathay_v1",
         parser=CathayV1Parser(),
         page_texts=page_texts,
         update_total=update_total,
@@ -127,7 +119,6 @@ def test_esun_real_layout_payment_row_stays_stored_and_is_excluded_from_sum() ->
         )
 
     _assert_payment_row_fixture_contract(
-        parser_module="ccas.parser.banks.esun_v1",
         parser=EsunV1Parser(),
         page_texts=page_texts,
         update_total=update_total,
@@ -151,7 +142,6 @@ def test_taishin_fixture_payment_row_is_stored_and_excluded_from_sum() -> None:
         )
 
     _assert_payment_row_fixture_contract(
-        parser_module="ccas.parser.banks.taishin_v1",
         parser=TaishinV1Parser(),
         page_texts=page_texts,
         update_total=update_total,
@@ -181,7 +171,6 @@ def test_sinopac_fixture_payment_row_is_stored_and_excluded_from_sum() -> None:
         )
 
     _assert_payment_row_fixture_contract(
-        parser_module="ccas.parser.banks.sinopac_v1",
         parser=SinopacV1Parser(),
         page_texts=page_texts,
         update_total=update_total,

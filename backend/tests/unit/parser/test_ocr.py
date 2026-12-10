@@ -3,12 +3,14 @@
 Tests is_ocr_available() and extract_text_from_image() with mocked tesseract.
 """
 
+from contextlib import nullcontext
 from unittest.mock import MagicMock, patch
 
 import pytest
 from PIL import Image
 
 from ccas.parser import ocr
+from ccas.parser.pages import StatementPages
 
 pytestmark = pytest.mark.real_ocr_probe
 
@@ -126,23 +128,25 @@ class TestExtractTextFromImage:
 class TestExtractTextFromPdf:
     @patch("ccas.parser.ocr.is_ocr_available", return_value=False)
     def test_returns_empty_when_tesseract_is_unavailable(self, mock_avail, tmp_path):
-        with patch("pdfplumber.open") as open_pdf:
+        with patch("ccas.parser.ocr.open_statement_pages") as open_pages:
             assert ocr.extract_text_from_pdf(tmp_path / "scan.pdf") == ""
-        open_pdf.assert_not_called()
+        open_pages.assert_not_called()
 
     @patch("ccas.parser.ocr.is_ocr_available", return_value=True)
     def test_ocr_scanned_pages_in_order(self, mock_avail, tmp_path):
         page1 = MagicMock()
         page2 = MagicMock()
-        pdf = type("Pdf", (), {"pages": [page1, page2]})()
+        pages = StatementPages([page1, page2], "scan.pdf")
         with (
-            patch("pdfplumber.open") as open_pdf,
+            patch(
+                "ccas.parser.ocr.open_statement_pages",
+                return_value=nullcontext(pages),
+            ),
             patch(
                 "ccas.parser.ocr.extract_text_from_image",
                 side_effect=["page 1", " page 2 "],
             ),
         ):
-            open_pdf.return_value.__enter__.return_value = pdf
             assert ocr.extract_text_from_pdf(tmp_path / "scan.pdf") == "page 1\npage 2"
 
 

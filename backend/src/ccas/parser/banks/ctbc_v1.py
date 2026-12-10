@@ -11,14 +11,13 @@ from __future__ import annotations
 import logging
 import math
 import re
+from collections.abc import Sequence
 from datetime import date, timedelta
 
-import pdfplumber
-import pdfplumber.page
 from PIL import Image
 
 from ccas.parser.banks.ctbc.ocr_postprocess import normalize_ocr_merchant
-from ccas.parser.base import BankParser, ParseError, PdfInput
+from ccas.parser.base import BankParser, ParseError
 from ccas.parser.dates import (
     ROC_OFFSET,
     parse_labelled_closing_date,
@@ -26,6 +25,7 @@ from ccas.parser.dates import (
     parse_slash_date,
 )
 from ccas.parser.ocr import extract_text_from_image, is_ocr_available
+from ccas.parser.pages import StatementPage, StatementPages
 from ccas.parser.refund_utils import (
     is_refund_merchant,
     parse_amount_cell,
@@ -170,7 +170,7 @@ def _is_garbled(text: str) -> bool:
     return len(_RE_CID.findall(text)) > 5
 
 
-def _ocr_page_full(page: pdfplumber.page.Page) -> str:
+def _ocr_page_full(page: StatementPage) -> str:
     """OCR an entire page for identification / full-text extraction.
 
     Uses --psm 3 (auto page layout) at 300 dpi to handle older PDFs
@@ -223,43 +223,39 @@ class CtbcV1Parser(BankParser):
     bank_code = "CTBC"
     version = "v1"
 
-    def can_parse(self, pdf_path: PdfInput) -> bool:
+    def can_parse(self, pages: StatementPages) -> bool:
         """Check if PDF is a CTBC credit card statement."""
         try:
-            with pdfplumber.open(pdf_path) as pdf:
-                if not pdf.pages:
-                    return False
-                page = pdf.pages[0]
-                text = page.extract_text() or ""
-                if self._identify(text):
-                    return True
-                # Fallback: OCR page 1 for PDFs with garbled/embedded font encoding
-                if is_ocr_available():
-                    ocr_text = _ocr_page_full(page)
-                    return self._identify(ocr_text)
+            if not pages:
                 return False
+            page = pages[0]
+            text = page.text()
+            if self._identify(text):
+                return True
+            # Fallback: OCR page 1 for PDFs with garbled/embedded font encoding.
+            if is_ocr_available():
+                return self._identify(_ocr_page_full(page))
+            return False
         except Exception:
-            logger.debug("無法開啟 PDF: %s", pdf_path, exc_info=True)
+            logger.debug("無法讀取帳單頁面: %s", pages.source_name, exc_info=True)
             return False
 
-    def parse(self, pdf_path: PdfInput) -> ParseResult:
+    def parse(self, pages: StatementPages) -> ParseResult:
         """Parse CTBC statement PDF into structured result."""
-        with pdfplumber.open(pdf_path) as pdf:
-            pages = pdf.pages
-            summary_text = "\n".join(page.extract_text() or "" for page in pages)
-            billing_month, total_amount, due_date, due_date_estimated = (
-                self._extract_summary(pages, full_text=summary_text)
-            )
-            billing_year = int(billing_month.split("-")[0])
-            billing_month_num = int(billing_month.split("-")[1])
-            first_page_text = pages[0].extract_text() or ""
-            last_page_text = pages[-1].extract_text() or ""
-            min_payment = _extract_min_payment(
-                first_page_text, last_page_text, total_amount
-            )
-            transactions = self._extract_transactions(
-                pages, billing_year, billing_month_num
-            )
+        summary_text = "\n".join(page.text() for page in pages)
+        billing_month, total_amount, due_date, due_date_estimated = (
+            self._extract_summary(pages, full_text=summary_text)
+        )
+        billing_year = int(billing_month.split("-")[0])
+        billing_month_num = int(billing_month.split("-")[1])
+        first_page_text = pages[0].text()
+        last_page_text = pages[-1].text()
+        min_payment = _extract_min_payment(
+            first_page_text, last_page_text, total_amount
+        )
+        transactions = self._extract_transactions(
+            pages, billing_year, billing_month_num
+        )
 
         unreadable_merchant_count = sum(
             item.merchant == _UNREADABLE_MERCHANT_PLACEHOLDER for item in transactions
@@ -308,7 +304,7 @@ class CtbcV1Parser(BankParser):
         return has_keywords or has_roc_header
 
     def _extract_summary(
-        self, pages: list[pdfplumber.page.Page], *, full_text: str | None = None
+        self, pages: Sequence[StatementPage], *, full_text: str | None = None
     ) -> tuple[str, int, date, bool]:
         """Extract billing_month, total_amount, due_date, due_date_estimated.
 
@@ -321,9 +317,9 @@ class CtbcV1Parser(BankParser):
             ParseError: If any mandatory summary field is missing.
         """
         if full_text is None:
-            full_text = "\n".join(page.extract_text() or "" for page in pages)
-        first_page_text = pages[0].extract_text() or ""
-        last_page_text = pages[-1].extract_text() or ""
+            full_text = "\n".join(page.text() or "" for page in pages)
+        first_page_text = pages[0].text()
+        last_page_text = pages[-1].text()
 
         # Fallback: if font encoding is garbled, re-extract all pages via OCR
         if _is_garbled(full_text):
@@ -371,7 +367,7 @@ class CtbcV1Parser(BankParser):
 
     def _extract_transactions(
         self,
-        pages: list[pdfplumber.page.Page],
+        pages: Sequence[StatementPage],
         billing_year: int,
         billing_month_num: int = 0,
     ) -> tuple[TransactionItem, ...]:
@@ -443,14 +439,14 @@ def _extract_total_amount_labeled(text: str) -> int | None:
 
 
 def _extract_transactions_table(
-    pages: list[pdfplumber.page.Page],
+    pages: Sequence[StatementPage],
     billing_year: int,
     billing_month_num: int = 0,
 ) -> list[TransactionItem]:
     """Extract transactions from tables (labeled/test format)."""
     items: list[TransactionItem] = []
     for page in pages:
-        for table in page.extract_tables():
+        for table in page.tables():
             if not _is_transaction_table(table):
                 continue
             for row in table[1:]:
@@ -693,7 +689,7 @@ _MERCHANT_IMG_MIN_WIDTH = 30.0
 
 
 def _find_merchant_images(
-    page: pdfplumber.page.Page,
+    page: StatementPage,
 ) -> list[dict[str, float]]:
     """Find merchant name images in the transaction area.
 
@@ -702,17 +698,23 @@ def _find_merchant_images(
     """
     return sorted(
         [
-            img
+            {
+                "x0": float(img["x0"]),
+                "x1": float(img.get("x1", float(img["x0"]) + float(img["width"]))),
+                "width": float(img["width"]),
+                "top": img["top"],
+                "bottom": img["bottom"],
+            }
             for img in page.images
             if _MERCHANT_IMG_X0_MIN < float(img["x0"]) < _MERCHANT_IMG_X0_MAX
             and float(img["width"]) > _MERCHANT_IMG_MIN_WIDTH
         ],
-        key=lambda img: (float(img["top"]), float(img["x0"])),
+        key=lambda img: (img["top"], img["x0"]),
     )
 
 
 def _ocr_merchant_image(
-    page: pdfplumber.page.Page,
+    page: StatementPage,
     img_bbox: dict[str, float],
 ) -> str:
     """Crop a merchant image region and OCR it.
@@ -744,7 +746,7 @@ def _ocr_merchant_image(
 
 def _match_merchant_to_transaction(
     merchant_images: list[dict[str, float]],
-    page: pdfplumber.page.Page,
+    page: StatementPage,
     transaction_position: dict[str, float] | None,
     used_indices: set[int],
 ) -> str:
@@ -863,7 +865,7 @@ def _description_cell_bbox(
 
 
 def _scale_description_bbox(
-    page: pdfplumber.page.Page,
+    page: StatementPage,
     page_image: Image.Image,
     bbox: dict[str, float],
 ) -> tuple[int, int, int, int]:
@@ -904,7 +906,7 @@ def _ocr_description_cell(
 
 
 def _extract_transactions_roc(
-    pages: list[pdfplumber.page.Page],
+    pages: Sequence[StatementPage],
 ) -> list[TransactionItem]:
     """Extract transactions from text lines in ROC date format.
 
@@ -916,7 +918,7 @@ def _extract_transactions_roc(
     items: list[TransactionItem] = []
     cell_ocr_available = is_ocr_available()
     for page_number, page in enumerate(pages, start=1):
-        text = page.extract_text() or ""
+        text = page.text() or ""
         merchant_images = _find_merchant_images(page)
         used_indices: set[int] = set()
         matches = list(_RE_TRANSACTION_LINE_ROC.finditer(text))
@@ -1018,7 +1020,7 @@ def _extract_transactions_roc(
             ):
                 try:
                     if page_words is None:
-                        page_words = page.extract_words()
+                        page_words = page.words()
                     description_bbox = _description_cell_bbox(
                         page_words,
                         match,

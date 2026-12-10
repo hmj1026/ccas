@@ -91,7 +91,7 @@ apt-get install tesseract-ocr tesseract-ocr-chi-tra
 | sqlalchemy[asyncio] | ORM (async) |
 | alembic | DB migrations |
 | pydantic-settings | Environment config |
-| pdfplumber | PDF table extraction |
+| pdfplumber | PDF page adapter in `ccas.parser.pages.open_statement_pages()` (`parser/pages.py` is the only production module importing it) |
 | pikepdf | PDF decryption |
 | pytesseract | OCR fallback（依賴 tesseract system package） |
 | tabula-py | PDF table extraction (alt) |

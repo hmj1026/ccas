@@ -14,6 +14,8 @@ from fpdf import FPDF
 from ccas.parser.base import InMemoryPdf
 from ccas.parser.registry import registry
 
+from .conftest import can_parse_pdf, parse_pdf
+
 _COL_WIDTHS = [25, 25, 25, 60, 30]
 _TABLE_HEADERS = ["交易日", "入帳日", "卡號末四碼", "交易說明", "金額"]
 
@@ -169,19 +171,19 @@ class TestCathayV1PdfIntegration:
         parser = self._get_parser()
         pdf_path = _create_cathay_pdf(tmp_path / "cathay.pdf", cjk_font_path)
 
-        assert parser.can_parse(pdf_path) is True
+        assert can_parse_pdf(parser, pdf_path) is True
 
     def test_cannot_parse_non_cathay_pdf(self, tmp_path, cjk_font_path):
         parser = self._get_parser()
         pdf_path = _create_non_cathay_pdf(tmp_path / "ctbc.pdf", cjk_font_path)
 
-        assert parser.can_parse(pdf_path) is False
+        assert can_parse_pdf(parser, pdf_path) is False
 
     def test_parse_returns_valid_result(self, tmp_path, cjk_font_path):
         parser = self._get_parser()
         pdf_path = _create_cathay_pdf(tmp_path / "cathay.pdf", cjk_font_path)
 
-        result = parser.parse(pdf_path)
+        result = parse_pdf(parser, pdf_path)
 
         assert result.bank_code == "CATHAY"
         assert result.billing_month == "2026-03"
@@ -202,7 +204,7 @@ class TestCathayV1PdfIntegration:
             tmp_path / "cathay-bare-closing-date.pdf", cjk_font_path
         )
 
-        result = parser.parse(pdf_path)
+        result = parse_pdf(parser, pdf_path)
 
         assert result.billing_month == "2027-06"
         assert result.closing_date == date(2027, 6, 14)
@@ -219,8 +221,10 @@ class TestCathayV1PdfIntegration:
         parser = self._get_parser()
         pdf_path = _create_cathay_pdf(tmp_path / "cathay.pdf", cjk_font_path)
 
-        path_result = parser.parse(pdf_path)
-        memory_result = parser.parse(InMemoryPdf(pdf_path.read_bytes(), pdf_path.name))
+        path_result = parse_pdf(parser, pdf_path)
+        memory_result = parse_pdf(
+            parser, InMemoryPdf(pdf_path.read_bytes(), pdf_path.name)
+        )
 
         assert memory_result == path_result
 
@@ -230,7 +234,7 @@ class TestCathayV1PdfIntegration:
             tmp_path / "cathay_short_dates.pdf", cjk_font_path
         )
 
-        result = parser.parse(pdf_path)
+        result = parse_pdf(parser, pdf_path)
 
         assert result.billing_month == "2026-01"
         assert len(result.transactions) == 3
@@ -249,7 +253,7 @@ class TestCathayV1PdfIntegration:
             tmp_path / "cathay_multi.pdf", cjk_font_path
         )
 
-        result = parser.parse(pdf_path)
+        result = parse_pdf(parser, pdf_path)
 
         assert result.total_amount == 1630
         assert len(result.transactions) == 2
@@ -258,7 +262,7 @@ class TestCathayV1PdfIntegration:
         parser = self._get_parser()
         pdf_path = _create_cathay_pdf(tmp_path / "cathay.pdf", cjk_font_path)
 
-        result = parser.parse(pdf_path)
+        result = parse_pdf(parser, pdf_path)
 
         with pytest.raises(AttributeError):
             result.bank_code = "CHANGED"  # type: ignore[misc]

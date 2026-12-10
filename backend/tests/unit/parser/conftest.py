@@ -1,11 +1,15 @@
 """CTBC parser unit test fixtures."""
 
+from collections.abc import Sequence
 from datetime import date
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
+from ccas.parser.base import BankParser
+from ccas.parser.pages import StatementPage, StatementPages
 from ccas.parser.registry import registry
+from ccas.parser.result import ParseResult, TransactionItem
 
 # -- Registry isolation --
 
@@ -21,12 +25,92 @@ def _reset_registry():
 # -- Shared mock helpers --
 
 
-def make_mock_page(text: str, tables: list[list[list[str]]] | None = None):
-    """Create a mock pdfplumber Page with extract_text() and extract_tables()."""
-    page = MagicMock()
-    page.extract_text.return_value = text
-    page.extract_tables.return_value = tables or []
+def make_mock_page(
+    text: str,
+    tables: Sequence[Sequence[Sequence[str | None]]] | None = None,
+):
+    """Create a lightweight statement page backed by fixture text and tables."""
+    page = MagicMock(spec_set=StatementPage)
+    page.text.return_value = text
+    page.tables.return_value = tables or []
+    page.words.return_value = []
+    page.search.return_value = []
+    page.images = []
+    page.bbox = (0.0, 0.0, 595.0, 842.0)
     return page
+
+
+def make_statement_pages(*pages, source_name: str = "fixture.pdf"):
+    """Build a read-only page collection for parser interface tests."""
+    return StatementPages(pages, source_name)
+
+
+def parse_fixture_result(
+    parser: BankParser, pages: Sequence[StatementPage]
+) -> ParseResult:
+    """Run a page fixture through the public parser entry point."""
+    return parser.parse(
+        make_statement_pages(
+            *pages, source_name=f"{parser.bank_code.lower()}-fixture.pdf"
+        )
+    )
+
+
+def parse_fixture_summary(
+    parser: BankParser, pages: Sequence[StatementPage]
+) -> tuple[str, int, date]:
+    """Read summary fields from the public parse result for summary-focused tests."""
+    result = parse_fixture_result(parser, pages)
+    return result.billing_month, result.total_amount, result.due_date
+
+
+def parse_ctbc_fixture_summary(
+    parser: BankParser, pages: Sequence[StatementPage]
+) -> tuple[str, int, date, bool]:
+    """Read CTBC's estimated-date flag from the public parse result."""
+    result = parse_fixture_result(parser, pages)
+    return (
+        result.billing_month,
+        result.total_amount,
+        result.due_date,
+        result.due_date_estimated,
+    )
+
+
+def parse_fixture_transactions(
+    parser: BankParser,
+    pages: Sequence[StatementPage],
+    billing_year: int,
+    billing_month: int = 12,
+) -> tuple[TransactionItem, ...]:
+    """Exercise transaction fixtures through the public parse interface."""
+    billing_date = date(billing_year, billing_month, 1)
+    following_month = (
+        date(billing_year + 1, 1, 15)
+        if billing_month == 12
+        else date(billing_year, billing_month + 1, 15)
+    )
+    summary = (
+        f"{billing_date:%Y-%m}",
+        0,
+        following_month,
+        False,
+    )
+    summary_result = summary if parser.bank_code == "CTBC" else summary[:3]
+    with patch.object(parser, "_extract_summary", return_value=summary_result):
+        result = parse_fixture_result(parser, pages)
+    return result.transactions
+
+
+def parse_cathay_fixture_transactions(
+    pages: Sequence[StatementPage], billing_year: int, billing_month: int = 12
+) -> tuple[TransactionItem, ...]:
+    """Exercise Cathay text transaction fixtures through ``parse``."""
+    from ccas.parser.banks.cathay_v1 import CathayV1Parser
+
+    return parse_fixture_transactions(
+        CathayV1Parser(), pages, billing_year, billing_month
+    )
 
 
 # -- CTBC page text fixtures --

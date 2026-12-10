@@ -29,6 +29,7 @@ class TestIngestStage:
         db_session: AsyncSession,
         bank_config: BankConfig,
         staging_dir: str,
+        minimal_pdf_bytes: bytes,
         ingestion_settings_factory,
     ) -> None:
         from ccas.ingestor.gmail_client import GmailAttachmentMeta, GmailMessage
@@ -59,7 +60,10 @@ class TestIngestStage:
             patch("ccas.ingestor.job.load_credentials") as mock_creds,
             patch("ccas.ingestor.job.build_gmail_service") as mock_svc,
             patch("ccas.ingestor.job.search_messages", return_value=[fake_message]),
-            patch("ccas.ingestor.job.download_attachment", return_value=b"%PDF-fake"),
+            patch(
+                "ccas.ingestor.job.download_attachment",
+                return_value=minimal_pdf_bytes,
+            ),
             patch(
                 "ccas.ingestor.lifecycle.build_staged_path",
                 return_value=staged_file,
@@ -158,6 +162,8 @@ class TestParseStage:
 
         assert summary.parsed_count == 1
         assert summary.failed_count == 0
+        mock_parser.can_parse.assert_called_once()
+        mock_parser.parse.assert_called_once()
 
         await db_session.refresh(decrypted_attachment)
         assert decrypted_attachment.status == "parsed"

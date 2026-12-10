@@ -12,19 +12,20 @@ from __future__ import annotations
 
 import logging
 import threading
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import date
-from io import BytesIO
 from pathlib import Path
 from typing import Any, NamedTuple
 from unittest.mock import AsyncMock, MagicMock
 
-import pdfplumber
 import pytest
 from fpdf import FPDF
 
+import ccas.parser.intake as intake_module
 from ccas.parser.base import BankParser, ParseError, PdfInput
 from ccas.parser.intake import OcrFallbackResult, ParserIntake, ParseSummary
+from ccas.parser.pages import StatementPages
 from ccas.parser.registry import _ParserRegistry
 from ccas.parser.result import (
     ParseResult,
@@ -36,7 +37,34 @@ from ccas.storage.models import StagedAttachmentStatus
 from ccas.storage.paths import resolve_staged_path
 from ccas.storage.secrets import MasterKeyManager
 
+from .conftest import make_mock_page, make_statement_pages
+
 TEST_STAGING_DIR = "/tmp/test-staging-intake"
+
+
+@pytest.fixture(autouse=True)
+def _provide_statement_pages_for_fixture_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Use the real adapter for valid PDFs and fixture pages for fake bytes."""
+    real_open = intake_module.open_statement_pages
+
+    @contextmanager
+    def open_test_pages(pdf: PdfInput):
+        opened = False
+        try:
+            with real_open(pdf) as pages:
+                opened = True
+                yield pages
+        except Exception:
+            if opened:
+                raise
+            source_name = getattr(pdf, "name", Path(str(pdf)).name)
+            yield make_statement_pages(
+                make_mock_page("test parser fixture"), source_name=source_name
+            )
+
+    monkeypatch.setattr(intake_module, "open_statement_pages", open_test_pages)
 
 
 class FakeParser(BankParser):
@@ -49,10 +77,10 @@ class FakeParser(BankParser):
         self.version = version
         self._result = result
 
-    def can_parse(self, pdf_path: PdfInput) -> bool:
+    def can_parse(self, pages: StatementPages) -> bool:
         return True
 
-    def parse(self, pdf_path: PdfInput) -> ParseResult:
+    def parse(self, pages: StatementPages) -> ParseResult:
         assert self._result is not None
         return self._result
 
@@ -64,10 +92,10 @@ class FakeCannotParseParser(BankParser):
         self.bank_code = bank_code
         self.version = version
 
-    def can_parse(self, pdf_path: PdfInput) -> bool:
+    def can_parse(self, pages: StatementPages) -> bool:
         return False
 
-    def parse(self, pdf_path: PdfInput) -> ParseResult:
+    def parse(self, pages: StatementPages) -> ParseResult:
         raise ParseError("不應被呼叫")
 
 
@@ -78,10 +106,10 @@ class FakeZeroBalanceParser(BankParser):
         self.bank_code = bank_code
         self.version = version
 
-    def can_parse(self, pdf_path: PdfInput) -> bool:
+    def can_parse(self, pages: StatementPages) -> bool:
         return True
 
-    def parse(self, pdf_path: PdfInput) -> ParseResult:
+    def parse(self, pages: StatementPages) -> ParseResult:
         raise ParseError("zero-balance historical bill")
 
 
@@ -93,10 +121,10 @@ class SlowParser(BankParser):
         self.version = version
         self._release = release
 
-    def can_parse(self, pdf_path: PdfInput) -> bool:
+    def can_parse(self, pages: StatementPages) -> bool:
         return True
 
-    def parse(self, pdf_path: PdfInput) -> ParseResult:
+    def parse(self, pages: StatementPages) -> ParseResult:
         self._release.wait(timeout=5.0)
         return _make_parse_result()
 
@@ -113,6 +141,46 @@ def _make_parse_result(
             TransactionItem(trans_date=date(2026, 3, 1), merchant="星巴克", amount=150),
         ),
     )
+
+
+def test_try_parse_opens_once_and_shares_statement_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pages = make_statement_pages(make_mock_page("shared page"), source_name="bill.pdf")
+    result = _make_parse_result()
+    opened_inputs: list[PdfInput] = []
+    seen_pages: list[StatementPages] = []
+
+    @contextmanager
+    def open_pages(pdf: PdfInput):
+        opened_inputs.append(pdf)
+        yield pages
+
+    class RecordingParser(BankParser):
+        def __init__(self, bank_code: str, matches: bool) -> None:
+            self.bank_code = bank_code
+            self.version = "v1"
+            self.matches = matches
+
+        def can_parse(self, pages: StatementPages) -> bool:
+            seen_pages.append(pages)
+            return self.matches
+
+        def parse(self, pages: StatementPages) -> ParseResult:
+            seen_pages.append(pages)
+            return result
+
+    monkeypatch.setattr(intake_module, "open_statement_pages", open_pages)
+    success, parsed, error = intake_module._try_parse(
+        [RecordingParser("ESUN", False), RecordingParser("CTBC", True)],
+        Path("/tmp/bill.pdf"),
+    )
+
+    assert success is True
+    assert parsed is result
+    assert error == ""
+    assert len(opened_inputs) == 1
+    assert all(candidate_pages is pages for candidate_pages in seen_pages)
 
 
 class FakeOcrFallback:
@@ -271,13 +339,11 @@ async def test_legacy_and_encrypted_staged_pdfs_parse_to_the_same_result(
         def __init__(self) -> None:
             self.parsed_text: list[str] = []
 
-        def can_parse(self, pdf_path: Path | BytesIO) -> bool:
-            with pdfplumber.open(pdf_path) as pdf:
-                return "Synthetic statement layout" in pdf.pages[0].extract_text()
+        def can_parse(self, pages: StatementPages) -> bool:
+            return "Synthetic statement layout" in pages[0].text()
 
-        def parse(self, pdf_path: Path | BytesIO) -> ParseResult:
-            with pdfplumber.open(pdf_path) as pdf:
-                self.parsed_text.append(pdf.pages[0].extract_text())
+        def parse(self, pages: StatementPages) -> ParseResult:
+            self.parsed_text.append(pages[0].text())
             return _make_parse_result()
 
     parser = ContentParser()
@@ -753,11 +819,11 @@ class TestRun:
             bank_code = "CTBC"
             version = "v1"
 
-            def can_parse(self, pdf_path: PdfInput) -> bool:
+            def can_parse(self, pages: StatementPages) -> bool:
                 return True
 
-            def parse(self, pdf_path: PdfInput) -> ParseResult:
-                month = "03" if pdf_path.name == "a.pdf" else "04"
+            def parse(self, pages: StatementPages) -> ParseResult:
+                month = "03" if pages.source_name == "a.pdf" else "04"
                 return _make_parse_result(billing_month=f"2026-{month}")
 
         registry = _ParserRegistry()

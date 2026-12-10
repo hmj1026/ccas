@@ -8,12 +8,10 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Sequence
 from datetime import date
 
-import pdfplumber
-import pdfplumber.page
-
-from ccas.parser.base import BankParser, ParseError, PdfInput
+from ccas.parser.base import BankParser, ParseError
 from ccas.parser.dates import (
     ROC_OFFSET,
     parse_full_date_token,
@@ -21,6 +19,7 @@ from ccas.parser.dates import (
     parse_mmdd,
     parse_slash_date,
 )
+from ccas.parser.pages import StatementPage, StatementPages
 from ccas.parser.refund_utils import (
     is_refund_merchant,
     parse_amount_cell,
@@ -277,37 +276,34 @@ class CathayV1Parser(BankParser):
     bank_code = "CATHAY"
     version = "v1"
 
-    def can_parse(self, pdf_path: PdfInput) -> bool:
-        """Check if PDF is a Cathay United Bank credit card statement.
+    def can_parse(self, pages: StatementPages) -> bool:
+        """Check if this is a Cathay United Bank credit card statement.
 
         掃描全部頁面文字，因真實 PDF page 0 的收件人姓名常被 CID 字型遮蔽，
         導致「國泰世華」關鍵字僅出現在後續頁面。
         """
         try:
-            with pdfplumber.open(pdf_path) as pdf:
-                if not pdf.pages:
-                    return False
-                text = "\n".join(page.extract_text() or "" for page in pdf.pages)
-                return self._identify(text)
+            if not pages:
+                return False
+            text = "\n".join(page.text() for page in pages)
+            return self._identify(text)
         except Exception:
-            logger.debug("無法開啟 PDF: %s", pdf_path, exc_info=True)
+            logger.debug("無法讀取帳單頁面: %s", pages.source_name, exc_info=True)
             return False
 
-    def parse(self, pdf_path: PdfInput) -> ParseResult:
+    def parse(self, pages: StatementPages) -> ParseResult:
         """Parse Cathay United Bank statement PDF into structured result."""
-        with pdfplumber.open(pdf_path) as pdf:
-            pages = pdf.pages
-            page_texts = [page.extract_text() or "" for page in pages]
-            summary_text = "\n".join(page_texts)
-            page1_text = page_texts[0] if page_texts else ""
-            billing_month, total_amount, due_date = self._extract_summary(
-                pages, full_text=summary_text
-            )
-            billing_year = int(billing_month.split("-")[0])
-            billing_month_num = int(billing_month.split("-")[1])
-            transactions = self._extract_transactions(
-                pages, billing_year, billing_month_num
-            )
+        page_texts = [page.text() for page in pages]
+        summary_text = "\n".join(page_texts)
+        page1_text = page_texts[0] if page_texts else ""
+        billing_month, total_amount, due_date = self._extract_summary(
+            pages, full_text=summary_text
+        )
+        billing_year = int(billing_month.split("-")[0])
+        billing_month_num = int(billing_month.split("-")[1])
+        transactions = self._extract_transactions(
+            pages, billing_year, billing_month_num
+        )
 
         return ParseResult(
             bank_code=self.bank_code,
@@ -328,7 +324,7 @@ class CathayV1Parser(BankParser):
         )
 
     def _extract_summary(
-        self, pages: list[pdfplumber.page.Page], *, full_text: str | None = None
+        self, pages: Sequence[StatementPage], *, full_text: str | None = None
     ) -> tuple[str, int, date]:
         """Extract billing_month, total_amount, due_date from page text.
 
@@ -336,7 +332,7 @@ class CathayV1Parser(BankParser):
             ParseError: If any mandatory summary field is missing.
         """
         if full_text is None:
-            full_text = "\n".join(page.extract_text() or "" for page in pages)
+            full_text = "\n".join(page.text() or "" for page in pages)
 
         billing_month = self._extract_billing_month(full_text)
         if billing_month is None:
@@ -425,7 +421,7 @@ class CathayV1Parser(BankParser):
 
     def _extract_transactions(
         self,
-        pages: list[pdfplumber.page.Page],
+        pages: Sequence[StatementPage],
         billing_year: int,
         billing_month_num: int = 0,
     ) -> tuple[TransactionItem, ...]:
@@ -445,14 +441,14 @@ class CathayV1Parser(BankParser):
 
 
 def _extract_transactions_table(
-    pages: list[pdfplumber.page.Page],
+    pages: Sequence[StatementPage],
     billing_year: int,
     billing_month_num: int = 0,
 ) -> list[TransactionItem]:
     """Extract transactions from tables."""
     items: list[TransactionItem] = []
     for page in pages:
-        for table in page.extract_tables():
+        for table in page.tables():
             if not _is_transaction_table(table):
                 continue
             for row in table[1:]:
@@ -590,7 +586,7 @@ def _parse_transaction_row(
 
 
 def _extract_transactions_text(
-    pages: list[pdfplumber.page.Page],
+    pages: Sequence[StatementPage],
     billing_year: int,
     billing_month_num: int = 0,
 ) -> list[TransactionItem]:
@@ -609,7 +605,7 @@ def _extract_transactions_text(
     # Other short-date rows must retain the purchase layout's trailing currency
     # columns, so a numeric merchant suffix cannot be mistaken for a fee/card.
     for page_index, page in enumerate(pages, start=1):
-        raw_text = page.extract_text() or ""
+        raw_text = page.text() or ""
         text = _crop_transaction_section(raw_text)
         for line_index, line in enumerate(text.splitlines(), start=1):
             match = _RE_SHORT_DATE_PAYMENT_LINE.match(line)
@@ -641,7 +637,7 @@ def _extract_transactions_text(
 
     # Phase 1: full format across all pages.
     for page in pages:
-        raw_text = page.extract_text() or ""
+        raw_text = page.text() or ""
         text = _crop_transaction_section(raw_text)
         for match in _RE_TRANSACTION_LINE.finditer(text):
             item = _parse_text_transaction(match, billing_year, billing_month_num)
@@ -651,7 +647,7 @@ def _extract_transactions_text(
     # Phase 2: simple-format fallback only when full format found nothing.
     if not items:
         for page in pages:
-            raw_text = page.extract_text() or ""
+            raw_text = page.text() or ""
             text = _crop_transaction_section(raw_text)
             for match in _RE_TRANSACTION_LINE_SIMPLE.finditer(text):
                 item = _parse_simple_text_transaction(

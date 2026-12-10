@@ -8,6 +8,7 @@ from io import BytesIO
 from pathlib import Path
 
 from ccas.errors import ParseError as _CcasParseError
+from ccas.parser.pages import StatementPages
 from ccas.parser.result import ParseResult
 
 
@@ -42,24 +43,24 @@ class BankParser(ABC):
     version: str
 
     @abstractmethod
-    def can_parse(self, pdf_path: PdfInput) -> bool:
+    def can_parse(self, pages: StatementPages) -> bool:
         """判斷此 parser 是否能辨識並處理指定的 PDF 檔案。
 
         僅負責格式辨識，不執行完整解析或資料持久化。
 
         Args:
-            pdf_path: 已解密 PDF 的檔案路徑或記憶體串流。
+            pages: 已解密 PDF 的帳單頁面。
 
         Returns:
             True 表示此 parser 支援該格式。
         """
 
     @abstractmethod
-    def parse(self, pdf_path: PdfInput) -> ParseResult:
+    def parse(self, pages: StatementPages) -> ParseResult:
         """解析 PDF 並產出結構化帳單與交易資料。
 
         Args:
-            pdf_path: 已解密 PDF 的檔案路徑或記憶體串流。
+            pages: 已解密 PDF 的帳單頁面。
 
         Returns:
             包含帳單摘要與交易明細的 ParseResult。

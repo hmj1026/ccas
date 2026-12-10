@@ -5,14 +5,12 @@ using text fixtures, not real PDFs.
 """
 
 from datetime import date
-from pathlib import Path
 from typing import cast
-from unittest.mock import MagicMock, patch
 
-import pdfplumber.page
 import pytest
 
 from ccas.parser.base import ParseError
+from ccas.parser.pages import StatementPage
 
 from .conftest import (
     ESUN_FIRST_PAGE_TEXT,
@@ -31,6 +29,9 @@ from .conftest import (
     EXPECTED_ESUN_REAL_TOTAL_AMOUNT,
     EXPECTED_ESUN_TOTAL_AMOUNT,
     make_mock_page,
+    make_statement_pages,
+    parse_fixture_summary,
+    parse_fixture_transactions,
 )
 
 
@@ -61,13 +62,7 @@ ESUN_2026_OCT_REPORTER_TEXT = (
 
 
 def _parse_synthetic_text(parser, text: str):
-    mock_pdf = MagicMock()
-    mock_pdf.pages = [make_mock_page(text)]
-    mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-    mock_pdf.__exit__ = MagicMock(return_value=False)
-
-    with patch("pdfplumber.open", return_value=mock_pdf):
-        return parser.parse(Path("synthetic-esun.pdf"))
+    return parser.parse(make_statement_pages(make_mock_page(text)))
 
 
 # -- _identify tests --
@@ -76,19 +71,30 @@ def _parse_synthetic_text(parser, text: str):
 class TestIdentify:
     def test_identifies_esun_statement(self):
         parser = _make_parser()
-        assert parser._identify(ESUN_FIRST_PAGE_TEXT) is True
+        assert (
+            parser.can_parse(make_statement_pages(make_mock_page(ESUN_FIRST_PAGE_TEXT)))
+            is True
+        )
 
     def test_rejects_non_esun_statement(self):
         parser = _make_parser()
-        assert parser._identify(ESUN_NON_ESUN_PAGE_TEXT) is False
+        assert (
+            parser.can_parse(
+                make_statement_pages(make_mock_page(ESUN_NON_ESUN_PAGE_TEXT))
+            )
+            is False
+        )
 
     def test_rejects_empty_text(self):
         parser = _make_parser()
-        assert parser._identify("") is False
+        assert parser.can_parse(make_statement_pages(make_mock_page(""))) is False
 
     def test_rejects_partial_match(self):
         parser = _make_parser()
-        assert parser._identify("玉山銀行 一般服務") is False
+        assert (
+            parser.can_parse(make_statement_pages(make_mock_page("玉山銀行 一般服務")))
+            is False
+        )
 
 
 # -- _extract_summary tests --
@@ -99,7 +105,7 @@ class TestExtractSummary:
         parser = _make_parser()
         page = make_mock_page(ESUN_FIRST_PAGE_TEXT)
 
-        billing_month, total_amount, due_date = parser._extract_summary([page])
+        billing_month, total_amount, due_date = parse_fixture_summary(parser, [page])
 
         assert billing_month == EXPECTED_ESUN_BILLING_MONTH
         assert total_amount == EXPECTED_ESUN_TOTAL_AMOUNT
@@ -110,14 +116,14 @@ class TestExtractSummary:
         page = make_mock_page(ESUN_SUMMARY_MISSING_DUE_DATE_TEXT)
 
         with pytest.raises(ParseError, match="繳費截止日"):
-            parser._extract_summary([page])
+            parse_fixture_summary(parser, [page])
 
     def test_raises_on_missing_total_amount(self):
         parser = _make_parser()
         page = make_mock_page(ESUN_SUMMARY_MISSING_TOTAL_TEXT)
 
         with pytest.raises(ParseError, match="應繳總額"):
-            parser._extract_summary([page])
+            parse_fixture_summary(parser, [page])
 
     def test_raises_on_missing_billing_month(self):
         parser = _make_parser()
@@ -125,25 +131,23 @@ class TestExtractSummary:
         page = make_mock_page(text)
 
         with pytest.raises(ParseError, match="帳單月份"):
-            parser._extract_summary([page])
+            parse_fixture_summary(parser, [page])
 
 
 # -- _extract_transactions tests --
 
 
 class TestExtractTransactions:
-    def _make_pages_with_table(
-        self, rows: list[list[str]]
-    ) -> list[pdfplumber.page.Page]:
+    def _make_pages_with_table(self, rows: list[list[str]]) -> list[StatementPage]:
         table = [ESUN_TABLE_HEADER_ROW, *rows]
         page = make_mock_page("", tables=[table])
-        return cast(list[pdfplumber.page.Page], [page])
+        return cast(list[StatementPage], [page])
 
     def test_extracts_basic_transactions(self):
         parser = _make_parser()
         pages = self._make_pages_with_table(ESUN_TRANSACTION_ROWS)
 
-        txns = parser._extract_transactions(pages, 2026)
+        txns = parse_fixture_transactions(parser, pages, 2026, 3)
 
         assert len(txns) == 3
         assert txns[0].merchant == "全家便利商店"
@@ -156,7 +160,7 @@ class TestExtractTransactions:
         parser = _make_parser()
         pages = self._make_pages_with_table([ESUN_TRANSACTION_ROWS[1]])
 
-        txns = parser._extract_transactions(pages, 2026)
+        txns = parse_fixture_transactions(parser, pages, 2026, 3)
 
         assert len(txns) == 1
         assert txns[0].amount == 1280
@@ -165,8 +169,8 @@ class TestExtractTransactions:
         parser = _make_parser()
         page = make_mock_page("no table content")
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert txns == ()
@@ -176,7 +180,7 @@ class TestExtractTransactions:
         bad_row = ["03/01", "", "", "", "not-a-number"]
         pages = self._make_pages_with_table([bad_row])
 
-        txns = parser._extract_transactions(pages, 2026)
+        txns = parse_fixture_transactions(parser, pages, 2026, 3)
 
         assert len(txns) == 0
         assert "跳過" in caplog.text or "warning" in caplog.text.lower()
@@ -188,9 +192,8 @@ class TestExtractTransactions:
         page1 = make_mock_page("", tables=[table1])
         page2 = make_mock_page("", tables=[table2])
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page1, page2]),
-            2026,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page1, page2]), 2026, 3
         )
 
         assert len(txns) == 2
@@ -203,8 +206,8 @@ class TestExtractTransactions:
         table = [header, *rows]
         page = make_mock_page("", tables=[table])
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert len(txns) == 1
@@ -223,8 +226,8 @@ class TestExtractTransactions:
         )
         page = make_mock_page(text)
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert len(txns) == 2
@@ -238,8 +241,8 @@ class TestExtractTransactions:
         text = "2026/03/01  全家便利商店  350\n"
         page = make_mock_page(text)
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert len(txns) == 1
@@ -256,8 +259,8 @@ class TestExtractTransactions:
         text = "03/09 退款-某連鎖商店 TWD 500\n"
         page = make_mock_page(text)
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert len(txns) == 1
@@ -271,8 +274,8 @@ class TestExtractTransactions:
         table = [header, *rows]
         page = make_mock_page("", tables=[table])
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert len(txns) == 1
@@ -284,8 +287,8 @@ class TestExtractTransactions:
         text = "03/09 感謝您辦理本行自動轉帳繳款 TWD -10,615\n"
         page = make_mock_page(text)
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert len(txns) == 1
@@ -306,7 +309,7 @@ class TestRocDateSupport:
         )
         page = make_mock_page(text)
 
-        billing_month, _, _ = parser._extract_summary([page])
+        billing_month, _, _ = parse_fixture_summary(parser, [page])
 
         assert billing_month == "2026-03"
 
@@ -320,7 +323,7 @@ class TestRocDateSupport:
         )
         page = make_mock_page(text)
 
-        _, _, due_date = parser._extract_summary([page])
+        _, _, due_date = parse_fixture_summary(parser, [page])
 
         assert due_date == date(2026, 4, 15)
 
@@ -331,38 +334,22 @@ class TestRocDateSupport:
 class TestCanParse:
     def test_can_parse_returns_true_for_esun(self, tmp_path):
         parser = _make_parser()
-        pdf_path = tmp_path / "test.pdf"
 
-        with patch("pdfplumber.open") as mock_open:
-            mock_pdf = MagicMock()
-            mock_page = make_mock_page(ESUN_FIRST_PAGE_TEXT)
-            mock_pdf.pages = [mock_page]
-            mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-            mock_pdf.__exit__ = MagicMock(return_value=False)
-            mock_open.return_value = mock_pdf
-
-            assert parser.can_parse(pdf_path) is True
+        mock_page = make_mock_page(ESUN_FIRST_PAGE_TEXT)
+        assert parser.can_parse(make_statement_pages(mock_page)) is True
 
     def test_can_parse_returns_false_for_non_esun(self, tmp_path):
         parser = _make_parser()
-        pdf_path = tmp_path / "test.pdf"
 
-        with patch("pdfplumber.open") as mock_open:
-            mock_pdf = MagicMock()
-            mock_page = make_mock_page(ESUN_NON_ESUN_PAGE_TEXT)
-            mock_pdf.pages = [mock_page]
-            mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-            mock_pdf.__exit__ = MagicMock(return_value=False)
-            mock_open.return_value = mock_pdf
-
-            assert parser.can_parse(pdf_path) is False
+        mock_page = make_mock_page(ESUN_NON_ESUN_PAGE_TEXT)
+        assert parser.can_parse(make_statement_pages(mock_page)) is False
 
     def test_can_parse_returns_false_on_error(self, tmp_path):
         parser = _make_parser()
-        pdf_path = tmp_path / "corrupt.pdf"
 
-        with patch("pdfplumber.open", side_effect=Exception("corrupt")):
-            assert parser.can_parse(pdf_path) is False
+        mock_page = make_mock_page("")
+        mock_page.text.side_effect = Exception("page read failure")
+        assert parser.can_parse(make_statement_pages(mock_page)) is False
 
 
 # -- parse full flow test --
@@ -371,19 +358,11 @@ class TestCanParse:
 class TestParse:
     def test_parse_returns_complete_result(self, tmp_path):
         parser = _make_parser()
-        pdf_path = tmp_path / "test.pdf"
 
         table = [ESUN_TABLE_HEADER_ROW, *ESUN_TRANSACTION_ROWS]
         mock_page = make_mock_page(ESUN_FIRST_PAGE_TEXT, tables=[table])
 
-        with patch("pdfplumber.open") as mock_open:
-            mock_pdf = MagicMock()
-            mock_pdf.pages = [mock_page]
-            mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-            mock_pdf.__exit__ = MagicMock(return_value=False)
-            mock_open.return_value = mock_pdf
-
-            result = parser.parse(pdf_path)
+        result = parser.parse(make_statement_pages(mock_page))
 
         assert result.bank_code == "ESUN"
         assert result.billing_month == EXPECTED_ESUN_BILLING_MONTH
@@ -490,11 +469,13 @@ class TestRealPdfFormat:
         parser = _make_parser()
         # page 0 lacks "玉山銀行"; only last page has it
         combined = ESUN_REAL_PAGE0_TEXT + "\n" + ESUN_REAL_PAGE2_TEXT
-        assert parser._identify(combined) is True
+        assert parser.can_parse(make_statement_pages(make_mock_page(combined))) is True
 
     def test_identify_rejects_without_keywords(self):
         parser = _make_parser()
-        assert parser._identify("無關文字") is False
+        assert (
+            parser.can_parse(make_statement_pages(make_mock_page("無關文字"))) is False
+        )
 
     def test_extract_summary_roc_year_no_label(self):
         parser = _make_parser()
@@ -502,8 +483,8 @@ class TestRealPdfFormat:
         page1 = make_mock_page(ESUN_REAL_PAGE1_TEXT)
         page2 = make_mock_page(ESUN_REAL_PAGE2_TEXT)
 
-        billing_month, total_amount, due_date = parser._extract_summary(
-            cast(list[pdfplumber.page.Page], [page0, page1, page2])
+        billing_month, total_amount, due_date = parse_fixture_summary(
+            parser, cast(list[StatementPage], [page0, page1, page2])
         )
 
         assert billing_month == EXPECTED_ESUN_REAL_BILLING_MONTH
@@ -515,9 +496,8 @@ class TestRealPdfFormat:
         page0 = make_mock_page(ESUN_REAL_PAGE0_TEXT)
         page1 = make_mock_page(ESUN_REAL_PAGE1_TEXT)
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page0, page1]),
-            2026,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page0, page1]), 2026, 3
         )
 
         # Expect: refund -10615 + 2 consumption rows = 3 items
@@ -545,10 +525,8 @@ class TestIssue213TrailingMarkerAndJpySection:
         parser = _make_parser()
         page = make_mock_page(line)
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2025,
-            11,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2025, 11
         )
 
         assert [t.amount for t in txns] == [expected_amount]
@@ -567,10 +545,8 @@ class TestIssue213TrailingMarkerAndJpySection:
         )
         page = make_mock_page(page_text)
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2025,
-            11,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2025, 11
         )
 
         assert [t.amount for t in txns] == [404, 214, -16, 1705]
@@ -634,10 +610,8 @@ class TestIssue213TrailingMarkerAndJpySection:
         page = make_mock_page(page_text)
 
         with caplog.at_level("WARNING", logger="ccas.parser.banks.esun_v1"):
-            txns = parser._extract_transactions(
-                cast(list[pdfplumber.page.Page], [page]),
-                2025,
-                11,
+            txns = parse_fixture_transactions(
+                parser, cast(list[StatementPage], [page]), 2025, 11
             )
 
         assert [t.amount for t in txns] == [404]

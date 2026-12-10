@@ -8,18 +8,17 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Sequence
 from datetime import date
 
-import pdfplumber
-import pdfplumber.page
-
-from ccas.parser.base import BankParser, ParseError, PdfInput
+from ccas.parser.base import BankParser, ParseError
 from ccas.parser.dates import (
     ROC_OFFSET,
     parse_labelled_closing_date,
     parse_mmdd,
     parse_slash_date,
 )
+from ccas.parser.pages import StatementPage, StatementPages
 from ccas.parser.refund_utils import (
     REFUND_LINE_PREFIXES,
     is_refund_merchant,
@@ -172,31 +171,25 @@ class SinopacV1Parser(BankParser):
     bank_code = "SINOPAC"
     version = "v1"
 
-    def can_parse(self, pdf_path: PdfInput) -> bool:
+    def can_parse(self, pages: StatementPages) -> bool:
         """Check if PDF is a SinoPac credit card statement."""
         try:
-            with pdfplumber.open(pdf_path) as pdf:
-                if not pdf.pages:
-                    return False
-                text = pdf.pages[0].extract_text() or ""
-                return self._identify(text)
+            return bool(pages) and self._identify(pages[0].text())
         except Exception:
-            logger.debug("無法開啟 PDF: %s", pdf_path, exc_info=True)
+            logger.debug("無法讀取帳單頁面: %s", pages.source_name, exc_info=True)
             return False
 
-    def parse(self, pdf_path: PdfInput) -> ParseResult:
+    def parse(self, pages: StatementPages) -> ParseResult:
         """Parse SinoPac statement PDF into structured result."""
-        with pdfplumber.open(pdf_path) as pdf:
-            pages = pdf.pages
-            summary_text = "\n".join(page.extract_text() or "" for page in pages)
-            billing_month, total_amount, due_date = self._extract_summary(
-                pages, full_text=summary_text
-            )
-            billing_year = int(billing_month.split("-")[0])
-            billing_month_num = int(billing_month.split("-")[1])
-            transactions = self._extract_transactions(
-                pages, billing_year, billing_month_num
-            )
+        summary_text = "\n".join(page.text() for page in pages)
+        billing_month, total_amount, due_date = self._extract_summary(
+            pages, full_text=summary_text
+        )
+        billing_year = int(billing_month.split("-")[0])
+        billing_month_num = int(billing_month.split("-")[1])
+        transactions = self._extract_transactions(
+            pages, billing_year, billing_month_num
+        )
 
         return ParseResult(
             bank_code=self.bank_code,
@@ -213,7 +206,7 @@ class SinopacV1Parser(BankParser):
         return all(kw in text for kw in _SINOPAC_KEYWORDS)
 
     def _extract_summary(
-        self, pages: list[pdfplumber.page.Page], *, full_text: str | None = None
+        self, pages: Sequence[StatementPage], *, full_text: str | None = None
     ) -> tuple[str, int, date]:
         """Extract billing_month, total_amount, due_date from page text.
 
@@ -224,7 +217,7 @@ class SinopacV1Parser(BankParser):
                 and amount.
         """
         if full_text is None:
-            full_text = "\n".join(page.extract_text() or "" for page in pages)
+            full_text = "\n".join(page.text() or "" for page in pages)
 
         if _ZERO_BALANCE_MARKER in full_text:
             raise ParseError(
@@ -314,7 +307,7 @@ class SinopacV1Parser(BankParser):
 
     def _extract_transactions(
         self,
-        pages: list[pdfplumber.page.Page],
+        pages: Sequence[StatementPage],
         billing_year: int,
         billing_month_num: int = 0,
     ) -> tuple[TransactionItem, ...]:
@@ -334,14 +327,14 @@ class SinopacV1Parser(BankParser):
 
 
 def _extract_transactions_table(
-    pages: list[pdfplumber.page.Page],
+    pages: Sequence[StatementPage],
     billing_year: int,
     billing_month_num: int = 0,
 ) -> list[TransactionItem]:
     """Extract transactions from tables."""
     items: list[TransactionItem] = []
     for page in pages:
-        for table in page.extract_tables():
+        for table in page.tables():
             if not _is_transaction_table(table):
                 continue
             for row in table[1:]:
@@ -444,7 +437,7 @@ def _parse_transaction_row(
 
 
 def _extract_transactions_text(
-    pages: list[pdfplumber.page.Page],
+    pages: Sequence[StatementPage],
     billing_year: int,
     billing_month_num: int = 0,
 ) -> list[TransactionItem]:
@@ -476,7 +469,7 @@ def _extract_transactions_text(
         foreign_skipped = 0
 
     for page in pages:
-        text = page.extract_text() or ""
+        text = page.text() or ""
         for line in text.splitlines():
             stripped = line.strip()
             if stripped in _FOREIGN_CURRENCY_LABELS:
@@ -506,7 +499,7 @@ def _extract_transactions_text(
     # Tier 2: legacy full format (date date merchant amount).
     if not items:
         for page in pages:
-            text = page.extract_text() or ""
+            text = page.text() or ""
             for match in _RE_TRANSACTION_LINE.finditer(text):
                 item = _parse_text_transaction(match, billing_year, billing_month_num)
                 if item is not None:
@@ -515,7 +508,7 @@ def _extract_transactions_text(
     # Tier 3: legacy simple format (date merchant amount).
     if not items:
         for page in pages:
-            text = page.extract_text() or ""
+            text = page.text() or ""
             for match in _RE_TRANSACTION_LINE_SIMPLE.finditer(text):
                 item = _parse_simple_text_transaction(
                     match, billing_year, billing_month_num

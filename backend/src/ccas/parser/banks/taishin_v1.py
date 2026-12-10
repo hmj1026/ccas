@@ -8,19 +8,18 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Sequence
 from datetime import date
 
-import pdfplumber
-import pdfplumber.page
-
 from ccas.parser.banks.ctbc_v1 import _UNREADABLE_MERCHANT_PLACEHOLDER
-from ccas.parser.base import BankParser, ParseError, PdfInput
+from ccas.parser.base import BankParser, ParseError
 from ccas.parser.dates import (
     ROC_OFFSET,
     parse_labelled_closing_date,
     parse_mmdd,
     parse_slash_date,
 )
+from ccas.parser.pages import StatementPage, StatementPages
 from ccas.parser.refund_utils import (
     is_refund_merchant,
     parse_amount_cell,
@@ -208,35 +207,29 @@ class TaishinV1Parser(BankParser):
     bank_code = "TAISHIN"
     version = "v1"
 
-    def can_parse(self, pdf_path: PdfInput) -> bool:
+    def can_parse(self, pages: StatementPages) -> bool:
         """Check if PDF is a Taishin credit card statement."""
         try:
-            with pdfplumber.open(pdf_path) as pdf:
-                if not pdf.pages:
-                    return False
-                text = pdf.pages[0].extract_text() or ""
-                return self._identify(text)
+            return bool(pages) and self._identify(pages[0].text())
         except Exception:
-            logger.debug("無法開啟 PDF: %s", pdf_path, exc_info=True)
+            logger.debug("無法讀取帳單頁面: %s", pages.source_name, exc_info=True)
             return False
 
-    def parse(self, pdf_path: PdfInput) -> ParseResult:
+    def parse(self, pages: StatementPages) -> ParseResult:
         """Parse Taishin statement PDF into structured result."""
-        with pdfplumber.open(pdf_path) as pdf:
-            pages = pdf.pages
-            summary_text = "\n".join(page.extract_text() or "" for page in pages)
-            billing_month, total_amount, due_date = self._extract_summary(
-                pages, full_text=summary_text
-            )
-            billing_year = int(billing_month.split("-")[0])
-            billing_month_num = int(billing_month.split("-")[1])
-            closing_date = _extract_closing_date(summary_text)
-            transactions = self._extract_transactions(
-                pages,
-                billing_year,
-                billing_month_num,
-                closing_date=closing_date,
-            )
+        summary_text = "\n".join(page.text() for page in pages)
+        billing_month, total_amount, due_date = self._extract_summary(
+            pages, full_text=summary_text
+        )
+        billing_year = int(billing_month.split("-")[0])
+        billing_month_num = int(billing_month.split("-")[1])
+        closing_date = _extract_closing_date(summary_text)
+        transactions = self._extract_transactions(
+            pages,
+            billing_year,
+            billing_month_num,
+            closing_date=closing_date,
+        )
 
         return ParseResult(
             bank_code=self.bank_code,
@@ -253,7 +246,7 @@ class TaishinV1Parser(BankParser):
         return all(kw in text for kw in _TAISHIN_KEYWORDS)
 
     def _extract_summary(
-        self, pages: list[pdfplumber.page.Page], *, full_text: str | None = None
+        self, pages: Sequence[StatementPage], *, full_text: str | None = None
     ) -> tuple[str, int, date]:
         """Extract billing_month, total_amount, due_date from page text.
 
@@ -261,7 +254,7 @@ class TaishinV1Parser(BankParser):
             ParseError: If any mandatory summary field is missing.
         """
         if full_text is None:
-            full_text = "\n".join(page.extract_text() or "" for page in pages)
+            full_text = "\n".join(page.text() or "" for page in pages)
 
         billing_month = self._extract_billing_month(full_text)
         if billing_month is None:
@@ -326,7 +319,7 @@ class TaishinV1Parser(BankParser):
 
     def _extract_transactions(
         self,
-        pages: list[pdfplumber.page.Page],
+        pages: Sequence[StatementPage],
         billing_year: int,
         billing_month_num: int = 0,
         *,
@@ -354,14 +347,14 @@ class TaishinV1Parser(BankParser):
 
 
 def _extract_transactions_table(
-    pages: list[pdfplumber.page.Page],
+    pages: Sequence[StatementPage],
     billing_year: int,
     billing_month_num: int = 0,
 ) -> list[TransactionItem]:
     """Extract transactions from tables."""
     items: list[TransactionItem] = []
     for page in pages:
-        for table in page.extract_tables():
+        for table in page.tables():
             if not _is_transaction_table(table):
                 continue
             for row in table[1:]:
@@ -456,7 +449,7 @@ def _parse_transaction_row(
 
 
 def _extract_transactions_real(
-    pages: list[pdfplumber.page.Page],
+    pages: Sequence[StatementPage],
     billing_year: int,
     *,
     closing_date: date | None = None,
@@ -477,7 +470,7 @@ def _extract_transactions_real(
     items: list[TransactionItem] = []
     seen_interest = False
     for page_index, page in enumerate(pages):
-        text = page.extract_text() or ""
+        text = page.text() or ""
         current_card: str | None = None
         lines = [raw_line.strip() for raw_line in text.split("\n")]
         for line_index, line in enumerate(lines):
@@ -617,7 +610,7 @@ def _parse_taishin_real_transaction(
 
 
 def _extract_transactions_text(
-    pages: list[pdfplumber.page.Page],
+    pages: Sequence[StatementPage],
     billing_year: int,
     billing_month_num: int = 0,
 ) -> list[TransactionItem]:
@@ -628,7 +621,7 @@ def _extract_transactions_text(
     """
     items: list[TransactionItem] = []
     for page in pages:
-        text = page.extract_text() or ""
+        text = page.text() or ""
         for match in _RE_TRANSACTION_LINE.finditer(text):
             item = _parse_text_transaction(match, billing_year, billing_month_num)
             if item is not None:
@@ -636,7 +629,7 @@ def _extract_transactions_text(
 
     if not items:
         for page in pages:
-            text = page.extract_text() or ""
+            text = page.text() or ""
             for match in _RE_TRANSACTION_LINE_SIMPLE.finditer(text):
                 item = _parse_simple_text_transaction(
                     match, billing_year, billing_month_num

@@ -126,8 +126,11 @@ class TestParseFailureIsolation:
         mock_parser.version = "v1"
 
         call_count = 0
+        can_parse_count = 0
 
         def mock_can_parse(pdf_path):
+            nonlocal can_parse_count
+            can_parse_count += 1
             return True
 
         def mock_parse(pdf_path):
@@ -152,6 +155,8 @@ class TestParseFailureIsolation:
 
         assert summary.parsed_count == 1
         assert summary.failed_count == 1
+        assert can_parse_count == 2
+        assert call_count == 2
 
         await db_session.refresh(att_ok)
         await db_session.refresh(att_fail)
