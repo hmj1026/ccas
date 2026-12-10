@@ -356,8 +356,9 @@ uv run python -m ccas.pipeline --from parse --to classify
 
 唯讀 agent 查詢可使用 ccas-agent（或 python -m ccas.cli），支援 JSON 與 table 輸出。
 查詢命令共用 ccas.services 安全投影，不會輸出 secrets，也不提供 Agent 寫入工具。
-另有本機維護命令 `ccas-agent reclassify-transactions`，依目前銀行規則重算所有交易的
-`kind`，並以 JSON 回報各 kind 的變動筆數；它不受 `AGENT_WRITE_ENABLED` 控制。
+另有本機維護命令 `ccas-agent reclassify-transactions`，依目前銀行規則預覽所有交易的
+`kind` 變更，預設只回報 `old_kind -> new_kind` 各轉換筆數、不寫入資料庫；加上
+`--apply` 才會寫入，並回報相同的轉換筆數。它不受 `AGENT_WRITE_ENABLED` 控制。
 `AGENT_WRITE_ENABLED=true` 目前仍不會啟用 Agent 寫入工具。
 
 MCP tools：`list_bills`、`get_bill`、`query_transactions`、`get_payment_due`、

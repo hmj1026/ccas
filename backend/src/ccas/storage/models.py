@@ -124,7 +124,7 @@ class Transaction(Base):
     posting_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     merchant: Mapped[str] = mapped_column(Text, nullable=False)
     amount: Mapped[int] = mapped_column(Integer, nullable=False)
-    kind: Mapped[TransactionKind] = mapped_column(
+    kind: Mapped[str] = mapped_column(
         String(24),
         nullable=False,
         default=TransactionKind.SPENDING,

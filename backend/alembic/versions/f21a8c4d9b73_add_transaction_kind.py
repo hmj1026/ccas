@@ -10,6 +10,9 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 
 from alembic import op
+
+# This migration snapshots the rules available now; later rule changes should be
+# applied to existing rows with `reclassify-transactions --apply`.
 from ccas.shared.payment_rows import classify_transaction
 
 revision: str = "f21a8c4d9b73"
@@ -53,14 +56,30 @@ def upgrade() -> None:
             bills.c.bank_code,
             transactions.c.merchant,
             transactions.c.amount,
+            transactions.c.kind,
         ).join(bills, transactions.c.bill_id == bills.c.id)
-    )
+    ).all()
+    ids_by_kind: dict[str, list[int]] = {}
     for row in rows:
         kind = classify_transaction(row.bank_code, row.merchant, row.amount)
+        if row.kind != kind.value:
+            ids_by_kind.setdefault(kind.value, []).append(row.id)
+
+    row_id = sa.bindparam("_row_id")
+    new_kind = sa.bindparam("_new_kind")
+    update_kind = (
+        transactions.update()
+        .where(transactions.c.id == row_id)
+        .where(transactions.c.kind != new_kind)
+        .values(kind=new_kind)
+    )
+    for kind, transaction_ids in ids_by_kind.items():
         connection.execute(
-            transactions.update()
-            .where(transactions.c.id == row.id)
-            .values(kind=kind.value)
+            update_kind,
+            [
+                {"_row_id": transaction_id, "_new_kind": kind}
+                for transaction_id in transaction_ids
+            ],
         )
 
 

@@ -49,7 +49,7 @@ CCAS 是一個以 SQLite 為資料來源、以 Redis/RQ 執行非同步工作、
 | Pipeline CLI | `python -m ccas.pipeline` | 直接執行 pipeline；使用 `NoopProgressReporter`，不建立 `pipeline_runs` |
 | Scheduler | `python -m ccas.scheduler` | 每日觸發 pipeline、付款提醒、預算評估；每 30 秒寫 heartbeat |
 | Telegram bot | `python -m ccas.bot` | long polling、白名單指令、查詢與標記帳單已繳 |
-| Agent CLI | `ccas-agent` / `python -m ccas.cli` | 唯讀 agent 查詢，JSON/table 輸出；另提供本機 `reclassify-transactions` 維護命令 |
+| Agent CLI | `ccas-agent` / `python -m ccas.cli` | 唯讀 agent 查詢，JSON/table 輸出；本機 `reclassify-transactions` 預設預覽轉換筆數，僅 `--apply` 寫入 |
 | Agent MCP | `ccas-mcp` / `python -m ccas.mcp` 與 `ccas-mcp-http` / `python -m ccas.mcp.http` | stdio 與 loopback Streamable HTTP 共用 create_server()；HTTP 綁 127.0.0.1:8001 /mcp；serverInfo version 與 package metadata 同步；能力面為 6 個唯讀 tool + resources（`ccas://pipeline/status`、`ccas://payment-due`、template `ccas://bill/{bill_id}`）+ 2 個 prompt + argument completions |
 | Frontend | Vite dev / Nginx production | React Router、React Query、頁面與設定中心 |
 
@@ -186,7 +186,7 @@ metadata。Agent 只序列化安全 `payload`，不包含 PDF 路徑或可用性
 付款提醒的有效設定、到期判定與總覽頁橫幅由 `services/payment_reminders.py` 決定，
 每日排程與 `/api/reminders/*` 共用。
 
-Agent surfaces 共用 `ccas.services` 的安全投影；REST 提供 `/api/bills/payment-due` 與 `/api/pipeline/status`，Agent 查詢命令與 MCP tools 維持唯讀。`ccas-agent reclassify-transactions` 是獨立的本機維護命令，依目前規則重算交易性質。loopback Streamable HTTP MCP 只接受與 REST 相同來源的 Bearer API token，不接受儀表板 session cookie。Agent response DTO 的 datetime 在 JSON serialization boundary 統一輸出 UTC RFC3339 `Z`；`AGENT_WRITE_ENABLED` 預設為 false，且目前不會暴露任何 Agent 寫入工具。MCP 的 resources／prompts 與 tools 走同一組 service 投影，同樣唯讀；RFC 9728 protected resource metadata 一律不發布，舊 issuer 設定忽略並在非空時輸出固定棄用警告。現行 `2026-07-28` HTTP 協定為逐請求無 session；中斷後重建 SDK transport 並重新帶 Bearer（見 [`mcp-installation.md`](../mcp-installation.md)）。
+Agent surfaces 共用 `ccas.services` 的安全投影；REST 提供 `/api/bills/payment-due` 與 `/api/pipeline/status`，Agent 查詢命令與 MCP tools 維持唯讀。`ccas-agent reclassify-transactions` 是獨立的本機維護命令，預設只預覽依目前規則重新分類後的 `old_kind -> new_kind` 筆數，只有傳入 `--apply` 才會寫入交易性質。loopback Streamable HTTP MCP 只接受與 REST 相同來源的 Bearer API token，不接受儀表板 session cookie。Agent response DTO 的 datetime 在 JSON serialization boundary 統一輸出 UTC RFC3339 `Z`；`AGENT_WRITE_ENABLED` 預設為 false，且目前不會暴露任何 Agent 寫入工具。MCP 的 resources／prompts 與 tools 走同一組 service 投影，同樣唯讀；RFC 9728 protected resource metadata 一律不發布，舊 issuer 設定忽略並在非空時輸出固定棄用警告。現行 `2026-07-28` HTTP 協定為逐請求無 session；中斷後重建 SDK transport 並重新帶 Bearer（見 [`mcp-installation.md`](../mcp-installation.md)）。
 
 REST／MCP／CLI 的 Agent 查詢錯誤共用 `services/query_errors.py`：錯誤只能以封閉的 `QueryErrorKind` 建立，對外訊息由範本產生（唯一參數是 1–12 位數的呼叫端識別），`public_query_error()` 僅公開 code、message 與必要的 needs_human；非預期例外經 `public_unexpected_error()` 投影（REST 僅套用在 Agent 查詢路由的 `AgentQueryRoute`）。月份 query DTO 與 prompts 共用有效 ASCII `YYYY-MM` 驗證。`budget_status(month=...)`／CLI `budget-status --month` 增加指定帳單月份的 assessment，以目前設定（budget_basis=current_settings）評估帳單月份消費；current_period 仍獨立表示本月，未指定 month 時不輸出 assessment。REST 本月預算契約保持相容。
 

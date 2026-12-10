@@ -221,18 +221,7 @@ def test_cli_reclassifies_transactions_and_reports_changed_kinds(
 
     asyncio.run(seed())
 
-    result = _run_cli(db_path, tmp_path, ["reclassify-transactions"])
-    assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout) == {
-        "changed_by_kind": {
-            "spending": 1,
-            "payment": 1,
-            "installment_principal": 1,
-        },
-        "total_changed": 3,
-    }
-
-    async def read_kinds() -> list[TransactionKind]:
+    async def read_kinds() -> list[str]:
         engine = create_async_engine(_database_url(db_path))
         factory = async_sessionmaker(engine, class_=AsyncSession)
         async with factory() as session:
@@ -246,13 +235,35 @@ def test_cli_reclassifies_transactions_and_reports_changed_kinds(
         await engine.dispose()
         return kinds
 
+    original_kinds = [
+        TransactionKind.SPENDING,
+        TransactionKind.PAYMENT,
+        TransactionKind.PAYMENT,
+    ]
+    expected_changes = {
+        "changed_by_transition": {
+            "spending -> payment": 1,
+            "payment -> installment_principal": 1,
+            "payment -> spending": 1,
+        },
+        "total_changed": 3,
+    }
+
+    preview = _run_cli(db_path, tmp_path, ["reclassify-transactions"])
+    assert preview.returncode == 0, preview.stderr
+    assert json.loads(preview.stdout) == expected_changes
+    assert asyncio.run(read_kinds()) == original_kinds
+
+    apply = _run_cli(db_path, tmp_path, ["reclassify-transactions", "--apply"])
+    assert apply.returncode == 0, apply.stderr
+    assert json.loads(apply.stdout) == expected_changes
     assert asyncio.run(read_kinds()) == [
         TransactionKind.PAYMENT,
         TransactionKind.INSTALLMENT_PRINCIPAL,
         TransactionKind.SPENDING,
     ]
 
-    rerun = _run_cli(db_path, tmp_path, ["reclassify-transactions"])
+    rerun = _run_cli(db_path, tmp_path, ["reclassify-transactions", "--apply"])
     assert rerun.returncode == 0, rerun.stderr
     assert json.loads(rerun.stdout)["total_changed"] == 0
 
