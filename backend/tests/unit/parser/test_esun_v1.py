@@ -529,3 +529,96 @@ class TestRealPdfFormat:
         assert consumption_142.trans_date == date(2026, 2, 12)
         assert consumption_142.posting_date == date(2026, 2, 23)
         assert "某百貨分店" in consumption_142.merchant
+
+
+class TestIssue213TrailingMarkerAndJpySection:
+    @pytest.mark.parametrize(
+        ("line", "expected_amount"),
+        [
+            ("10/26 10/29 家樂福量販店－自助 TWD 404 A", 404),
+            ("11/17 11/20 優食－便當店 TWD 1,705 A", 1705),
+            ("11/01 11/05 連加＊商店甲 TWD 214", 214),
+            ("11/21 11/21 卡一般消費１％現金回饋 TWD -16", -16),
+        ],
+    )
+    def test_twd_row_with_optional_trailing_marker(self, line, expected_amount):
+        parser = _make_parser()
+        page = make_mock_page(line)
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2025,
+            11,
+        )
+
+        assert [t.amount for t in txns] == [expected_amount]
+
+    def test_twd_page_reconciles_in_order(self):
+        parser = _make_parser()
+        page_text = "\n".join(
+            [
+                "本期消費明細：",
+                "10/26 10/29 家樂福量販店－自助 TWD 404 A",
+                "11/01 11/05 連加＊商店甲 TWD 214",
+                "11/21 11/21 卡一般消費１％現金回饋 TWD -16",
+                "11/17 11/20 優食－便當店 TWD 1,705 A",
+                "本期合計： TWD 2,307",
+            ]
+        )
+        page = make_mock_page(page_text)
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]),
+            2025,
+            11,
+        )
+
+        assert [t.amount for t in txns] == [404, 214, -16, 1705]
+        assert sum(t.amount for t in txns) == 2307
+
+    def test_jpy_section_skipped_with_warning_and_twd_preserved(self, caplog):
+        parser = _make_parser()
+        text = "\n".join(
+            [
+                "玉山 信用卡帳單",
+                "這是您 114年11月 信用卡帳單",
+                "2025/12/07 7.88%",
+                "繳款幣別 上期未繳餘額 本期新增款項 本期應繳總金額 本期最低應繳金額",
+                "TWD 136 2,307 -63 0",
+                "JPY 0.00 6,000.00 6,000.00 6,000.00",
+                "上期應繳金額： TWD 136",
+                "本期消費明細：",
+                "10/26 10/29 家樂福量販店－自助 TWD 404 A",
+                "11/01 11/05 連加＊商店甲 TWD 214",
+                "11/21 11/21 卡一般消費１％現金回饋 TWD -16",
+                "11/17 11/20 優食－便當店 TWD 1,705 A",
+                "本期合計： TWD 2,307",
+                "本期應繳總金額： TWD -63",
+                "上期應繳金額： JPY 0.00",
+                "本期消費明細：",
+                (
+                    "11/06 11/13 SUICA KEITAIKESSAI JPN SHIBUYA-KU 11/11 "
+                    "JPY 1,000.00 JPY 1,000.00 A"
+                ),
+                (
+                    "11/06 11/13 SUICA KEITAIKESSAI JPN SHIBUYA-KU 11/11 "
+                    "JPY 5,000.00 JPY 5,000.00 A"
+                ),
+                "本期合計： JPY 6,000.00",
+                "本期應繳總金額： JPY 6,000.00",
+            ]
+        )
+
+        with caplog.at_level("WARNING", logger="ccas.parser.banks.esun_v1"):
+            result = _parse_synthetic_text(parser, text)
+
+        assert result.total_amount == -63
+        assert result.min_payment == 0
+        assert [t.amount for t in result.transactions] == [404, 214, -16, 1705]
+
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warnings) == 1
+        assert "JPY" in warnings[0]
+        assert "2" in warnings[0]
+        for forbidden in ("SUICA", "SHIBUYA", "1,000", "5,000", "6,000"):
+            assert forbidden not in warnings[0]

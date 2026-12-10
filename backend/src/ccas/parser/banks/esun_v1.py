@@ -49,12 +49,12 @@ _RE_ESUN_REAL_DUE_DATE = re.compile(
 )
 # Prefer "本期應繳總金額： TWD 26,920" on later pages (real format). The
 # first-pass regex is strict to avoid matching "本期最低應繳金額" header rows.
-_RE_TOTAL_AMOUNT_REAL = re.compile(r"本期應繳總金額[：:]?\s*(?:NT\$?|TWD)\s*([\d,]+)")
+_RE_TOTAL_AMOUNT_REAL = re.compile(r"本期應繳總金額[：:]?\s*(?:NT\$?|TWD)\s*(-?[\d,]+)")
 # Summary table fallback: currency, previous balance, new charges, total due,
 # minimum payment. The total due is the third amount following the currency.
 _RE_TOTAL_AMOUNT_REAL_TABLE = re.compile(
     r"繳款幣別\s+上期未繳餘額\s+本期新增款項\s+本期應繳總金額\s+本期最低應繳金額"
-    r"\s+TWD\s+-?[\d,]+\s+-?[\d,]+\s+([\d,]+)\s+[\d,]+"
+    r"\s+TWD\s+-?[\d,]+\s+-?[\d,]+\s+(-?[\d,]+)\s+-?[\d,]+"
 )
 # Real summary table: minimum payment is the fourth amount after the TWD marker.
 _RE_ESUN_MIN_PAYMENT = re.compile(
@@ -79,15 +79,22 @@ _RE_ROC_BILLING_MONTH = re.compile(r"(\d{2,3})\s*年\s*(\d{1,2})\s*月")
 
 _TRANSACTION_HEADER_KEYWORDS = ("交易日", "金額")
 
-# Real ESUN format: MM/DD MM/DD MERCHANT TWD AMOUNT
+# Real ESUN format: MM/DD MM/DD MERCHANT TWD AMOUNT [MARKER]
 _RE_ESUN_TXN_LINE = re.compile(
     r"^(\d{1,2}/\d{1,2})\s+(\d{1,2}/\d{1,2})\s+"
-    r"(.+?)(?:\s+TWD\s+[\d,]+)?\s+TWD\s+(-?[\d,]+)\s*$",
+    r"(.+?)(?:\s+TWD\s+[\d,]+)?\s+TWD\s+(-?[\d,]+)(?:\s+[A-Z])?\s*$",
     re.MULTILINE,
 )
 # Single-date refund/payment row (e.g. "03/09 感謝您辦理本行自動轉帳繳款！ TWD -10,615")
 _RE_ESUN_TXN_SINGLE_DATE = re.compile(
-    r"^(\d{1,2}/\d{1,2})\s+(.+?)\s+TWD\s+(-?[\d,]+)\s*$",
+    r"^(\d{1,2}/\d{1,2})\s+(.+?)\s+TWD\s+(-?[\d,]+)(?:\s+[A-Z])?\s*$",
+    re.MULTILINE,
+)
+# Foreign-currency ESUN transaction row (e.g. dual-currency card JPY section).
+# Intentionally skipped (not stored), but counted so we log a warning.
+_RE_ESUN_FOREIGN_TXN_LINE = re.compile(
+    r"^\d{1,2}/\d{1,2}(?:\s+\d{1,2}/\d{1,2})?\s+"
+    r".+?\s+([A-Z]{3})\s+-?[\d,]+(?:\.\d+)?(?:\s+[A-Z])?\s*$",
     re.MULTILINE,
 )
 
@@ -403,6 +410,7 @@ def _extract_transactions_text(
     older full-date patterns for synthetic/test fixtures.
     """
     items: list[TransactionItem] = []
+    skipped_foreign_counts: dict[str, int] = {}
     for page in pages:
         text = page.extract_text() or ""
         page_spans: list[tuple[int, int]] = []
@@ -421,6 +429,17 @@ def _extract_transactions_text(
             )
             if item is not None:
                 items.append(item)
+                page_spans.append(match.span())
+        for match in _RE_ESUN_FOREIGN_TXN_LINE.finditer(text):
+            if any(s <= match.start() < e for s, e in page_spans):
+                continue
+            currency = match.group(1)
+            if currency != "TWD":
+                skipped_foreign_counts[currency] = (
+                    skipped_foreign_counts.get(currency, 0) + 1
+                )
+    for currency, count in skipped_foreign_counts.items():
+        logger.warning("略過外幣 (%s) 交易明細區塊，共 %d 筆", currency, count)
     if items:
         return items
 
