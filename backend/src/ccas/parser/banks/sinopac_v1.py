@@ -83,7 +83,23 @@ _RE_SINOPAC_REAL_TXN = re.compile(
     re.MULTILINE,
 )
 
-_FOREIGN_CURRENCY_LABELS = frozenset({"美元", "日圓", "歐元", "英鎊", "澳幣", "人民幣"})
+_FOREIGN_CURRENCY_LABELS = frozenset(
+    {
+        "美元",
+        "日圓",
+        "歐元",
+        "英鎊",
+        "澳幣",
+        "人民幣",
+        "港幣",
+        "加幣",
+        "新加坡幣",
+        "紐幣",
+        "瑞士法郎",
+        "泰銖",
+        "韓元",
+    }
+)
 _FOREIGN_SECTION_END_MARKER = "您的正卡，本期應繳金額合計"
 _TWD_SECTION_LABEL = "臺幣"
 _RE_DATED_ROW_PREFIX = re.compile(r"^\d{1,2}/\d{1,2}\s+\d{1,2}/\d{1,2}\b")
@@ -485,8 +501,7 @@ def _extract_transactions_text(
                 )
                 if item is not None:
                     items.append(item)
-
-    _flush_foreign_warning()
+        _flush_foreign_warning()
 
     # Tier 2: legacy full format (date date merchant amount).
     if not items:

@@ -703,3 +703,53 @@ class TestForeignTrailersAndSections:
         assert len(warnings) == 1
         assert "日圓" in warnings[0].getMessage()
         assert "1" in warnings[0].getMessage()
+
+    @pytest.mark.parametrize(
+        "currency_label",
+        [
+            "美元",
+            "日圓",
+            "歐元",
+            "英鎊",
+            "澳幣",
+            "人民幣",
+            "港幣",
+            "加幣",
+            "新加坡幣",
+            "紐幣",
+            "瑞士法郎",
+            "泰銖",
+            "韓元",
+        ],
+    )
+    def test_all_foreign_currency_labels_skip_section(
+        self, currency_label: str, caplog
+    ):
+        parser = _make_parser()
+        text = (
+            f"{currency_label}\n"
+            "11/29 11/29 0305 SHOP FOREIGN 10.00\n"
+            "您的正卡，本期應繳金額合計 10.00\n"
+        )
+        with caplog.at_level("WARNING"):
+            txns = parser._extract_transactions(self._pages(text), 2026)
+
+        assert txns == ()
+        warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warnings) == 1
+        msg = warnings[0].getMessage()
+        assert currency_label in msg
+        assert "1" in msg
+
+    def test_foreign_section_ends_at_page_break(self):
+        parser = _make_parser()
+        page1 = make_mock_page("本期應繳金額摘要\n美元\n")
+        page2 = make_mock_page(
+            "03/10 03/17 3305 AMAZON CO JP 745 03/12 JPY3,716.000\n"
+            "03/10 03/17 3305 AMAZON CO JP 國外交易服務費 11\n"
+        )
+        pages = cast(list[pdfplumber.page.Page], [page1, page2])
+        txns = parser._extract_transactions(pages, 2026)
+
+        assert len(txns) == 2
+        assert [t.amount for t in txns] == [745, 11]
