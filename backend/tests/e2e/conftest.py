@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
+from fpdf import FPDF
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
@@ -59,7 +60,7 @@ async def bank_config(db_session: AsyncSession) -> BankConfig:
 
 @pytest.fixture(autouse=True)
 def staged_pdf_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Put a synthetic legacy-plaintext PDF behind every staged path the tests use.
+    """Put a valid one-page legacy-plaintext PDF behind each staged path.
 
     Parser intake now reads the staged file (decrypting in memory) before it calls
     a parser, so a staged path that exists only as a database string fails the
@@ -73,6 +74,7 @@ def staged_pdf_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "staging_dir", str(staging_root))
     monkeypatch.setattr(intake, "get_settings", lambda: settings)
 
+    pdf_bytes = _minimal_pdf_bytes()
     for relative in (
         "msg-001/statement.pdf",
         "msg-002/statement.pdf",
@@ -81,7 +83,20 @@ def staged_pdf_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ):
         path = staging_root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"%PDF-1.7 synthetic e2e fixture")
+        path.write_bytes(pdf_bytes)
+
+
+def _minimal_pdf_bytes() -> bytes:
+    """Build a real, blank PDF that the parser page adapter can open."""
+    pdf = FPDF()
+    pdf.add_page()
+    return bytes(pdf.output())
+
+
+@pytest.fixture
+def minimal_pdf_bytes() -> bytes:
+    """Provide a valid minimal PDF for staged ingestion fixture data."""
+    return _minimal_pdf_bytes()
 
 
 @pytest.fixture
