@@ -663,4 +663,98 @@ class TestParse:
         assert result.billing_month == FUBON_EXPECTED_BILLING_MONTH
         assert result.total_amount == FUBON_EXPECTED_TOTAL_AMOUNT
         assert result.due_date == FUBON_EXPECTED_DUE_DATE
+        assert result.min_payment is None
         assert len(result.transactions) == 3
+
+
+class TestMinPayment:
+    """Tests for min_payment extraction from FUBON summary block (#215)."""
+
+    _SUMMARY_HEADER = (
+        "前期應繳總額 - 繳(退)金額 - 本期調整金額 + 本期新增"
+        " = 本期應繳總額(註三) 最低應繳金額 結帳日循環信用本金(註二)"
+    )
+
+    def _parse_with_text(self, tmp_path, text: str):
+        parser = _make_parser()
+        pdf_path = tmp_path / "fubon.pdf"
+        table = [FUBON_TABLE_HEADER_ROW, *FUBON_TRANSACTION_ROWS]
+        mock_page = make_mock_page(text, tables=[table])
+
+        with patch("pdfplumber.open") as mock_open:
+            mock_pdf = MagicMock()
+            mock_pdf.pages = [mock_page]
+            mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
+            mock_pdf.__exit__ = MagicMock(return_value=False)
+            mock_open.return_value = mock_pdf
+
+            return parser.parse(pdf_path)
+
+    def test_extracts_min_payment_when_fifth_value_matches_total_amount(self, tmp_path):
+        text = (
+            "台北富邦銀行\n"
+            "信用卡帳單\n"
+            "帳單月份：2026年04月\n"
+            "繳費截止日：2026/04/24\n"
+            "本期應繳總額：NT$ 11,274\n"
+            f"{self._SUMMARY_HEADER}\n"
+            "3,793 3,793 0 11,274 11,274 1,128 0\n"
+        )
+
+        result = self._parse_with_text(tmp_path, text)
+
+        assert result.total_amount == 11274
+        assert result.min_payment == 1128
+
+    def test_returns_none_when_fifth_value_mismatches_total_amount(self, tmp_path):
+        text = (
+            "台北富邦銀行\n"
+            "信用卡帳單\n"
+            "帳單月份：2026年04月\n"
+            "繳費截止日：2026/04/24\n"
+            "本期應繳總額：NT$ 11,274\n"
+            f"{self._SUMMARY_HEADER}\n"
+            "3,793 3,793 0 11,274 10,000 1,128 0\n"
+        )
+
+        result = self._parse_with_text(tmp_path, text)
+
+        assert result.total_amount == 11274
+        assert result.min_payment is None
+
+    def test_returns_none_when_value_line_missing(self, tmp_path):
+        text = (
+            "台北富邦銀行\n"
+            "信用卡帳單\n"
+            "帳單月份：2026年04月\n"
+            "繳費截止日：2026/04/24\n"
+            "本期應繳總額：NT$ 11,274\n"
+            f"{self._SUMMARY_HEADER}\n"
+        )
+
+        result = self._parse_with_text(tmp_path, text)
+
+        assert result.total_amount == 11274
+        assert result.min_payment is None
+
+    def test_returns_none_when_fewer_than_six_numbers(self, tmp_path):
+        text = (
+            "台北富邦銀行\n"
+            "信用卡帳單\n"
+            "帳單月份：2026年04月\n"
+            "繳費截止日：2026/04/24\n"
+            "本期應繳總額：NT$ 11,274\n"
+            f"{self._SUMMARY_HEADER}\n"
+            "3,793 3,793 0 11,274 11,274\n"
+        )
+
+        result = self._parse_with_text(tmp_path, text)
+
+        assert result.total_amount == 11274
+        assert result.min_payment is None
+
+    def test_returns_none_when_no_header(self, tmp_path):
+        result = self._parse_with_text(tmp_path, FUBON_FIRST_PAGE_TEXT)
+
+        assert result.total_amount == FUBON_EXPECTED_TOTAL_AMOUNT
+        assert result.min_payment is None
