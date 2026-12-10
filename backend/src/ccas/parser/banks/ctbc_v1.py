@@ -70,11 +70,15 @@ _RE_LAST_PAGE_MINIMUM_PAIR = re.compile(
     r"\$[ \t]*(?P<minimum>\d[\d,]*)[ \t]*\([ \t]*\)"
 )
 _RE_TRANSACTION_LINE_ROC = re.compile(
-    r"(?P<trans_date>\d{3}/\d{2}/\d{2})\s+"
-    r"(?P<posting_date>\d{3}/\d{2}/\d{2})\s+"
-    r"(?:(?P<description>.*?)\s+)?"
-    r"(?P<amount>[\d,]+)\s+(?P<card_last4>\d{4})\s+"
-    r"(?P<currency>[A-Z]{2,4})"
+    r"(?P<trans_date>\d{3}/\d{2}/\d{2})[ \t]+"
+    r"(?P<posting_date>\d{3}/\d{2}/\d{2})[ \t]+"
+    r"(?:(?P<description>.+?)[ \t]+)??"
+    r"(?P<amount>-?[\d,]+)"
+    r"(?:[ \t]+(?P<card_last4>\d{4})"
+    r"(?:[ \t]+(?P<currency>[A-Z]{2,4})"
+    r"(?:[ \t]+[A-Z]{3}[ \t]+-?[\d,]+(?:\.\d+)?)?)?)?"
+    r"[ \t]*$",
+    re.MULTILINE,
 )
 
 # Garbled font detection: PDFs with embedded/non-unicode fonts produce (cid:N) tokens
@@ -900,7 +904,7 @@ def _extract_transactions_roc(
 ) -> list[TransactionItem]:
     """Extract transactions from text lines in ROC date format.
 
-    Pattern: 'YYY/MM/DD YYY/MM/DD [DESCRIPTION] AMOUNT CARD4 CURRENCY'.
+    Pattern: 'YYY/MM/DD YYY/MM/DD [DESCRIPTION] AMOUNT [CARD4 [CURRENCY]]'.
     Merchant names are extracted via OCR from embedded images when
     tesseract is available and inline text is absent; otherwise falls back
     to inline text or a visible placeholder when none is available.
@@ -1070,8 +1074,8 @@ def _parse_roc_transaction(
         py_, pm, pd = raw_posting.split("/")
         posting_date = _roc_to_date(int(py_), int(pm), int(pd))
 
-        # 退款保留為負數明細（與 refund_policy 一致）。ROC 行 regex 的金額僅含
-        # 數字，故負數化完全依 OCR 商戶名是否為退款措辭判定（-abs 防重複負數化）。
+        # 退款保留為負數明細（與 refund_policy 一致）。金額本身可能帶負號，
+        # 或依 OCR/內嵌商戶名是否為退款措辭判定（-abs 防重複負數化）。
         inline_merchant = (match.group("description") or "").strip()
         merchant_name = _normalize_merchant_or_placeholder(inline_merchant or merchant)
         amount = parse_amount_cell(raw_amount)

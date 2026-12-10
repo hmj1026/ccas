@@ -1419,6 +1419,94 @@ class TestExtractTransactionsRoc:
         assert txns[1].merchant == "統一超商"
 
 
+class TestExtractTransactionsRocIssue211:
+    """Issue #211: ROC rows with signed amounts or optional card/country columns."""
+
+    @pytest.mark.parametrize(
+        ("line", "expected_amount", "expected_merchant", "expected_card_last4"),
+        [
+            ("115/01/15 115/01/19 109 6713 TW", 109, None, "6713"),
+            ("115/01/17 115/01/19 -109 6713 TW", -109, None, "6713"),
+            (
+                "110/07/05 110/07/07 APPLE.COM/BILL -170 0813 IE TWD -170.00",
+                -170,
+                "APPLE.COM/BILL",
+                "0813",
+            ),
+            ("110/07/08 110/07/09 -153", -153, None, None),
+            ("113/04/10 113/04/10 1,800 3283", 1800, None, "3283"),
+            ("106/11/28 107/02/09 11,604", 11604, None, None),
+            ("107/01/12 107/01/17 A 59 6149 TW", 59, "A", "6149"),
+            (
+                "118/12/05 118/12/06 SHOP -1,234 9999 NL TWD -1,234.56",
+                -1234,
+                "SHOP",
+                "9999",
+            ),
+        ],
+    )
+    def test_parses_roc_transaction_shapes(
+        self,
+        line: str,
+        expected_amount: int,
+        expected_merchant: str | None,
+        expected_card_last4: str | None,
+    ):
+        parser = _make_parser()
+        page = make_mock_page(f"{line}\n")
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]), 2026
+        )
+
+        assert len(txns) == 1
+        assert txns[0].amount == expected_amount
+        assert txns[0].currency == "TWD"
+        assert txns[0].card_last4 == expected_card_last4
+        if expected_merchant is not None:
+            assert expected_merchant in txns[0].merchant
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "115/01/28 -177",
+            "115/02/10 177 3,401 0 177 109 +3,292",
+            "115/02/28 90156xx4758x 3,292",
+        ],
+    )
+    def test_ignores_single_date_and_summary_rows(self, line: str):
+        parser = _make_parser()
+        page = make_mock_page(f"{line}\n")
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]), 2026
+        )
+
+        assert txns == ()
+
+    def test_reconciles_statement_rows_with_summary_lines_in_order(self):
+        parser = _make_parser()
+        page = make_mock_page(
+            "\n".join(
+                [
+                    "115/02/10 177 3,401 0 177 109 +3,292",
+                    "115/01/28 -177",
+                    "115/01/15 115/01/19 54 6713 TW",
+                    "115/01/16 115/01/19 195 6713 TW",
+                    "115/01/17 115/01/19 -109 6713 TW",
+                    "113/04/10 113/04/10 1,800 3283",
+                    "115/02/28 90156xx4758x 3,292",
+                ]
+            )
+        )
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]), 2026
+        )
+
+        assert [txn.amount for txn in txns] == [54, 195, -109, 1800]
+
+
 class TestRefundNegation:
     """CTBC 退款 / 貸方明細應保留為負數（與 refund_policy 一致）。
 
