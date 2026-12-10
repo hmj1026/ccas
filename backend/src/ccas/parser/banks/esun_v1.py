@@ -79,15 +79,23 @@ _RE_ROC_BILLING_MONTH = re.compile(r"(\d{2,3})\s*年\s*(\d{1,2})\s*月")
 
 _TRANSACTION_HEADER_KEYWORDS = ("交易日", "金額")
 
-# Real ESUN format: MM/DD MM/DD MERCHANT TWD AMOUNT
+# Real ESUN format: MM/DD MM/DD MERCHANT TWD AMOUNT [MARKER]
 _RE_ESUN_TXN_LINE = re.compile(
     r"^(\d{1,2}/\d{1,2})\s+(\d{1,2}/\d{1,2})\s+"
-    r"(.+?)(?:\s+TWD\s+[\d,]+)?\s+TWD\s+(-?[\d,]+)\s*$",
+    r"(.+?)(?:\s+TWD\s+[\d,]+)?\s+TWD\s+(-?[\d,]+)(?:\s+[A-Z])?\s*$",
     re.MULTILINE,
 )
 # Single-date refund/payment row (e.g. "03/09 感謝您辦理本行自動轉帳繳款！ TWD -10,615")
 _RE_ESUN_TXN_SINGLE_DATE = re.compile(
-    r"^(\d{1,2}/\d{1,2})\s+(.+?)\s+TWD\s+(-?[\d,]+)\s*$",
+    r"^(\d{1,2}/\d{1,2})\s+(.+?)\s+TWD\s+(-?[\d,]+)(?:\s+[A-Z])?\s*$",
+    re.MULTILINE,
+)
+# Foreign-currency ESUN transaction row (e.g. dual-currency card JPY section).
+# Intentionally skipped (not stored), but counted so we log a warning.
+_RE_ESUN_FOREIGN_TXN_LINE = re.compile(
+    r"^\d{1,2}/\d{1,2}(?:\s+\d{1,2}/\d{1,2})?\s+"
+    r".+?\s+(JPY|USD|EUR|GBP|AUD|CNY|HKD|KRW|SGD|THB|CAD|NZD|CHF)"
+    r"\s+-?[\d,]+(?:\.\d+)?(?:\s+[A-Z])?\s*$",
     re.MULTILINE,
 )
 
@@ -403,6 +411,7 @@ def _extract_transactions_text(
     older full-date patterns for synthetic/test fixtures.
     """
     items: list[TransactionItem] = []
+    skipped_foreign_counts: dict[str, int] = {}
     for page in pages:
         text = page.extract_text() or ""
         page_spans: list[tuple[int, int]] = []
@@ -421,6 +430,16 @@ def _extract_transactions_text(
             )
             if item is not None:
                 items.append(item)
+                page_spans.append(match.span())
+        for match in _RE_ESUN_FOREIGN_TXN_LINE.finditer(text):
+            if any(s <= match.start() < e for s, e in page_spans):
+                continue
+            currency = match.group(1)
+            skipped_foreign_counts[currency] = (
+                skipped_foreign_counts.get(currency, 0) + 1
+            )
+    for currency, count in skipped_foreign_counts.items():
+        logger.warning("略過外幣 (%s) 交易明細區塊，共 %d 筆", currency, count)
     if items:
         return items
 
