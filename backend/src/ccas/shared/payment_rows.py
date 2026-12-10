@@ -31,8 +31,8 @@ _CATHAY_INSTALLMENT_PRINCIPAL_GLOB = "帳單分期 [0-9][0-9]/[0-9][0-9]"
 _CATHAY_INSTALLMENT_PRINCIPAL_RE = re.compile(r"帳單分期 [0-9]{2}/[0-9]{2}")
 _CTBC_INSTALLMENT_PRINCIPAL_EXACT_GLOB = "帳單分期"
 _CTBC_INSTALLMENT_PRINCIPAL_EXACT_RE = re.compile(r"帳單分期")
-_CTBC_INSTALLMENT_PRINCIPAL_PREFIX_GLOB = "帳單分期[!利]*"
-_CTBC_INSTALLMENT_PRINCIPAL_PREFIX_RE = re.compile(r"帳單分期[^利].*")
+_CTBC_INSTALLMENT_PRINCIPAL_PREFIX_GLOB = "帳單分期[^利]*"
+_CTBC_INSTALLMENT_PRINCIPAL_PREFIX_RE = re.compile(r"帳單分期[^利].*", re.DOTALL)
 
 PAYMENT_ROW_RULES: Final[Mapping[str, PaymentRowRule]] = MappingProxyType(
     {
