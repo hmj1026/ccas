@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 from datetime import date
-from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -48,24 +46,17 @@ from .conftest import (
     UBOT_REAL_SUMMARY_TEXT,
     UBOT_REAL_TRANSACTIONS_TEXT,
     make_mock_page,
+    make_statement_pages,
 )
 
 
 def _parse_with_texts(
     parser: BankParser,
     page_texts: tuple[str, ...],
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch | None = None,
 ) -> ParseResult:
-    mock_pdf = MagicMock()
-    mock_pdf.pages = [make_mock_page(text) for text in page_texts]
-    mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-    mock_pdf.__exit__ = MagicMock(return_value=False)
-
-    def open_pdf(_path: Path) -> MagicMock:
-        return mock_pdf
-
-    monkeypatch.setattr("pdfplumber.open", open_pdf)
-    return parser.parse(Path("synthetic-statement.pdf"))
+    pages = make_statement_pages(*(make_mock_page(text) for text in page_texts))
+    return parser.parse(pages)
 
 
 def _replace_page_texts(

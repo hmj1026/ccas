@@ -2,11 +2,8 @@
 
 import logging
 from datetime import date
-from pathlib import Path
 from typing import cast
-from unittest.mock import MagicMock, patch
 
-import pdfplumber.page
 import pytest
 
 from ccas.parser.banks.ctbc_v1 import _UNREADABLE_MERCHANT_PLACEHOLDER
@@ -14,19 +11,15 @@ from ccas.parser.banks.taishin_v1 import (
     TaishinV1Parser,
     _is_taishin_merchant_name_candidate,
 )
+from ccas.parser.pages import StatementPage
 
-from .conftest import make_mock_page
+from .conftest import make_mock_page, make_statement_pages
 
 
 def _parse_pages(*page_texts: str):
     parser = TaishinV1Parser()
-    mock_pdf = MagicMock()
-    mock_pdf.pages = [make_mock_page(text) for text in page_texts]
-    mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-    mock_pdf.__exit__ = MagicMock(return_value=False)
-
-    with patch("ccas.parser.banks.taishin_v1.pdfplumber.open", return_value=mock_pdf):
-        return parser.parse(Path("taishin-214-fixture.pdf"))
+    pages = make_statement_pages(*(make_mock_page(text) for text in page_texts))
+    return parser.parse(pages)
 
 
 _SUMMARY_HEADER = (
@@ -48,7 +41,7 @@ class TestTaishinV1Issue214Rows:
         )
 
         txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
+            cast(list[StatementPage], [page]),
             2024,
         )
 
@@ -63,7 +56,7 @@ class TestTaishinV1Issue214Rows:
         )
 
         txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
+            cast(list[StatementPage], [page]),
             2021,
         )
 
@@ -78,7 +71,7 @@ class TestTaishinV1Issue214Rows:
         )
 
         txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
+            cast(list[StatementPage], [page]),
             2023,
         )
 
@@ -98,7 +91,7 @@ class TestTaishinV1Issue214Rows:
         )
 
         txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
+            cast(list[StatementPage], [page]),
             2024,
         )
 
@@ -132,7 +125,7 @@ class TestTaishinV1Issue214Rows:
         )
 
         txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
+            cast(list[StatementPage], [page]),
             2025,
         )
 
@@ -185,7 +178,7 @@ class TestTaishinV1Issue214Rows:
 
         with caplog.at_level(logging.WARNING):
             txns = parser._extract_transactions(
-                cast(list[pdfplumber.page.Page], [page]),
+                cast(list[StatementPage], [page]),
                 2024,
             )
 
@@ -204,7 +197,7 @@ class TestTaishinV1Issue214Rows:
 
         with caplog.at_level(logging.WARNING):
             txns = parser._extract_transactions(
-                cast(list[pdfplumber.page.Page], [page]),
+                cast(list[StatementPage], [page]),
                 2024,
             )
 

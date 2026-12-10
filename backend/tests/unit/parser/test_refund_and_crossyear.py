@@ -13,12 +13,11 @@ from __future__ import annotations
 from datetime import date
 from typing import cast
 
-import pdfplumber.page
-
 from ccas.parser.banks.cathay_v1 import CathayV1Parser
 from ccas.parser.banks.ctbc_v1 import CtbcV1Parser
 from ccas.parser.banks.fubon_v1 import FubonV1Parser
 from ccas.parser.banks.taishin_v1 import TaishinV1Parser
+from ccas.parser.pages import StatementPage
 
 from .conftest import (
     CATHAY_TABLE_HEADER_ROW,
@@ -29,15 +28,13 @@ from .conftest import (
 )
 
 
-def _pages_with_table(
-    header: list[str], rows: list[list[str]]
-) -> list[pdfplumber.page.Page]:
+def _pages_with_table(header: list[str], rows: list[list[str]]) -> list[StatementPage]:
     table = [header, *rows]
-    return cast(list[pdfplumber.page.Page], [make_mock_page("", tables=[table])])
+    return cast(list[StatementPage], [make_mock_page("", tables=[table])])
 
 
-def _pages_with_text(text: str) -> list[pdfplumber.page.Page]:
-    return cast(list[pdfplumber.page.Page], [make_mock_page(text)])
+def _pages_with_text(text: str) -> list[StatementPage]:
+    return cast(list[StatementPage], [make_mock_page(text)])
 
 
 # -- Cathay total amount precision --

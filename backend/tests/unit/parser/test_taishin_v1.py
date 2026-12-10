@@ -7,9 +7,7 @@ using text fixtures, not real PDFs.
 import re
 from datetime import date
 from typing import cast
-from unittest.mock import MagicMock, patch
 
-import pdfplumber.page
 import pytest
 
 from ccas.parser.banks.ctbc_v1 import _UNREADABLE_MERCHANT_PLACEHOLDER
@@ -20,6 +18,7 @@ from ccas.parser.banks.taishin_v1 import (
     _parse_transaction_row,
 )
 from ccas.parser.base import ParseError
+from ccas.parser.pages import StatementPage
 
 from .conftest import (
     EXPECTED_TAISHIN_BILLING_MONTH,
@@ -37,6 +36,9 @@ from .conftest import (
     TAISHIN_TABLE_HEADER_ROW,
     TAISHIN_TRANSACTION_ROWS,
     make_mock_page,
+    make_statement_pages,
+    parse_fixture_summary,
+    parse_fixture_transactions,
 )
 
 _TAISHIN_REAL_TRANSACTION_ROW = re.compile(
@@ -68,9 +70,8 @@ def test_real_fixture_non_transaction_lines_are_not_merchant_text(line, position
         expected_merchant = "商家A"
     page = make_mock_page(text)
 
-    txns = parser._extract_transactions(
-        cast(list[pdfplumber.page.Page], [page]),
-        2025,
+    txns = parse_fixture_transactions(
+        parser, cast(list[StatementPage], [page]), 2025, 3
     )
 
     assert len(txns) == 1
@@ -115,19 +116,32 @@ def _make_parser():
 class TestIdentify:
     def test_identifies_taishin_statement(self):
         parser = _make_parser()
-        assert parser._identify(TAISHIN_FIRST_PAGE_TEXT) is True
+        assert (
+            parser.can_parse(
+                make_statement_pages(make_mock_page(TAISHIN_FIRST_PAGE_TEXT))
+            )
+            is True
+        )
 
     def test_rejects_non_taishin_statement(self):
         parser = _make_parser()
-        assert parser._identify(TAISHIN_NON_TAISHIN_PAGE_TEXT) is False
+        assert (
+            parser.can_parse(
+                make_statement_pages(make_mock_page(TAISHIN_NON_TAISHIN_PAGE_TEXT))
+            )
+            is False
+        )
 
     def test_rejects_empty_text(self):
         parser = _make_parser()
-        assert parser._identify("") is False
+        assert parser.can_parse(make_statement_pages(make_mock_page(""))) is False
 
     def test_rejects_partial_match(self):
         parser = _make_parser()
-        assert parser._identify("台新銀行 一般服務") is False
+        assert (
+            parser.can_parse(make_statement_pages(make_mock_page("台新銀行 一般服務")))
+            is False
+        )
 
 
 # -- _extract_summary tests --
@@ -138,7 +152,7 @@ class TestExtractSummary:
         parser = _make_parser()
         page = make_mock_page(TAISHIN_FIRST_PAGE_TEXT)
 
-        billing_month, total_amount, due_date = parser._extract_summary([page])
+        billing_month, total_amount, due_date = parse_fixture_summary(parser, [page])
 
         assert billing_month == EXPECTED_TAISHIN_BILLING_MONTH
         assert total_amount == EXPECTED_TAISHIN_TOTAL_AMOUNT
@@ -149,14 +163,14 @@ class TestExtractSummary:
         page = make_mock_page(TAISHIN_SUMMARY_MISSING_DUE_DATE_TEXT)
 
         with pytest.raises(ParseError, match="繳費截止日"):
-            parser._extract_summary([page])
+            parse_fixture_summary(parser, [page])
 
     def test_raises_on_missing_total_amount(self):
         parser = _make_parser()
         page = make_mock_page(TAISHIN_SUMMARY_MISSING_TOTAL_TEXT)
 
         with pytest.raises(ParseError, match="應繳總額"):
-            parser._extract_summary([page])
+            parse_fixture_summary(parser, [page])
 
     def test_raises_on_missing_billing_month(self):
         parser = _make_parser()
@@ -164,25 +178,23 @@ class TestExtractSummary:
         page = make_mock_page(text)
 
         with pytest.raises(ParseError, match="帳單月份"):
-            parser._extract_summary([page])
+            parse_fixture_summary(parser, [page])
 
 
 # -- _extract_transactions tests --
 
 
 class TestExtractTransactions:
-    def _make_pages_with_table(
-        self, rows: list[list[str]]
-    ) -> list[pdfplumber.page.Page]:
+    def _make_pages_with_table(self, rows: list[list[str]]) -> list[StatementPage]:
         table = [TAISHIN_TABLE_HEADER_ROW, *rows]
         page = make_mock_page("", tables=[table])
-        return cast(list[pdfplumber.page.Page], [page])
+        return cast(list[StatementPage], [page])
 
     def test_extracts_basic_transactions(self):
         parser = _make_parser()
         pages = self._make_pages_with_table(TAISHIN_TRANSACTION_ROWS)
 
-        txns = parser._extract_transactions(pages, 2026)
+        txns = parse_fixture_transactions(parser, pages, 2026, 3)
 
         assert len(txns) == 3
         assert txns[0].merchant == "全聯福利中心"
@@ -195,7 +207,7 @@ class TestExtractTransactions:
         parser = _make_parser()
         pages = self._make_pages_with_table([TAISHIN_TRANSACTION_ROWS[1]])
 
-        txns = parser._extract_transactions(pages, 2026)
+        txns = parse_fixture_transactions(parser, pages, 2026, 3)
 
         assert len(txns) == 1
         assert txns[0].amount == 2360
@@ -204,8 +216,8 @@ class TestExtractTransactions:
         parser = _make_parser()
         page = make_mock_page("no table content")
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert txns == ()
@@ -215,7 +227,7 @@ class TestExtractTransactions:
         bad_row = ["03/01", "", "", "", "not-a-number"]
         pages = self._make_pages_with_table([bad_row])
 
-        txns = parser._extract_transactions(pages, 2026)
+        txns = parse_fixture_transactions(parser, pages, 2026, 3)
 
         assert len(txns) == 0
         assert "跳過" in caplog.text or "warning" in caplog.text.lower()
@@ -227,9 +239,8 @@ class TestExtractTransactions:
         page1 = make_mock_page("", tables=[table1])
         page2 = make_mock_page("", tables=[table2])
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page1, page2]),
-            2026,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page1, page2]), 2026, 3
         )
 
         assert len(txns) == 2
@@ -241,38 +252,22 @@ class TestExtractTransactions:
 class TestCanParse:
     def test_can_parse_returns_true_for_taishin(self, tmp_path):
         parser = _make_parser()
-        pdf_path = tmp_path / "test.pdf"
 
-        with patch("pdfplumber.open") as mock_open:
-            mock_pdf = MagicMock()
-            mock_page = make_mock_page(TAISHIN_FIRST_PAGE_TEXT)
-            mock_pdf.pages = [mock_page]
-            mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-            mock_pdf.__exit__ = MagicMock(return_value=False)
-            mock_open.return_value = mock_pdf
-
-            assert parser.can_parse(pdf_path) is True
+        mock_page = make_mock_page(TAISHIN_FIRST_PAGE_TEXT)
+        assert parser.can_parse(make_statement_pages(mock_page)) is True
 
     def test_can_parse_returns_false_for_non_taishin(self, tmp_path):
         parser = _make_parser()
-        pdf_path = tmp_path / "test.pdf"
 
-        with patch("pdfplumber.open") as mock_open:
-            mock_pdf = MagicMock()
-            mock_page = make_mock_page(TAISHIN_NON_TAISHIN_PAGE_TEXT)
-            mock_pdf.pages = [mock_page]
-            mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-            mock_pdf.__exit__ = MagicMock(return_value=False)
-            mock_open.return_value = mock_pdf
-
-            assert parser.can_parse(pdf_path) is False
+        mock_page = make_mock_page(TAISHIN_NON_TAISHIN_PAGE_TEXT)
+        assert parser.can_parse(make_statement_pages(mock_page)) is False
 
     def test_can_parse_returns_false_on_error(self, tmp_path):
         parser = _make_parser()
-        pdf_path = tmp_path / "corrupt.pdf"
 
-        with patch("pdfplumber.open", side_effect=Exception("corrupt")):
-            assert parser.can_parse(pdf_path) is False
+        mock_page = make_mock_page("")
+        mock_page.text.side_effect = Exception("page read failure")
+        assert parser.can_parse(make_statement_pages(mock_page)) is False
 
 
 # -- parse full flow test --
@@ -281,19 +276,11 @@ class TestCanParse:
 class TestParse:
     def test_parse_returns_complete_result(self, tmp_path):
         parser = _make_parser()
-        pdf_path = tmp_path / "test.pdf"
 
         table = [TAISHIN_TABLE_HEADER_ROW, *TAISHIN_TRANSACTION_ROWS]
         mock_page = make_mock_page(TAISHIN_FIRST_PAGE_TEXT, tables=[table])
 
-        with patch("pdfplumber.open") as mock_open:
-            mock_pdf = MagicMock()
-            mock_pdf.pages = [mock_page]
-            mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-            mock_pdf.__exit__ = MagicMock(return_value=False)
-            mock_open.return_value = mock_pdf
-
-            result = parser.parse(pdf_path)
+        result = parser.parse(make_statement_pages(mock_page))
 
         assert result.bank_code == "TAISHIN"
         assert result.billing_month == EXPECTED_TAISHIN_BILLING_MONTH
@@ -303,6 +290,95 @@ class TestParse:
 
 
 # -- Real-format PDF tests (ROC year, text-based layout) --
+
+
+# -- Helper-function unit tests (added for branch coverage) --
+
+
+class TestCanParseEmptyPdf:
+    def test_returns_false_for_pdf_without_pages(self, tmp_path):
+        parser = _make_parser()
+
+        assert parser.can_parse(make_statement_pages()) is False
+
+
+class TestExtractTransactionsSkipNonTxnTable:
+    def test_skips_table_without_keywords(self):
+        parser = _make_parser()
+        page = make_mock_page("", tables=[[["欄位A", "欄位B"], ["1", "2"]]])
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
+        )
+        assert txns == ()
+
+
+class TestRealRocTextEdges:
+    """Edge branches inside _extract_transactions_real / _parse_taishin_real."""
+
+    def _pages(self, text: str) -> list[StatementPage]:
+        return cast(list[StatementPage], [make_mock_page(text)])
+
+    def test_real_refund_merchant_negated(self):
+        parser = _make_parser()
+        txns = parse_fixture_transactions(
+            parser, self._pages("109/01/03 109/01/03 退款－某商店 200\n"), 2020, 3
+        )
+        assert len(txns) == 1
+        assert txns[0].amount == -200
+
+    def test_real_invalid_trans_date_skipped(self):
+        parser = _make_parser()
+        txns = parse_fixture_transactions(
+            parser, self._pages("109/13/45 109/01/03 商店 100\n"), 2020, 3
+        )
+        assert txns == ()
+
+    def test_real_non_numeric_amount_skipped(self):
+        parser = _make_parser()
+        txns = parse_fixture_transactions(
+            parser, self._pages("109/01/03 109/01/03 商店 ,\n"), 2020, 3
+        )
+        assert txns == ()
+
+
+class TestLegacyTextTiers:
+    """Drive the legacy full / simple text fallbacks via _extract_transactions."""
+
+    def _pages(self, text: str) -> list[StatementPage]:
+        return cast(list[StatementPage], [make_mock_page(text)])
+
+    def test_full_format_with_refund(self):
+        parser = _make_parser()
+        text = (
+            "2026/03/01 2026/03/05 商店一 100\n2026/03/02 2026/03/06 退款－商店二 50\n"
+        )
+        txns = parse_fixture_transactions(parser, self._pages(text), 2026, 3)
+        assert len(txns) == 2
+        assert sorted(t.amount for t in txns) == [-50, 100]
+
+    def test_full_format_invalid_date_skipped(self):
+        parser = _make_parser()
+        txns = parse_fixture_transactions(
+            parser, self._pages("2026/13/45 2026/03/05 商店 100\n"), 2026, 3
+        )
+        assert txns == ()
+
+    def test_simple_format_with_refund(self):
+        parser = _make_parser()
+        text = "2026/03/01 商店一 100\n2026/03/02 退款－商店二 50\n"
+        txns = parse_fixture_transactions(parser, self._pages(text), 2026, 3)
+        assert len(txns) == 2
+        assert sorted(t.amount for t in txns) == [-50, 100]
+
+    def test_simple_format_invalid_date_skipped(self):
+        parser = _make_parser()
+        txns = parse_fixture_transactions(
+            parser, self._pages("2026/13/45 商店 100\n"), 2026, 3
+        )
+        assert txns == ()
+
+
+# internal seam
 
 
 class TestRealPdfFormat:
@@ -320,7 +396,7 @@ class TestRealPdfFormat:
         parser = _make_parser()
         page = make_mock_page(TAISHIN_REAL_SUMMARY_TEXT)
 
-        billing_month, total_amount, due_date = parser._extract_summary([page])
+        billing_month, total_amount, due_date = parse_fixture_summary(parser, [page])
 
         assert billing_month == EXPECTED_TAISHIN_REAL_BILLING_MONTH
         assert total_amount == EXPECTED_TAISHIN_REAL_TOTAL_AMOUNT
@@ -331,7 +407,7 @@ class TestRealPdfFormat:
         parser = _make_parser()
         page = make_mock_page(TAISHIN_REAL_SUMMARY_TEXT)
 
-        _, total_amount, _ = parser._extract_summary([page])
+        _, total_amount, _ = parse_fixture_summary(parser, [page])
 
         # 上期應繳總額 is 43,642; 本期累計應繳金額 is 35,366
         assert total_amount == 35366
@@ -341,9 +417,8 @@ class TestRealPdfFormat:
         parser = _make_parser()
         page = make_mock_page(TAISHIN_REAL_TRANSACTIONS_TEXT)
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2020,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2020, 3
         )
 
         # Expect: payment, instalment, gas, service fee, foreign, refund, apple
@@ -366,9 +441,8 @@ class TestRealPdfFormat:
         parser = _make_parser()
         page = make_mock_page("108/12/27 108/12/27 您的付款已收到，謝謝您！ -18,901\n")
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2020,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2020, 3
         )
 
         assert len(txns) == 1
@@ -384,9 +458,8 @@ class TestRealPdfFormat:
         )
         page = make_mock_page(text)
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2020,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2020, 3
         )
 
         assert len(txns) == 1
@@ -396,9 +469,8 @@ class TestRealPdfFormat:
         parser = _make_parser()
         page = make_mock_page("114/11/03 114/11/05 1,234 TW\n")
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2025,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2025, 3
         )
 
         assert len(txns) == 1
@@ -411,9 +483,8 @@ class TestRealPdfFormat:
         parser = _make_parser()
         page = make_mock_page("114/11/03 114/11/05 123\n114/11/04 114/11/06 -45 TW\n")
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2025,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2025, 3
         )
 
         assert len(txns) == 2
@@ -429,9 +500,8 @@ class TestRealPdfFormat:
             "御璽卡 (卡號末四碼:5678)\n114/11/03 114/11/05 1,234 TW\n"
         )
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2025,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2025, 3
         )
 
         assert len(txns) == 1
@@ -444,9 +514,8 @@ class TestRealPdfFormat:
             "114/11/03 114/11/05 SHOP123 123 TW\n114/11/04 114/11/06 1,234 TW\n"
         )
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2025,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2025, 3
         )
 
         assert len(txns) == 2
@@ -469,9 +538,8 @@ class TestRealPdfFormat:
             "114/11/03 114/11/04 商家D 99 TW\n"
         )
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2025,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2025, 3
         )
 
         assert len(txns) == 4
@@ -494,9 +562,8 @@ class TestRealPdfFormat:
             "114/10/28 114/10/30 商家G 500 TW\n"
         )
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2025,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2025, 3
         )
 
         assert len(txns) == 2
@@ -516,9 +583,8 @@ class TestRealPdfFormat:
             "本期累計應繳金額 999\n"
         )
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2025,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2025, 3
         )
 
         assert len(txns) == 3
@@ -529,9 +595,8 @@ class TestRealPdfFormat:
         parser = _make_parser()
         page = make_mock_page("商家A\n114/10/01 114/10/01 100 TW\nTAIPEI\n商家B\n")
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2025,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2025, 3
         )
 
         assert len(txns) == 1
@@ -544,9 +609,8 @@ class TestRealPdfFormat:
             "商家A\n114/10/01 114/10/01 100 TW\n商家B\n114/10/02 114/10/02 200 TW\n"
         )
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2025,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2025, 3
         )
 
         assert len(txns) == 2
@@ -562,9 +626,8 @@ class TestRealPdfFormat:
             "114/10/28 114/10/29 123 TW\n"
         )
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2025,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2025, 3
         )
 
         assert len(txns) == 2
@@ -579,9 +642,8 @@ class TestRealPdfFormat:
             "114/10/03 114/10/04 商家B 200 TW\n"
         )
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2025,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2025, 3
         )
 
         assert len(txns) == 2
@@ -593,9 +655,8 @@ class TestRealPdfFormat:
         parser = _make_parser()
         page = make_mock_page(f"{label}\n114/10/01 114/10/01 100 TW\n")
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2025,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2025, 3
         )
 
         assert len(txns) == 1
@@ -607,9 +668,8 @@ class TestRealPdfFormat:
         parser = _make_parser()
         page = make_mock_page(f"商家A\n114/10/01 114/10/01 100 TW\n{label}\n")
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2025,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2025, 3
         )
 
         assert len(txns) == 1
@@ -631,9 +691,8 @@ class TestRealPdfFormat:
         parser = _make_parser()
         page = make_mock_page(f"{header}\n114/10/01 114/10/01 100 TW\n")
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2025,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2025, 3
         )
 
         assert len(txns) == 1
@@ -645,9 +704,8 @@ class TestRealPdfFormat:
         parser = _make_parser()
         page = make_mock_page("台新銀行自動扣繳\n115/10/27 115/10/27 -9,999\n")
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2026,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert len(txns) == 1
@@ -658,9 +716,8 @@ class TestRealPdfFormat:
         parser = _make_parser()
         page = make_mock_page("台新銀行\n115/10/27 115/10/27 999\n")
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2026,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert len(txns) == 1
@@ -670,9 +727,8 @@ class TestRealPdfFormat:
         parser = _make_parser()
         page = make_mock_page("循環信用利息 322\n114/10/01 114/10/01 100 TW\nTAIPEI\n")
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2025,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2025, 3
         )
 
         assert len(txns) == 1
@@ -682,9 +738,8 @@ class TestRealPdfFormat:
         parser = _make_parser()
         page = make_mock_page("商家 101\n114/10/01 114/10/01 100 TW\n")
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2025,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2025, 3
         )
 
         assert len(txns) == 1
@@ -702,9 +757,8 @@ class TestRealPdfFormat:
             "114/10/02 114/10/02 200 TW\n"
         )
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2025,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2025, 3
         )
 
         assert len(txns) == 2
@@ -724,9 +778,8 @@ class TestRealPdfFormat:
             "114/10/03 114/10/03 300 TW\n"
         )
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2025,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2025, 3
         )
 
         assert len(txns) == 3
@@ -736,9 +789,6 @@ class TestRealPdfFormat:
             _UNREADABLE_MERCHANT_PLACEHOLDER,
         ]
         assert [txn.amount for txn in txns] == [100, 200, 300]
-
-
-# -- Helper-function unit tests (added for branch coverage) --
 
 
 class TestParseDateHelper:
@@ -770,34 +820,9 @@ class TestParseMmddNoMatch:
         assert _parse_mmdd("not-a-date", 2026) is None
 
 
-class TestCanParseEmptyPdf:
-    def test_returns_false_for_pdf_without_pages(self, tmp_path):
-        parser = _make_parser()
-        pdf_path = tmp_path / "empty.pdf"
-
-        with patch("pdfplumber.open") as mock_open:
-            mock_pdf = MagicMock()
-            mock_pdf.pages = []
-            mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-            mock_pdf.__exit__ = MagicMock(return_value=False)
-            mock_open.return_value = mock_pdf
-
-            assert parser.can_parse(pdf_path) is False
-
-
 class TestIsTransactionTable:
     def test_empty_table_returns_false(self):
         assert _is_transaction_table([]) is False
-
-
-class TestExtractTransactionsSkipNonTxnTable:
-    def test_skips_table_without_keywords(self):
-        parser = _make_parser()
-        page = make_mock_page("", tables=[[["欄位A", "欄位B"], ["1", "2"]]])
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
-        )
-        assert txns == ()
 
 
 class TestParseTransactionRow:
@@ -840,67 +865,3 @@ class TestParseTransactionRow:
 
     def test_too_few_columns_returns_none(self):
         assert _parse_transaction_row(["03/03", "100"], 2026) is None
-
-
-class TestRealRocTextEdges:
-    """Edge branches inside _extract_transactions_real / _parse_taishin_real."""
-
-    def _pages(self, text: str) -> list[pdfplumber.page.Page]:
-        return cast(list[pdfplumber.page.Page], [make_mock_page(text)])
-
-    def test_real_refund_merchant_negated(self):
-        parser = _make_parser()
-        txns = parser._extract_transactions(
-            self._pages("109/01/03 109/01/03 退款－某商店 200\n"), 2020
-        )
-        assert len(txns) == 1
-        assert txns[0].amount == -200
-
-    def test_real_invalid_trans_date_skipped(self):
-        parser = _make_parser()
-        txns = parser._extract_transactions(
-            self._pages("109/13/45 109/01/03 商店 100\n"), 2020
-        )
-        assert txns == ()
-
-    def test_real_non_numeric_amount_skipped(self):
-        parser = _make_parser()
-        txns = parser._extract_transactions(
-            self._pages("109/01/03 109/01/03 商店 ,\n"), 2020
-        )
-        assert txns == ()
-
-
-class TestLegacyTextTiers:
-    """Drive the legacy full / simple text fallbacks via _extract_transactions."""
-
-    def _pages(self, text: str) -> list[pdfplumber.page.Page]:
-        return cast(list[pdfplumber.page.Page], [make_mock_page(text)])
-
-    def test_full_format_with_refund(self):
-        parser = _make_parser()
-        text = (
-            "2026/03/01 2026/03/05 商店一 100\n2026/03/02 2026/03/06 退款－商店二 50\n"
-        )
-        txns = parser._extract_transactions(self._pages(text), 2026)
-        assert len(txns) == 2
-        assert sorted(t.amount for t in txns) == [-50, 100]
-
-    def test_full_format_invalid_date_skipped(self):
-        parser = _make_parser()
-        txns = parser._extract_transactions(
-            self._pages("2026/13/45 2026/03/05 商店 100\n"), 2026
-        )
-        assert txns == ()
-
-    def test_simple_format_with_refund(self):
-        parser = _make_parser()
-        text = "2026/03/01 商店一 100\n2026/03/02 退款－商店二 50\n"
-        txns = parser._extract_transactions(self._pages(text), 2026)
-        assert len(txns) == 2
-        assert sorted(t.amount for t in txns) == [-50, 100]
-
-    def test_simple_format_invalid_date_skipped(self):
-        parser = _make_parser()
-        txns = parser._extract_transactions(self._pages("2026/13/45 商店 100\n"), 2026)
-        assert txns == ()

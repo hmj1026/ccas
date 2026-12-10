@@ -7,16 +7,14 @@ using text fixtures, not real PDFs.
 import logging
 from datetime import date
 from typing import cast
-from unittest.mock import MagicMock, patch
 
-import pdfplumber.page
 import pytest
 
 from ccas.parser.banks.cathay_v1 import (
     _extract_closing_date,
-    _extract_transactions_text,
 )
 from ccas.parser.base import ParseError
+from ccas.parser.pages import StatementPage
 
 from .conftest import (
     CATHAY_FIRST_PAGE_TEXT,
@@ -46,6 +44,10 @@ from .conftest import (
     EXPECTED_CATHAY_REAL_OLD_TOTAL,
     EXPECTED_CATHAY_TOTAL_AMOUNT,
     make_mock_page,
+    make_statement_pages,
+    parse_cathay_fixture_transactions,
+    parse_fixture_summary,
+    parse_fixture_transactions,
 )
 
 
@@ -54,6 +56,807 @@ def _make_parser():
     from ccas.parser.banks.cathay_v1 import CathayV1Parser
 
     return CathayV1Parser()
+
+
+# -- _identify tests --
+
+
+class TestIdentify:
+    def test_identifies_cathay_statement(self):
+        parser = _make_parser()
+        assert (
+            parser.can_parse(
+                make_statement_pages(make_mock_page(CATHAY_FIRST_PAGE_TEXT))
+            )
+            is True
+        )
+
+    def test_rejects_non_cathay_statement(self):
+        parser = _make_parser()
+        assert (
+            parser.can_parse(
+                make_statement_pages(make_mock_page(CATHAY_NON_CATHAY_PAGE_TEXT))
+            )
+            is False
+        )
+
+    def test_rejects_empty_text(self):
+        parser = _make_parser()
+        assert parser.can_parse(make_statement_pages(make_mock_page(""))) is False
+
+    def test_rejects_partial_match(self):
+        parser = _make_parser()
+        assert (
+            parser.can_parse(make_statement_pages(make_mock_page("國泰世華 一般服務")))
+            is False
+        )
+
+
+# -- _extract_summary tests --
+
+
+class TestExtractSummary:
+    def test_extracts_billing_month_total_due_date(self):
+        parser = _make_parser()
+        page = make_mock_page(CATHAY_FIRST_PAGE_TEXT)
+
+        billing_month, total_amount, due_date = parse_fixture_summary(parser, [page])
+
+        assert billing_month == EXPECTED_CATHAY_BILLING_MONTH
+        assert total_amount == EXPECTED_CATHAY_TOTAL_AMOUNT
+        assert due_date == EXPECTED_CATHAY_DUE_DATE
+
+    def test_raises_on_missing_due_date(self):
+        parser = _make_parser()
+        page = make_mock_page(CATHAY_SUMMARY_MISSING_DUE_DATE_TEXT)
+
+        with pytest.raises(ParseError, match="繳費截止日"):
+            parse_fixture_summary(parser, [page])
+
+    def test_raises_on_missing_total_amount(self):
+        parser = _make_parser()
+        page = make_mock_page(CATHAY_SUMMARY_MISSING_TOTAL_TEXT)
+
+        with pytest.raises(ParseError, match="應繳總額"):
+            parse_fixture_summary(parser, [page])
+
+    def test_raises_on_missing_billing_month(self):
+        parser = _make_parser()
+        text = (
+            "國泰世華銀行 信用卡帳單\n繳費截止日：2026/04/12\n本期應繳總額：NT$ 100\n"
+        )
+        page = make_mock_page(text)
+
+        with pytest.raises(ParseError, match="帳單月份"):
+            parse_fixture_summary(parser, [page])
+
+    def test_extracts_roc_billing_month_and_due_date(self):
+        parser = _make_parser()
+        text = (
+            "國泰世華銀行 信用卡帳單\n"
+            "115年03月份帳單\n"
+            "繳費截止日：115/04/12\n"
+            "本期應繳總額：NT$ 9,200\n"
+        )
+        page = make_mock_page(text)
+
+        billing_month, total_amount, due_date = parse_fixture_summary(parser, [page])
+
+        assert billing_month == "2026-03"
+        assert total_amount == 9200
+        assert due_date == date(2026, 4, 12)
+
+
+# -- _extract_transactions tests --
+
+
+class TestExtractTransactions:
+    def _make_pages_with_table(self, rows: list[list[str]]) -> list[StatementPage]:
+        table = [CATHAY_TABLE_HEADER_ROW, *rows]
+        page = make_mock_page("", tables=[table])
+        return cast(list[StatementPage], [page])
+
+    def test_extracts_basic_transactions(self):
+        parser = _make_parser()
+        pages = self._make_pages_with_table(CATHAY_TRANSACTION_ROWS)
+
+        txns = parse_fixture_transactions(parser, pages, 2026, 3)
+
+        assert len(txns) == 3
+        assert txns[0].merchant == "全家便利商店"
+        assert txns[0].amount == 180
+        assert txns[0].trans_date == date(2026, 3, 2)
+        assert txns[0].posting_date == date(2026, 3, 4)
+        assert txns[0].card_last4 == "2345"
+
+    def test_extracts_transaction_with_comma_amount(self):
+        parser = _make_parser()
+        pages = self._make_pages_with_table([CATHAY_TRANSACTION_ROWS[1]])
+
+        txns = parse_fixture_transactions(parser, pages, 2026, 3)
+
+        assert len(txns) == 1
+        assert txns[0].amount == 1450
+
+    def test_returns_empty_tuple_for_no_tables(self):
+        parser = _make_parser()
+        page = make_mock_page("no table content")
+
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
+        )
+
+        assert txns == ()
+
+    def test_skips_malformed_row_with_warning(self, caplog):
+        parser = _make_parser()
+        bad_row = ["03/01", "", "", "", "not-a-number"]
+        pages = self._make_pages_with_table([bad_row])
+
+        txns = parse_fixture_transactions(parser, pages, 2026, 3)
+
+        assert len(txns) == 0
+        assert "跳過" in caplog.text or "warning" in caplog.text.lower()
+
+    def test_multi_page_transactions(self):
+        parser = _make_parser()
+        table1 = [CATHAY_TABLE_HEADER_ROW, CATHAY_TRANSACTION_ROWS[0]]
+        table2 = [CATHAY_TABLE_HEADER_ROW, CATHAY_TRANSACTION_ROWS[1]]
+        page1 = make_mock_page("", tables=[table1])
+        page2 = make_mock_page("", tables=[table2])
+
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page1, page2]), 2026, 3
+        )
+
+        assert len(txns) == 2
+
+    def test_extracts_three_column_table(self):
+        parser = _make_parser()
+        header = ["交易日", "交易說明", "金額"]
+        rows = [["03/02", "全家便利商店", "180"]]
+        table = [header, *rows]
+        page = make_mock_page("", tables=[table])
+
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
+        )
+
+        assert len(txns) == 1
+        assert txns[0].merchant == "全家便利商店"
+        assert txns[0].amount == 180
+        assert txns[0].posting_date is None
+        assert txns[0].card_last4 is None
+
+    def test_extracts_short_date_table_with_trailing_columns(self):
+        parser = _make_parser()
+        header = [
+            "消費日",
+            "入帳日",
+            "交易說明",
+            "新臺幣金額",
+            "卡號末四碼",
+            "交易代碼",
+            "國家",
+            "幣別",
+            "外幣金額",
+            "外幣日期",
+        ]
+        table = [
+            header,
+            [
+                "12/29",
+                "12/30",
+                "年末超市",
+                "1,200",
+                "1234",
+                "5678",
+                "TW",
+                "TWD",
+                "",
+                "",
+            ],
+            [
+                "01/03",
+                "01/04",
+                "海外商店",
+                "980",
+                "1234",
+                "5678",
+                "JP",
+                "JPY",
+                "6,500",
+                "12/31",
+            ],
+            [
+                "01/05",
+                "01/06",
+                "退款商店",
+                "-200",
+                "1234",
+                "5678",
+                "TW",
+                "TWD",
+                "",
+                "",
+            ],
+            ["", "", "繳款小計", "-1,980", "", "", "", "", "", ""],
+        ]
+        page = make_mock_page("", tables=[table])
+
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 1
+        )
+
+        assert [
+            (item.trans_date, item.posting_date, item.merchant, item.amount)
+            for item in txns
+        ] == [
+            (date(2025, 12, 29), date(2025, 12, 30), "年末超市", 1200),
+            (date(2026, 1, 3), date(2026, 1, 4), "海外商店", 980),
+            (date(2026, 1, 5), date(2026, 1, 6), "退款商店", -200),
+        ]
+        assert txns[0].card_last4 == "1234"
+
+    @pytest.mark.parametrize("card_last4", ["1234", ""])
+    def test_dated_table_payment_subtotal_is_skipped_without_warning(
+        self, card_last4, caplog
+    ):
+        parser = _make_parser()
+        header = [
+            "消費日",
+            "入帳日",
+            "交易說明",
+            "新臺幣金額",
+            "卡號末四碼",
+            "交易代碼",
+            "國家",
+            "幣別",
+        ]
+        row = [
+            "01/05",
+            "01/05",
+            "繳款小計",
+            "-5,000",
+            card_last4,
+            "5678",
+            "TW",
+            "TWD",
+        ]
+        page = make_mock_page("", tables=[[header, row]])
+
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 1
+        )
+
+        assert txns == ()
+        assert "跳過無法解析的交易行" not in caplog.text
+
+    @pytest.mark.parametrize(
+        ("row", "expected_merchant", "expected_amount"),
+        [
+            (
+                ["01/05", "01/06", "legacy-card", "SHOP", "1234", "5678", "TW", "TWD"],
+                "SHOP",
+                1234,
+            ),
+            (
+                ["01/05", "01/06", "legacy-card", "1234", "5678", "xx", "TW", "TWD"],
+                "1234",
+                5678,
+            ),
+        ],
+    )
+    def test_legacy_wide_row_with_four_digit_amount_uses_legacy_columns(
+        self, row, expected_merchant, expected_amount
+    ):
+        page = make_mock_page("", tables=[[CATHAY_TABLE_HEADER_ROW, row]])
+
+        txns = parse_fixture_transactions(
+            _make_parser(), cast(list[StatementPage], [page]), 2026, 1
+        )
+
+        assert len(txns) == 1
+        assert txns[0].merchant == expected_merchant
+        assert txns[0].amount == expected_amount
+        assert txns[0].card_last4 is None
+
+    def test_text_line_extraction_full_format(self):
+        parser = _make_parser()
+        text = "2026/03/02  2026/03/04  全家便利商店  180\n"
+        page = make_mock_page(text)
+
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
+        )
+
+        assert len(txns) == 1
+        assert txns[0].trans_date == date(2026, 3, 2)
+        assert txns[0].posting_date == date(2026, 3, 4)
+        assert txns[0].merchant == "全家便利商店"
+        assert txns[0].amount == 180
+
+    def test_text_line_extraction_simple_format(self):
+        parser = _make_parser()
+        text = "2026/03/02  全家便利商店  180\n"
+        page = make_mock_page(text)
+
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
+        )
+
+        assert len(txns) == 1
+        assert txns[0].trans_date == date(2026, 3, 2)
+        assert txns[0].merchant == "全家便利商店"
+        assert txns[0].amount == 180
+
+
+# -- can_parse tests --
+
+
+class TestCanParse:
+    def test_can_parse_returns_true_for_cathay(self, tmp_path):
+        parser = _make_parser()
+
+        mock_page = make_mock_page(CATHAY_FIRST_PAGE_TEXT)
+        assert parser.can_parse(make_statement_pages(mock_page)) is True
+
+    def test_can_parse_returns_false_for_non_cathay(self, tmp_path):
+        parser = _make_parser()
+
+        mock_page = make_mock_page(CATHAY_NON_CATHAY_PAGE_TEXT)
+        assert parser.can_parse(make_statement_pages(mock_page)) is False
+
+    def test_can_parse_returns_false_on_error(self, tmp_path):
+        parser = _make_parser()
+
+        mock_page = make_mock_page("")
+        mock_page.text.side_effect = Exception("page read failure")
+        assert parser.can_parse(make_statement_pages(mock_page)) is False
+
+    def test_can_parse_returns_false_for_empty_pdf(self, tmp_path):
+        parser = _make_parser()
+
+        assert parser.can_parse(make_statement_pages()) is False
+
+
+# -- parse full flow test --
+
+
+class TestParse:
+    def test_parse_returns_complete_result(self, tmp_path):
+        parser = _make_parser()
+
+        table = [CATHAY_TABLE_HEADER_ROW, *CATHAY_TRANSACTION_ROWS]
+        mock_page = make_mock_page(CATHAY_FIRST_PAGE_TEXT, tables=[table])
+
+        result = parser.parse(make_statement_pages(mock_page))
+
+        assert result.bank_code == "CATHAY"
+        assert result.billing_month == EXPECTED_CATHAY_BILLING_MONTH
+        assert result.total_amount == EXPECTED_CATHAY_TOTAL_AMOUNT
+        assert result.due_date == EXPECTED_CATHAY_DUE_DATE
+        assert len(result.transactions) == 3
+        assert result.closing_date is None
+        assert result.needs_review is False
+        assert result.parse_confidence == 1.0
+
+
+# -- Real PDF format tests --
+
+
+class TestRealPdfFormat:
+    """真實國泰世華 PDF 文字佈局覆蓋（108、112 grid、115 header、106 ancient）。"""
+
+    def _mock_pages(self, text: str) -> list[StatementPage]:
+        return [cast(StatementPage, make_mock_page(text))]
+
+    def test_can_parse_scans_all_pages_for_keyword(self):
+        """page 0 被 CID 遮蔽，但 page 1 含關鍵字時 can_parse 回傳 True。"""
+        parser = _make_parser()
+        page0 = make_mock_page("VZ000013-TW-03/18 1/3\n王小明 先生\n")
+        page1 = make_mock_page("國泰世華\n信用卡\n")
+        assert parser.can_parse(make_statement_pages(page0, page1)) is True  # type: ignore[arg-type]
+
+    def test_identify_fallback_keyword_duoli(self):
+        """Ancient PDF 無「國泰」字串但有「多利金」也應辨識為 CATHAY。"""
+        parser = _make_parser()
+        assert (
+            parser.can_parse(
+                make_statement_pages(
+                    make_mock_page("COSTCO多利金 0 28 0 0 28\n信用卡消費明細\n")
+                )
+            )
+            is True
+        )
+
+    def test_extract_summary_old_format_108(self):
+        parser = _make_parser()
+        month, total, due = parse_fixture_summary(
+            parser, self._mock_pages(CATHAY_REAL_OLD_TEXT)
+        )
+        assert month == EXPECTED_CATHAY_REAL_OLD_MONTH
+        assert total == EXPECTED_CATHAY_REAL_OLD_TOTAL
+        assert due == EXPECTED_CATHAY_REAL_OLD_DUE
+
+    def test_extract_summary_grid_format_112(self):
+        parser = _make_parser()
+        month, total, due = parse_fixture_summary(
+            parser, self._mock_pages(CATHAY_REAL_GRID_TEXT)
+        )
+        assert month == EXPECTED_CATHAY_REAL_GRID_MONTH
+        assert total == EXPECTED_CATHAY_REAL_GRID_TOTAL
+        assert due == EXPECTED_CATHAY_REAL_GRID_DUE
+
+    def test_extract_summary_new_header_115(self):
+        parser = _make_parser()
+        month, total, due = parse_fixture_summary(
+            parser, self._mock_pages(CATHAY_REAL_NEW_TEXT)
+        )
+        assert month == EXPECTED_CATHAY_REAL_NEW_MONTH
+        assert total == EXPECTED_CATHAY_REAL_NEW_TOTAL
+        assert due == EXPECTED_CATHAY_REAL_NEW_DUE
+
+    def test_extract_summary_ancient_106(self):
+        parser = _make_parser()
+        month, total, due = parse_fixture_summary(
+            parser, self._mock_pages(CATHAY_REAL_ANCIENT_TEXT)
+        )
+        assert month == EXPECTED_CATHAY_REAL_ANCIENT_MONTH
+        assert total == EXPECTED_CATHAY_REAL_ANCIENT_TOTAL
+        assert due == EXPECTED_CATHAY_REAL_ANCIENT_DUE
+
+
+class TestExtractTransactionsTextMultiPage:
+    """R12：text fallback 守衛須在頁迴圈外，避免多頁帳單漏算交易。"""
+
+    def test_simple_format_collected_across_all_pages(self):
+        """兩頁皆 simple-format：兩頁交易都要被收集（舊碼只會收到第 1 頁）。"""
+        page1 = make_mock_page("2026/03/05 星巴克 150\n")
+        page2 = make_mock_page("2026/03/18 誠品書店 980\n")
+        items = parse_cathay_fixture_transactions([page1, page2], 2026)
+        merchants = {i.merchant for i in items}
+        assert len(items) == 2
+        assert "星巴克" in merchants
+        assert "誠品書店" in merchants
+
+    def test_full_format_match_suppresses_simple_fallback(self):
+        """有任一頁命中 full-format 時，simple fallback 不應再啟動（避免重複/雜訊）。"""
+        page1 = make_mock_page("2026/03/05 2026/03/07 誠品書店 980\n")
+        page2 = make_mock_page("2026/03/18 星巴克 150\n")
+        items = parse_cathay_fixture_transactions([page1, page2], 2026)
+        assert len(items) == 1
+        assert items[0].merchant == "誠品書店"
+
+
+class TestShortDateTextTransactions:
+    def test_unrecognized_dated_row_warns_without_text_and_keeps_neighbor_rows(
+        self, caplog
+    ):
+        pages = [
+            make_mock_page("01/02 01/03 FIRST SHOP 100 1234 5678 TW TWD\n"),
+            make_mock_page(
+                "01/03 01/04 SECOND SHOP 200 1234 5678 TW TWD\n"
+                "01/04 01/05 SECRET MERCHANT 987654 invalid fields\n"
+                "01/05 01/06 THIRD SHOP 300 1234 5678 TW TWD\n"
+            ),
+        ]
+
+        items = parse_cathay_fixture_transactions(
+            cast(list[StatementPage], pages), 2026, 1
+        )
+
+        assert [(item.merchant, item.amount) for item in items] == [
+            ("FIRST SHOP", 100),
+            ("SECOND SHOP", 200),
+            ("THIRD SHOP", 300),
+        ]
+        assert "頁次 2" in caplog.text
+        assert "行次 2" in caplog.text
+        assert "SECRET MERCHANT" not in caplog.text
+        assert "987654" not in caplog.text
+        assert "01/04 01/05" not in caplog.text
+
+    def test_extracts_payment_purchases_and_foreign_fees_from_issue_179_sample(self):
+        items = parse_cathay_fixture_transactions(
+            [make_mock_page(CATHAY_SHORT_DATE_TRANSACTIONS_TEXT)], 2026, 11
+        )
+
+        assert [
+            (
+                item.trans_date,
+                item.posting_date,
+                item.merchant,
+                item.amount,
+                item.card_last4,
+            )
+            for item in items
+        ] == [
+            (date(2026, 11, 3), date(2026, 11, 3), "本行自動扣繳", -4160, None),
+            (
+                date(2026, 10, 18),
+                date(2026, 10, 20),
+                "某某ＯＵＴＬＥＴ（餐廳",
+                2350,
+                "0000",
+            ),
+            (
+                date(2026, 10, 30),
+                date(2026, 11, 13),
+                "國外交易手續費 -SHOPAA",
+                25,
+                "0000",
+            ),
+            (
+                date(2026, 10, 30),
+                date(2026, 11, 2),
+                "SHOPSTORE* SHOPAA SUB",
+                3140,
+                "0000",
+            ),
+            (
+                date(2026, 10, 31),
+                date(2026, 11, 13),
+                "國外交易手續費 -STORE.",
+                6,
+                "0000",
+            ),
+            (date(2026, 10, 31), date(2026, 11, 2), "STORE.COM/BILL", 720, None),
+            (
+                date(2026, 11, 1),
+                date(2026, 11, 13),
+                "國外交易手續費 -STORE.",
+                2,
+                "0000",
+            ),
+            (date(2026, 11, 1), date(2026, 11, 2), "STORE.COM/BILL", 80, None),
+            (
+                date(2026, 11, 1),
+                date(2026, 11, 13),
+                "國外交易手續費 -SHOPBB",
+                4,
+                "0000",
+            ),
+            (date(2026, 11, 1), date(2026, 11, 3), "SHOPAA . SHOPBB", 540, None),
+            (
+                date(2026, 11, 5),
+                date(2026, 11, 13),
+                "國外交易手續費 -SHOPCC",
+                8,
+                "0000",
+            ),
+            (
+                date(2026, 11, 5),
+                date(2026, 11, 6),
+                "SHOPCC *SHOPAAA SUBSCR",
+                610,
+                "0000",
+            ),
+        ]
+        assert len(items) == 12
+        assert (
+            sum(item.amount for item in items if item.merchant != "本行自動扣繳")
+            == 7485
+        )
+
+    @pytest.mark.parametrize("trailing_columns", ["1234 5678 TW TWD", "5678 TW TWD"])
+    def test_dated_payment_subtotal_is_skipped_without_warning(
+        self, trailing_columns, caplog
+    ):
+        text = f"01/05 01/05 繳款小計 -5,000 {trailing_columns}\n"
+
+        items = parse_cathay_fixture_transactions([make_mock_page(text)], 2026, 1)
+
+        assert items == ()
+        assert "跳過無法解析的交易行" not in caplog.text
+
+    def test_extracts_amount_with_thousands_separator(self):
+        text = "01/02 01/03 LOCAL SHOP 1,234 1234 5678 TW TWD\n"
+
+        items = parse_cathay_fixture_transactions([make_mock_page(text)], 2026, 1)
+
+        assert len(items) == 1
+        assert items[0].merchant == "LOCAL SHOP"
+        assert items[0].amount == 1234
+
+    def test_description_can_contain_digits_and_spaces(self):
+        text = "01/02 01/03 FOO 2024 99 1234 5678 TW TWD\n"
+
+        items = parse_cathay_fixture_transactions([make_mock_page(text)], 2026, 1)
+
+        assert len(items) == 1
+        assert items[0].merchant == "FOO 2024"
+        assert items[0].amount == 99
+
+    def test_foreign_currency_row_uses_twd_amount_and_captures_card(self):
+        text = "01/02 01/03 FOREIGN SHOP 980 1234 5678 JP JPY 6,500 12/31\n"
+
+        items = parse_cathay_fixture_transactions([make_mock_page(text)], 2026, 1)
+
+        assert len(items) == 1
+        assert items[0].merchant == "FOREIGN SHOP"
+        assert items[0].amount == 980
+        assert items[0].card_last4 == "1234"
+
+    def test_row_without_card_last4_still_extracts(self):
+        text = "01/02 01/03 NO CARD 99 5678 TW TWD\n"
+
+        items = parse_cathay_fixture_transactions([make_mock_page(text)], 2026, 1)
+
+        assert len(items) == 1
+        assert items[0].merchant == "NO CARD"
+        assert items[0].amount == 99
+        assert items[0].card_last4 is None
+
+    def test_refund_row_preserves_negative_amount(self):
+        text = "01/04 01/05 退款商店 -200 1234 5678 TW TWD\n"
+
+        items = parse_cathay_fixture_transactions([make_mock_page(text)], 2026, 1)
+
+        assert len(items) == 1
+        assert items[0].amount == -200
+
+    def test_unpadded_short_date_is_parsed(self):
+        text = "1/6 01/06 SHORTDATE 99 1234 5678 TW TWD\n"
+
+        items = parse_cathay_fixture_transactions([make_mock_page(text)], 2026, 1)
+
+        assert len(items) == 1
+        assert items[0].trans_date == date(2026, 1, 6)
+        assert items[0].merchant == "SHORTDATE"
+
+    def test_december_transaction_uses_previous_year(self):
+        text = "12/29 12/30 YEAR END 100 1234 5678 TW TWD\n"
+
+        items = parse_cathay_fixture_transactions([make_mock_page(text)], 2026, 1)
+
+        assert len(items) == 1
+        assert items[0].trans_date == date(2025, 12, 29)
+        assert items[0].posting_date == date(2025, 12, 30)
+
+    def test_invalid_matched_short_date_is_logged(self, caplog):
+        text = "13/40 13/40 INVALID DATE 100 1234 5678 TW TWD\n"
+
+        items = parse_cathay_fixture_transactions([make_mock_page(text)], 2026, 1)
+
+        assert items == ()
+        assert "跳過無法解析的交易行" in caplog.text
+
+    def test_extracts_installment_principal_interest_and_regular_rows_2025_03(self):
+        page2_text = (
+            "上期帳單總額 5,968\n"
+            "03/04 03/04 本行自動扣繳 -5,968\n"
+            "繳款小計 -5,968\n"
+            "12/09 03/14 帳單分期 04/12 2,774 TW TWD\n"
+            "02/15 02/18 商店甲 156 1234 5678 TW TWD\n"
+            "02/15 02/24 點數折抵＿商店甲 -46 1234 TW TWD\n"
+            "02/28 03/14 國外交易手續費 -APPLE. 7 1234\n"
+            "02/28 03/03 APPLE.COM/BILL 490 1234 IE TWD 490.00 03/01\n"
+            "03/14 03/14 帳單分期利息 04/12 125\n"
+            "正卡本期消費 4,476\n"
+            "本期應繳總額 4,476\n"
+        )
+
+        items = parse_cathay_fixture_transactions(
+            cast(list[StatementPage], [make_mock_page(page2_text)]),
+            2025,
+            3,
+        )
+
+        assert [item.amount for item in items] == [-5968, 2774, 156, -46, 7, 490, 125]
+        row_2774 = next(item for item in items if item.amount == 2774)
+        row_125 = next(item for item in items if item.amount == 125)
+        assert row_2774.merchant.startswith("帳單分期")
+        assert row_125.merchant.startswith("帳單分期利息")
+
+    def test_extracts_2023_04_transfer_payment_installments_without_page1_limit(self):
+        page1_text = "112/03/15 112/04/01\n130,000\n13,000\n130,000\n"
+        page2_text = (
+            "上期帳單總額 34,141\n"
+            "03/29 03/30 ＣＵＢＥＡｐｐ轉帳繳款 -4,061\n"
+            "繳款小計 -4,061\n"
+            "03/16 04/11 帳單分期轉出款 -30,080\n"
+            "03/18 03/20 商店乙 1,567 4060 TW TWD\n"
+            "02/18 04/14 樂購蝦皮－ｔｗｅｌ 02/03 717 1234 TW TWD\n"
+            "04/11 04/14 帳單分期 01/06 5,015 TW TWD\n"
+            "04/14 04/14 帳單分期利息 01/06 150\n"
+            "正卡本期消費 -11,918\n"
+            "本期應繳總額 18,162\n"
+            "● 台端本期帳單分期未到期本金總餘額合計為新臺幣25,782元，"
+            "各分期產品未到期資訊如次：\n"
+            "112/04/11 帳單分期 02-06 30,080 25,065 6.00% 1234\n"
+        )
+
+        items = parse_cathay_fixture_transactions(
+            cast(
+                list[StatementPage],
+                [make_mock_page(page1_text), make_mock_page(page2_text)],
+            ),
+            2023,
+            4,
+        )
+
+        assert [item.amount for item in items] == [-4061, -30080, 1567, 717, 5015, 150]
+        assert all(abs(item.amount) < 100000 for item in items)
+
+    def test_fallback_does_not_turn_page1_summary_numbers_into_transactions(self):
+        page1_text = "112/03/15 112/04/01\n130,000\n13,000\n130,000\n"
+        page2_text = "本期無消費明細\n"
+
+        items = parse_cathay_fixture_transactions(
+            cast(
+                list[StatementPage],
+                [make_mock_page(page1_text), make_mock_page(page2_text)],
+            ),
+            2023,
+            4,
+        )
+
+        assert all(item.amount != 130000 for item in items)
+
+    def test_installment_heading_section_is_not_extracted_as_transactions(self):
+        text = (
+            "113/01/15 星巴克 120\n"
+            "帳單分期資訊\n"
+            "113/12/09 帳單分期 05-12 33,293 22,192 6.00% 1234\n"
+        )
+
+        items = parse_cathay_fixture_transactions([make_mock_page(text)], 2024, 1)
+
+        assert [(item.merchant, item.amount) for item in items] == [("星巴克", 120)]
+
+    def test_extracts_descriptionless_rows_with_placeholder_and_card_last4(self):
+        text = (
+            "04/21 04/24 55 2887 TW TWD\n"
+            "05/01 05/06 1,035 2887 TW TWD\n"
+            "04/21 04/24 55 2887 8878 TW TWD\n"
+        )
+
+        items = parse_cathay_fixture_transactions([make_mock_page(text)], 2019, 5)
+
+        assert [item.amount for item in items] == [55, 1035, 55]
+        assert [item.card_last4 for item in items] == ["2887", "2887", "2887"]
+        assert all(not item.merchant.isdigit() for item in items)
+
+    def test_crop_before_table_does_not_drop_rows_and_parses_lost_card_fee(self):
+        text = (
+            "紅利點數 0 0 0 0 0\n"
+            "上期帳單總額 2,192\n"
+            "05/01 05/02 國泰世華網路轉帳繳款 -2,192\n"
+            "04/28 04/29 好市多台中店 2,207 3049 TW TWD\n"
+            "05/02 05/02 掛失費 200 3049\n"
+            "04/21 04/24 55 2887 TW TWD\n"
+            "◎台端本期帳單分期未到期本金總餘額合計為新臺幣9,999元\n"
+        )
+
+        items = parse_cathay_fixture_transactions([make_mock_page(text)], 2019, 5)
+
+        assert [item.amount for item in items] == [-2192, 2207, 200, 55]
+        fee_row = next(item for item in items if item.amount == 200)
+        assert fee_row.merchant == "掛失費"
+        assert fee_row.card_last4 == "3049"
+
+    @pytest.mark.parametrize(
+        "summary_only_page",
+        [
+            "帳單分期資訊\n113/12/09 帳單分期 05-12 33,293 22,192 6.00% 1234\n",
+            (
+                "◎台端本期帳單分期未到期本金總餘額合計為新臺幣22,192元\n"
+                "113/12/09 帳單分期 05-12 33,293 22,192 6.00% 1234\n"
+            ),
+        ],
+    )
+    def test_summary_only_installment_page_yields_zero_transactions(
+        self, summary_only_page: str
+    ):
+        items = parse_cathay_fixture_transactions(
+            [make_mock_page(summary_only_page)], 2024, 12
+        )
+
+        assert items == ()
+
+
+# internal seam
 
 
 class TestExtractClosingDate:
@@ -236,822 +1039,3 @@ class TestExtractClosingDate:
         )
 
         assert result == date(2023, 3, 15)
-
-
-# -- _identify tests --
-
-
-class TestIdentify:
-    def test_identifies_cathay_statement(self):
-        parser = _make_parser()
-        assert parser._identify(CATHAY_FIRST_PAGE_TEXT) is True
-
-    def test_rejects_non_cathay_statement(self):
-        parser = _make_parser()
-        assert parser._identify(CATHAY_NON_CATHAY_PAGE_TEXT) is False
-
-    def test_rejects_empty_text(self):
-        parser = _make_parser()
-        assert parser._identify("") is False
-
-    def test_rejects_partial_match(self):
-        parser = _make_parser()
-        assert parser._identify("國泰世華 一般服務") is False
-
-
-# -- _extract_summary tests --
-
-
-class TestExtractSummary:
-    def test_extracts_billing_month_total_due_date(self):
-        parser = _make_parser()
-        page = make_mock_page(CATHAY_FIRST_PAGE_TEXT)
-
-        billing_month, total_amount, due_date = parser._extract_summary([page])
-
-        assert billing_month == EXPECTED_CATHAY_BILLING_MONTH
-        assert total_amount == EXPECTED_CATHAY_TOTAL_AMOUNT
-        assert due_date == EXPECTED_CATHAY_DUE_DATE
-
-    def test_raises_on_missing_due_date(self):
-        parser = _make_parser()
-        page = make_mock_page(CATHAY_SUMMARY_MISSING_DUE_DATE_TEXT)
-
-        with pytest.raises(ParseError, match="繳費截止日"):
-            parser._extract_summary([page])
-
-    def test_raises_on_missing_total_amount(self):
-        parser = _make_parser()
-        page = make_mock_page(CATHAY_SUMMARY_MISSING_TOTAL_TEXT)
-
-        with pytest.raises(ParseError, match="應繳總額"):
-            parser._extract_summary([page])
-
-    def test_raises_on_missing_billing_month(self):
-        parser = _make_parser()
-        text = (
-            "國泰世華銀行 信用卡帳單\n繳費截止日：2026/04/12\n本期應繳總額：NT$ 100\n"
-        )
-        page = make_mock_page(text)
-
-        with pytest.raises(ParseError, match="帳單月份"):
-            parser._extract_summary([page])
-
-    def test_extracts_roc_billing_month_and_due_date(self):
-        parser = _make_parser()
-        text = (
-            "國泰世華銀行 信用卡帳單\n"
-            "115年03月份帳單\n"
-            "繳費截止日：115/04/12\n"
-            "本期應繳總額：NT$ 9,200\n"
-        )
-        page = make_mock_page(text)
-
-        billing_month, total_amount, due_date = parser._extract_summary([page])
-
-        assert billing_month == "2026-03"
-        assert total_amount == 9200
-        assert due_date == date(2026, 4, 12)
-
-
-# -- _extract_transactions tests --
-
-
-class TestExtractTransactions:
-    def _make_pages_with_table(
-        self, rows: list[list[str]]
-    ) -> list[pdfplumber.page.Page]:
-        table = [CATHAY_TABLE_HEADER_ROW, *rows]
-        page = make_mock_page("", tables=[table])
-        return cast(list[pdfplumber.page.Page], [page])
-
-    def test_extracts_basic_transactions(self):
-        parser = _make_parser()
-        pages = self._make_pages_with_table(CATHAY_TRANSACTION_ROWS)
-
-        txns = parser._extract_transactions(pages, 2026)
-
-        assert len(txns) == 3
-        assert txns[0].merchant == "全家便利商店"
-        assert txns[0].amount == 180
-        assert txns[0].trans_date == date(2026, 3, 2)
-        assert txns[0].posting_date == date(2026, 3, 4)
-        assert txns[0].card_last4 == "2345"
-
-    def test_extracts_transaction_with_comma_amount(self):
-        parser = _make_parser()
-        pages = self._make_pages_with_table([CATHAY_TRANSACTION_ROWS[1]])
-
-        txns = parser._extract_transactions(pages, 2026)
-
-        assert len(txns) == 1
-        assert txns[0].amount == 1450
-
-    def test_returns_empty_tuple_for_no_tables(self):
-        parser = _make_parser()
-        page = make_mock_page("no table content")
-
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
-        )
-
-        assert txns == ()
-
-    def test_skips_malformed_row_with_warning(self, caplog):
-        parser = _make_parser()
-        bad_row = ["03/01", "", "", "", "not-a-number"]
-        pages = self._make_pages_with_table([bad_row])
-
-        txns = parser._extract_transactions(pages, 2026)
-
-        assert len(txns) == 0
-        assert "跳過" in caplog.text or "warning" in caplog.text.lower()
-
-    def test_multi_page_transactions(self):
-        parser = _make_parser()
-        table1 = [CATHAY_TABLE_HEADER_ROW, CATHAY_TRANSACTION_ROWS[0]]
-        table2 = [CATHAY_TABLE_HEADER_ROW, CATHAY_TRANSACTION_ROWS[1]]
-        page1 = make_mock_page("", tables=[table1])
-        page2 = make_mock_page("", tables=[table2])
-
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page1, page2]),
-            2026,
-        )
-
-        assert len(txns) == 2
-
-    def test_extracts_three_column_table(self):
-        parser = _make_parser()
-        header = ["交易日", "交易說明", "金額"]
-        rows = [["03/02", "全家便利商店", "180"]]
-        table = [header, *rows]
-        page = make_mock_page("", tables=[table])
-
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
-        )
-
-        assert len(txns) == 1
-        assert txns[0].merchant == "全家便利商店"
-        assert txns[0].amount == 180
-        assert txns[0].posting_date is None
-        assert txns[0].card_last4 is None
-
-    def test_extracts_short_date_table_with_trailing_columns(self):
-        parser = _make_parser()
-        header = [
-            "消費日",
-            "入帳日",
-            "交易說明",
-            "新臺幣金額",
-            "卡號末四碼",
-            "交易代碼",
-            "國家",
-            "幣別",
-            "外幣金額",
-            "外幣日期",
-        ]
-        table = [
-            header,
-            [
-                "12/29",
-                "12/30",
-                "年末超市",
-                "1,200",
-                "1234",
-                "5678",
-                "TW",
-                "TWD",
-                "",
-                "",
-            ],
-            [
-                "01/03",
-                "01/04",
-                "海外商店",
-                "980",
-                "1234",
-                "5678",
-                "JP",
-                "JPY",
-                "6,500",
-                "12/31",
-            ],
-            [
-                "01/05",
-                "01/06",
-                "退款商店",
-                "-200",
-                "1234",
-                "5678",
-                "TW",
-                "TWD",
-                "",
-                "",
-            ],
-            ["", "", "繳款小計", "-1,980", "", "", "", "", "", ""],
-        ]
-        page = make_mock_page("", tables=[table])
-
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026, 1
-        )
-
-        assert [
-            (item.trans_date, item.posting_date, item.merchant, item.amount)
-            for item in txns
-        ] == [
-            (date(2025, 12, 29), date(2025, 12, 30), "年末超市", 1200),
-            (date(2026, 1, 3), date(2026, 1, 4), "海外商店", 980),
-            (date(2026, 1, 5), date(2026, 1, 6), "退款商店", -200),
-        ]
-        assert txns[0].card_last4 == "1234"
-
-    @pytest.mark.parametrize("card_last4", ["1234", ""])
-    def test_dated_table_payment_subtotal_is_skipped_without_warning(
-        self, card_last4, caplog
-    ):
-        parser = _make_parser()
-        header = [
-            "消費日",
-            "入帳日",
-            "交易說明",
-            "新臺幣金額",
-            "卡號末四碼",
-            "交易代碼",
-            "國家",
-            "幣別",
-        ]
-        row = [
-            "01/05",
-            "01/05",
-            "繳款小計",
-            "-5,000",
-            card_last4,
-            "5678",
-            "TW",
-            "TWD",
-        ]
-        page = make_mock_page("", tables=[[header, row]])
-
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026, 1
-        )
-
-        assert txns == ()
-        assert "跳過無法解析的交易行" not in caplog.text
-
-    @pytest.mark.parametrize(
-        ("row", "expected_merchant", "expected_amount"),
-        [
-            (
-                ["01/05", "01/06", "legacy-card", "SHOP", "1234", "5678", "TW", "TWD"],
-                "SHOP",
-                1234,
-            ),
-            (
-                ["01/05", "01/06", "legacy-card", "1234", "5678", "xx", "TW", "TWD"],
-                "1234",
-                5678,
-            ),
-        ],
-    )
-    def test_legacy_wide_row_with_four_digit_amount_uses_legacy_columns(
-        self, row, expected_merchant, expected_amount
-    ):
-        page = make_mock_page("", tables=[[CATHAY_TABLE_HEADER_ROW, row]])
-
-        txns = _make_parser()._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026, 1
-        )
-
-        assert len(txns) == 1
-        assert txns[0].merchant == expected_merchant
-        assert txns[0].amount == expected_amount
-        assert txns[0].card_last4 is None
-
-    def test_text_line_extraction_full_format(self):
-        parser = _make_parser()
-        text = "2026/03/02  2026/03/04  全家便利商店  180\n"
-        page = make_mock_page(text)
-
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
-        )
-
-        assert len(txns) == 1
-        assert txns[0].trans_date == date(2026, 3, 2)
-        assert txns[0].posting_date == date(2026, 3, 4)
-        assert txns[0].merchant == "全家便利商店"
-        assert txns[0].amount == 180
-
-    def test_text_line_extraction_simple_format(self):
-        parser = _make_parser()
-        text = "2026/03/02  全家便利商店  180\n"
-        page = make_mock_page(text)
-
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
-        )
-
-        assert len(txns) == 1
-        assert txns[0].trans_date == date(2026, 3, 2)
-        assert txns[0].merchant == "全家便利商店"
-        assert txns[0].amount == 180
-
-
-# -- can_parse tests --
-
-
-class TestCanParse:
-    def test_can_parse_returns_true_for_cathay(self, tmp_path):
-        parser = _make_parser()
-        pdf_path = tmp_path / "test.pdf"
-
-        with patch("pdfplumber.open") as mock_open:
-            mock_pdf = MagicMock()
-            mock_page = make_mock_page(CATHAY_FIRST_PAGE_TEXT)
-            mock_pdf.pages = [mock_page]
-            mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-            mock_pdf.__exit__ = MagicMock(return_value=False)
-            mock_open.return_value = mock_pdf
-
-            assert parser.can_parse(pdf_path) is True
-
-    def test_can_parse_returns_false_for_non_cathay(self, tmp_path):
-        parser = _make_parser()
-        pdf_path = tmp_path / "test.pdf"
-
-        with patch("pdfplumber.open") as mock_open:
-            mock_pdf = MagicMock()
-            mock_page = make_mock_page(CATHAY_NON_CATHAY_PAGE_TEXT)
-            mock_pdf.pages = [mock_page]
-            mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-            mock_pdf.__exit__ = MagicMock(return_value=False)
-            mock_open.return_value = mock_pdf
-
-            assert parser.can_parse(pdf_path) is False
-
-    def test_can_parse_returns_false_on_error(self, tmp_path):
-        parser = _make_parser()
-        pdf_path = tmp_path / "corrupt.pdf"
-
-        with patch("pdfplumber.open", side_effect=Exception("corrupt")):
-            assert parser.can_parse(pdf_path) is False
-
-    def test_can_parse_returns_false_for_empty_pdf(self, tmp_path):
-        parser = _make_parser()
-        pdf_path = tmp_path / "empty.pdf"
-
-        with patch("pdfplumber.open") as mock_open:
-            mock_pdf = MagicMock()
-            mock_pdf.pages = []
-            mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-            mock_pdf.__exit__ = MagicMock(return_value=False)
-            mock_open.return_value = mock_pdf
-
-            assert parser.can_parse(pdf_path) is False
-
-
-# -- parse full flow test --
-
-
-class TestParse:
-    def test_parse_returns_complete_result(self, tmp_path):
-        parser = _make_parser()
-        pdf_path = tmp_path / "test.pdf"
-
-        table = [CATHAY_TABLE_HEADER_ROW, *CATHAY_TRANSACTION_ROWS]
-        mock_page = make_mock_page(CATHAY_FIRST_PAGE_TEXT, tables=[table])
-
-        with patch("pdfplumber.open") as mock_open:
-            mock_pdf = MagicMock()
-            mock_pdf.pages = [mock_page]
-            mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-            mock_pdf.__exit__ = MagicMock(return_value=False)
-            mock_open.return_value = mock_pdf
-
-            result = parser.parse(pdf_path)
-
-        assert result.bank_code == "CATHAY"
-        assert result.billing_month == EXPECTED_CATHAY_BILLING_MONTH
-        assert result.total_amount == EXPECTED_CATHAY_TOTAL_AMOUNT
-        assert result.due_date == EXPECTED_CATHAY_DUE_DATE
-        assert len(result.transactions) == 3
-        assert result.closing_date is None
-        assert result.needs_review is False
-        assert result.parse_confidence == 1.0
-
-
-# -- Real PDF format tests --
-
-
-class TestRealPdfFormat:
-    """真實國泰世華 PDF 文字佈局覆蓋（108、112 grid、115 header、106 ancient）。"""
-
-    def _mock_pages(self, text: str) -> list[pdfplumber.page.Page]:
-        return [cast(pdfplumber.page.Page, make_mock_page(text))]
-
-    def test_can_parse_scans_all_pages_for_keyword(self):
-        """page 0 被 CID 遮蔽，但 page 1 含關鍵字時 can_parse 回傳 True。"""
-        parser = _make_parser()
-        page0 = make_mock_page("VZ000013-TW-03/18 1/3\n王小明 先生\n")
-        page1 = make_mock_page("國泰世華\n信用卡\n")
-        with patch("pdfplumber.open") as mock_open:
-            mock_pdf = MagicMock()
-            mock_pdf.pages = [page0, page1]
-            mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-            mock_pdf.__exit__ = MagicMock(return_value=False)
-            mock_open.return_value = mock_pdf
-            assert parser.can_parse("fake.pdf") is True  # type: ignore[arg-type]
-
-    def test_identify_fallback_keyword_duoli(self):
-        """Ancient PDF 無「國泰」字串但有「多利金」也應辨識為 CATHAY。"""
-        parser = _make_parser()
-        assert parser._identify("COSTCO多利金 0 28 0 0 28\n信用卡消費明細\n") is True
-
-    def test_extract_summary_old_format_108(self):
-        parser = _make_parser()
-        month, total, due = parser._extract_summary(
-            self._mock_pages(CATHAY_REAL_OLD_TEXT)
-        )
-        assert month == EXPECTED_CATHAY_REAL_OLD_MONTH
-        assert total == EXPECTED_CATHAY_REAL_OLD_TOTAL
-        assert due == EXPECTED_CATHAY_REAL_OLD_DUE
-
-    def test_extract_summary_grid_format_112(self):
-        parser = _make_parser()
-        month, total, due = parser._extract_summary(
-            self._mock_pages(CATHAY_REAL_GRID_TEXT)
-        )
-        assert month == EXPECTED_CATHAY_REAL_GRID_MONTH
-        assert total == EXPECTED_CATHAY_REAL_GRID_TOTAL
-        assert due == EXPECTED_CATHAY_REAL_GRID_DUE
-
-    def test_extract_summary_new_header_115(self):
-        parser = _make_parser()
-        month, total, due = parser._extract_summary(
-            self._mock_pages(CATHAY_REAL_NEW_TEXT)
-        )
-        assert month == EXPECTED_CATHAY_REAL_NEW_MONTH
-        assert total == EXPECTED_CATHAY_REAL_NEW_TOTAL
-        assert due == EXPECTED_CATHAY_REAL_NEW_DUE
-
-    def test_extract_summary_ancient_106(self):
-        parser = _make_parser()
-        month, total, due = parser._extract_summary(
-            self._mock_pages(CATHAY_REAL_ANCIENT_TEXT)
-        )
-        assert month == EXPECTED_CATHAY_REAL_ANCIENT_MONTH
-        assert total == EXPECTED_CATHAY_REAL_ANCIENT_TOTAL
-        assert due == EXPECTED_CATHAY_REAL_ANCIENT_DUE
-
-
-class TestExtractTransactionsTextMultiPage:
-    """R12：text fallback 守衛須在頁迴圈外，避免多頁帳單漏算交易。"""
-
-    def test_simple_format_collected_across_all_pages(self):
-        """兩頁皆 simple-format：兩頁交易都要被收集（舊碼只會收到第 1 頁）。"""
-        page1 = make_mock_page("2026/03/05 星巴克 150\n")
-        page2 = make_mock_page("2026/03/18 誠品書店 980\n")
-        items = _extract_transactions_text([page1, page2], 2026)
-        merchants = {i.merchant for i in items}
-        assert len(items) == 2
-        assert "星巴克" in merchants
-        assert "誠品書店" in merchants
-
-    def test_full_format_match_suppresses_simple_fallback(self):
-        """有任一頁命中 full-format 時，simple fallback 不應再啟動（避免重複/雜訊）。"""
-        page1 = make_mock_page("2026/03/05 2026/03/07 誠品書店 980\n")
-        page2 = make_mock_page("2026/03/18 星巴克 150\n")
-        items = _extract_transactions_text([page1, page2], 2026)
-        assert len(items) == 1
-        assert items[0].merchant == "誠品書店"
-
-
-class TestShortDateTextTransactions:
-    def test_unrecognized_dated_row_warns_without_text_and_keeps_neighbor_rows(
-        self, caplog
-    ):
-        pages = [
-            make_mock_page("01/02 01/03 FIRST SHOP 100 1234 5678 TW TWD\n"),
-            make_mock_page(
-                "01/03 01/04 SECOND SHOP 200 1234 5678 TW TWD\n"
-                "01/04 01/05 SECRET MERCHANT 987654 invalid fields\n"
-                "01/05 01/06 THIRD SHOP 300 1234 5678 TW TWD\n"
-            ),
-        ]
-
-        items = _extract_transactions_text(
-            cast(list[pdfplumber.page.Page], pages), 2026, 1
-        )
-
-        assert [(item.merchant, item.amount) for item in items] == [
-            ("FIRST SHOP", 100),
-            ("SECOND SHOP", 200),
-            ("THIRD SHOP", 300),
-        ]
-        assert "頁次 2" in caplog.text
-        assert "行次 2" in caplog.text
-        assert "SECRET MERCHANT" not in caplog.text
-        assert "987654" not in caplog.text
-        assert "01/04 01/05" not in caplog.text
-
-    def test_extracts_payment_purchases_and_foreign_fees_from_issue_179_sample(self):
-        items = _extract_transactions_text(
-            [make_mock_page(CATHAY_SHORT_DATE_TRANSACTIONS_TEXT)], 2026, 11
-        )
-
-        assert [
-            (
-                item.trans_date,
-                item.posting_date,
-                item.merchant,
-                item.amount,
-                item.card_last4,
-            )
-            for item in items
-        ] == [
-            (date(2026, 11, 3), date(2026, 11, 3), "本行自動扣繳", -4160, None),
-            (
-                date(2026, 10, 18),
-                date(2026, 10, 20),
-                "某某ＯＵＴＬＥＴ（餐廳",
-                2350,
-                "0000",
-            ),
-            (
-                date(2026, 10, 30),
-                date(2026, 11, 13),
-                "國外交易手續費 -SHOPAA",
-                25,
-                "0000",
-            ),
-            (
-                date(2026, 10, 30),
-                date(2026, 11, 2),
-                "SHOPSTORE* SHOPAA SUB",
-                3140,
-                "0000",
-            ),
-            (
-                date(2026, 10, 31),
-                date(2026, 11, 13),
-                "國外交易手續費 -STORE.",
-                6,
-                "0000",
-            ),
-            (date(2026, 10, 31), date(2026, 11, 2), "STORE.COM/BILL", 720, None),
-            (
-                date(2026, 11, 1),
-                date(2026, 11, 13),
-                "國外交易手續費 -STORE.",
-                2,
-                "0000",
-            ),
-            (date(2026, 11, 1), date(2026, 11, 2), "STORE.COM/BILL", 80, None),
-            (
-                date(2026, 11, 1),
-                date(2026, 11, 13),
-                "國外交易手續費 -SHOPBB",
-                4,
-                "0000",
-            ),
-            (date(2026, 11, 1), date(2026, 11, 3), "SHOPAA . SHOPBB", 540, None),
-            (
-                date(2026, 11, 5),
-                date(2026, 11, 13),
-                "國外交易手續費 -SHOPCC",
-                8,
-                "0000",
-            ),
-            (
-                date(2026, 11, 5),
-                date(2026, 11, 6),
-                "SHOPCC *SHOPAAA SUBSCR",
-                610,
-                "0000",
-            ),
-        ]
-        assert len(items) == 12
-        assert (
-            sum(item.amount for item in items if item.merchant != "本行自動扣繳")
-            == 7485
-        )
-
-    @pytest.mark.parametrize("trailing_columns", ["1234 5678 TW TWD", "5678 TW TWD"])
-    def test_dated_payment_subtotal_is_skipped_without_warning(
-        self, trailing_columns, caplog
-    ):
-        text = f"01/05 01/05 繳款小計 -5,000 {trailing_columns}\n"
-
-        items = _extract_transactions_text([make_mock_page(text)], 2026, 1)
-
-        assert items == []
-        assert "跳過無法解析的交易行" not in caplog.text
-
-    def test_extracts_amount_with_thousands_separator(self):
-        text = "01/02 01/03 LOCAL SHOP 1,234 1234 5678 TW TWD\n"
-
-        items = _extract_transactions_text([make_mock_page(text)], 2026, 1)
-
-        assert len(items) == 1
-        assert items[0].merchant == "LOCAL SHOP"
-        assert items[0].amount == 1234
-
-    def test_description_can_contain_digits_and_spaces(self):
-        text = "01/02 01/03 FOO 2024 99 1234 5678 TW TWD\n"
-
-        items = _extract_transactions_text([make_mock_page(text)], 2026, 1)
-
-        assert len(items) == 1
-        assert items[0].merchant == "FOO 2024"
-        assert items[0].amount == 99
-
-    def test_foreign_currency_row_uses_twd_amount_and_captures_card(self):
-        text = "01/02 01/03 FOREIGN SHOP 980 1234 5678 JP JPY 6,500 12/31\n"
-
-        items = _extract_transactions_text([make_mock_page(text)], 2026, 1)
-
-        assert len(items) == 1
-        assert items[0].merchant == "FOREIGN SHOP"
-        assert items[0].amount == 980
-        assert items[0].card_last4 == "1234"
-
-    def test_row_without_card_last4_still_extracts(self):
-        text = "01/02 01/03 NO CARD 99 5678 TW TWD\n"
-
-        items = _extract_transactions_text([make_mock_page(text)], 2026, 1)
-
-        assert len(items) == 1
-        assert items[0].merchant == "NO CARD"
-        assert items[0].amount == 99
-        assert items[0].card_last4 is None
-
-    def test_refund_row_preserves_negative_amount(self):
-        text = "01/04 01/05 退款商店 -200 1234 5678 TW TWD\n"
-
-        items = _extract_transactions_text([make_mock_page(text)], 2026, 1)
-
-        assert len(items) == 1
-        assert items[0].amount == -200
-
-    def test_unpadded_short_date_is_parsed(self):
-        text = "1/6 01/06 SHORTDATE 99 1234 5678 TW TWD\n"
-
-        items = _extract_transactions_text([make_mock_page(text)], 2026, 1)
-
-        assert len(items) == 1
-        assert items[0].trans_date == date(2026, 1, 6)
-        assert items[0].merchant == "SHORTDATE"
-
-    def test_december_transaction_uses_previous_year(self):
-        text = "12/29 12/30 YEAR END 100 1234 5678 TW TWD\n"
-
-        items = _extract_transactions_text([make_mock_page(text)], 2026, 1)
-
-        assert len(items) == 1
-        assert items[0].trans_date == date(2025, 12, 29)
-        assert items[0].posting_date == date(2025, 12, 30)
-
-    def test_invalid_matched_short_date_is_logged(self, caplog):
-        text = "13/40 13/40 INVALID DATE 100 1234 5678 TW TWD\n"
-
-        items = _extract_transactions_text([make_mock_page(text)], 2026, 1)
-
-        assert items == []
-        assert "跳過無法解析的交易行" in caplog.text
-
-    def test_extracts_installment_principal_interest_and_regular_rows_2025_03(self):
-        page2_text = (
-            "上期帳單總額 5,968\n"
-            "03/04 03/04 本行自動扣繳 -5,968\n"
-            "繳款小計 -5,968\n"
-            "12/09 03/14 帳單分期 04/12 2,774 TW TWD\n"
-            "02/15 02/18 商店甲 156 1234 5678 TW TWD\n"
-            "02/15 02/24 點數折抵＿商店甲 -46 1234 TW TWD\n"
-            "02/28 03/14 國外交易手續費 -APPLE. 7 1234\n"
-            "02/28 03/03 APPLE.COM/BILL 490 1234 IE TWD 490.00 03/01\n"
-            "03/14 03/14 帳單分期利息 04/12 125\n"
-            "正卡本期消費 4,476\n"
-            "本期應繳總額 4,476\n"
-        )
-
-        items = _extract_transactions_text(
-            cast(list[pdfplumber.page.Page], [make_mock_page(page2_text)]),
-            2025,
-            3,
-        )
-
-        assert [item.amount for item in items] == [-5968, 2774, 156, -46, 7, 490, 125]
-        row_2774 = next(item for item in items if item.amount == 2774)
-        row_125 = next(item for item in items if item.amount == 125)
-        assert row_2774.merchant.startswith("帳單分期")
-        assert row_125.merchant.startswith("帳單分期利息")
-
-    def test_extracts_2023_04_transfer_payment_installments_without_page1_limit(self):
-        page1_text = "112/03/15 112/04/01\n130,000\n13,000\n130,000\n"
-        page2_text = (
-            "上期帳單總額 34,141\n"
-            "03/29 03/30 ＣＵＢＥＡｐｐ轉帳繳款 -4,061\n"
-            "繳款小計 -4,061\n"
-            "03/16 04/11 帳單分期轉出款 -30,080\n"
-            "03/18 03/20 商店乙 1,567 4060 TW TWD\n"
-            "02/18 04/14 樂購蝦皮－ｔｗｅｌ 02/03 717 1234 TW TWD\n"
-            "04/11 04/14 帳單分期 01/06 5,015 TW TWD\n"
-            "04/14 04/14 帳單分期利息 01/06 150\n"
-            "正卡本期消費 -11,918\n"
-            "本期應繳總額 18,162\n"
-            "● 台端本期帳單分期未到期本金總餘額合計為新臺幣25,782元，"
-            "各分期產品未到期資訊如次：\n"
-            "112/04/11 帳單分期 02-06 30,080 25,065 6.00% 1234\n"
-        )
-
-        items = _extract_transactions_text(
-            cast(
-                list[pdfplumber.page.Page],
-                [make_mock_page(page1_text), make_mock_page(page2_text)],
-            ),
-            2023,
-            4,
-        )
-
-        assert [item.amount for item in items] == [-4061, -30080, 1567, 717, 5015, 150]
-        assert all(abs(item.amount) < 100000 for item in items)
-
-    def test_fallback_does_not_turn_page1_summary_numbers_into_transactions(self):
-        page1_text = "112/03/15 112/04/01\n130,000\n13,000\n130,000\n"
-        page2_text = "本期無消費明細\n"
-
-        items = _extract_transactions_text(
-            cast(
-                list[pdfplumber.page.Page],
-                [make_mock_page(page1_text), make_mock_page(page2_text)],
-            ),
-            2023,
-            4,
-        )
-
-        assert all(item.amount != 130000 for item in items)
-
-    def test_installment_heading_section_is_not_extracted_as_transactions(self):
-        text = (
-            "113/01/15 星巴克 120\n"
-            "帳單分期資訊\n"
-            "113/12/09 帳單分期 05-12 33,293 22,192 6.00% 1234\n"
-        )
-
-        items = _extract_transactions_text([make_mock_page(text)], 2024, 1)
-
-        assert [(item.merchant, item.amount) for item in items] == [("星巴克", 120)]
-
-    def test_extracts_descriptionless_rows_with_placeholder_and_card_last4(self):
-        text = (
-            "04/21 04/24 55 2887 TW TWD\n"
-            "05/01 05/06 1,035 2887 TW TWD\n"
-            "04/21 04/24 55 2887 8878 TW TWD\n"
-        )
-
-        items = _extract_transactions_text([make_mock_page(text)], 2019, 5)
-
-        assert [item.amount for item in items] == [55, 1035, 55]
-        assert [item.card_last4 for item in items] == ["2887", "2887", "2887"]
-        assert all(not item.merchant.isdigit() for item in items)
-
-    def test_crop_before_table_does_not_drop_rows_and_parses_lost_card_fee(self):
-        text = (
-            "紅利點數 0 0 0 0 0\n"
-            "上期帳單總額 2,192\n"
-            "05/01 05/02 國泰世華網路轉帳繳款 -2,192\n"
-            "04/28 04/29 好市多台中店 2,207 3049 TW TWD\n"
-            "05/02 05/02 掛失費 200 3049\n"
-            "04/21 04/24 55 2887 TW TWD\n"
-            "◎台端本期帳單分期未到期本金總餘額合計為新臺幣9,999元\n"
-        )
-
-        items = _extract_transactions_text([make_mock_page(text)], 2019, 5)
-
-        assert [item.amount for item in items] == [-2192, 2207, 200, 55]
-        fee_row = next(item for item in items if item.amount == 200)
-        assert fee_row.merchant == "掛失費"
-        assert fee_row.card_last4 == "3049"
-
-    @pytest.mark.parametrize(
-        "summary_only_page",
-        [
-            "帳單分期資訊\n113/12/09 帳單分期 05-12 33,293 22,192 6.00% 1234\n",
-            (
-                "◎台端本期帳單分期未到期本金總餘額合計為新臺幣22,192元\n"
-                "113/12/09 帳單分期 05-12 33,293 22,192 6.00% 1234\n"
-            ),
-        ],
-    )
-    def test_summary_only_installment_page_yields_zero_transactions(
-        self, summary_only_page: str
-    ):
-        items = _extract_transactions_text(
-            [make_mock_page(summary_only_page)], 2024, 12
-        )
-
-        assert items == []

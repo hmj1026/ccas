@@ -7,14 +7,12 @@ using text fixtures, not real PDFs.
 import logging
 from datetime import date
 from typing import cast
-from unittest.mock import MagicMock, patch
 
-import pdfplumber.page
 import pytest
-from pdfplumber.utils.exceptions import PdfminerException
 
 from ccas.parser.banks.ubot_v1 import _parse_date, _parse_mmdd
 from ccas.parser.base import ParseError
+from ccas.parser.pages import StatementPage
 
 from .conftest import (
     EXPECTED_UBOT_BILLING_MONTH,
@@ -35,6 +33,9 @@ from .conftest import (
     UBOT_TABLE_HEADER_ROW,
     UBOT_TRANSACTION_ROWS,
     make_mock_page,
+    make_statement_pages,
+    parse_fixture_summary,
+    parse_fixture_transactions,
 )
 
 
@@ -46,13 +47,7 @@ def _make_parser():
 
 
 def _parse_summary_text(parser, text: str):
-    mock_pdf = MagicMock()
-    mock_pdf.pages = [make_mock_page(text)]
-    mock_pdf.__enter__.return_value = mock_pdf
-    mock_pdf.__exit__.return_value = False
-
-    with patch("ccas.parser.banks.ubot_v1.pdfplumber.open", return_value=mock_pdf):
-        return parser.parse("synthetic-statement.pdf")
+    return parser.parse(make_statement_pages(make_mock_page(text)))
 
 
 # -- _identify tests --
@@ -61,19 +56,30 @@ def _parse_summary_text(parser, text: str):
 class TestIdentify:
     def test_identifies_ubot_statement(self):
         parser = _make_parser()
-        assert parser._identify(UBOT_FIRST_PAGE_TEXT) is True
+        assert (
+            parser.can_parse(make_statement_pages(make_mock_page(UBOT_FIRST_PAGE_TEXT)))
+            is True
+        )
 
     def test_rejects_non_ubot_statement(self):
         parser = _make_parser()
-        assert parser._identify(UBOT_NON_UBOT_PAGE_TEXT) is False
+        assert (
+            parser.can_parse(
+                make_statement_pages(make_mock_page(UBOT_NON_UBOT_PAGE_TEXT))
+            )
+            is False
+        )
 
     def test_rejects_empty_text(self):
         parser = _make_parser()
-        assert parser._identify("") is False
+        assert parser.can_parse(make_statement_pages(make_mock_page(""))) is False
 
     def test_rejects_partial_match(self):
         parser = _make_parser()
-        assert parser._identify("聯邦銀行 一般服務") is False
+        assert (
+            parser.can_parse(make_statement_pages(make_mock_page("聯邦銀行 一般服務")))
+            is False
+        )
 
 
 # -- _extract_summary tests --
@@ -84,7 +90,7 @@ class TestExtractSummary:
         parser = _make_parser()
         page = make_mock_page(UBOT_FIRST_PAGE_TEXT)
 
-        billing_month, total_amount, due_date = parser._extract_summary([page])
+        billing_month, total_amount, due_date = parse_fixture_summary(parser, [page])
 
         assert billing_month == EXPECTED_UBOT_BILLING_MONTH
         assert total_amount == EXPECTED_UBOT_TOTAL_AMOUNT
@@ -95,14 +101,14 @@ class TestExtractSummary:
         page = make_mock_page(UBOT_SUMMARY_MISSING_DUE_DATE_TEXT)
 
         with pytest.raises(ParseError, match="繳費截止日"):
-            parser._extract_summary([page])
+            parse_fixture_summary(parser, [page])
 
     def test_raises_on_missing_total_amount(self):
         parser = _make_parser()
         page = make_mock_page(UBOT_SUMMARY_MISSING_TOTAL_TEXT)
 
         with pytest.raises(ParseError, match="應繳總額"):
-            parser._extract_summary([page])
+            parse_fixture_summary(parser, [page])
 
     def test_raises_on_missing_billing_month(self):
         parser = _make_parser()
@@ -110,7 +116,291 @@ class TestExtractSummary:
         page = make_mock_page(text)
 
         with pytest.raises(ParseError, match="帳單月份"):
-            parser._extract_summary([page])
+            parse_fixture_summary(parser, [page])
+
+
+# -- _extract_transactions tests --
+
+
+class TestExtractTransactions:
+    def _make_pages_with_table(self, rows: list[list[str]]) -> list[StatementPage]:
+        table = [UBOT_TABLE_HEADER_ROW, *rows]
+        page = make_mock_page("", tables=[table])
+        return cast(list[StatementPage], [page])
+
+    def test_extracts_basic_transactions(self):
+        parser = _make_parser()
+        pages = self._make_pages_with_table(UBOT_TRANSACTION_ROWS)
+
+        txns = parse_fixture_transactions(parser, pages, 2026, 3)
+
+        assert len(txns) == 3
+        assert txns[0].merchant == "7-ELEVEN"
+        assert txns[0].amount == 120
+        assert txns[0].trans_date == date(2026, 3, 5)
+        assert txns[0].posting_date == date(2026, 3, 7)
+        assert txns[0].card_last4 == "3456"
+
+    def test_extracts_transaction_with_comma_amount(self):
+        parser = _make_parser()
+        pages = self._make_pages_with_table([UBOT_TRANSACTION_ROWS[1]])
+
+        txns = parse_fixture_transactions(parser, pages, 2026, 3)
+
+        assert len(txns) == 1
+        assert txns[0].amount == 1850
+
+    def test_returns_empty_tuple_for_no_tables(self):
+        parser = _make_parser()
+        page = make_mock_page("no table content")
+
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
+        )
+
+        assert txns == ()
+
+    def test_skips_malformed_row_with_warning(self, caplog):
+        parser = _make_parser()
+        bad_row = ["03/01", "", "", "", "not-a-number"]
+        pages = self._make_pages_with_table([bad_row])
+
+        txns = parse_fixture_transactions(parser, pages, 2026, 3)
+
+        assert len(txns) == 0
+        assert "Skipping" in caplog.text or "warning" in caplog.text.lower()
+
+    def test_multi_page_transactions(self):
+        parser = _make_parser()
+        table1 = [UBOT_TABLE_HEADER_ROW, UBOT_TRANSACTION_ROWS[0]]
+        table2 = [UBOT_TABLE_HEADER_ROW, UBOT_TRANSACTION_ROWS[1]]
+        page1 = make_mock_page("", tables=[table1])
+        page2 = make_mock_page("", tables=[table2])
+
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page1, page2]), 2026, 3
+        )
+
+        assert len(txns) == 2
+
+    def test_3_column_table_fallback(self):
+        parser = _make_parser()
+        header = ["交易日", "交易說明", "金額"]
+        rows = [["03/05", "7-ELEVEN", "120"]]
+        table = [header, *rows]
+        page = make_mock_page("", tables=[table])
+
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
+        )
+
+        assert len(txns) == 1
+        assert txns[0].merchant == "7-ELEVEN"
+        assert txns[0].amount == 120
+        assert txns[0].posting_date is None
+        assert txns[0].card_last4 is None
+
+    def test_text_line_extraction_fallback(self):
+        parser = _make_parser()
+        text = (
+            "交易明細\n"
+            "2026/03/05 2026/03/07 7-ELEVEN 120\n"
+            "2026/03/12 2026/03/14 全聯福利中心 1850\n"
+        )
+        page = make_mock_page(text)
+
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
+        )
+
+        assert len(txns) == 2
+        assert txns[0].merchant == "7-ELEVEN"
+        assert txns[0].amount == 120
+        assert txns[0].posting_date == date(2026, 3, 7)
+
+    def test_simple_text_line_extraction(self):
+        parser = _make_parser()
+        text = "2026/03/05 7-ELEVEN 120\n2026/03/12 全聯福利中心 1850\n"
+        page = make_mock_page(text)
+
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
+        )
+
+        assert len(txns) == 2
+        assert txns[0].merchant == "7-ELEVEN"
+        assert txns[0].posting_date is None
+
+    def test_full_text_fallback_cashback_is_negative(self):
+        """Full-format text fallback must negate cashback/refund rows (R26).
+
+        Regression: only the real-format path applied _is_cashback_row, so a
+        refund posted as a positive amount via the legacy text path stayed +ve.
+        """
+        parser = _make_parser()
+        text = "2026/03/05 2026/03/07 退款手續費 100\n"
+        page = make_mock_page(text)
+
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
+        )
+
+        assert len(txns) == 1
+        assert txns[0].amount == -100
+
+    def test_simple_text_fallback_cashback_is_negative(self):
+        """Simple-format text fallback must negate cashback/refund rows (R26)."""
+        parser = _make_parser()
+        text = "2026/03/05 現金回饋入帳 100\n"
+        page = make_mock_page(text)
+
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
+        )
+
+        assert len(txns) == 1
+        assert txns[0].amount == -100
+
+    def test_table_path_cashback_is_negative(self):
+        """Table extraction path must also negate cashback/refund rows (R26).
+
+        Dispatch tries tables before text, so the table path needs the same
+        _is_cashback_row guard the real/text paths have.
+        """
+        parser = _make_parser()
+        header = ["交易日", "入帳日", "卡號末四碼", "交易說明", "金額"]
+        rows = [["03/05", "03/07", "1234", "現金回饋入帳", "100"]]
+        table = [header, *rows]
+        page = make_mock_page("", tables=[table])
+
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
+        )
+
+        assert len(txns) == 1
+        assert txns[0].amount == -100
+
+    def test_table_path_3col_cashback_is_negative(self):
+        """3-column table fallback also negates cashback rows."""
+        parser = _make_parser()
+        header = ["交易日", "交易說明", "金額"]
+        rows = [["03/05", "退款手續費", "100"]]
+        table = [header, *rows]
+        page = make_mock_page("", tables=[table])
+
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
+        )
+
+        assert len(txns) == 1
+        assert txns[0].amount == -100
+
+    def test_skips_non_transaction_table(self):
+        parser = _make_parser()
+        non_txn_table = [["帳戶資訊", "值"], ["帳號", "1234567890"]]
+        page = make_mock_page("", tables=[non_txn_table])
+
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
+        )
+
+        assert txns == ()
+
+
+# -- _parse_date / _parse_mmdd tests --
+
+
+# -- ROC date format tests --
+
+
+class TestRocDateSupport:
+    def test_roc_billing_month(self):
+        parser = _make_parser()
+        text = (
+            "聯邦銀行 信用卡帳單\n"
+            "115年03月份帳單\n"
+            "繳費截止日：2026/04/18\n"
+            "本期應繳總額：NT$ 6,530\n"
+        )
+        page = make_mock_page(text)
+
+        billing_month, _, _ = parse_fixture_summary(parser, [page])
+
+        assert billing_month == "2026-03"
+
+    def test_roc_due_date(self):
+        parser = _make_parser()
+        text = (
+            "聯邦銀行 信用卡帳單\n"
+            "2026年03月份帳單\n"
+            "繳費截止日：115/04/18\n"
+            "本期應繳總額：NT$ 6,530\n"
+        )
+        page = make_mock_page(text)
+
+        _, _, due_date = parse_fixture_summary(parser, [page])
+
+        assert due_date == date(2026, 4, 18)
+
+
+# -- can_parse tests --
+
+
+class TestCanParse:
+    def test_can_parse_returns_true_for_ubot(self, tmp_path):
+        parser = _make_parser()
+
+        mock_page = make_mock_page(UBOT_FIRST_PAGE_TEXT)
+        assert parser.can_parse(make_statement_pages(mock_page)) is True
+
+    def test_can_parse_returns_false_for_non_ubot(self, tmp_path):
+        parser = _make_parser()
+
+        mock_page = make_mock_page(UBOT_NON_UBOT_PAGE_TEXT)
+        assert parser.can_parse(make_statement_pages(mock_page)) is False
+
+    def test_can_parse_returns_false_on_corrupt_pdf(self, tmp_path):
+        parser = _make_parser()
+
+        mock_page = make_mock_page("")
+        mock_page.text.side_effect = Exception("page read failure")
+        assert parser.can_parse(make_statement_pages(mock_page)) is False
+
+    def test_can_parse_returns_false_on_file_not_found(self, tmp_path):
+        parser = _make_parser()
+
+        mock_page = make_mock_page("")
+        mock_page.text.side_effect = Exception("page read failure")
+        assert parser.can_parse(make_statement_pages(mock_page)) is False
+
+    def test_can_parse_returns_false_for_empty_pages(self, tmp_path):
+        parser = _make_parser()
+
+        assert parser.can_parse(make_statement_pages()) is False
+
+
+# -- parse full flow test --
+
+
+class TestParse:
+    def test_parse_returns_complete_result(self, tmp_path):
+        parser = _make_parser()
+
+        table = [UBOT_TABLE_HEADER_ROW, *UBOT_TRANSACTION_ROWS]
+        mock_page = make_mock_page(UBOT_FIRST_PAGE_TEXT, tables=[table])
+
+        result = parser.parse(make_statement_pages(mock_page))
+
+        assert result.bank_code == "UBOT"
+        assert result.billing_month == EXPECTED_UBOT_BILLING_MONTH
+        assert result.total_amount == EXPECTED_UBOT_TOTAL_AMOUNT
+        assert result.due_date == EXPECTED_UBOT_DUE_DATE
+        assert len(result.transactions) == 3
+
+
+# -- Real-format PDF tests (unlabeled grid layout) --
+
+# internal seam
 
 
 class TestTotalAmountMinimumDueGuard:
@@ -222,200 +512,6 @@ class TestMinPayment:
         )
 
 
-# -- _extract_transactions tests --
-
-
-class TestExtractTransactions:
-    def _make_pages_with_table(
-        self, rows: list[list[str]]
-    ) -> list[pdfplumber.page.Page]:
-        table = [UBOT_TABLE_HEADER_ROW, *rows]
-        page = make_mock_page("", tables=[table])
-        return cast(list[pdfplumber.page.Page], [page])
-
-    def test_extracts_basic_transactions(self):
-        parser = _make_parser()
-        pages = self._make_pages_with_table(UBOT_TRANSACTION_ROWS)
-
-        txns = parser._extract_transactions(pages, 2026)
-
-        assert len(txns) == 3
-        assert txns[0].merchant == "7-ELEVEN"
-        assert txns[0].amount == 120
-        assert txns[0].trans_date == date(2026, 3, 5)
-        assert txns[0].posting_date == date(2026, 3, 7)
-        assert txns[0].card_last4 == "3456"
-
-    def test_extracts_transaction_with_comma_amount(self):
-        parser = _make_parser()
-        pages = self._make_pages_with_table([UBOT_TRANSACTION_ROWS[1]])
-
-        txns = parser._extract_transactions(pages, 2026)
-
-        assert len(txns) == 1
-        assert txns[0].amount == 1850
-
-    def test_returns_empty_tuple_for_no_tables(self):
-        parser = _make_parser()
-        page = make_mock_page("no table content")
-
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
-        )
-
-        assert txns == ()
-
-    def test_skips_malformed_row_with_warning(self, caplog):
-        parser = _make_parser()
-        bad_row = ["03/01", "", "", "", "not-a-number"]
-        pages = self._make_pages_with_table([bad_row])
-
-        txns = parser._extract_transactions(pages, 2026)
-
-        assert len(txns) == 0
-        assert "Skipping" in caplog.text or "warning" in caplog.text.lower()
-
-    def test_multi_page_transactions(self):
-        parser = _make_parser()
-        table1 = [UBOT_TABLE_HEADER_ROW, UBOT_TRANSACTION_ROWS[0]]
-        table2 = [UBOT_TABLE_HEADER_ROW, UBOT_TRANSACTION_ROWS[1]]
-        page1 = make_mock_page("", tables=[table1])
-        page2 = make_mock_page("", tables=[table2])
-
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page1, page2]),
-            2026,
-        )
-
-        assert len(txns) == 2
-
-    def test_3_column_table_fallback(self):
-        parser = _make_parser()
-        header = ["交易日", "交易說明", "金額"]
-        rows = [["03/05", "7-ELEVEN", "120"]]
-        table = [header, *rows]
-        page = make_mock_page("", tables=[table])
-
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
-        )
-
-        assert len(txns) == 1
-        assert txns[0].merchant == "7-ELEVEN"
-        assert txns[0].amount == 120
-        assert txns[0].posting_date is None
-        assert txns[0].card_last4 is None
-
-    def test_text_line_extraction_fallback(self):
-        parser = _make_parser()
-        text = (
-            "交易明細\n"
-            "2026/03/05 2026/03/07 7-ELEVEN 120\n"
-            "2026/03/12 2026/03/14 全聯福利中心 1850\n"
-        )
-        page = make_mock_page(text)
-
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
-        )
-
-        assert len(txns) == 2
-        assert txns[0].merchant == "7-ELEVEN"
-        assert txns[0].amount == 120
-        assert txns[0].posting_date == date(2026, 3, 7)
-
-    def test_simple_text_line_extraction(self):
-        parser = _make_parser()
-        text = "2026/03/05 7-ELEVEN 120\n2026/03/12 全聯福利中心 1850\n"
-        page = make_mock_page(text)
-
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
-        )
-
-        assert len(txns) == 2
-        assert txns[0].merchant == "7-ELEVEN"
-        assert txns[0].posting_date is None
-
-    def test_full_text_fallback_cashback_is_negative(self):
-        """Full-format text fallback must negate cashback/refund rows (R26).
-
-        Regression: only the real-format path applied _is_cashback_row, so a
-        refund posted as a positive amount via the legacy text path stayed +ve.
-        """
-        parser = _make_parser()
-        text = "2026/03/05 2026/03/07 退款手續費 100\n"
-        page = make_mock_page(text)
-
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
-        )
-
-        assert len(txns) == 1
-        assert txns[0].amount == -100
-
-    def test_simple_text_fallback_cashback_is_negative(self):
-        """Simple-format text fallback must negate cashback/refund rows (R26)."""
-        parser = _make_parser()
-        text = "2026/03/05 現金回饋入帳 100\n"
-        page = make_mock_page(text)
-
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
-        )
-
-        assert len(txns) == 1
-        assert txns[0].amount == -100
-
-    def test_table_path_cashback_is_negative(self):
-        """Table extraction path must also negate cashback/refund rows (R26).
-
-        Dispatch tries tables before text, so the table path needs the same
-        _is_cashback_row guard the real/text paths have.
-        """
-        parser = _make_parser()
-        header = ["交易日", "入帳日", "卡號末四碼", "交易說明", "金額"]
-        rows = [["03/05", "03/07", "1234", "現金回饋入帳", "100"]]
-        table = [header, *rows]
-        page = make_mock_page("", tables=[table])
-
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
-        )
-
-        assert len(txns) == 1
-        assert txns[0].amount == -100
-
-    def test_table_path_3col_cashback_is_negative(self):
-        """3-column table fallback also negates cashback rows."""
-        parser = _make_parser()
-        header = ["交易日", "交易說明", "金額"]
-        rows = [["03/05", "退款手續費", "100"]]
-        table = [header, *rows]
-        page = make_mock_page("", tables=[table])
-
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
-        )
-
-        assert len(txns) == 1
-        assert txns[0].amount == -100
-
-    def test_skips_non_transaction_table(self):
-        parser = _make_parser()
-        non_txn_table = [["帳戶資訊", "值"], ["帳號", "1234567890"]]
-        page = make_mock_page("", tables=[non_txn_table])
-
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
-        )
-
-        assert txns == ()
-
-
-# -- _parse_date / _parse_mmdd tests --
-
-
 class TestParseDate:
     def test_western_date(self):
         assert _parse_date("2026/03/05", 2026) == date(2026, 3, 5)
@@ -462,132 +558,6 @@ class TestParseMmdd:
 
     def test_same_year_within_billing_month(self):
         assert _parse_mmdd("02/15", 2026, 3) == date(2026, 2, 15)
-
-
-# -- ROC date format tests --
-
-
-class TestRocDateSupport:
-    def test_roc_billing_month(self):
-        parser = _make_parser()
-        text = (
-            "聯邦銀行 信用卡帳單\n"
-            "115年03月份帳單\n"
-            "繳費截止日：2026/04/18\n"
-            "本期應繳總額：NT$ 6,530\n"
-        )
-        page = make_mock_page(text)
-
-        billing_month, _, _ = parser._extract_summary([page])
-
-        assert billing_month == "2026-03"
-
-    def test_roc_due_date(self):
-        parser = _make_parser()
-        text = (
-            "聯邦銀行 信用卡帳單\n"
-            "2026年03月份帳單\n"
-            "繳費截止日：115/04/18\n"
-            "本期應繳總額：NT$ 6,530\n"
-        )
-        page = make_mock_page(text)
-
-        _, _, due_date = parser._extract_summary([page])
-
-        assert due_date == date(2026, 4, 18)
-
-
-# -- can_parse tests --
-
-
-class TestCanParse:
-    def test_can_parse_returns_true_for_ubot(self, tmp_path):
-        parser = _make_parser()
-        pdf_path = tmp_path / "test.pdf"
-
-        with patch("pdfplumber.open") as mock_open:
-            mock_pdf = MagicMock()
-            mock_page = make_mock_page(UBOT_FIRST_PAGE_TEXT)
-            mock_pdf.pages = [mock_page]
-            mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-            mock_pdf.__exit__ = MagicMock(return_value=False)
-            mock_open.return_value = mock_pdf
-
-            assert parser.can_parse(pdf_path) is True
-
-    def test_can_parse_returns_false_for_non_ubot(self, tmp_path):
-        parser = _make_parser()
-        pdf_path = tmp_path / "test.pdf"
-
-        with patch("pdfplumber.open") as mock_open:
-            mock_pdf = MagicMock()
-            mock_page = make_mock_page(UBOT_NON_UBOT_PAGE_TEXT)
-            mock_pdf.pages = [mock_page]
-            mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-            mock_pdf.__exit__ = MagicMock(return_value=False)
-            mock_open.return_value = mock_pdf
-
-            assert parser.can_parse(pdf_path) is False
-
-    def test_can_parse_returns_false_on_corrupt_pdf(self, tmp_path):
-        parser = _make_parser()
-        pdf_path = tmp_path / "corrupt.pdf"
-
-        with patch(
-            "pdfplumber.open",
-            side_effect=PdfminerException("corrupt"),
-        ):
-            assert parser.can_parse(pdf_path) is False
-
-    def test_can_parse_returns_false_on_file_not_found(self, tmp_path):
-        parser = _make_parser()
-        pdf_path = tmp_path / "missing.pdf"
-
-        with patch("pdfplumber.open", side_effect=FileNotFoundError("missing")):
-            assert parser.can_parse(pdf_path) is False
-
-    def test_can_parse_returns_false_for_empty_pages(self, tmp_path):
-        parser = _make_parser()
-        pdf_path = tmp_path / "empty.pdf"
-
-        with patch("pdfplumber.open") as mock_open:
-            mock_pdf = MagicMock()
-            mock_pdf.pages = []
-            mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-            mock_pdf.__exit__ = MagicMock(return_value=False)
-            mock_open.return_value = mock_pdf
-
-            assert parser.can_parse(pdf_path) is False
-
-
-# -- parse full flow test --
-
-
-class TestParse:
-    def test_parse_returns_complete_result(self, tmp_path):
-        parser = _make_parser()
-        pdf_path = tmp_path / "test.pdf"
-
-        table = [UBOT_TABLE_HEADER_ROW, *UBOT_TRANSACTION_ROWS]
-        mock_page = make_mock_page(UBOT_FIRST_PAGE_TEXT, tables=[table])
-
-        with patch("pdfplumber.open") as mock_open:
-            mock_pdf = MagicMock()
-            mock_pdf.pages = [mock_page]
-            mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-            mock_pdf.__exit__ = MagicMock(return_value=False)
-            mock_open.return_value = mock_pdf
-
-            result = parser.parse(pdf_path)
-
-        assert result.bank_code == "UBOT"
-        assert result.billing_month == EXPECTED_UBOT_BILLING_MONTH
-        assert result.total_amount == EXPECTED_UBOT_TOTAL_AMOUNT
-        assert result.due_date == EXPECTED_UBOT_DUE_DATE
-        assert len(result.transactions) == 3
-
-
-# -- Real-format PDF tests (unlabeled grid layout) --
 
 
 class TestRealPdfFormat:
@@ -644,7 +614,7 @@ class TestRealPdfFormat:
         parser = _make_parser()
         page = make_mock_page(UBOT_REAL_SUMMARY_TEXT)
 
-        billing_month, total_amount, due_date = parser._extract_summary([page])
+        billing_month, total_amount, due_date = parse_fixture_summary(parser, [page])
 
         assert billing_month == EXPECTED_UBOT_REAL_BILLING_MONTH
         assert total_amount == EXPECTED_UBOT_REAL_TOTAL_AMOUNT
@@ -661,7 +631,9 @@ class TestRealPdfFormat:
         page = make_mock_page(UBOT_REAL_SUMMARY_MISSING_MONTH_MARKER_TEXT)
 
         with caplog.at_level(logging.WARNING):
-            billing_month, total_amount, due_date = parser._extract_summary([page])
+            billing_month, total_amount, due_date = parse_fixture_summary(
+                parser, [page]
+            )
 
         # The rate row's 115/01/27 anchors ROC 115=2026, month=01.
         assert billing_month == "2026-01"
@@ -682,7 +654,7 @@ class TestRealPdfFormat:
         page = make_mock_page(UBOT_REAL_ZERO_BALANCE_TEXT)
 
         with pytest.raises(ParseError, match="zero-balance"):
-            parser._extract_summary([page])
+            parse_fixture_summary(parser, [page])
 
     def test_extracts_real_local_transaction(self):
         parser = _make_parser()
@@ -690,9 +662,8 @@ class TestRealPdfFormat:
             "12/30 12/26 某保險公司 ＸＸＸＸＸＸＸＸＸＸＸ TW 12,152\n"
         )
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2026,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 12
         )
 
         assert len(txns) == 1
@@ -706,10 +677,8 @@ class TestRealPdfFormat:
             "12/30 12/26 某保險公司 ＸＸＸＸＸＸＸＸＸＸＸ TW 12,152\n"
         )
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2026,
-            3,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert len(txns) == 1
@@ -721,9 +690,8 @@ class TestRealPdfFormat:
             "01/07 12/31 PRIME MEMBERSHIP MEGURO-KU JP 01/02 JPY 600.00 120\n"
         )
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2026,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert len(txns) == 1
@@ -735,9 +703,8 @@ class TestRealPdfFormat:
             "+ 02/23 02/17 台灣大創百貨（股）南港ＬａＬａｐｏｒｔ TW 98\n"
         )
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2026,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert len(txns) == 1
@@ -748,9 +715,8 @@ class TestRealPdfFormat:
         parser = _make_parser()
         page = make_mock_page("12/31 12/26 專案：想分調整某保險公司 ＸＸＸＸ -12,152\n")
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2026,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert len(txns) == 1
@@ -763,9 +729,8 @@ class TestRealPdfFormat:
             "12/30 12/26 某保險公司 ＸＸＸＸＸＸＸＸＸＸＸ TW 12,152\n"
         )
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2026,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert len(txns) == 1
@@ -775,9 +740,8 @@ class TestRealPdfFormat:
         parser = _make_parser()
         page = make_mock_page(UBOT_REAL_TRANSACTIONS_TEXT)
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]),
-            2026,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         # 退款列（-12152）保留為負數明細（R26）；其餘為分期、本地、外幣、行支等列。

@@ -5,12 +5,30 @@ pdf_filename, bank_code, error_type, and error_detail fields.
 """
 
 import logging
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import MagicMock
 
-from ccas.parser.base import BankParser, ParseError, PdfInput
+import pytest
+
+import ccas.parser.intake as intake_module
+from ccas.parser.base import BankParser, ParseError
 from ccas.parser.intake import _try_parse
+from ccas.parser.pages import StatementPages
 from ccas.parser.result import ParseResult
+
+from .conftest import make_mock_page, make_statement_pages
+
+
+@pytest.fixture(autouse=True)
+def _open_fixture_pages(monkeypatch: pytest.MonkeyPatch) -> None:
+    @contextmanager
+    def open_pages(pdf_path: Path):
+        yield make_statement_pages(
+            make_mock_page("test statement"), source_name=pdf_path.name
+        )
+
+    monkeypatch.setattr(intake_module, "open_statement_pages", open_pages)
 
 
 class _FakeParser(BankParser):
@@ -26,10 +44,10 @@ class _FakeParser(BankParser):
         self._can_parse_result = can_parse_result
         self._parse_error = parse_error
 
-    def can_parse(self, pdf_path: PdfInput) -> bool:
+    def can_parse(self, pages: StatementPages) -> bool:
         return self._can_parse_result
 
-    def parse(self, pdf_path: PdfInput) -> ParseResult:
+    def parse(self, pages: StatementPages) -> ParseResult:
         if self._parse_error:
             raise self._parse_error
         return MagicMock(spec=ParseResult)  # type: ignore[return-value]
