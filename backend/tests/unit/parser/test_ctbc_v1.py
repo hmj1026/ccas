@@ -4,6 +4,7 @@ Tests internal methods (_identify, _extract_summary, _extract_transactions)
 using text fixtures, not real PDFs.
 """
 
+import re
 from datetime import date
 from pathlib import Path
 from typing import cast
@@ -12,7 +13,10 @@ from unittest.mock import MagicMock, patch
 import pdfplumber.page
 import pytest
 
-from ccas.parser.banks.ctbc_v1 import _is_non_transaction_merchant
+from ccas.parser.banks.ctbc_v1 import (
+    _RE_TRANSACTION_LINE_ROC,
+    _is_non_transaction_merchant,
+)
 from ccas.parser.base import ParseError
 from ccas.parser.refund_utils import is_refund_merchant
 
@@ -1505,6 +1509,87 @@ class TestExtractTransactionsRocIssue211:
         )
 
         assert [txn.amount for txn in txns] == [54, 195, -109, 1800]
+
+    @pytest.mark.parametrize(
+        ("line", "expected_amount"),
+        [
+            ("115/01/15 115/01/19 SHOP 100 6713 TW TWD", 100),
+            ("115/01/15 115/01/19 SHOP 100 6713 TW 備註", 100),
+            ("115/01/15 115/01/19 SHOP 100 6713 TW", 100),
+            ("118/12/05 118/12/06 SHOP -1,234 9999 NL TWD -1,234.56", -1234),
+        ],
+    )
+    def test_parses_roc_rows_with_tolerant_tail(self, line: str, expected_amount: int):
+        parser = _make_parser()
+        page = make_mock_page(f"{line}\n")
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]), 2026
+        )
+
+        assert len(txns) == 1
+        assert txns[0].amount == expected_amount
+        assert "SHOP" in txns[0].merchant
+
+    def test_new_roc_regex_matches_every_line_matched_by_old_regex(self):
+        old_regex = re.compile(
+            r"(?P<trans_date>\d{3}/\d{2}/\d{2})\s+"
+            r"(?P<posting_date>\d{3}/\d{2}/\d{2})\s+"
+            r"(?:(?P<description>.*?)\s+)?"
+            r"(?P<amount>[\d,]+)\s+(?P<card_last4>\d{4})\s+"
+            r"(?P<currency>[A-Z]{2,4})"
+        )
+        candidate_lines = [
+            *CTBC_ROC_TXN_PAGE_TEXT.splitlines(),
+            *_BARE_TRANSACTION_PAGE.splitlines(),
+            *_CTBC_UNREADABLE_MERCHANT_ROWS.splitlines(),
+            "116/02/04 116/02/06 A 91 0000 TW",
+            "116/02/04 116/02/06 52 0000 TW",
+            "114/09/03 114/09/05 A 123 5678 TW",
+            "114/09/03 114/09/05 INLINE MARKET 123 5678 TW",
+            "114/09/03 114/09/04 INLINE COFFEE SHOP 20 1234 TW",
+            "115/02/09 115/02/11 28 6713 TW",
+            "115/01/15 115/01/19 109 6713 TW",
+            "107/01/12 107/01/17 A 59 6149 TW",
+            "115/01/15 115/01/19 SHOP 100 6713 TW TWD",
+            "115/01/15 115/01/19 SHOP 100 6713 TW 備註",
+            "115/01/15 115/01/19 SHOP 100 6713 TW",
+        ]
+
+        for line in candidate_lines:
+            if old_regex.search(line) is not None:
+                assert _RE_TRANSACTION_LINE_ROC.search(line) is not None, line
+
+    def test_warns_on_unmatched_two_date_roc_line_without_pii(self, caplog):
+        parser = _make_parser()
+        page = make_mock_page("header\n115/01/15 115/01/19 SECRET MERCHANT NO_AMOUNT\n")
+
+        with caplog.at_level("WARNING"):
+            txns = parser._extract_transactions(
+                cast(list[pdfplumber.page.Page], [page]), 2026
+            )
+
+        assert txns == ()
+        warnings = [
+            rec.getMessage() for rec in caplog.records if rec.levelname == "WARNING"
+        ]
+        assert len(warnings) == 1
+        assert "1" in warnings[0]
+        assert "2" in warnings[0]
+        assert "SECRET" not in warnings[0]
+        assert "MERCHANT" not in warnings[0]
+        assert "NO_AMOUNT" not in warnings[0]
+
+    def test_previous_payment_single_date_row_does_not_become_transaction(self):
+        parser = _make_parser()
+        page = make_mock_page("115/01/28 -177\n110/07/08 110/07/09 -153\n")
+
+        txns = parser._extract_transactions(
+            cast(list[pdfplumber.page.Page], [page]), 2026
+        )
+
+        assert len(txns) == 1
+        assert txns[0].amount == -153
 
 
 class TestRefundNegation:

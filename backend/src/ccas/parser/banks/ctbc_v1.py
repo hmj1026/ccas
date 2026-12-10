@@ -76,9 +76,13 @@ _RE_TRANSACTION_LINE_ROC = re.compile(
     r"(?P<amount>-?[\d,]+)"
     r"(?:[ \t]+(?P<card_last4>\d{4})"
     r"(?:[ \t]+(?P<currency>[A-Z]{2,4})"
-    r"(?:[ \t]+[A-Z]{3}[ \t]+-?[\d,]+(?:\.\d+)?)?)?)?"
+    r"(?:[ \t]+[A-Z]{3}(?:[ \t]+-?[\d,]+(?:\.\d+)?)?)?"
+    r"(?:[ \t]+[^\n]*)?)?)?"
     r"[ \t]*$",
     re.MULTILINE,
+)
+_RE_TWO_ROC_DATES_LINE = re.compile(
+    r"^[ \t]*\d{3}/\d{2}/\d{2}[ \t]+\d{3}/\d{2}/\d{2}(?=$|[ \t])"
 )
 
 # Garbled font detection: PDFs with embedded/non-unicode fonts produce (cid:N) tokens
@@ -916,6 +920,17 @@ def _extract_transactions_roc(
         merchant_images = _find_merchant_images(page)
         used_indices: set[int] = set()
         matches = list(_RE_TRANSACTION_LINE_ROC.finditer(text))
+        for line_number, line in enumerate(text.splitlines(), start=1):
+            if (
+                _RE_TWO_ROC_DATES_LINE.match(line)
+                and _RE_TRANSACTION_LINE_ROC.search(line) is None
+            ):
+                logger.warning(
+                    "CTBC ROC two-date line did not match transaction pattern: "
+                    "page=%d line=%d",
+                    page_number,
+                    line_number,
+                )
         needs_positions = bool(merchant_images) or any(
             cell_ocr_available and not (match.group("description") or "").strip()
             for match in matches
