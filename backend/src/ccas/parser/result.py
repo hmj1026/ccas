@@ -49,6 +49,16 @@ class TransactionItem:
 
 
 @dataclass(frozen=True)
+class StatementBalance:
+    """帳單摘要勾稽所需的金額欄位。"""
+
+    carried_balance: int
+    new_charges: int | None
+    other_charges: int = 0
+    payments_received: int | None = None
+
+
+@dataclass(frozen=True)
 class ParseResult:
     """Parser 解析結果。
 
@@ -72,6 +82,7 @@ class ParseResult:
         needs_review: 是否需要人工審查。
         review_reasons: 觸發人工審查的可讀原因。
         non_blocking_review_reasons: 可持續顯示給人工審查、但不需另一解析候選的原因。
+        statement_balance: 僅供解析品質檢查使用，不存入 Bill 或外部 schema。
     """
 
     bank_code: str
@@ -87,6 +98,7 @@ class ParseResult:
     min_payment: int | None = None
     closing_date: date | None = None
     non_blocking_review_reasons: tuple[str, ...] = ()
+    statement_balance: StatementBalance | None = None
 
 
 @dataclass(frozen=True)
@@ -163,23 +175,79 @@ def _applicable_checks(
     total = 0
     reasons: list[str] = []
 
-    if result.transactions:
-        if check_total_sum:
-            # TODO(#229): replace sum check with statement reconciliation (C7).
-            total += 1
-            spending_amount = sum(
-                item.amount
-                for item in result.transactions
-                if (
-                    classify_transaction(result.bank_code, item.merchant, item.amount)
-                    is TransactionKind.SPENDING
-                )
+    if check_total_sum and result.statement_balance is not None:
+        balance = result.statement_balance
+        payment_amount = sum(
+            item.amount
+            for item in result.transactions
+            if classify_transaction(result.bank_code, item.merchant, item.amount)
+            is TransactionKind.PAYMENT
+        )
+        non_payment_amount = sum(
+            item.amount
+            for item in result.transactions
+            if classify_transaction(result.bank_code, item.merchant, item.amount)
+            is not TransactionKind.PAYMENT
+        )
+        failures: list[str] = []
+        if balance.new_charges is not None:
+            summary_total = (
+                balance.carried_balance + balance.new_charges + balance.other_charges
             )
-            if spending_amount == result.total_amount:
-                passed += 1
-            else:
-                reasons.append("交易明細加總與帳單總額不一致")
+            if summary_total != result.total_amount:
+                failures.append(
+                    "摘要勾稽不符：摘要計算金額 "
+                    f"{summary_total:,} ≠ 本期應繳 {result.total_amount:,}"
+                )
+            if non_payment_amount != balance.new_charges:
+                failures.append(
+                    "摘要勾稽不符：交易明細合計 "
+                    f"{non_payment_amount:,} ≠ 本期新增 {balance.new_charges:,}"
+                )
+        else:
+            calculated_total = (
+                balance.carried_balance + non_payment_amount + balance.other_charges
+            )
+            if calculated_total != result.total_amount:
+                failures.append(
+                    "摘要勾稽不符：結轉餘額與交易明細合計 "
+                    f"{calculated_total:,} ≠ 本期應繳 {result.total_amount:,}"
+                )
+        if balance.payments_received is not None:
+            received_from_rows = -payment_amount
+            if received_from_rows != balance.payments_received:
+                failures.append(
+                    "摘要勾稽不符：繳款列合計 "
+                    f"{received_from_rows:,} ≠ 摘要已繳金額 "
+                    f"{balance.payments_received:,}"
+                )
+        total += 1
+        if failures:
+            reasons.extend(failures)
+        else:
+            passed += 1
+    elif check_total_sum and result.parse_method == "rules":
+        if result.transactions:
+            reasons.append("讀不到帳單摘要，未執行摘要勾稽")
+        elif result.total_amount > 0:
+            total += 1
+            reasons.append("讀不到帳單摘要且沒有交易明細")
+    elif check_total_sum and result.transactions:
+        spending_amount = sum(
+            item.amount
+            for item in result.transactions
+            if (
+                classify_transaction(result.bank_code, item.merchant, item.amount)
+                is TransactionKind.SPENDING
+            )
+        )
+        total += 1
+        if spending_amount == result.total_amount:
+            passed += 1
+        else:
+            reasons.append("交易明細加總與帳單總額不一致")
 
+    if result.transactions:
         total += 1
         if all(item.trans_date <= result.due_date for item in result.transactions):
             passed += 1
@@ -248,13 +316,22 @@ def finalize_parse_result(
     method: ParseMethod,
 ) -> ParseResult:
     """Attach deterministic metadata to a rules/OCR/LLM candidate."""
-    assessment = assess_parse_result(result, check_total_sum=method != "rules")
+    candidate = replace(result, parse_method=method)
+    assessment = assess_parse_result(candidate)
+    non_blocking_reasons = list(candidate.non_blocking_review_reasons)
+    if (
+        method == "rules"
+        and candidate.statement_balance is None
+        and candidate.transactions
+    ):
+        non_blocking_reasons.append("讀不到帳單摘要，未執行摘要勾稽")
     return replace(
-        result,
+        candidate,
         parse_method=method,
         parse_confidence=assessment.parse_confidence,
         needs_review=assessment.needs_review,
         review_reasons=assessment.review_reasons,
+        non_blocking_review_reasons=tuple(dict.fromkeys(non_blocking_reasons)),
     )
 
 

@@ -38,7 +38,12 @@ from ccas.parser.refund_utils import (
     parse_optional_amount,
 )
 from ccas.parser.registry import registry
-from ccas.parser.result import ParseResult, QualityFinding, TransactionItem
+from ccas.parser.result import (
+    ParseResult,
+    QualityFinding,
+    StatementBalance,
+    TransactionItem,
+)
 from ccas.parser.transaction_rows import (
     UNREADABLE_MERCHANT_PLACEHOLDER,
     RowLayout,
@@ -68,6 +73,17 @@ _RE_DOLLAR_AMOUNT = re.compile(r"\$\s*([\d,]+)")
 _RE_SUMMARY_ROW_CLOSING_DATE = re.compile(
     r"^(?P<date>\d{3}/\d{2}/\d{2})[ \t]+"
     r"(?:\d[\d,]*[ \t]+){5}\+(?P<total>\d[\d,]*)[ \t]*$",
+    re.MULTILINE,
+)
+_STATEMENT_AMOUNT = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)"
+_RE_STATEMENT_BALANCE = re.compile(
+    r"^[ \t]*\d{3}/\d{2}/\d{2}[ \t]+"
+    rf"(?P<previous>[+\-−－]?{_STATEMENT_AMOUNT})[ \t]+"
+    rf"(?P<new>[+\-−－]?{_STATEMENT_AMOUNT})[ \t]+"
+    rf"(?P<interest>[+\-−－]?{_STATEMENT_AMOUNT})[ \t]+"
+    rf"(?P<paid>[+\-−－]?{_STATEMENT_AMOUNT})[ \t]+"
+    rf"(?P<refund>[+\-−－]?{_STATEMENT_AMOUNT})[ \t]+"
+    rf"\+?(?P<total>[+\-−－]?{_STATEMENT_AMOUNT})[ \t]*$",
     re.MULTILINE,
 )
 _RE_PAGE1_MINIMUM_TOTAL_RATE = re.compile(
@@ -129,6 +145,25 @@ def _extract_closing_date(
         if closing_date is not None:
             return closing_date
     return None
+
+
+def _extract_statement_balance(
+    text: str, billing_month: str
+) -> StatementBalance | None:
+    match = _RE_STATEMENT_BALANCE.search(text)
+    if match is None:
+        logger.warning("CTBC %s 找不到摘要列", billing_month)
+        return None
+    previous = parse_amount_cell(match.group("previous"))
+    new = parse_amount_cell(match.group("new"))
+    interest = parse_amount_cell(match.group("interest"))
+    paid = parse_amount_cell(match.group("paid"))
+    refund_adjustment = parse_amount_cell(match.group("refund"))
+    return StatementBalance(
+        carried_balance=previous - paid,
+        new_charges=new - refund_adjustment,
+        other_charges=interest,
+    )
 
 
 def _extract_min_payment(
@@ -288,6 +323,9 @@ class CtbcV1Parser(BankParser):
             closing_date=_extract_closing_date(
                 summary_text, summary.total_amount, billing_year
             ),
+            statement_balance=_extract_statement_balance(
+                source.full_text, summary.billing_month
+            ),
         )
         transactions = self._extract_transactions(
             pages, billing_year, billing_month_num
@@ -312,6 +350,7 @@ class CtbcV1Parser(BankParser):
             due_date_estimated=summary.due_date_estimated,
             min_payment=summary.min_payment,
             closing_date=summary.closing_date,
+            statement_balance=summary.statement_balance,
         )
 
     def quality_checks(self, result: ParseResult) -> tuple[QualityFinding, ...]:

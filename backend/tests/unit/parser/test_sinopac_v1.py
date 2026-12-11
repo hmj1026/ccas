@@ -375,7 +375,10 @@ class TestRealTextEdges:
         assert txns[0].amount == 1625
         assert txns[0].merchant == "6- 2 期 : 蝦皮 01009007"
         warnings = [
-            record for record in caplog.records if record.levelname == "WARNING"
+            record
+            for record in caplog.records
+            if record.levelname == "WARNING"
+            and "找不到摘要列" not in record.getMessage()
         ]
         assert len(warnings) == 1
         message = warnings[0].getMessage()
@@ -562,7 +565,11 @@ class TestForeignTrailersAndSections:
         assert len(txns) == 2
         assert [t.amount for t in txns] == [745, 11]
 
-        warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+        warnings = [
+            r
+            for r in caplog.records
+            if r.levelname == "WARNING" and "找不到摘要列" not in r.getMessage()
+        ]
         assert len(warnings) == 1
         msg = warnings[0].getMessage()
         assert "美元" in msg
@@ -591,7 +598,11 @@ class TestForeignTrailersAndSections:
 
         assert len(txns) == 1
         assert txns[0].amount == 745
-        warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+        warnings = [
+            r
+            for r in caplog.records
+            if r.levelname == "WARNING" and "找不到摘要列" not in r.getMessage()
+        ]
         assert len(warnings) == 1
         assert "日圓" in warnings[0].getMessage()
         assert "1" in warnings[0].getMessage()
@@ -627,7 +638,11 @@ class TestForeignTrailersAndSections:
             txns = parse_fixture_transactions(parser, self._pages(text), 2026, 3)
 
         assert txns == ()
-        warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+        warnings = [
+            r
+            for r in caplog.records
+            if r.levelname == "WARNING" and "找不到摘要列" not in r.getMessage()
+        ]
         assert len(warnings) == 1
         msg = warnings[0].getMessage()
         assert currency_label in msg

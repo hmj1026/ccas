@@ -10,6 +10,7 @@ from re import Pattern
 from ccas.parser.base import ParseError
 from ccas.parser.dates import ROC_OFFSET
 from ccas.parser.pages import StatementPage
+from ccas.parser.result import StatementBalance
 
 
 @dataclass(frozen=True)
@@ -20,6 +21,7 @@ class BillSummary:
     due_date_estimated: bool = False
     min_payment: int | None = None
     closing_date: date | None = None
+    statement_balance: StatementBalance | None = None
 
 
 @dataclass(frozen=True)

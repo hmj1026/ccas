@@ -36,7 +36,12 @@ from ccas.parser.refund_utils import (
     parse_optional_amount,
 )
 from ccas.parser.registry import registry
-from ccas.parser.result import ParseResult, QualityFinding, TransactionItem
+from ccas.parser.result import (
+    ParseResult,
+    QualityFinding,
+    StatementBalance,
+    TransactionItem,
+)
 from ccas.parser.transaction_rows import (
     UNREADABLE_MERCHANT_PLACEHOLDER,
     RowLayout,
@@ -74,6 +79,20 @@ _RE_MIN_PAYMENT = re.compile(
 )
 _RE_MIN_PAYMENT_LABEL = re.compile(r"新臺幣最低應繳")
 _RE_MIN_PAYMENT_AMOUNT = re.compile(r"\$[ \t]*([\d,]+)[ \t]*元")
+_STATEMENT_AMOUNT = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)"
+_SUMMARY_NUMBER = rf"([+\-−－]?{_STATEMENT_AMOUNT})"
+_RE_STATEMENT_BALANCE_CURRENT = re.compile(
+    rf"^[ \t]*新臺幣[ \t]*TWD[ \t]+{_SUMMARY_NUMBER}[ \t]+{_SUMMARY_NUMBER}"
+    rf"[ \t]+{_SUMMARY_NUMBER}[ \t]+{_SUMMARY_NUMBER}[ \t]+{_SUMMARY_NUMBER}"
+    rf"[ \t]+{_SUMMARY_NUMBER}[ \t]+{_SUMMARY_NUMBER}[ \t]*$",
+    re.MULTILINE,
+)
+_RE_STATEMENT_BALANCE_OLD = re.compile(
+    rf"^[ \t]*新臺幣[ \t]*\r?\n[ \t]*{_SUMMARY_NUMBER}[ \t]+{_SUMMARY_NUMBER}"
+    rf"[ \t]+{_SUMMARY_NUMBER}[ \t]+{_SUMMARY_NUMBER}[ \t]+{_SUMMARY_NUMBER}"
+    rf"[ \t]+{_SUMMARY_NUMBER}[ \t]+{_SUMMARY_NUMBER}[ \t]+{_SUMMARY_NUMBER}[ \t]*$",
+    re.MULTILINE,
+)
 
 # -- ROC date support --
 
@@ -198,6 +217,26 @@ def _extract_closing_date(
             return None
         return candidate
     return None
+
+
+def _extract_statement_balance(
+    text: str, billing_month: str
+) -> StatementBalance | None:
+    match = _RE_STATEMENT_BALANCE_CURRENT.search(text)
+    if match is None:
+        match = _RE_STATEMENT_BALANCE_OLD.search(text)
+    if match is None:
+        logger.warning("CATHAY %s 找不到摘要列", billing_month)
+        return None
+    previous, paid, new, cash_advance, interest, balance_transfer, *_ = (
+        parse_amount_cell(value) for value in match.groups()
+    )
+    return StatementBalance(
+        carried_balance=previous - paid,
+        new_charges=new,
+        other_charges=cash_advance + interest + balance_transfer,
+        payments_received=paid,
+    )
 
 
 # Text line-based transactions:
@@ -461,6 +500,9 @@ class CathayV1Parser(BankParser):
                 page1_text=source.first_page_text,
                 due_date=summary.due_date,
             ),
+            statement_balance=_extract_statement_balance(
+                source.full_text, summary.billing_month
+            ),
         )
         billing_year = int(summary.billing_month.split("-")[0])
         billing_month_num = int(summary.billing_month.split("-")[1])
@@ -480,6 +522,7 @@ class CathayV1Parser(BankParser):
             transactions=tuple(transactions),
             min_payment=summary.min_payment,
             closing_date=summary.closing_date,
+            statement_balance=summary.statement_balance,
         )
 
     def _identify(self, text: str) -> bool:

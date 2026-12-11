@@ -1259,6 +1259,7 @@ class TestExtractTransactionsRoc:
             for record in caplog.records
             if record.name == "ccas.parser.banks.ctbc_v1"
             and record.levelname == "WARNING"
+            and "找不到摘要列" not in record.getMessage()
         ]
         assert warnings == [
             "CTBC description-cell geometry unavailable: page=1 row=2 "
@@ -1319,6 +1320,7 @@ class TestExtractTransactionsRoc:
             for record in caplog.records
             if record.name == "ccas.parser.banks.ctbc_v1"
             and record.levelname == "WARNING"
+            and "找不到摘要列" not in record.getMessage()
         ]
         assert warning_messages == []
 
@@ -1339,6 +1341,7 @@ class TestExtractTransactionsRoc:
             for record in caplog.records
             if record.name == "ccas.parser.banks.ctbc_v1"
             and record.levelname == "WARNING"
+            and "找不到摘要列" not in record.getMessage()
         ]
         assert warning_messages == [
             "CTBC transactions have unreadable merchants: unreadable_count=1 "
@@ -1560,7 +1563,9 @@ class TestExtractTransactionsRocIssue211:
 
         assert txns == ()
         warnings = [
-            rec.getMessage() for rec in caplog.records if rec.levelname == "WARNING"
+            rec.getMessage()
+            for rec in caplog.records
+            if rec.levelname == "WARNING" and "找不到摘要列" not in rec.getMessage()
         ]
         assert len(warnings) == 1
         assert "1" in warnings[0]

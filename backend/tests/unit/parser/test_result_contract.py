@@ -4,12 +4,16 @@ import json
 from datetime import date
 from pathlib import Path
 
+import pytest
+
 from ccas.parser.banks.cathay_v1 import CathayV1Parser
+from ccas.parser.bill_summary import StatementBalance
 from ccas.parser.result import (
     PARSE_CONFIDENCE_THRESHOLD,
     ParseResult,
     QualityFinding,
     TransactionItem,
+    _applicable_checks,
     apply_quality_findings,
     assess_parse_result,
     finalize_parse_result,
@@ -47,7 +51,7 @@ def test_existing_parser_defaults_are_rules_and_full_confidence() -> None:
 
 
 def test_missing_bill_summary_metadata_does_not_change_parse_assessment() -> None:
-    result = _result()
+    result = _result(statement_balance=StatementBalance(0, 100))
 
     assert result.min_payment is None
     assert result.closing_date is None
@@ -70,7 +74,7 @@ def test_three_of_four_fields_rounds_half_up_to_083() -> None:
 
 
 def test_cross_check_failure_requires_review() -> None:
-    result = _result(total_amount=101)
+    result = _result(total_amount=101, parse_method="ocr")
 
     assessment = assess_parse_result(result)
     finalized = finalize_parse_result(result, method="ocr")
@@ -92,12 +96,14 @@ def test_sum_check_is_excluded_when_disabled() -> None:
     assert not any("加總" in reason for reason in assessment.review_reasons)
 
 
-def test_rules_finalization_skips_sum_check() -> None:
+def test_rules_finalization_marks_missing_statement_balance_non_blocking() -> None:
     result = finalize_parse_result(_result(total_amount=101), method="rules")
 
     assert result.parse_confidence == 1.0
-    assert result.needs_review is False
-    assert result.review_reasons == ()
+    assert result.needs_review is True
+    assert result.review_reasons == ("讀不到帳單摘要，未執行摘要勾稽",)
+    assert result.non_blocking_review_reasons == result.review_reasons
+    assert is_parse_result_acceptable(result) is True
 
 
 def test_llm_finalization_keeps_sum_check() -> None:
@@ -110,6 +116,7 @@ def test_llm_finalization_keeps_sum_check() -> None:
 def test_parser_review_reason_survives_finalization_and_is_persistable() -> None:
     reason = "CTBC 有 1 筆交易的商家名稱無法辨識"
     result = _result(
+        statement_balance=StatementBalance(0, 100),
         needs_review=True,
         review_reasons=(reason,),
         non_blocking_review_reasons=(reason,),
@@ -244,13 +251,13 @@ def test_cathay_nonzero_total_without_transactions_requires_review() -> None:
     assert result.non_blocking_review_reasons == ()
 
 
-def test_non_cathay_zero_transactions_do_not_trigger_cathay_review_reason() -> None:
+def test_rules_without_summary_and_empty_nonzero_result_requires_review() -> None:
     result = finalize_parse_result(
         _result(bank_code="CTBC", transactions=()), method="rules"
     )
 
-    assert result.needs_review is False
-    assert result.review_reasons == ()
+    assert result.needs_review is True
+    assert "讀不到帳單摘要且沒有交易明細" in result.review_reasons
 
 
 def test_cathay_zero_total_without_transactions_does_not_require_review() -> None:
@@ -287,3 +294,232 @@ def test_generated_schema_matches_checked_in_artifact() -> None:
     checked_in = json.loads(schema_path.read_text())
 
     assert checked_in == BillParseResultSchema.model_json_schema()
+    assert "statement_balance" not in BillParseResultSchema.model_fields
+
+
+def _balance(**overrides: int | None) -> StatementBalance:
+    values: dict[str, int | None] = {
+        "carried_balance": 0,
+        "new_charges": 100,
+        "other_charges": 0,
+        "payments_received": None,
+    }
+    values.update(overrides)
+    return StatementBalance(**values)  # type: ignore[arg-type]
+
+
+def test_statement_balance_summary_self_consistency_passes_and_fails() -> None:
+    passed = finalize_parse_result(
+        _result(
+            transactions=(TransactionItem(date(2026, 3, 1), "全聯", 70),),
+            statement_balance=_balance(
+                carried_balance=20, new_charges=70, other_charges=10
+            ),
+        ),
+        method="rules",
+    )
+    failed = finalize_parse_result(
+        _result(
+            total_amount=100,
+            transactions=(TransactionItem(date(2026, 3, 1), "全聯", 70),),
+            statement_balance=_balance(
+                carried_balance=21, new_charges=70, other_charges=10
+            ),
+        ),
+        method="rules",
+    )
+
+    assert passed.needs_review is False
+    assert failed.needs_review is True
+
+
+def test_statement_balance_self_consistency_failure_reports_both_values() -> None:
+    result = finalize_parse_result(
+        _result(
+            total_amount=101,
+            statement_balance=_balance(
+                carried_balance=20, new_charges=70, other_charges=10
+            ),
+        ),
+        method="rules",
+    )
+
+    assert result.needs_review is True
+    assert any(
+        reason.startswith("摘要勾稽不符") and "100" in reason and "101" in reason
+        for reason in result.review_reasons
+    )
+    assert is_parse_result_acceptable(result) is False
+
+
+def test_summary_detail_sum_counts_refunds_and_installments() -> None:
+    transactions = (
+        TransactionItem(date(2026, 3, 1), "全聯", 200),
+        TransactionItem(date(2026, 3, 2), "退款", -40),
+        TransactionItem(date(2026, 3, 3), "分期本金 第 2/12 期", 50),
+    )
+    passing = finalize_parse_result(
+        _result(
+            total_amount=200,
+            transactions=transactions,
+            statement_balance=_balance(carried_balance=-10, new_charges=210),
+        ),
+        method="rules",
+    )
+    failing = finalize_parse_result(
+        _result(
+            total_amount=200,
+            transactions=transactions,
+            statement_balance=_balance(carried_balance=-10, new_charges=211),
+        ),
+        method="rules",
+    )
+
+    assert passing.needs_review is False
+    assert failing.needs_review is True
+    assert any(
+        "交易明細合計 210" in reason and "本期新增 211" in reason
+        for reason in failing.review_reasons
+    )
+
+
+def test_statement_balance_payment_rows_are_checked_and_none_is_skipped() -> None:
+    payment = TransactionItem(date(2026, 3, 4), "本行自動扣繳", -30)
+    charge = TransactionItem(date(2026, 3, 5), "全聯", 100)
+    matching = finalize_parse_result(
+        _result(
+            total_amount=70,
+            bank_code="CATHAY",
+            transactions=(payment, charge),
+            statement_balance=_balance(
+                carried_balance=-30, new_charges=100, payments_received=30
+            ),
+        ),
+        method="rules",
+    )
+    mismatched = finalize_parse_result(
+        _result(
+            total_amount=70,
+            bank_code="CATHAY",
+            transactions=(payment, charge),
+            statement_balance=_balance(
+                carried_balance=-30, new_charges=100, payments_received=29
+            ),
+        ),
+        method="rules",
+    )
+    skipped = finalize_parse_result(
+        _result(
+            total_amount=100,
+            bank_code="CTBC",
+            transactions=(charge,),
+            statement_balance=_balance(
+                carried_balance=0, new_charges=100, payments_received=None
+            ),
+        ),
+        method="rules",
+    )
+
+    assert matching.needs_review is False
+    assert mismatched.needs_review is True
+    assert any(
+        "繳款列合計" in reason and "30" in reason and "29" in reason
+        for reason in mismatched.review_reasons
+    )
+    assert skipped.needs_review is False
+
+
+def test_summary_without_new_charges_uses_carried_balance() -> None:
+    result = finalize_parse_result(
+        _result(
+            total_amount=75,
+            transactions=(TransactionItem(date(2026, 3, 1), "退款", -5),),
+            statement_balance=_balance(
+                carried_balance=80, new_charges=None, other_charges=0
+            ),
+        ),
+        method="rules",
+    )
+    failed = finalize_parse_result(
+        _result(
+            total_amount=75,
+            transactions=(TransactionItem(date(2026, 3, 1), "退款", -4),),
+            statement_balance=_balance(
+                carried_balance=80, new_charges=None, other_charges=0
+            ),
+        ),
+        method="rules",
+    )
+
+    assert result.needs_review is False
+    assert failed.needs_review is True
+    assert any(
+        "結轉餘額與交易明細" in reason and "76" in reason and "75" in reason
+        for reason in failed.review_reasons
+    )
+
+
+def test_statement_balance_checks_zero_transactions_and_negative_carried_balance() -> (
+    None
+):
+    overpayment = finalize_parse_result(
+        _result(
+            total_amount=40,
+            transactions=(TransactionItem(date(2026, 3, 1), "全聯", 50),),
+            statement_balance=_balance(carried_balance=-10, new_charges=50),
+        ),
+        method="rules",
+    )
+    missing_detail = finalize_parse_result(
+        _result(
+            total_amount=40,
+            transactions=(),
+            statement_balance=_balance(carried_balance=-10, new_charges=50),
+        ),
+        method="rules",
+    )
+
+    assert overpayment.needs_review is False
+    assert missing_detail.needs_review is True
+
+
+def test_statement_balance_is_one_applicable_check_even_with_no_transactions() -> None:
+    result = _result(
+        total_amount=0,
+        transactions=(),
+        statement_balance=_balance(carried_balance=0, new_charges=0),
+    )
+
+    passed, total, reasons = _applicable_checks(result)
+
+    assert (passed, total, reasons) == (1, 1, ())
+
+
+def test_rules_without_summary_have_blocking_or_non_blocking_reasons_by_rows() -> None:
+    empty_nonzero = finalize_parse_result(
+        _result(total_amount=100, transactions=(), statement_balance=None),
+        method="rules",
+    )
+    with_rows = finalize_parse_result(_result(statement_balance=None), method="rules")
+    empty_zero = finalize_parse_result(
+        _result(total_amount=0, transactions=(), statement_balance=None), method="rules"
+    )
+
+    assert empty_nonzero.needs_review is True
+    assert "讀不到帳單摘要且沒有交易明細" in empty_nonzero.review_reasons
+    assert with_rows.needs_review is True
+    assert with_rows.parse_confidence == 1.0
+    assert with_rows.review_reasons == ("讀不到帳單摘要，未執行摘要勾稽",)
+    assert with_rows.non_blocking_review_reasons == with_rows.review_reasons
+    assert is_parse_result_acceptable(with_rows) is True
+    assert empty_zero.needs_review is False
+    assert empty_zero.review_reasons == ()
+
+
+@pytest.mark.parametrize("method", ["ocr", "llm"])
+def test_ocr_and_llm_without_summary_keep_detail_sum_check(method: str) -> None:
+    result = finalize_parse_result(_result(total_amount=101), method=method)  # type: ignore[arg-type]
+
+    assert result.parse_confidence == 0.9
+    assert result.needs_review is True
+    assert "交易明細加總與帳單總額不一致" in result.review_reasons

@@ -32,9 +32,13 @@ from ccas.parser.dates import (
     to_ad_year,
 )
 from ccas.parser.pages import StatementPage, StatementPages
-from ccas.parser.refund_utils import UBOT_CASHBACK_KEYWORDS, is_refund_row
+from ccas.parser.refund_utils import (
+    UBOT_CASHBACK_KEYWORDS,
+    is_refund_row,
+    parse_amount_cell,
+)
 from ccas.parser.registry import registry
-from ccas.parser.result import ParseResult, TransactionItem
+from ccas.parser.result import ParseResult, StatementBalance, TransactionItem
 from ccas.parser.transaction_rows import (
     RowLayout,
     TableRowColumns,
@@ -67,6 +71,16 @@ _RE_TOTAL_AMOUNT_EXACT = re.compile(r"本期應繳總額[：:]?\s*(?:NT\$?\s*)?(
 # minimum-due figure is never mistaken for the total payable.
 _RE_TOTAL_AMOUNT = re.compile(
     r"(?<!最低)(?:本期)?應繳[總金][額額][：:]?\s*(?:NT\$?\s*)?([\d,]+)"
+)
+_STATEMENT_AMOUNT = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)"
+_RE_STATEMENT_PREVIOUS = re.compile(
+    rf"^[ \t]*上期金額[ \t]+(?P<amount>[+\-−－]?{_STATEMENT_AMOUNT})[ \t]*$",
+    re.MULTILINE,
+)
+_RE_STATEMENT_PAYMENT = re.compile(
+    rf"^[ \t]*上期付款金額已收到[^\r\n]*?"
+    rf"(?P<amount>[+\-−－]?{_STATEMENT_AMOUNT})[ \t]*$",
+    re.MULTILINE,
 )
 
 # -- ROC date support --
@@ -205,6 +219,24 @@ def _ubot_billing_month(source: SummarySource) -> str | None:
     return None
 
 
+def _extract_statement_balance(
+    text: str, billing_month: str
+) -> StatementBalance | None:
+    previous_match = _RE_STATEMENT_PREVIOUS.search(text)
+    if previous_match is None:
+        logger.warning("UBOT %s 找不到摘要列", billing_month)
+        return None
+    previous = parse_amount_cell(previous_match.group("amount"))
+    received = sum(
+        abs(parse_amount_cell(match.group("amount")))
+        for match in _RE_STATEMENT_PAYMENT.finditer(text)
+    )
+    return StatementBalance(
+        carried_balance=previous - received,
+        new_charges=None,
+    )
+
+
 def _ubot_zero_balance_precheck(source: SummarySource) -> None:
     if "無需繳款" in source.full_text:
         raise ParseError(
@@ -255,6 +287,9 @@ class UbotV1Parser(BankParser):
             summary,
             min_payment=self._extract_min_payment(source.full_text),
             closing_date=self._extract_closing_date(source.full_text),
+            statement_balance=_extract_statement_balance(
+                source.full_text, summary.billing_month
+            ),
         )
         billing_year = int(summary.billing_month.split("-")[0])
         billing_month_num = int(summary.billing_month.split("-")[1])
@@ -270,6 +305,7 @@ class UbotV1Parser(BankParser):
             due_date=summary.due_date,
             closing_date=summary.closing_date,
             transactions=tuple(transactions),
+            statement_balance=summary.statement_balance,
         )
 
     def _identify(self, text: str) -> bool:

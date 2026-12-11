@@ -501,8 +501,8 @@ class ParserIntake:
             )
             return
 
-        # Rules results must pass the parse-quality gate before persistence;
-        # candidates with invalid fields or checks continue through OCR fallback.
+        # Rules results must pass the statement-balance and other quality checks
+        # before persistence; candidates that fail the gate continue through OCR.
         selected_result = (
             parse_result
             if success
@@ -512,7 +512,7 @@ class ParserIntake:
         )
         if success and parse_result is not None and selected_result is None:
             logger.warning(
-                "規則解析信心不足，進入 OCR fallback: "
+                "規則解析未通過品質檢查，進入 OCR fallback: "
                 "bank_code=%s pdf=%s confidence=%.2f",
                 bank_code,
                 pdf_filename,

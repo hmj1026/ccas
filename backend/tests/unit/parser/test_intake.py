@@ -30,6 +30,7 @@ from ccas.parser.registry import _ParserRegistry
 from ccas.parser.result import (
     ParseResult,
     QualityFinding,
+    StatementBalance,
     StatementWriteOutcome,
     TransactionItem,
 )
@@ -148,6 +149,7 @@ def _make_parse_result(
         transactions=(
             TransactionItem(trans_date=date(2026, 3, 1), merchant="星巴克", amount=150),
         ),
+        statement_balance=StatementBalance(carried_balance=4850, new_charges=150),
     )
 
 
@@ -529,7 +531,7 @@ class TestProcessOneParseOutcomes:
         assert any("所有 parser 皆失敗" in e for e in summary.errors)
         assert persist.status_calls[-1][1] == StagedAttachmentStatus.PARSE_FAILED
 
-    async def test_rules_success_stops_before_ocr(self) -> None:
+    async def test_rules_statement_balance_passes_with_full_confidence(self) -> None:
         registry = _ParserRegistry()
         registry.register(FakeParser("CTBC", "v1", _make_parse_result()))
         calls: list[str] = []
@@ -547,7 +549,66 @@ class TestProcessOneParseOutcomes:
         saved = persist.writes[-1].result
         assert saved.parse_method == "rules"
         assert saved.parse_confidence == 1.0
-        assert not any("加總" in reason for reason in saved.review_reasons)
+        assert saved.statement_balance == StatementBalance(4850, 150)
+        assert saved.review_reasons == ()
+
+    async def test_rules_statement_balance_mismatch_reaches_ocr(self) -> None:
+        raw_result = replace(
+            _make_parse_result(),
+            statement_balance=StatementBalance(carried_balance=0, new_charges=151),
+        )
+        registry = _ParserRegistry()
+        registry.register(FakeParser("CTBC", "v1", raw_result))
+        calls: list[str] = []
+        intake, _cfg, persist = _make_intake(
+            registry=registry,
+            ocr_fallback=FakeOcrFallback(_make_parse_result(), calls),
+        )
+
+        await intake.process_one(AsyncMock(), _make_attachment(), ParseSummary(), None)
+
+        assert calls == ["ocr"]
+        assert persist.writes[-1].result.parse_method == "ocr"
+
+    async def test_rules_without_summary_and_empty_nonzero_result_reaches_ocr(
+        self,
+    ) -> None:
+        raw_result = replace(
+            _make_parse_result(), transactions=(), statement_balance=None
+        )
+        registry = _ParserRegistry()
+        registry.register(FakeParser("CTBC", "v1", raw_result))
+        calls: list[str] = []
+        intake, _cfg, persist = _make_intake(
+            registry=registry,
+            ocr_fallback=FakeOcrFallback(_make_parse_result(), calls),
+        )
+
+        await intake.process_one(AsyncMock(), _make_attachment(), ParseSummary(), None)
+
+        assert calls == ["ocr"]
+        assert persist.writes[-1].result.parse_method == "ocr"
+
+    async def test_rules_without_summary_and_transactions_is_persisted_for_review(
+        self,
+    ) -> None:
+        raw_result = replace(_make_parse_result(), statement_balance=None)
+        registry = _ParserRegistry()
+        registry.register(FakeParser("CTBC", "v1", raw_result))
+        calls: list[str] = []
+        intake, _cfg, persist = _make_intake(
+            registry=registry, ocr_fallback=FakeOcrFallback(None, calls)
+        )
+
+        await intake.process_one(AsyncMock(), _make_attachment(), ParseSummary(), None)
+
+        saved = persist.writes[-1].result
+        assert calls == []
+        assert saved.parse_method == "rules"
+        assert saved.parse_confidence == 1.0
+        assert saved.needs_review is True
+        assert saved.review_reasons == ("讀不到帳單摘要，未執行摘要勾稽",)
+        assert saved.non_blocking_review_reasons == saved.review_reasons
 
     async def test_rules_transaction_after_due_date_reaches_ocr(self) -> None:
         raw_result = _make_parse_result()
@@ -576,6 +637,7 @@ class TestProcessOneParseOutcomes:
             base,
             total_amount=150,
             transactions=(replace(base.transactions[0], merchant="商家名稱無法辨識"),),
+            statement_balance=StatementBalance(carried_balance=0, new_charges=150),
         )
         registry = _ParserRegistry()
         registry.register(FakeParser("CTBC", "v1", result, quality_findings=(finding,)))

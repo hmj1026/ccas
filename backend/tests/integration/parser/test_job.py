@@ -18,7 +18,7 @@ from ccas.parser.base import BankParser, ParseError
 from ccas.parser.job import run_parse_job
 from ccas.parser.pages import StatementPages
 from ccas.parser.registry import _ParserRegistry
-from ccas.parser.result import ParseResult, TransactionItem
+from ccas.parser.result import ParseResult, StatementBalance, TransactionItem
 from ccas.storage.models import (
     BankConfig,
     Base,
@@ -52,6 +52,10 @@ class FakeSuccessParser(BankParser):
             billing_month="2026-03",
             total_amount=5000,
             due_date=date(2026, 4, 15),
+            statement_balance=StatementBalance(
+                carried_balance=4500,
+                new_charges=500,
+            ),
             transactions=(
                 TransactionItem(
                     trans_date=date(2026, 3, 1),
