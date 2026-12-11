@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import date
 
@@ -67,13 +67,13 @@ _RE_ESUN_REAL_DUE_DATE = re.compile(
 # Prefer "本期應繳總金額： TWD 26,920" on later pages (real format), including
 # negative TWD overpayments. The first-pass regex avoids minimum-payment headers.
 _RE_TOTAL_AMOUNT_REAL = re.compile(
-    r"本期應繳總金額[：:]?\s*(?:NT\$?|TWD)\s*([+-]?[\d,]+)"
+    r"本期應繳總金額[：:]?\s*(?:NT\$?|TWD)\s*([+\-−]?[\d,]+)"
 )
 # Summary table fallback: currency, previous balance, new charges, total due,
 # minimum payment. The total due is the third amount following the currency.
 _RE_TOTAL_AMOUNT_REAL_TABLE = re.compile(
     r"繳款幣別\s+上期未繳餘額\s+本期新增款項\s+本期應繳總金額\s+本期最低應繳金額"
-    r"\s+TWD\s+-?[\d,]+\s+-?[\d,]+\s+([+-]?[\d,]+)\s+[\d,]+"
+    r"\s+TWD\s+[-−]?[\d,]+\s+[-−]?[\d,]+\s+([+\-−]?[\d,]+)\s+[\d,]+"
 )
 # Real summary table: minimum payment is the fourth amount after the TWD marker.
 _RE_ESUN_MIN_PAYMENT = re.compile(
@@ -81,9 +81,11 @@ _RE_ESUN_MIN_PAYMENT = re.compile(
     r"[ \t]+本期最低應繳金額[ \t]*\r?\n"
     r"[ \t]*TWD[ \t]+-?[\d,]+[ \t]+-?[\d,]+[ \t]+-?[\d,]+[ \t]+([+-]?[\d,]+)"
 )
-# Fallback: legacy synthetic formats like "本期應繳總額：NT$ 12,345".
+# Fallback: standalone legacy labels only; notice prose is not a bill total.
 _RE_TOTAL_AMOUNT = re.compile(
-    r"(?:本期)?應繳(?:總金額|總額|金額)[：:]?\s*(?:NT\$?|TWD)?\s*([+-]?[\d,]+)"
+    r"(?m)(?:^[ \t]*|(?<=\u200b))(?:本期)?應繳(?:總金額|總額|金額)"
+    r"(?:[：:][ \t]*(?:(?:NT\$?|TWD)[ \t]*)?|[ \t]+(?:NT\$?|TWD)[ \t]+)"
+    r"([\d,]+)(?![\d,])(?![ \t]*元)"
 )
 
 # -- ROC date support --
@@ -163,9 +165,19 @@ def _esun_real_due_date(source: SummarySource) -> date | None:
     return date(year, int(match.group(2)), int(match.group(3)))
 
 
+def _esun_summary_amount(
+    pattern: re.Pattern[str],
+) -> Callable[[SummarySource], int | None]:
+    def extract(source: SummarySource) -> int | None:
+        match = pattern.search(source.full_text)
+        return parse_optional_amount(match.group(1)) if match is not None else None
+
+    return extract
+
+
 _ESUN_TOTAL_AMOUNT_EXTRACTORS = (
-    amount(_RE_TOTAL_AMOUNT_REAL),
-    amount(_RE_TOTAL_AMOUNT_REAL_TABLE),
+    _esun_summary_amount(_RE_TOTAL_AMOUNT_REAL),
+    _esun_summary_amount(_RE_TOTAL_AMOUNT_REAL_TABLE),
     amount(_RE_TOTAL_AMOUNT),
 )
 

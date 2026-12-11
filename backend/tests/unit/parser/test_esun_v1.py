@@ -419,6 +419,63 @@ class TestParse:
         with pytest.raises(ParseError, match="zero-balance historical bill"):
             _parse_synthetic_text(_make_parser(), text)
 
+    def test_notice_threshold_without_summary_total_uses_zero_balance_error(self):
+        from ccas.parser.banks.esun_v1 import _ESUN_TOTAL_AMOUNT_EXTRACTORS
+        from ccas.parser.bill_summary import SummarySource, first_value
+
+        notice = (
+            "※紙本帳單當期臺幣應繳總金額為「無需繳款」或應繳總金額999元以下者，"
+            "將以「郵簡專函」方式寄送帳單。"
+        )
+        text = "\n".join(
+            [
+                "玉山 信用卡帳單",
+                "這是您 2026年10月 信用卡帳單",
+                "2026/12/07 7.88%",
+                notice,
+            ]
+        )
+        source = SummarySource(text, text, text)
+
+        assert first_value(_ESUN_TOTAL_AMOUNT_EXTRACTORS, source) is None
+        with pytest.raises(ParseError, match="zero-balance historical bill"):
+            _parse_synthetic_text(_make_parser(), text)
+
+    def test_legacy_labeled_total_format_still_parses(self):
+        text = "\n".join(
+            [
+                "玉山 信用卡帳單",
+                "這是您 2026年10月 信用卡帳單",
+                "繳費截止日：2026/12/07",
+                "本期應繳總額：NT$ 12,345",
+            ]
+        )
+
+        result = _parse_synthetic_text(_make_parser(), text)
+
+        assert result.total_amount == 12345
+
+    def test_legacy_fallback_does_not_accept_unanchored_negative_amount(self):
+        from ccas.parser.banks.esun_v1 import _RE_TOTAL_AMOUNT
+
+        assert _RE_TOTAL_AMOUNT.search("應繳金額-500") is None
+
+    def test_real_labeled_summary_accepts_unicode_minus(self):
+        from ccas.parser.banks.esun_v1 import _ESUN_TOTAL_AMOUNT_EXTRACTORS
+        from ccas.parser.bill_summary import SummarySource, first_value
+
+        source = SummarySource("本期應繳總金額： TWD −63")
+
+        assert first_value(_ESUN_TOTAL_AMOUNT_EXTRACTORS, source) == -63
+
+        table_text = (
+            "繳款幣別 上期未繳餘額 本期新增款項 本期應繳總金額 本期最低應繳金額\n"
+            "TWD 0 −63 −63 0"
+        )
+        table_source = SummarySource(table_text)
+
+        assert first_value(_ESUN_TOTAL_AMOUNT_EXTRACTORS, table_source) == -63
+
     @pytest.mark.parametrize(
         ("summary_row", "expected_total"),
         [
