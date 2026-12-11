@@ -106,14 +106,14 @@ def parse_table_row(
 ) -> TransactionItem | None:
     """Parse a table row using its configured shapes and shared conventions."""
     cells = [str(cell or "").strip() for cell in row]
-    if layout.special_row_matcher and layout.special_row_parser:
-        if layout.special_row_matcher(cells):
-            return layout.special_row_parser(cells, billing_year, billing_month_num)
+    try:
+        if layout.special_row_matcher and layout.special_row_parser:
+            if layout.special_row_matcher(cells):
+                return layout.special_row_parser(cells, billing_year, billing_month_num)
 
-    for shape in layout.row_shapes:
-        if len(cells) < shape.minimum_cells:
-            continue
-        try:
+        for shape in layout.row_shapes:
+            if len(cells) < shape.minimum_cells:
+                continue
             raw_trans_date = cells[shape.transaction_date]
             trans_date = _parse_table_date(
                 raw_trans_date, billing_year, billing_month_num, layout
@@ -149,9 +149,9 @@ def parse_table_row(
                 posting_date=posting_date,
                 card_last4=card_last4,
             )
-        except (ValueError, IndexError):
-            logger.warning(layout.table_unparseable_warning, row)
-            return None
+    except (ValueError, IndexError):
+        logger.warning(layout.table_unparseable_warning, row)
+        return None
 
     logger.warning(layout.table_short_warning, cells)
     return None

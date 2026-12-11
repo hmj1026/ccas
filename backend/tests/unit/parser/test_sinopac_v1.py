@@ -44,6 +44,14 @@ def _make_parser():
     return SinopacV1Parser()
 
 
+_SINOPAC_ROC_SUMMARY_TEXT = (
+    "永豐銀行 信用卡帳單\n"
+    "115年03月份帳單\n"
+    "繳款截止日：115/03/27\n"
+    "本期應繳總額：NT$ 1,000\n"
+)
+
+
 # -- _identify tests --
 
 
@@ -113,6 +121,26 @@ class TestExtractSummary:
 
         with pytest.raises(ParseError, match="帳單月份"):
             parse_fixture_summary(parser, [page])
+
+
+class TestRocSummaryHelpers:
+    """民國年摘要解析經公開 parse 路徑驗證。"""
+
+    def test_extract_billing_month_roc_year(self):
+        parser = _make_parser()
+        page = make_mock_page(_SINOPAC_ROC_SUMMARY_TEXT)
+
+        billing_month, _, _ = parse_fixture_summary(parser, [page])
+
+        assert billing_month == "2026-03"
+
+    def test_extract_due_date_roc_year(self):
+        parser = _make_parser()
+        page = make_mock_page(_SINOPAC_ROC_SUMMARY_TEXT)
+
+        _, _, due_date = parse_fixture_summary(parser, [page])
+
+        assert due_date == date(2026, 3, 27)
 
 
 # -- _extract_transactions tests --

@@ -8,6 +8,12 @@ import tokenize
 from collections import defaultdict
 from pathlib import Path
 
+from ccas.parser.refund_utils import (
+    GENERAL_REFUND_KEYWORDS,
+    SINOPAC_EXTRA_REFUND_KEYWORDS,
+    UBOT_CASHBACK_KEYWORDS,
+)
+
 _PARSER_DIR = Path(__file__).parents[3] / "src/ccas/parser"
 _BANKS_DIR = _PARSER_DIR / "banks"
 
@@ -23,7 +29,13 @@ _FORBIDDEN_FUNCTIONS = {
     "_parse_mmdd_loose",
     "_extract_transactions_table",
 }
-_REFUND_KEYWORD_PARTS = ("退款", "退費", "退貨", "沖銷", "回饋")
+_REFUND_KEYWORDS = frozenset(
+    (
+        *GENERAL_REFUND_KEYWORDS,
+        *SINOPAC_EXTRA_REFUND_KEYWORDS,
+        *UBOT_CASHBACK_KEYWORDS,
+    )
+)
 
 
 def _function_nodes(module: ast.Module) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
@@ -103,26 +115,54 @@ def test_bank_parsers_do_not_define_removed_shared_helpers() -> None:
     )
 
 
+def _refund_keyword_literal_violations(source: str, filename: str) -> list[str]:
+    module = ast.parse(source, filename=filename)
+    violations: set[str] = set()
+    for node in ast.walk(module):
+        is_container = isinstance(node, (ast.Tuple, ast.List, ast.Set))
+        is_set_call = (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in {"frozenset", "set"}
+        )
+        if not (is_container or is_set_call):
+            continue
+        words = [
+            value.value
+            for value in ast.walk(node)
+            if isinstance(value, ast.Constant) and isinstance(value.value, str)
+        ]
+        lineno = getattr(node, "lineno", None)
+        if (
+            isinstance(lineno, int)
+            and sum(word in _REFUND_KEYWORDS for word in words) >= 2
+        ):
+            violations.add(f"{filename}:{lineno}")
+    return sorted(violations)
+
+
 def test_refund_keyword_tuple_literals_live_only_in_refund_utils() -> None:
     violations = []
     for path in sorted(_PARSER_DIR.rglob("*.py")):
         if path.name == "refund_utils.py":
             continue
-        module = ast.parse(path.read_text(), filename=str(path))
-        for node in ast.walk(module):
-            if not isinstance(node, (ast.Tuple, ast.List)):
-                continue
-            words = [
-                value.value
-                for value in ast.walk(node)
-                if isinstance(value, ast.Constant) and isinstance(value.value, str)
-            ]
-            if any(part in word for part in _REFUND_KEYWORD_PARTS for word in words):
-                violations.append(f"{path.name}:{node.lineno}")
+        violations.extend(
+            _refund_keyword_literal_violations(path.read_text(), path.name)
+        )
     assert not violations, (
-        "Refund keyword tuples/lists found outside refund_utils.py:\n"
+        "Refund keyword literals found outside refund_utils.py:\n"
         + "\n".join(violations)
     )
+
+
+def test_refund_keyword_guard_detects_a_cloned_keyword_frozenset() -> None:
+    keywords = tuple(_REFUND_KEYWORDS)
+    literal = ", ".join(repr(keyword) for keyword in keywords[:2])
+    source = f"REFUND_KEYWORDS = frozenset({{{literal}}})\n"
+
+    assert _refund_keyword_literal_violations(source, "copied_keywords.py") == [
+        "copied_keywords.py:1"
+    ]
 
 
 def test_bank_parsers_do_not_import_other_bank_v1_modules() -> None:

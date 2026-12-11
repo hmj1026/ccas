@@ -99,17 +99,15 @@ _TRANSACTION_HEADER_AMOUNT_KEYWORDS = ("金額", "新臺幣金額", "款項")
 
 # Sections that follow the consumption table and share its date+amount shape,
 # so text-line regex would otherwise mis-capture their summary rows.
-_NON_TRANSACTION_SECTION_ANCHORS = frozenset(
-    {
-        "帳單分期資訊",
-        "台端本期帳單分期未到期本金",
-        "分期交易摘要",
-        "紅利點數",
-        "優惠回饋",
-        "本期回饋",
-        "累積紅利",
-        "循環信用",
-    }
+_NON_TRANSACTION_SECTION_ANCHORS = (
+    "帳單分期資訊",
+    "台端本期帳單分期未到期本金",
+    "分期交易摘要",
+    "紅利點數",
+    "優惠回饋",
+    "本期回饋",
+    "累積紅利",
+    "循環信用",
 )
 _RE_TABLE_START_SHORT_DATE = re.compile(
     r"^[ \t]*\d{1,2}/\d{1,2}[ \t]+\d{1,2}/\d{1,2}(?:[ \t]|$)", re.MULTILINE
