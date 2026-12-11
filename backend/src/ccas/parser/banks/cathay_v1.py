@@ -227,8 +227,17 @@ _RE_SHORT_DATE_TRANSACTION_LINE = re.compile(
     r"(.+?)\s+"  # merchant
     r"([+-]?\(?[\d,]+\)?)\s+"  # TWD amount
     r"(?:(\d{4})\s+)?"  # optional card last4
-    r"\d{4}\s+\S+\s+\S+"  # code, country, currency
-    r"(?:\s+[\d,.]+\s+\d{1,2}/\d{1,2})?\s*$",  # optional FX amount/date
+    r"\d{4}\s+\S+\s+\S+"  # authorization code, country, currency
+    r"(?:\s+[+-]?[\d,.]+\s+\d{1,2}/\d{1,2})?\s*$",  # optional FX amount/date
+    re.MULTILINE,
+)
+_RE_SHORT_DATE_FOREIGN_REFUND_LINE = re.compile(
+    r"^\s*(\d{1,2}/\d{1,2})\s+"  # trans_date
+    r"(\d{1,2}/\d{1,2})\s+"  # posting_date
+    r"(.+?)\s+"  # merchant
+    r"(-[\d,]+)\s+"  # negative TWD amount
+    r"(\d{4})\s+\S+\s+\S+\s+"  # card last4, country, currency
+    r"-[\d,.]+\s+\d{1,2}/\d{1,2}\s*$",  # negative FX amount and date
     re.MULTILINE,
 )
 _RE_SHORT_DATE_ROW_START = re.compile(r"^\s*\d{1,2}/\d{1,2}\s+\d{1,2}/\d{1,2}(?:\s|$)")
@@ -260,16 +269,23 @@ _RE_SHORT_DATE_INSTALLMENT_CURRENCY_LINE = re.compile(
 _RE_SHORT_DATE_INSTALLMENT_INTEREST_LINE = re.compile(
     r"^[ \t]*(\d{1,2}/\d{1,2})[ \t]+"  # trans_date
     r"(\d{1,2}/\d{1,2})[ \t]+"  # posting_date
-    r"(帳單分期利息(?:[ \t]+\d{1,2}/\d{1,2})?)[ \t]+"  # explicit interest description
-    r"([+-]?[\d,]+)[ \t]*$",  # TWD amount
+    r"((?:帳單|刷卡樂)分期利息(?:[ \t]+\d{1,2}/\d{1,2})?)[ \t]+"  # description
+    r"([+-]?[\d,]+)(?:[ \t]+(\d{4}))?[ \t]*$",  # amount and optional card last4
     re.MULTILINE,
 )
 _RE_SHORT_DATE_FOREIGN_FEE_LINE = re.compile(
     r"^[ \t]*(\d{1,2}/\d{1,2})[ \t]+"  # trans_date
     r"(\d{1,2}/\d{1,2})[ \t]+"  # posting_date
-    r"((?:國外交易手續費|掛失費)(?:[ \t]+.*\S)?)[ \t]+"  # explicit fee description
+    r"((?:國外交易手續費|國外退貨手續費|掛失費)(?:[ \t]+.*\S)?)[ \t]+"
     r"([+-]?\(?[\d,]+\)?)[ \t]+"  # TWD fee amount
     r"(\d{4})[ \t]*$",  # card last4
+    re.MULTILINE,
+)
+_RE_SHORT_DATE_SPLIT_FOREIGN_FEE_LINE = re.compile(
+    r"^[ \t]*(國外(?:交易|退貨)手續費[ \t]*-[ \t]*)\n"
+    r"[ \t]*(\d{1,2}/\d{1,2})[ \t]+(\d{1,2}/\d{1,2})[ \t]+"
+    r"([+-]?\(?[\d,]+\)?)[ \t]+(\d{4})[ \t]*\n"
+    r"[ \t]*([^\s][^\n]*?)[ \t]*$",
     re.MULTILINE,
 )
 
@@ -461,12 +477,22 @@ def _extract_transactions_text(
     for page_index, page in enumerate(pages, start=1):
         raw_text = page.text() or ""
         text = _crop_transaction_section(raw_text)
+        text = _RE_SHORT_DATE_SPLIT_FOREIGN_FEE_LINE.sub(
+            lambda match: (
+                f"{match.group(2)} {match.group(3)} "
+                f"{match.group(1).rstrip()}{match.group(6).strip()} "
+                f"{match.group(4)} {match.group(5)}"
+            ),
+            text,
+        )
         for line_index, line in enumerate(text.splitlines(), start=1):
             match = _RE_SHORT_DATE_PAYMENT_LINE.match(line)
             if match is None:
                 match = _RE_SHORT_DATE_FOREIGN_FEE_LINE.match(line)
             if match is None:
                 match = _RE_SHORT_DATE_NO_MERCHANT_LINE.match(line)
+            if match is None:
+                match = _RE_SHORT_DATE_FOREIGN_REFUND_LINE.match(line)
             if match is None:
                 match = _RE_SHORT_DATE_TRANSACTION_LINE.match(line)
             if match is None:

@@ -678,6 +678,66 @@ class TestShortDateTextTransactions:
         assert items[0].amount == 980
         assert items[0].card_last4 == "1234"
 
+    def test_foreign_currency_refund_row_preserves_negative_twd_amount(self):
+        text = "11/13 11/15 Disney PLUS -2,790 2887 SG TWD -2,790.00 11/13\n"
+
+        items = parse_cathay_fixture_transactions([make_mock_page(text)], 2026, 11)
+
+        assert len(items) == 1
+        assert items[0].merchant == "Disney PLUS"
+        assert items[0].amount == -2790
+        assert items[0].card_last4 == "2887"
+
+    def test_installment_interest_with_card_but_without_currency_columns(self):
+        text = "09/27 10/15 刷卡樂分期利息 05/06 45 2887\n"
+
+        items = parse_cathay_fixture_transactions([make_mock_page(text)], 2026, 11)
+
+        assert len(items) == 1
+        assert items[0].merchant == "刷卡樂分期利息 05/06"
+        assert items[0].amount == 45
+        assert items[0].card_last4 == "2887"
+
+    def test_split_foreign_fee_rows_keep_prefix_suffix_and_signed_amounts(self):
+        text = (
+            "國外交易手續費 -\n"
+            "11/13 11/15 42 2887\n"
+            "Disney\n"
+            "國外退貨手續費 -\n"
+            "11/13 11/15 -42 2887\n"
+            "Disney\n"
+        )
+
+        items = parse_cathay_fixture_transactions([make_mock_page(text)], 2026, 11)
+
+        assert [(item.merchant, item.amount, item.card_last4) for item in items] == [
+            ("國外交易手續費 -Disney", 42, "2887"),
+            ("國外退貨手續費 -Disney", -42, "2887"),
+        ]
+
+    def test_split_foreign_fee_with_three_line_description_is_kept(self):
+        text = "國外交易手續費 -\n04/13 04/15 6 2887\nNETFLI\n"
+
+        items = parse_cathay_fixture_transactions([make_mock_page(text)], 2026, 4)
+
+        assert len(items) == 1
+        assert items[0].merchant == "國外交易手續費 -NETFLI"
+        assert items[0].amount == 6
+        assert items[0].card_last4 == "2887"
+
+    def test_foreign_return_fee_and_foreign_refund_rows_are_kept(self):
+        text = (
+            "03/13 04/15 國外退貨手續費 -COUPAN -4 7495\n"
+            "03/13 03/21 COUPANG -235 7495 KR TWD -235.00 03/20\n"
+        )
+
+        items = parse_cathay_fixture_transactions([make_mock_page(text)], 2026, 4)
+
+        assert [(item.merchant, item.amount, item.card_last4) for item in items] == [
+            ("國外退貨手續費 -COUPAN", -4, "7495"),
+            ("COUPANG", -235, "7495"),
+        ]
+
     def test_row_without_card_last4_still_extracts(self):
         text = "01/02 01/03 NO CARD 99 5678 TW TWD\n"
 
