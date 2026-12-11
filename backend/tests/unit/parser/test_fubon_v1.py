@@ -573,7 +573,7 @@ class TestExtractTransactions:
         assert txns[0].installment_current == 12
         assert txns[0].installment_total == 24
 
-    def test_fubon_real_format_skips_payment_lines(self):
+    def test_fubon_real_format_skips_and_logs_payment_lines(self, caplog):
         """Negative amounts (payments) should be skipped."""
         parser = _make_parser()
         text = "115/03/25 自動扣繳 115/03/26 -3,793\n"
@@ -584,6 +584,11 @@ class TestExtractTransactions:
         )
 
         assert len(txns) == 0
+        assert "頁次 1" in caplog.text
+        assert "行次 1" in caplog.text
+        assert "未標示退款的負數列" in caplog.text
+        assert "自動扣繳" not in caplog.text
+        assert "3,793" not in caplog.text
 
     @pytest.mark.parametrize(
         ("text", "expected_amount"),
@@ -605,6 +610,17 @@ class TestExtractTransactions:
         assert len(txns) == 1
         assert txns[0].amount == expected_amount
         assert txns[0].merchant.endswith("(退貨)")
+
+    def test_positive_printed_amount_with_return_marker_is_normalized_negative(self):
+        parser = _make_parser()
+        page = make_mock_page("114/09/03 富邦momo-EC (退貨) 114/09/04 TWD 21\n")
+
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2025, 9
+        )
+
+        assert len(txns) == 1
+        assert txns[0].amount == -21
 
 
 # -- can_parse tests --

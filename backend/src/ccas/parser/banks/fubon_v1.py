@@ -292,9 +292,9 @@ def _extract_transactions_text(
     """
     items: list[TransactionItem] = []
     current_card: str | None = None
-    for page in pages:
+    for page_index, page in enumerate(pages, start=1):
         text = page.text() or ""
-        for line in text.split("\n"):
+        for line_index, line in enumerate(text.splitlines(), start=1):
             card_match = _RE_CARD_HEADER.search(line)
             if card_match:
                 current_card = card_match.group(1)
@@ -306,6 +306,8 @@ def _extract_transactions_text(
                     billing_year,
                     billing_month_num,
                     card_last4=current_card,
+                    page_index=page_index,
+                    line_index=line_index,
                 )
                 if item is not None:
                     items.append(item)
@@ -323,6 +325,8 @@ def _parse_fubon_text_transaction(
     billing_month_num: int = 0,
     *,
     card_last4: str | None = None,
+    page_index: int,
+    line_index: int,
 ) -> TransactionItem | None:
     """Parse a FUBON-format text transaction: DATE MERCHANT DATE [TWD] AMOUNT."""
     try:
@@ -339,6 +343,11 @@ def _parse_fubon_text_transaction(
         # 退款商戶（退款/退費/退貨/沖銷…）保留為負數明細，利於對帳。
         is_return_row = merchant.endswith("(退貨)")
         if amount < 0 and not is_refund_merchant(merchant) and not is_return_row:
+            logger.warning(
+                "略過未標示退款的負數列（頁次 %d，行次 %d）",
+                page_index,
+                line_index,
+            )
             return None
         if is_refund_merchant(merchant) or is_return_row:
             amount = -abs(amount)
