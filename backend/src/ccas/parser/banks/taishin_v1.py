@@ -20,6 +20,7 @@ from ccas.parser.bill_summary import (
     extract_bill_summary,
     roc_billing_month,
     roc_date,
+    select_consistent_statement_row,
     western_billing_month,
     western_date,
 )
@@ -31,10 +32,11 @@ from ccas.parser.dates import (
 from ccas.parser.pages import StatementPage, StatementPages
 from ccas.parser.refund_utils import (
     is_refund_merchant,
+    parse_amount_cell,
     parse_optional_amount,
 )
 from ccas.parser.registry import registry
-from ccas.parser.result import ParseResult, TransactionItem
+from ccas.parser.result import ParseResult, StatementBalance, TransactionItem
 from ccas.parser.transaction_rows import (
     UNREADABLE_MERCHANT_PLACEHOLDER,
     RowLayout,
@@ -62,6 +64,23 @@ _RE_TOTAL_AMOUNT_REAL = re.compile(r"本期累計應繳金額[：:]?\s*(?:NT\$?\
 # 本期應繳總額：NT$ 12,345 or 本期應繳金額 12,345 or 應繳總額：12,345
 _RE_TOTAL_AMOUNT = re.compile(r"本期應繳[總金][額額][：:]?\s*(?:NT\$?\s*)?([\d,]+)")
 _RE_MIN_PAYMENT = re.compile(r"本期最低應繳金額[：:]?[ \t]*([\d,]+)")
+_STATEMENT_AMOUNT = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)"
+_RE_STATEMENT_PREVIOUS = re.compile(
+    rf"^[ \t]*上期應繳總額[ \t]+([+\-−－]?{_STATEMENT_AMOUNT})[ \t]*$",
+    re.MULTILINE,
+)
+_RE_STATEMENT_PAID = re.compile(
+    rf"^[ \t]*-已繳退款總額[ \t]+([+\-−－]?{_STATEMENT_AMOUNT})[ \t]*$",
+    re.MULTILINE,
+)
+_RE_STATEMENT_NEW = re.compile(
+    rf"^[ \t]*\+本期新增款項[ \t]+([+\-−－]?{_STATEMENT_AMOUNT})[ \t]*$",
+    re.MULTILINE,
+)
+_RE_STATEMENT_TOTAL = re.compile(
+    rf"^[ \t]*=本期累計應繳金額[ \t]+([+\-−－]?{_STATEMENT_AMOUNT})[ \t]*$",
+    re.MULTILINE,
+)
 
 # -- ROC date support --
 
@@ -222,6 +241,35 @@ def _extract_closing_date(text: str) -> date | None:
     return parse_labelled_closing_date(text, "帳單結帳日")
 
 
+def _extract_statement_balance(
+    text: str, billing_month: str
+) -> StatementBalance | None:
+    patterns = (
+        _RE_STATEMENT_PREVIOUS,
+        _RE_STATEMENT_PAID,
+        _RE_STATEMENT_NEW,
+        _RE_STATEMENT_TOTAL,
+    )
+    values = []
+    for pattern in patterns:
+        rows = tuple(
+            (parse_amount_cell(match.group(1)),) for match in pattern.finditer(text)
+        )
+        if not rows:
+            logger.warning("TAISHIN %s 找不到摘要列", billing_month)
+            return None
+        value = select_consistent_statement_row(rows, "TAISHIN", billing_month)
+        if value is None:
+            return None
+        values.append(value[0])
+    previous, paid, new, _total = values
+    return StatementBalance(
+        carried_balance=previous - paid,
+        new_charges=new,
+        payments_received=paid,
+    )
+
+
 _SUMMARY_LAYOUT = SummaryLayout(
     billing_month_extractors=(
         western_billing_month(_RE_BILLING_MONTH),
@@ -260,6 +308,9 @@ class TaishinV1Parser(BankParser):
             summary,
             min_payment=_extract_min_payment(source.full_text),
             closing_date=_extract_closing_date(source.full_text),
+            statement_balance=_extract_statement_balance(
+                source.full_text, summary.billing_month
+            ),
         )
         billing_year = int(summary.billing_month.split("-")[0])
         billing_month_num = int(summary.billing_month.split("-")[1])
@@ -278,6 +329,7 @@ class TaishinV1Parser(BankParser):
             transactions=tuple(transactions),
             min_payment=summary.min_payment,
             closing_date=summary.closing_date,
+            statement_balance=summary.statement_balance,
         )
 
     def _identify(self, text: str) -> bool:

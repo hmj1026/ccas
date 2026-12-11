@@ -112,7 +112,7 @@ Parser 對外只需要 `BankParser.can_parse()` 與 `BankParser.parse()`，接�
 
 解析流程會先依 `bank_configs.active_parser_version` 排候選，再以 `can_parse()` 判斷格式，成功後才建立資料庫資料。每筆 PDF 的同步解析工作放入 thread，並受 `PDF_PARSE_TIMEOUT_SECONDS` 保護；逾時會標成 `parse_failed`，worker 可繼續下一筆。
 
-`assess_parse_result()` 評估規則、OCR 與 LLM 候選。Rules 路徑先套用銀行專屬品質檢查，再完成必要欄位、交易日期與卡號末四碼檢查；交易加總暫不參與 rules 信心分數，待 C7 改為帳單對帳。OCR 與 LLM 路徑仍檢查交易加總，且明細加總只計入消費交易。每筆交易寫入時依帳單銀行、商家與金額判定 `Transaction.kind`；帳單繳款列與分期本金仍保留在 `Transaction`。
+`assess_parse_result()` 評估規則、OCR 與 LLM 候選。Rules 路徑先套用銀行專屬品質檢查，再完成必要欄位、日期與卡號末四碼檢查；有摘要勾稽資料時，使用帳單摘要等式檢查摘要自洽、非繳款明細完整度及可辨識的繳款列，即使沒有交易也會執行。Rules 結果沒有摘要時，有交易會附非阻擋的待審原因且不降低信心；零筆交易但應繳總額非零會阻擋並進入 OCR fallback。OCR 與 LLM 結果沒有摘要時，仍只在有交易時檢查消費交易加總。每筆交易寫入時依帳單銀行、商家與金額判定 `Transaction.kind`；帳單繳款列與分期本金仍保留在 `Transaction`。
 
 Ingestor 同時支援兩種帳單來源：一般 Gmail MIME PDF attachment，以及從 Gmail HTML 內連結觸發的 web-fetch。web-fetch 目前實作 FUBON，透過 fetcher registry、銀行登入憑證、captcha OCR／可選 LLM fallback 取得 PDF；來源記錄在 `staged_attachments.source_type`。
 

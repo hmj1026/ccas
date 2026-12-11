@@ -693,7 +693,11 @@ class TestIssue213TrailingMarkerAndJpySection:
         assert result.min_payment == 1000
         assert [t.amount for t in result.transactions] == [404, 214, -16, 1705]
 
-        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        warnings = [
+            r.getMessage()
+            for r in caplog.records
+            if r.levelname == "WARNING" and "找不到摘要列" not in r.getMessage()
+        ]
         assert len(warnings) == 1
         assert "JPY" in warnings[0]
         assert "2" in warnings[0]
@@ -716,7 +720,11 @@ class TestIssue213TrailingMarkerAndJpySection:
             )
 
         assert [t.amount for t in txns] == [404]
-        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        warnings = [
+            r.getMessage()
+            for r in caplog.records
+            if r.levelname == "WARNING" and "找不到摘要列" not in r.getMessage()
+        ]
         assert warnings == []
         for msg in warnings:
             assert "KFC" not in msg

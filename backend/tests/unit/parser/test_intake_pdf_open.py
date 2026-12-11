@@ -14,7 +14,7 @@ import pytest
 import ccas.parser.intake as intake_module
 from ccas.parser.base import BankParser
 from ccas.parser.pages import StatementPages
-from ccas.parser.result import ParseResult
+from ccas.parser.result import ParseResult, StatementBalance
 
 from .conftest import make_mock_page, make_statement_pages
 
@@ -63,6 +63,7 @@ def _parse_result() -> ParseResult:
         total_amount=5000,
         due_date=date(2026, 4, 15),
         transactions=(),
+        statement_balance=StatementBalance(5000, 0),
     )
 
 

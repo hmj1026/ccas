@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 
 from ccas.parser.banks.cathay_v1 import CathayV1Parser
 from ccas.parser.banks.esun_v1 import EsunV1Parser
@@ -69,7 +70,9 @@ def _assert_payment_row_fixture_contract(
         is TransactionKind.PAYMENT
         for transaction in reconciled.transactions
     )
-    assessed = finalize_parse_result(reconciled, method="ocr")
+    assessed = finalize_parse_result(
+        replace(reconciled, statement_balance=None), method="ocr"
+    )
     assert assessed.needs_review is False
     assert assessed.review_reasons == ()
 
@@ -78,7 +81,8 @@ def _assert_payment_row_fixture_contract(
         reconciled_pages, page_index, old_purchase, new_purchase
     )
     mismatched = finalize_parse_result(
-        _parse_fixture(parser, mismatched_pages), method="ocr"
+        replace(_parse_fixture(parser, mismatched_pages), statement_balance=None),
+        method="ocr",
     )
     assert mismatched.needs_review is True
     assert "交易明細加總與帳單總額不一致" in mismatched.review_reasons

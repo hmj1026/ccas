@@ -20,6 +20,7 @@ from ccas.parser.bill_summary import (
     extract_bill_summary,
     roc_billing_month,
     roc_date,
+    select_consistent_statement_row,
     western_billing_month,
     western_date,
 )
@@ -35,7 +36,7 @@ from ccas.parser.refund_utils import (
     parse_optional_amount,
 )
 from ccas.parser.registry import registry
-from ccas.parser.result import ParseResult, TransactionItem
+from ccas.parser.result import ParseResult, StatementBalance, TransactionItem
 from ccas.parser.transaction_rows import (
     RowLayout,
     TableRowColumns,
@@ -85,6 +86,18 @@ _RE_FUBON_DUE_DATE = re.compile(
     r"繳款截止日.*\n"
     r".*?(\d{2,3})/(\d{1,2})/(\d{1,2})\s+"
     r"(\d{2,3})/(\d{1,2})/(\d{1,2})"
+)
+_STATEMENT_AMOUNT = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)"
+_RE_STATEMENT_BALANCE = re.compile(
+    r"^[ \t]*前期應繳總額[ \t]*-[ \t]*繳\(退\)金額[^\r\n]*\r?\n"
+    rf"[ \t]*(?P<previous>[+\-−－]?{_STATEMENT_AMOUNT})[ \t]+"
+    rf"(?P<paid>[+\-−－]?{_STATEMENT_AMOUNT})[ \t]+"
+    rf"(?P<adjustment>[+\-−－]?{_STATEMENT_AMOUNT})[ \t]+"
+    rf"(?P<new>[+\-−－]?{_STATEMENT_AMOUNT})[ \t]+"
+    rf"(?P<total>[+\-−－]?{_STATEMENT_AMOUNT})[ \t]+"
+    rf"(?P<minimum>[+\-−－]?{_STATEMENT_AMOUNT})[ \t]+"
+    rf"(?P<revolving>[+\-−－]?{_STATEMENT_AMOUNT})[ \t]*$",
+    re.MULTILINE,
 )
 
 # -- Transaction patterns --
@@ -192,6 +205,26 @@ def _fubon_tabular_billing_month(source: SummarySource) -> str | None:
     return f"{int(match.group(1)) + _ROC_OFFSET}-{month:02d}"
 
 
+def _extract_statement_balance(
+    text: str, billing_month: str
+) -> StatementBalance | None:
+    rows = tuple(
+        tuple(parse_amount_cell(value) for value in match.groups())
+        for match in _RE_STATEMENT_BALANCE.finditer(text)
+    )
+    if not rows:
+        logger.warning("FUBON %s 找不到摘要列", billing_month)
+        return None
+    values = select_consistent_statement_row(rows, "FUBON", billing_month)
+    if values is None:
+        return None
+    previous, paid, adjustment, new, _total, _minimum, _revolving = values
+    return StatementBalance(
+        carried_balance=previous - paid,
+        new_charges=new - adjustment,
+    )
+
+
 _SUMMARY_LAYOUT = SummaryLayout(
     billing_month_extractors=(
         _fubon_tabular_billing_month,
@@ -245,6 +278,9 @@ class FubonV1Parser(BankParser):
             summary,
             closing_date=_extract_closing_date(source.full_text),
             min_payment=_extract_min_payment(source.full_text, summary.total_amount),
+            statement_balance=_extract_statement_balance(
+                source.full_text, summary.billing_month
+            ),
         )
         billing_year = int(summary.billing_month.split("-")[0])
         billing_month_num = int(summary.billing_month.split("-")[1])
@@ -264,6 +300,7 @@ class FubonV1Parser(BankParser):
             transactions=tuple(transactions),
             closing_date=summary.closing_date,
             min_payment=summary.min_payment,
+            statement_balance=summary.statement_balance,
         )
 
     def _identify(self, text: str) -> bool:

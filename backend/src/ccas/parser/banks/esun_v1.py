@@ -21,6 +21,7 @@ from ccas.parser.bill_summary import (
     first_value,
     roc_billing_month,
     roc_date,
+    select_consistent_statement_row,
     western_billing_month,
     western_date,
 )
@@ -32,7 +33,7 @@ from ccas.parser.refund_utils import (
     parse_optional_amount,
 )
 from ccas.parser.registry import registry
-from ccas.parser.result import ParseResult, TransactionItem
+from ccas.parser.result import ParseResult, StatementBalance, TransactionItem
 from ccas.parser.transaction_rows import (
     RowLayout,
     TableRowColumns,
@@ -80,6 +81,14 @@ _RE_ESUN_MIN_PAYMENT = re.compile(
     r"繳款幣別[ \t]+上期未繳餘額[ \t]+本期新增款項[ \t]+本期應繳總金額"
     r"[ \t]+本期最低應繳金額[ \t]*\r?\n"
     r"[ \t]*TWD[ \t]+-?[\d,]+[ \t]+-?[\d,]+[ \t]+-?[\d,]+[ \t]+([+-]?[\d,]+)"
+)
+_STATEMENT_AMOUNT = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)"
+_RE_STATEMENT_BALANCE = re.compile(
+    rf"^[ \t]*TWD[ \t]+([+\-−－]?{_STATEMENT_AMOUNT})"
+    rf"[ \t]+([+\-−－]?{_STATEMENT_AMOUNT})"
+    rf"[ \t]+([+\-−－]?{_STATEMENT_AMOUNT})"
+    rf"[ \t]+([+\-−－]?{_STATEMENT_AMOUNT})[ \t]*$",
+    re.MULTILINE,
 )
 # Fallback: standalone legacy labels only; notice prose is not a bill total.
 _RE_TOTAL_AMOUNT = re.compile(
@@ -153,6 +162,23 @@ _ROW_LAYOUT = RowLayout(
 def _extract_min_payment(text: str) -> int | None:
     match = _RE_ESUN_MIN_PAYMENT.search(text)
     return parse_optional_amount(match.group(1)) if match else None
+
+
+def _extract_statement_balance(
+    text: str, billing_month: str
+) -> StatementBalance | None:
+    rows = tuple(
+        tuple(parse_amount_cell(value) for value in match.groups())
+        for match in _RE_STATEMENT_BALANCE.finditer(text)
+    )
+    if not rows:
+        logger.warning("ESUN %s 找不到摘要列", billing_month)
+        return None
+    values = select_consistent_statement_row(rows, "ESUN", billing_month)
+    if values is None:
+        return None
+    carried, new, _total, _minimum = values
+    return StatementBalance(carried_balance=carried, new_charges=new)
 
 
 def _esun_real_due_date(source: SummarySource) -> date | None:
@@ -237,6 +263,9 @@ class EsunV1Parser(BankParser):
         summary = replace(
             summary,
             min_payment=_extract_min_payment(source.full_text),
+            statement_balance=_extract_statement_balance(
+                source.full_text, summary.billing_month
+            ),
         )
         billing_year = int(summary.billing_month.split("-")[0])
         billing_month_num = int(summary.billing_month.split("-")[1])
@@ -255,6 +284,7 @@ class EsunV1Parser(BankParser):
             due_date=summary.due_date,
             transactions=tuple(transactions),
             min_payment=summary.min_payment,
+            statement_balance=summary.statement_balance,
         )
 
     def _identify(self, text: str) -> bool:
