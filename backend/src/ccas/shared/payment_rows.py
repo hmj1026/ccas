@@ -65,7 +65,13 @@ PAYMENT_ROW_RULES: Final[Mapping[str, tuple[TransactionKindRule, ...]]] = (
                 ),
             ),
             "ESUN": (_exact("感謝您辦理本行自動轉帳繳款！"),),
-            "TAISHIN": (_exact("您的付款已收到，謝謝您！"),),
+            "TAISHIN": (
+                _exact("您的付款已收到，謝謝您！"),
+                _exact("台新自動扣款"),
+                _exact("台新銀行帳戶自動轉帳扣繳台新信用 卡款"),
+                _exact("Richart數位銀行繳款"),
+                _exact("CASH PAYMENT TSB-DD"),
+            ),
             "SINOPAC": (_exact("永豐自扣已入帳，謝謝！"),),
         }
     )
