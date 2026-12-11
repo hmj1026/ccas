@@ -130,6 +130,13 @@ export interface BankItem {
 
 // -- Bills --
 
+/** 雙幣卡帳單附屬之外幣應繳餘額（ADR-0004）。 */
+export interface ForeignCurrencyBalance {
+  readonly currency: string
+  readonly total_amount: string
+  readonly min_payment: string | null
+}
+
 /** 帳單記錄，包含付款狀態與 PDF 連結。 */
 export interface BillItem {
   readonly id: number
@@ -141,6 +148,7 @@ export interface BillItem {
   readonly is_paid: boolean
   readonly pdf_url: string | null
   readonly created_at: string
+  readonly foreign_balances?: readonly ForeignCurrencyBalance[]
 }
 
 /** 帳單付款狀態更新請求。 */

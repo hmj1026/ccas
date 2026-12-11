@@ -33,6 +33,7 @@ from ccas.services.schemas import (
     BillResult,
     BillsPage,
     BudgetStatusResult,
+    ForeignCurrencyBalanceSchema,
     PaymentDueResult,
     PipelineStatusResult,
     ServiceProjection,
@@ -86,12 +87,22 @@ def _render_table(headers: list[str], rows: list[list[Any]]) -> str:
     return "\n".join([header_line, sep_line, *row_lines])
 
 
+def _format_foreign_balances(
+    balances: Sequence[ForeignCurrencyBalanceSchema],
+) -> str:
+    if not balances:
+        return "-"
+    return ", ".join(f"{b.currency} {b.total_amount}" for b in balances)
+
+
 def _render_bills_page_table(payload: BillsPage) -> str:
+    has_foreign = any(b.foreign_balances for b in payload.data)
     headers = [
         "ID",
         "Bank",
         "Month",
         "Total Amount",
+        *(["Foreign Balances"] if has_foreign else []),
         "Due Date",
         "Paid",
         "Cards",
@@ -108,6 +119,11 @@ def _render_bills_page_table(payload: BillsPage) -> str:
                 bank,
                 b.billing_month,
                 amount,
+                *(
+                    [_format_foreign_balances(b.foreign_balances)]
+                    if has_foreign
+                    else []
+                ),
                 str(b.due_date),
                 "Yes" if b.is_paid else "No",
                 cards,
@@ -130,6 +146,11 @@ def _render_bill_result_table(payload: BillResult) -> str:
         ["Bank", bank],
         ["Billing Month", b.billing_month],
         ["Total Amount", amount],
+        *(
+            [["Foreign Balances", _format_foreign_balances(b.foreign_balances)]]
+            if b.foreign_balances
+            else []
+        ),
         ["Due Date", str(b.due_date)],
         ["Paid", "Yes" if b.is_paid else "No"],
         ["Cards", cards],
@@ -177,11 +198,13 @@ def _render_transactions_page_table(payload: TransactionsPage) -> str:
 
 
 def _render_payment_due_table(payload: PaymentDueResult) -> str:
+    has_foreign = any(b.foreign_balances for b in payload.data)
     headers = [
         "ID",
         "Bank",
         "Month",
         "Total Amount",
+        *(["Foreign Balances"] if has_foreign else []),
         "Due Date",
         "Cards",
         "Reconciliation Key",
@@ -197,6 +220,11 @@ def _render_payment_due_table(payload: PaymentDueResult) -> str:
                 bank,
                 b.billing_month,
                 amount,
+                *(
+                    [_format_foreign_balances(b.foreign_balances)]
+                    if has_foreign
+                    else []
+                ),
                 str(b.due_date),
                 cards,
                 b.reconciliation_key,

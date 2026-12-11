@@ -12,6 +12,7 @@ from typing import NamedTuple
 from sqlalchemy import select
 from sqlalchemy import update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from ccas.config import get_settings
 from ccas.messaging import (
@@ -25,6 +26,7 @@ from ccas.outbox import (
     ParseFailureClaim,
     PaymentReminderClaim,
 )
+from ccas.parser.result import ForeignCurrencyBalance
 from ccas.pipeline.summary import NotifySummary
 from ccas.services.identity import sanitize_text
 from ccas.shared.progress import NoopProgressReporter, ProgressReporter
@@ -41,7 +43,7 @@ NEW_BILL_REMINDER_TYPE = "new_bill"
 # 此處 re-export 維持既有 ``from ccas.bot.job import NotifySummary`` 路徑。
 __all__ = ["NEW_BILL_REMINDER_TYPE", "NotifySummary", "run_notify_job"]
 
-_BillRow = tuple[int, str, str, int, date | None]
+_BillRow = tuple[int, str, str, int, date | None, tuple[ForeignCurrencyBalance, ...]]
 
 
 class _ParseFailure(NamedTuple):
@@ -88,7 +90,11 @@ async def run_notify_job(
         await reporter.stage_started("notify", total=0)
         return summary
 
-    stmt = select(Bill).where(Bill.is_notified.is_(False))
+    stmt = (
+        select(Bill)
+        .options(selectinload(Bill.foreign_balances))
+        .where(Bill.is_notified.is_(False))
+    )
     bills = list((await session.execute(stmt)).scalars().all())
     failures = await _fetch_unnotified_parse_failures(session)
 
@@ -102,7 +108,22 @@ async def run_notify_job(
     # Pre-extract all scalar attributes before any session.commit/rollback to avoid
     # lazy-loading expired ORM objects (MissingGreenlet) on subsequent iterations.
     bill_rows: list[_BillRow] = [
-        (b.id, b.bank_code, b.billing_month, b.total_amount, b.due_date) for b in bills
+        (
+            b.id,
+            b.bank_code,
+            b.billing_month,
+            b.total_amount,
+            b.due_date,
+            tuple(
+                ForeignCurrencyBalance(
+                    currency=fb.currency,
+                    total_amount=fb.total_amount,
+                    min_payment=fb.min_payment,
+                )
+                for fb in b.foreign_balances
+            ),
+        )
+        for b in bills
     ]
 
     # 解析失敗合併為一則訊息，計為一個 notify 項目。
@@ -128,13 +149,14 @@ async def _notify_new_bill(
     row: _BillRow,
     bank_names: dict[str, str],
 ) -> None:
-    bill_id, bill_code, bill_month, bill_total, bill_due = row
+    bill_id, bill_code, bill_month, bill_total, bill_due, bill_foreign_balances = row
     render = partial(
         render_new_bill_notification,
         bank_names.get(bill_code, bill_code),
         bill_month,
         bill_total,
         bill_due,
+        foreign_balances=bill_foreign_balances,
     )
     outcome = await outbox.deliver(
         PaymentReminderClaim(bill_id, NEW_BILL_REMINDER_TYPE), render

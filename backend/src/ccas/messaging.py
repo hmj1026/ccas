@@ -12,7 +12,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, NamedTuple
+from decimal import Decimal
+from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import httpx
 
@@ -112,11 +113,38 @@ async def send_message(
         return await _do_send(client)
 
 
+class _ForeignBalanceLike(Protocol):
+    @property
+    def currency(self) -> str: ...
+    @property
+    def total_amount(self) -> Decimal | str: ...
+
+
+def _format_amount_summary(
+    total_amount: int,
+    foreign_balances: Sequence[_ForeignBalanceLike] | None = None,
+) -> str:
+    base = f"${total_amount:,}"
+    if not foreign_balances:
+        return base
+    parts = [base]
+    for balance in foreign_balances:
+        amount = (
+            balance.total_amount
+            if isinstance(balance.total_amount, Decimal)
+            else Decimal(balance.total_amount)
+        )
+        parts.append(f"{balance.currency} {amount:,f}")
+    return " / ".join(parts)
+
+
 def render_new_bill_notification(
     bank_name: str,
     billing_month: str,
     total_amount: int,
     due_date: date | None,
+    *,
+    foreign_balances: Sequence[_ForeignBalanceLike] | None = None,
 ) -> str:
     """格式化新帳單解析完成通知。
 
@@ -129,15 +157,17 @@ def render_new_bill_notification(
         billing_month: 帳單月份（YYYY-MM）。
         total_amount: 應繳金額（NTD 元）。
         due_date: 繳費到期日。
+        foreign_balances: 非臺幣應繳餘額清單（選填）。
 
     Returns:
         通知訊息文字。
     """
+    amount_text = _format_amount_summary(total_amount, foreign_balances)
     return (
         f"新帳單已解析\n\n"
         f"銀行：{bank_name}\n"
         f"帳單月份：{billing_month}\n"
-        f"應繳金額：${total_amount:,}\n"
+        f"應繳金額：{amount_text}\n"
         f"到期日：{due_date}"
     )
 
@@ -148,6 +178,8 @@ def render_due_reminder(
     due_date: date | None,
     bill_id: int,
     days_until_due: int,
+    *,
+    foreign_balances: Sequence[_ForeignBalanceLike] | None = None,
 ) -> str:
     """格式化到期提醒訊息。
 
@@ -162,6 +194,7 @@ def render_due_reminder(
         due_date: 繳費到期日。
         bill_id: 帳單 ID（供 /paid 指令引用）。
         days_until_due: 距離到期的天數。
+        foreign_balances: 非臺幣應繳餘額清單（選填）。
 
     Returns:
         提醒訊息文字。
@@ -172,10 +205,11 @@ def render_due_reminder(
         urgency = "明天到期"
     else:
         urgency = f"{days_until_due} 天後到期"
+    amount_text = _format_amount_summary(total_amount, foreign_balances)
     return (
         f"繳費提醒\n\n"
         f"銀行：{bank_name}\n"
-        f"應繳金額：${total_amount:,}\n"
+        f"應繳金額：{amount_text}\n"
         f"到期日：{due_date}（{urgency}）\n\n"
         f"使用 /paid {bill_id} 標記已繳"
     )

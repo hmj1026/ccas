@@ -90,6 +90,7 @@ async def _deliver_telegram(
         reminder.due_date,
         reminder.bill_id,
         reminder.days_before,
+        foreign_balances=reminder.foreign_balances,
     )
     outcome = await outbox.deliver(
         PaymentReminderClaim(reminder.bill_id, reminder.reminder_type), render

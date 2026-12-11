@@ -6,6 +6,7 @@ bills-management-and-insights §5.5：CRUD settings + test push 端點覆蓋。
 from __future__ import annotations
 
 from datetime import date, timedelta
+from decimal import Decimal
 from unittest.mock import AsyncMock, patch
 
 from httpx import AsyncClient
@@ -17,6 +18,7 @@ from ccas.config import get_settings
 from ccas.storage.models import (
     BankConfig,
     Bill,
+    BillForeignBalance,
     ReminderBanner,
     ReminderChannel,
     ReminderSetting,
@@ -240,6 +242,37 @@ class TestPushReminderTest:
         assert mock_send.await_args is not None
         _, _, text = mock_send.await_args.args
         assert text.startswith("[測試] ")
+
+    async def test_pushes_foreign_balances_in_test_telegram_reminder(
+        self, client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        bill = await _seed_bill(db_session, bank_code="ESUN")
+        db_session.add(
+            BillForeignBalance(
+                bill_id=bill.id,
+                currency="JPY",
+                total_amount=Decimal("6000.00"),
+                min_payment=Decimal("3500.00"),
+            )
+        )
+        await db_session.commit()
+
+        with (
+            _telegram_configured(),
+            patch(
+                "ccas.api.routers.reminders_settings.send_message",
+                new=AsyncMock(return_value=None),
+            ) as mock_send,
+        ):
+            resp = await client.post(
+                f"/api/reminders/{bill.id}/test",
+                headers=auth_headers(),
+            )
+        assert resp.status_code == 200, resp.text
+        assert mock_send.await_count == 1
+        assert mock_send.await_args is not None
+        _, _, text = mock_send.await_args.args
+        assert "$12,345 / JPY 6,000.00" in text
 
     async def test_ui_banner_channel_writes_short_lived_test_banner(
         self, client: AsyncClient, db_session: AsyncSession

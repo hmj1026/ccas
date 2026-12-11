@@ -19,6 +19,7 @@ from ccas.services.schemas import (
     AgentBill,
     BillResult,
     BillsPage,
+    ForeignCurrencyBalanceSchema,
     GetBillInput,
     ListBillsInput,
     Money,
@@ -62,6 +63,7 @@ class BillRead(BaseModel):
     created_at: datetime
     has_pdf: bool
     card_last4s: tuple[str, ...] = ()
+    foreign_balances: tuple[ForeignCurrencyBalanceSchema, ...] = ()
 
     @classmethod
     def from_bill(
@@ -72,6 +74,18 @@ class BillRead(BaseModel):
         card_last4s: list[str] | tuple[str, ...] = (),
     ) -> BillRead:
         """Map one ORM bill into native values without Agent-only checks."""
+        foreign_balances = tuple(
+            ForeignCurrencyBalanceSchema(
+                currency=item.currency,
+                total_amount=format(item.total_amount, "f"),
+                min_payment=(
+                    format(item.min_payment, "f")
+                    if item.min_payment is not None
+                    else None
+                ),
+            )
+            for item in getattr(bill, "foreign_balances", ())
+        )
         return cls(
             id=bill.id,
             bank_code=bill.bank_code,
@@ -85,6 +99,7 @@ class BillRead(BaseModel):
             created_at=bill.created_at,
             has_pdf=bool(bill.file_path),
             card_last4s=tuple(card_last4s),
+            foreign_balances=foreign_balances,
         )
 
     def to_agent(self) -> AgentBill:
@@ -117,6 +132,7 @@ class BillRead(BaseModel):
                 billing_month=self.billing_month,
                 total_amount=Money(currency="TWD", value=str(self.total_amount)),
                 min_payment=self.min_payment,
+                foreign_balances=list(self.foreign_balances),
                 closing_date=self.closing_date,
                 due_date=self.due_date,
                 is_paid=self.is_paid,

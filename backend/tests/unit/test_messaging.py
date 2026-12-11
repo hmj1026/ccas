@@ -5,6 +5,7 @@
 """
 
 from datetime import date
+from decimal import Decimal
 
 import httpx
 import pytest
@@ -17,6 +18,7 @@ from ccas.messaging import (
     render_parse_failure_notification,
     send_message,
 )
+from ccas.parser.result import ForeignCurrencyBalance
 
 
 class _MockTransport(httpx.AsyncBaseTransport):
@@ -148,6 +150,19 @@ class TestRenderNewBillNotification:
         assert "2026-04-15" in result
         assert "新帳單已解析" in result
 
+    def test_renders_foreign_balances_alongside_twd(self):
+        result = render_new_bill_notification(
+            "玉山銀行",
+            billing_month="2025-11",
+            total_amount=-63,
+            due_date=date(2025, 12, 7),
+            foreign_balances=(
+                ForeignCurrencyBalance("JPY", Decimal("6000.00"), Decimal("3500.00")),
+                ForeignCurrencyBalance("USD", Decimal("12.34"), Decimal("5.00")),
+            ),
+        )
+        assert "應繳金額：$-63 / JPY 6,000.00 / USD 12.34" in result
+
 
 class TestRenderDueReminder:
     """到期提醒 rendering 測試。"""
@@ -184,6 +199,20 @@ class TestRenderDueReminder:
         )
         assert "今天到期" in result
         assert "明天到期" not in result
+
+    def test_renders_foreign_balances_in_due_reminder(self):
+        result = render_due_reminder(
+            "玉山銀行",
+            total_amount=-63,
+            due_date=date(2025, 12, 7),
+            bill_id=9,
+            days_until_due=3,
+            foreign_balances=(
+                ForeignCurrencyBalance("JPY", Decimal("6000.00"), Decimal("3500.00")),
+            ),
+        )
+        assert "應繳金額：$-63 / JPY 6,000.00" in result
+        assert "/paid 9" in result
 
 
 class TestRenderParseFailureNotification:

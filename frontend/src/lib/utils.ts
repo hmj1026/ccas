@@ -69,6 +69,28 @@ export function formatAmount(amount: number, currency = 'TWD'): string {
 }
 
 /**
+ * 將精確十進位字串格式的外幣金額格式化為帶幣別與千分位的字串。
+ * 全程以字串處理，不經由 JS `Number` 轉換，避免浮點誤差並保留小數位（如 `6000.00`）。
+ *
+ * @param amount - 後端回傳的精確十進位字串，例如 `"6000.00"`、`"-50.00"`
+ * @param currency - ISO 幣別代碼，例如 `"JPY"`、`"USD"`
+ * @returns 格式化字串，例如 `"JPY 6,000.00"`、`"JPY -50.00"`
+ */
+export function formatForeignBalanceAmount(amount: string, currency: string): string {
+  const trimmed = amount.trim()
+  const match = /^([+-]?)(\d+)(?:\.(\d+))?$/.exec(trimmed)
+  if (!match) {
+    return `${currency} ${trimmed}`
+  }
+  const [, rawSign, intPart, fracPart] = match
+  const sign = rawSign === '-' ? '-' : ''
+  const groupedInt = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+  const formatted =
+    fracPart !== undefined ? `${sign}${groupedInt}.${fracPart}` : `${sign}${groupedInt}`
+  return `${currency} ${formatted}`
+}
+
+/**
  * Recharts Tooltip 等元件使用的金額 formatter：
  * 以 `$` 前綴顯示整數千分位。
  *

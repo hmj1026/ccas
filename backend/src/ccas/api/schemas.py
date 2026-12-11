@@ -16,6 +16,8 @@ from pydantic import (
     model_validator,
 )
 
+from ccas.services.schemas import ForeignCurrencyBalanceSchema
+
 # NOTE: 下列 Literal 的 SSOT 為 ccas.storage.models 的對應 StrEnum
 # （StagedAttachmentStatus / PipelineRunStatus / PatternType / ReminderChannel /
 # BudgetScope）。pyright 不接受動態 Literal，故保留顯式宣告；
@@ -235,6 +237,7 @@ class BillItem(BaseModel):
     billing_month: str
     total_amount: int
     min_payment: int | None = None
+    foreign_balances: list[ForeignCurrencyBalanceSchema] = Field(default_factory=list)
     closing_date: date | None = None
     due_date: date
     is_paid: bool

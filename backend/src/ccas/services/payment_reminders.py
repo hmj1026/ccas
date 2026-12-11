@@ -23,7 +23,9 @@ from datetime import UTC, date, datetime, timedelta
 from sqlalchemy import delete, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
+from ccas.parser.result import ForeignCurrencyBalance
 from ccas.storage.models import Bill, ReminderBanner, ReminderChannel, ReminderSetting
 
 logger = logging.getLogger(__name__)
@@ -85,6 +87,7 @@ class DueReminder:
     due_date: date
     days_before: int
     setting: EffectiveSetting
+    foreign_balances: tuple[ForeignCurrencyBalance, ...] = ()
 
     @property
     def reminder_type(self) -> str:
@@ -116,6 +119,7 @@ async def plan_due_reminders(session: AsyncSession, today: date) -> DuePlan:
     horizon = today + timedelta(days=MAX_DAYS_BEFORE + ESTIMATED_DUE_WIDEN_DAYS)
     stmt = (
         select(Bill, ReminderSetting)
+        .options(selectinload(Bill.foreign_balances))
         .outerjoin(ReminderSetting, ReminderSetting.bill_id == Bill.id)
         .where(
             Bill.is_paid.is_(False),
@@ -144,6 +148,14 @@ async def plan_due_reminders(session: AsyncSession, today: date) -> DuePlan:
         if not setting.active:
             disabled.append(bill.id)
             continue
+        foreign_balances = tuple(
+            ForeignCurrencyBalance(
+                currency=fb.currency,
+                total_amount=fb.total_amount,
+                min_payment=fb.min_payment,
+            )
+            for fb in bill.foreign_balances
+        )
         reminders.extend(
             DueReminder(
                 bill_id=bill.id,
@@ -152,6 +164,7 @@ async def plan_due_reminders(session: AsyncSession, today: date) -> DuePlan:
                 due_date=bill.due_date,
                 days_before=d,
                 setting=setting,
+                foreign_balances=foreign_balances,
             )
             for d in hits
         )
