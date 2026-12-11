@@ -6,12 +6,11 @@ using text fixtures, not real PDFs.
 
 from datetime import date
 from typing import cast
-from unittest.mock import MagicMock, patch
 
-import pdfplumber.page
 import pytest
 
 from ccas.parser.base import ParseError
+from ccas.parser.pages import StatementPage
 
 from .conftest import (
     EXPECTED_FUBON_REAL_BILLING_MONTH,
@@ -29,6 +28,10 @@ from .conftest import (
     FUBON_TABLE_HEADER_ROW,
     FUBON_TRANSACTION_ROWS,
     make_mock_page,
+    make_statement_pages,
+    parse_fixture_result,
+    parse_fixture_summary,
+    parse_fixture_transactions,
 )
 
 
@@ -45,19 +48,32 @@ def _make_parser():
 class TestIdentify:
     def test_identifies_fubon_statement(self):
         parser = _make_parser()
-        assert parser._identify(FUBON_FIRST_PAGE_TEXT) is True
+        assert (
+            parser.can_parse(
+                make_statement_pages(make_mock_page(FUBON_FIRST_PAGE_TEXT))
+            )
+            is True
+        )
 
     def test_rejects_non_fubon_statement(self):
         parser = _make_parser()
-        assert parser._identify(FUBON_NON_FUBON_PAGE_TEXT) is False
+        assert (
+            parser.can_parse(
+                make_statement_pages(make_mock_page(FUBON_NON_FUBON_PAGE_TEXT))
+            )
+            is False
+        )
 
     def test_rejects_empty_text(self):
         parser = _make_parser()
-        assert parser._identify("") is False
+        assert parser.can_parse(make_statement_pages(make_mock_page(""))) is False
 
     def test_rejects_partial_match(self):
         parser = _make_parser()
-        assert parser._identify("台北富邦 一般服務") is False
+        assert (
+            parser.can_parse(make_statement_pages(make_mock_page("台北富邦 一般服務")))
+            is False
+        )
 
 
 # -- _extract_summary tests --
@@ -68,7 +84,7 @@ class TestExtractSummary:
         parser = _make_parser()
         page = make_mock_page(FUBON_FIRST_PAGE_TEXT)
 
-        billing_month, total_amount, due_date = parser._extract_summary([page])
+        billing_month, total_amount, due_date = parse_fixture_summary(parser, [page])
 
         assert billing_month == FUBON_EXPECTED_BILLING_MONTH
         assert total_amount == FUBON_EXPECTED_TOTAL_AMOUNT
@@ -79,14 +95,14 @@ class TestExtractSummary:
         page = make_mock_page(FUBON_SUMMARY_MISSING_DUE_DATE_TEXT)
 
         with pytest.raises(ParseError, match="繳費截止日"):
-            parser._extract_summary([page])
+            parse_fixture_summary(parser, [page])
 
     def test_raises_on_missing_total_amount(self):
         parser = _make_parser()
         page = make_mock_page(FUBON_SUMMARY_MISSING_TOTAL_TEXT)
 
         with pytest.raises(ParseError, match="應繳總額"):
-            parser._extract_summary([page])
+            parse_fixture_summary(parser, [page])
 
     def test_raises_on_missing_billing_month(self):
         parser = _make_parser()
@@ -96,7 +112,7 @@ class TestExtractSummary:
         page = make_mock_page(text)
 
         with pytest.raises(ParseError, match="帳單月份"):
-            parser._extract_summary([page])
+            parse_fixture_summary(parser, [page])
 
     def test_extracts_roc_billing_month_and_due_date(self):
         parser = _make_parser()
@@ -108,7 +124,7 @@ class TestExtractSummary:
         )
         page = make_mock_page(text)
 
-        billing_month, total_amount, due_date = parser._extract_summary([page])
+        billing_month, total_amount, due_date = parse_fixture_summary(parser, [page])
 
         assert billing_month == "2026-03"
         assert total_amount == 9200
@@ -120,7 +136,9 @@ class TestExtractSummary:
         page1 = make_mock_page(FUBON_REAL_PAGE1_TEXT)
         page2 = make_mock_page(FUBON_REAL_PAGE2_TEXT)
 
-        billing_month, total_amount, due_date = parser._extract_summary([page1, page2])
+        billing_month, total_amount, due_date = parse_fixture_summary(
+            parser, [page1, page2]
+        )
 
         assert billing_month == EXPECTED_FUBON_REAL_BILLING_MONTH
         assert total_amount == EXPECTED_FUBON_REAL_TOTAL_AMOUNT
@@ -137,7 +155,7 @@ class TestExtractSummary:
         )
         page = make_mock_page(text)
 
-        _, _, due_date = parser._extract_summary([page])
+        _, _, due_date = parse_fixture_summary(parser, [page])
         assert due_date == date(2026, 4, 24)
 
     def test_extracts_due_date_from_payment_deadline_with_colon(self):
@@ -151,7 +169,7 @@ class TestExtractSummary:
         )
         page = make_mock_page(text)
 
-        _, _, due_date = parser._extract_summary([page])
+        _, _, due_date = parse_fixture_summary(parser, [page])
         assert due_date == date(2026, 4, 24)
 
     def test_extracts_due_date_no_colon_after_label(self):
@@ -165,7 +183,7 @@ class TestExtractSummary:
         )
         page = make_mock_page(text)
 
-        _, _, due_date = parser._extract_summary([page])
+        _, _, due_date = parse_fixture_summary(parser, [page])
         assert due_date == date(2026, 4, 24)
 
     def test_extracts_total_with_yuan_suffix(self):
@@ -179,7 +197,7 @@ class TestExtractSummary:
         )
         page = make_mock_page(text)
 
-        _, total_amount, _ = parser._extract_summary([page])
+        _, total_amount, _ = parse_fixture_summary(parser, [page])
         assert total_amount == 11274
 
     def test_total_amount_prefers_current_period_over_previous(self):
@@ -198,7 +216,7 @@ class TestExtractSummary:
         )
         page = make_mock_page(text)
 
-        _, total_amount, _ = parser._extract_summary([page])
+        _, total_amount, _ = parse_fixture_summary(parser, [page])
         assert total_amount == 11274
 
     def test_total_amount_falls_back_to_generic_label(self):
@@ -212,7 +230,7 @@ class TestExtractSummary:
         )
         page = make_mock_page(text)
 
-        _, total_amount, _ = parser._extract_summary([page])
+        _, total_amount, _ = parse_fixture_summary(parser, [page])
         assert total_amount == 8560
 
     def test_total_amount_three_char_suffix(self):
@@ -226,7 +244,7 @@ class TestExtractSummary:
         )
         page = make_mock_page(text)
 
-        _, total_amount, _ = parser._extract_summary([page])
+        _, total_amount, _ = parse_fixture_summary(parser, [page])
         assert total_amount == 26920
 
     def test_total_amount_fallback_skips_previous_period(self):
@@ -245,7 +263,7 @@ class TestExtractSummary:
         )
         page = make_mock_page(text)
 
-        _, total_amount, _ = parser._extract_summary([page])
+        _, total_amount, _ = parse_fixture_summary(parser, [page])
         assert total_amount == 11274
 
     def test_extracts_tabular_billing_month(self):
@@ -260,7 +278,7 @@ class TestExtractSummary:
         )
         page = make_mock_page(text)
 
-        billing_month, _, _ = parser._extract_summary([page])
+        billing_month, _, _ = parse_fixture_summary(parser, [page])
         assert billing_month == "2026-04"
 
     def test_tabular_billing_month_not_confused_by_disclaimer(self):
@@ -277,41 +295,45 @@ class TestExtractSummary:
         page1 = make_mock_page(page1_text)
         page2 = make_mock_page(page2_text)
 
-        billing_month, _, _ = parser._extract_summary([page1, page2])
+        billing_month, _, _ = parse_fixture_summary(parser, [page1, page2])
         assert billing_month == "2026-04"
 
     def test_tabular_billing_month_overrides_prior_gregorian_notice(self):
         parser = _make_parser()
-        text = (
-            "本行服務通知：2026年10月起調整權益。\n帳單年月 信用額度\n115/11 200,000\n"
+        page = make_mock_page(
+            "本行服務通知：2026年10月起調整權益。\n"
+            "帳單年月 信用額度\n115/11 200,000\n"
+            "繳費截止日：2026/12/24\n本期應繳總額：NT$ 100\n"
         )
 
-        assert parser._extract_billing_month(text) == "2026-11"
+        assert parse_fixture_result(parser, [page]).billing_month == "2026-11"
 
     def test_identical_notice_does_not_collapse_tabular_billing_months(self):
         parser = _make_parser()
         billing_months = []
 
         for month in (9, 10, 11):
-            text = (
+            page = make_mock_page(
                 "本行服務通知：2026年10月起調整權益。\n"
                 "帳單年月 信用額度\n"
                 f"115/{month:02d} 200,000\n"
+                "繳費截止日：2026/12/24\n本期應繳總額：NT$ 100\n"
             )
-            billing_months.append(parser._extract_billing_month(text))
+            billing_months.append(parse_fixture_result(parser, [page]).billing_month)
 
         assert billing_months == ["2026-09", "2026-10", "2026-11"]
 
     @pytest.mark.parametrize("month", ["00", "13"])
     def test_invalid_tabular_month_falls_back_to_generic_billing_month(self, month):
         parser = _make_parser()
-        text = (
+        page = make_mock_page(
             "本行服務通知：2026年10月起調整權益。\n"
             "帳單年月 信用額度\n"
             f"115/{month} 200,000\n"
+            "繳費截止日：2026/12/24\n本期應繳總額：NT$ 100\n"
         )
 
-        assert parser._extract_billing_month(text) == "2026-10"
+        assert parse_fixture_result(parser, [page]).billing_month == "2026-10"
 
     def test_tabular_billing_month_on_page_two_overrides_page_one_notice(self):
         parser = _make_parser()
@@ -323,7 +345,7 @@ class TestExtractSummary:
         )
         page2 = make_mock_page("帳單年月 信用額度\n115/11 200,000\n")
 
-        billing_month, _, _ = parser._extract_summary([page1, page2])
+        billing_month, _, _ = parse_fixture_summary(parser, [page1, page2])
 
         assert billing_month == "2026-11"
 
@@ -332,18 +354,16 @@ class TestExtractSummary:
 
 
 class TestExtractTransactions:
-    def _make_pages_with_table(
-        self, rows: list[list[str]]
-    ) -> list[pdfplumber.page.Page]:
+    def _make_pages_with_table(self, rows: list[list[str]]) -> list[StatementPage]:
         table = [FUBON_TABLE_HEADER_ROW, *rows]
         page = make_mock_page("", tables=[table])
-        return cast(list[pdfplumber.page.Page], [page])
+        return cast(list[StatementPage], [page])
 
     def test_extracts_from_table(self):
         parser = _make_parser()
         pages = self._make_pages_with_table(FUBON_TRANSACTION_ROWS)
 
-        txns = parser._extract_transactions(pages, 2026)
+        txns = parse_fixture_transactions(parser, pages, 2026, 3)
 
         assert len(txns) == 3
         assert txns[0].merchant == "全聯福利中心"
@@ -356,7 +376,7 @@ class TestExtractTransactions:
         parser = _make_parser()
         pages = self._make_pages_with_table([FUBON_TRANSACTION_ROWS[2]])
 
-        txns = parser._extract_transactions(pages, 2026)
+        txns = parse_fixture_transactions(parser, pages, 2026, 3)
 
         assert len(txns) == 1
         assert txns[0].amount == 1250
@@ -365,8 +385,8 @@ class TestExtractTransactions:
         parser = _make_parser()
         page = make_mock_page("no table content")
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert txns == ()
@@ -376,7 +396,7 @@ class TestExtractTransactions:
         bad_row = ["03/01", "", "", "", "not-a-number"]
         pages = self._make_pages_with_table([bad_row])
 
-        txns = parser._extract_transactions(pages, 2026)
+        txns = parse_fixture_transactions(parser, pages, 2026, 3)
 
         assert len(txns) == 0
         assert "跳過" in caplog.text or "warning" in caplog.text.lower()
@@ -386,8 +406,8 @@ class TestExtractTransactions:
         text = "2026/03/05  2026/03/07  全聯福利中心  680\n"
         page = make_mock_page(text)
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert len(txns) == 1
@@ -401,8 +421,8 @@ class TestExtractTransactions:
         text = "2026/03/05  全聯福利中心  680\n"
         page = make_mock_page(text)
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert len(txns) == 1
@@ -416,8 +436,8 @@ class TestExtractTransactions:
         page1 = make_mock_page("2026/03/05  全聯福利中心  680\n")
         page2 = make_mock_page("2026/03/10  台灣大哥大  499\n")
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page1, page2]), 2026
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page1, page2]), 2026, 3
         )
 
         assert len(txns) == 2
@@ -431,8 +451,8 @@ class TestExtractTransactions:
         parser = _make_parser()
         page = make_mock_page(FUBON_REAL_PAGE1_TEXT)
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert len(txns) == 7
@@ -448,8 +468,8 @@ class TestExtractTransactions:
         text = "115/3/8 全聯福利中心 115/3/9 TWD 680\n"
         page = make_mock_page(text)
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert len(txns) == 1
@@ -464,8 +484,8 @@ class TestExtractTransactions:
         text = "115/03/31 富邦產物保險股份有限公司 (01/06期) 115/04/02 TWD 2,362\n"
         page = make_mock_page(text)
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert len(txns) == 1
@@ -484,8 +504,8 @@ class TestExtractTransactions:
         )
         page = make_mock_page(text)
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert len(txns) == 2
@@ -503,8 +523,8 @@ class TestExtractTransactions:
         )
         page = make_mock_page(text)
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert len(txns) == 2
@@ -517,8 +537,8 @@ class TestExtractTransactions:
         text = "115/03/08 好市多台中店 115/03/09 TWD 3,098\n"
         page = make_mock_page(text)
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert len(txns) == 1
@@ -530,8 +550,8 @@ class TestExtractTransactions:
         text = "115/03/08 好市多台中店 115/03/09 TWD 3,098\n"
         page = make_mock_page(text)
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert len(txns) == 1
@@ -544,8 +564,8 @@ class TestExtractTransactions:
         text = "115/03/31 大型家電 (12/24期) 115/04/02 TWD 5,000\n"
         page = make_mock_page(text)
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert len(txns) == 1
@@ -553,17 +573,54 @@ class TestExtractTransactions:
         assert txns[0].installment_current == 12
         assert txns[0].installment_total == 24
 
-    def test_fubon_real_format_skips_payment_lines(self):
+    def test_fubon_real_format_skips_and_logs_payment_lines(self, caplog):
         """Negative amounts (payments) should be skipped."""
         parser = _make_parser()
         text = "115/03/25 自動扣繳 115/03/26 -3,793\n"
         page = make_mock_page(text)
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert len(txns) == 0
+        assert "頁次 1" in caplog.text
+        assert "行次 1" in caplog.text
+        assert "未標示退款的負數列" in caplog.text
+        assert "自動扣繳" not in caplog.text
+        assert "3,793" not in caplog.text
+
+    @pytest.mark.parametrize(
+        ("text", "expected_amount"),
+        [
+            ("114/09/03 富邦momo-EC (退貨) 114/09/04 TWD -21\n", -21),
+            ("114/11/29 好市多台中店 (退貨) 114/12/01 TWD -259\n", -259),
+        ],
+    )
+    def test_fubon_return_rows_are_preserved_as_negative_transactions(
+        self, text, expected_amount
+    ):
+        parser = _make_parser()
+        page = make_mock_page(text)
+
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2025, 9
+        )
+
+        assert len(txns) == 1
+        assert txns[0].amount == expected_amount
+        assert txns[0].merchant.endswith("(退貨)")
+
+    def test_positive_printed_amount_with_return_marker_is_normalized_negative(self):
+        parser = _make_parser()
+        page = make_mock_page("114/09/03 富邦momo-EC (退貨) 114/09/04 TWD 21\n")
+
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2025, 9
+        )
+
+        assert len(txns) == 1
+        assert txns[0].amount == -21
 
 
 # -- can_parse tests --
@@ -572,71 +629,39 @@ class TestExtractTransactions:
 class TestCanParse:
     def test_returns_true_for_fubon(self, tmp_path):
         parser = _make_parser()
-        pdf_path = tmp_path / "test.pdf"
 
-        with patch("pdfplumber.open") as mock_open:
-            mock_pdf = MagicMock()
-            mock_page = make_mock_page(FUBON_FIRST_PAGE_TEXT)
-            mock_pdf.pages = [mock_page]
-            mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-            mock_pdf.__exit__ = MagicMock(return_value=False)
-            mock_open.return_value = mock_pdf
-
-            assert parser.can_parse(pdf_path) is True
+        mock_page = make_mock_page(FUBON_FIRST_PAGE_TEXT)
+        assert parser.can_parse(make_statement_pages(mock_page)) is True
 
     def test_returns_false_for_non_fubon(self, tmp_path):
         parser = _make_parser()
-        pdf_path = tmp_path / "test.pdf"
 
-        with patch("pdfplumber.open") as mock_open:
-            mock_pdf = MagicMock()
-            mock_page = make_mock_page(FUBON_NON_FUBON_PAGE_TEXT)
-            mock_pdf.pages = [mock_page]
-            mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-            mock_pdf.__exit__ = MagicMock(return_value=False)
-            mock_open.return_value = mock_pdf
-
-            assert parser.can_parse(pdf_path) is False
+        mock_page = make_mock_page(FUBON_NON_FUBON_PAGE_TEXT)
+        assert parser.can_parse(make_statement_pages(mock_page)) is False
 
     def test_returns_false_on_corrupt_pdf(self, tmp_path):
         parser = _make_parser()
-        pdf_path = tmp_path / "corrupt.pdf"
 
-        with patch("pdfplumber.open", side_effect=Exception("corrupt")):
-            assert parser.can_parse(pdf_path) is False
+        mock_page = make_mock_page("")
+        mock_page.text.side_effect = Exception("page read failure")
+        assert parser.can_parse(make_statement_pages(mock_page)) is False
 
     def test_returns_true_when_keyword_on_page2(self, tmp_path):
         """Real FUBON PDFs sometimes lack '信用卡' on page 1."""
         parser = _make_parser()
-        pdf_path = tmp_path / "test.pdf"
 
         page1_text = "台北富邦銀行\n帳單年月 信用額度\n115/04"
         page2_text = "信用卡消費明細\n03/15 星巴克 200"
 
-        with patch("pdfplumber.open") as mock_open:
-            mock_pdf = MagicMock()
-            mock_pdf.pages = [
-                make_mock_page(page1_text),
-                make_mock_page(page2_text),
-            ]
-            mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-            mock_pdf.__exit__ = MagicMock(return_value=False)
-            mock_open.return_value = mock_pdf
-
-            assert parser.can_parse(pdf_path) is True
+        pages = make_statement_pages(
+            make_mock_page(page1_text), make_mock_page(page2_text)
+        )
+        assert parser.can_parse(pages) is True
 
     def test_returns_false_for_empty_pdf(self, tmp_path):
         parser = _make_parser()
-        pdf_path = tmp_path / "empty.pdf"
 
-        with patch("pdfplumber.open") as mock_open:
-            mock_pdf = MagicMock()
-            mock_pdf.pages = []
-            mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-            mock_pdf.__exit__ = MagicMock(return_value=False)
-            mock_open.return_value = mock_pdf
-
-            assert parser.can_parse(pdf_path) is False
+        assert parser.can_parse(make_statement_pages()) is False
 
 
 # -- parse full flow test --
@@ -645,22 +670,100 @@ class TestCanParse:
 class TestParse:
     def test_returns_complete_parse_result(self, tmp_path):
         parser = _make_parser()
-        pdf_path = tmp_path / "test.pdf"
 
         table = [FUBON_TABLE_HEADER_ROW, *FUBON_TRANSACTION_ROWS]
         mock_page = make_mock_page(FUBON_FIRST_PAGE_TEXT, tables=[table])
 
-        with patch("pdfplumber.open") as mock_open:
-            mock_pdf = MagicMock()
-            mock_pdf.pages = [mock_page]
-            mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-            mock_pdf.__exit__ = MagicMock(return_value=False)
-            mock_open.return_value = mock_pdf
-
-            result = parser.parse(pdf_path)
+        result = parser.parse(make_statement_pages(mock_page))
 
         assert result.bank_code == "FUBON"
         assert result.billing_month == FUBON_EXPECTED_BILLING_MONTH
         assert result.total_amount == FUBON_EXPECTED_TOTAL_AMOUNT
         assert result.due_date == FUBON_EXPECTED_DUE_DATE
+        assert result.min_payment is None
         assert len(result.transactions) == 3
+
+
+class TestMinPayment:
+    """Tests for min_payment extraction from FUBON summary block (#215)."""
+
+    _SUMMARY_HEADER = (
+        "前期應繳總額 - 繳(退)金額 - 本期調整金額 + 本期新增"
+        " = 本期應繳總額(註三) 最低應繳金額 結帳日循環信用本金(註二)"
+    )
+
+    def _parse_with_text(self, tmp_path, text: str):
+        parser = _make_parser()
+        table = [FUBON_TABLE_HEADER_ROW, *FUBON_TRANSACTION_ROWS]
+        mock_page = make_mock_page(text, tables=[table])
+
+        return parser.parse(make_statement_pages(mock_page))
+
+    def test_extracts_min_payment_when_fifth_value_matches_total_amount(self, tmp_path):
+        text = (
+            "台北富邦銀行\n"
+            "信用卡帳單\n"
+            "帳單月份：2026年04月\n"
+            "繳費截止日：2026/04/24\n"
+            "本期應繳總額：NT$ 11,274\n"
+            f"{self._SUMMARY_HEADER}\n"
+            "3,793 3,793 0 11,274 11,274 1,128 0\n"
+        )
+
+        result = self._parse_with_text(tmp_path, text)
+
+        assert result.total_amount == 11274
+        assert result.min_payment == 1128
+
+    def test_returns_none_when_fifth_value_mismatches_total_amount(self, tmp_path):
+        text = (
+            "台北富邦銀行\n"
+            "信用卡帳單\n"
+            "帳單月份：2026年04月\n"
+            "繳費截止日：2026/04/24\n"
+            "本期應繳總額：NT$ 11,274\n"
+            f"{self._SUMMARY_HEADER}\n"
+            "3,793 3,793 0 11,274 10,000 1,128 0\n"
+        )
+
+        result = self._parse_with_text(tmp_path, text)
+
+        assert result.total_amount == 11274
+        assert result.min_payment is None
+
+    def test_returns_none_when_value_line_missing(self, tmp_path):
+        text = (
+            "台北富邦銀行\n"
+            "信用卡帳單\n"
+            "帳單月份：2026年04月\n"
+            "繳費截止日：2026/04/24\n"
+            "本期應繳總額：NT$ 11,274\n"
+            f"{self._SUMMARY_HEADER}\n"
+        )
+
+        result = self._parse_with_text(tmp_path, text)
+
+        assert result.total_amount == 11274
+        assert result.min_payment is None
+
+    def test_returns_none_when_fewer_than_six_numbers(self, tmp_path):
+        text = (
+            "台北富邦銀行\n"
+            "信用卡帳單\n"
+            "帳單月份：2026年04月\n"
+            "繳費截止日：2026/04/24\n"
+            "本期應繳總額：NT$ 11,274\n"
+            f"{self._SUMMARY_HEADER}\n"
+            "3,793 3,793 0 11,274 11,274\n"
+        )
+
+        result = self._parse_with_text(tmp_path, text)
+
+        assert result.total_amount == 11274
+        assert result.min_payment is None
+
+    def test_returns_none_when_no_header(self, tmp_path):
+        result = self._parse_with_text(tmp_path, FUBON_FIRST_PAGE_TEXT)
+
+        assert result.total_amount == FUBON_EXPECTED_TOTAL_AMOUNT
+        assert result.min_payment is None

@@ -11,7 +11,14 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_serializer
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_serializer,
+    field_validator,
+)
 
 from ccas.services.query_errors import AgentQueryError, QueryErrorKind
 
@@ -96,6 +103,23 @@ class Money(AgentModel):
     value: str = Field(pattern=r"^-?[0-9]+(?:\.[0-9]+)?$")
 
 
+class ForeignCurrencyBalanceSchema(AgentModel):
+    """Non-TWD statement balance attached to a bill."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    currency: str = Field(pattern=r"^[A-Z]{3}$")
+    total_amount: str = Field(pattern=r"^-?[0-9]+(?:\.[0-9]+)?$")
+    min_payment: str | None = Field(default=None, pattern=r"^-?[0-9]+(?:\.[0-9]+)?$")
+
+    @field_validator("currency")
+    @classmethod
+    def _reject_twd(cls, value: str) -> str:
+        if value == "TWD":
+            raise ValueError("Foreign currency balance must not use TWD")
+        return value
+
+
 class PageMeta(AgentModel):
     """Canonical pagination metadata."""
 
@@ -119,6 +143,7 @@ class AgentBill(AgentModel):
     billing_month: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
     total_amount: Money
     min_payment: int | None = None
+    foreign_balances: list[ForeignCurrencyBalanceSchema] = Field(default_factory=list)
     closing_date: date | None = None
     due_date: date
     is_paid: bool

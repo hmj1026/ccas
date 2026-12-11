@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
@@ -22,10 +23,12 @@ from ccas.ingestor.staging import resolve_staged_path
 from ccas.parser import staging
 from ccas.parser.base import BankParser, InMemoryPdf, ParseError, PdfInput
 from ccas.parser.ocr import extract_text_from_pdf
+from ccas.parser.pages import open_statement_pages
 from ccas.parser.registry import ParserNotFoundError, registry
 from ccas.parser.result import (
     ParseResult,
     StatementWriteOutcome,
+    apply_quality_findings,
     finalize_parse_result,
     is_parse_result_acceptable,
 )
@@ -133,6 +136,15 @@ def _with_method(result: ParseResult, method: str) -> ParseResult:
     return replace(result, parse_method=method)  # type: ignore[arg-type]
 
 
+def _apply_bank_quality_checks(
+    parser: BankParser | None, result: ParseResult
+) -> ParseResult:
+    """Apply the selected parser's bank-specific checks when one is available."""
+    if parser is None:
+        return result
+    return apply_quality_findings(result, parser.quality_checks(result))
+
+
 def _try_parse(
     candidates: Sequence[BankParser], pdf_path: Path, pdf_bytes: bytes | None = None
 ) -> tuple[bool, ParseResult | None, str]:
@@ -153,64 +165,107 @@ def _try_parse(
     def parser_input() -> PdfInput:
         return pdf_path if pdf_bytes is None else InMemoryPdf(pdf_bytes, pdf_filename)
 
-    for parser in candidates:
-        try:
+    pdf_input = parser_input()
+    stack = ExitStack()
+    try:
+        pages = stack.enter_context(open_statement_pages(pdf_input))
+    except Exception as exc:
+        exc_info = (type(exc), exc, exc.__traceback__)
+        for parser in candidates:
             logger.debug(
                 "嘗試 parser %s/%s: %s",
                 parser.bank_code,
                 parser.version,
                 pdf_filename,
             )
-            if not parser.can_parse(parser_input()):
-                logger.debug(
-                    "parser %s/%s can_parse=False: %s",
-                    parser.bank_code,
-                    parser.version,
-                    pdf_filename,
-                )
-                errors.append(f"{parser.bank_code}/{parser.version}: can_parse=False")
-                continue
-            result = parser.parse(parser_input())
-            logger.info(
-                "parser 匹配成功: parser=%s/%s, bank_code=%s, pdf=%s",
-                parser.bank_code,
-                parser.version,
-                parser.bank_code,
-                pdf_filename,
-            )
-            return True, result, ""
-        except ParseError as exc:
-            logger.error(
-                "parse 失敗: parser=%s/%s, pdf=%s, error_type=ParseError, detail=%s",
+            logger.debug("無法開啟 PDF: %s", pdf_input, exc_info=exc_info)
+            logger.debug(
+                "parser %s/%s can_parse=False: %s",
                 parser.bank_code,
                 parser.version,
                 pdf_filename,
-                str(exc),
-                extra={
-                    "pdf_filename": pdf_filename,
-                    "bank_code": parser.bank_code,
-                    "error_type": "ParseError",
-                    "error_detail": str(exc),
-                },
             )
-            errors.append(f"{parser.bank_code}/{parser.version}: {exc}")
-        except Exception as exc:
-            logger.error(
-                "parse 非預期錯誤: parser=%s/%s, pdf=%s, error_type=%s, detail=%s",
-                parser.bank_code,
-                parser.version,
-                pdf_filename,
-                type(exc).__name__,
-                str(exc),
-                exc_info=True,
-                extra={
-                    "pdf_filename": pdf_filename,
-                    "bank_code": parser.bank_code,
-                    "error_type": type(exc).__name__,
-                    "error_detail": str(exc),
-                },
-            )
-            errors.append(f"{parser.bank_code}/{parser.version}: 非預期錯誤 {exc}")
+            errors.append(f"{parser.bank_code}/{parser.version}: can_parse=False")
+    else:
+        matched_result: ParseResult | None = None
+        try:
+            for parser in candidates:
+                try:
+                    logger.debug(
+                        "嘗試 parser %s/%s: %s",
+                        parser.bank_code,
+                        parser.version,
+                        pdf_filename,
+                    )
+                    if not parser.can_parse(pages):
+                        logger.debug(
+                            "parser %s/%s can_parse=False: %s",
+                            parser.bank_code,
+                            parser.version,
+                            pdf_filename,
+                        )
+                        errors.append(
+                            f"{parser.bank_code}/{parser.version}: can_parse=False"
+                        )
+                        continue
+                    parsed_result = parser.parse(pages)
+                    checked_result = _apply_bank_quality_checks(parser, parsed_result)
+                    matched_result = finalize_parse_result(
+                        checked_result, method="rules"
+                    )
+                    logger.info(
+                        "parser 匹配成功: parser=%s/%s, bank_code=%s, pdf=%s",
+                        parser.bank_code,
+                        parser.version,
+                        parser.bank_code,
+                        pdf_filename,
+                    )
+                    break
+                except ParseError as exc:
+                    logger.error(
+                        "parse 失敗: parser=%s/%s, pdf=%s, error_type=ParseError, "
+                        "detail=%s",
+                        parser.bank_code,
+                        parser.version,
+                        pdf_filename,
+                        str(exc),
+                        extra={
+                            "pdf_filename": pdf_filename,
+                            "bank_code": parser.bank_code,
+                            "error_type": "ParseError",
+                            "error_detail": str(exc),
+                        },
+                    )
+                    errors.append(f"{parser.bank_code}/{parser.version}: {exc}")
+                except Exception as exc:
+                    logger.error(
+                        "parse 非預期錯誤: parser=%s/%s, pdf=%s, error_type=%s, "
+                        "detail=%s",
+                        parser.bank_code,
+                        parser.version,
+                        pdf_filename,
+                        type(exc).__name__,
+                        str(exc),
+                        exc_info=True,
+                        extra={
+                            "pdf_filename": pdf_filename,
+                            "bank_code": parser.bank_code,
+                            "error_type": type(exc).__name__,
+                            "error_detail": str(exc),
+                        },
+                    )
+                    errors.append(
+                        f"{parser.bank_code}/{parser.version}: 非預期錯誤 {exc}"
+                    )
+        finally:
+            try:
+                stack.close()
+            except Exception:
+                # A close failure must not replace the candidate result already read.
+                logger.debug("無法關閉 PDF 頁面: pdf=%s", pdf_filename, exc_info=True)
+
+        if matched_result is not None:
+            return True, matched_result, ""
 
     logger.warning(
         "所有 parser 均無法匹配: pdf=%s, 嘗試過=%s",
@@ -446,8 +501,8 @@ class ParserIntake:
             )
             return
 
-        # Rules results with insufficient confidence remain candidates only;
-        # they must pass through OCR before they can be persisted.
+        # Rules results must pass the statement-balance and other quality checks
+        # before persistence; candidates that fail the gate continue through OCR.
         selected_result = (
             parse_result
             if success
@@ -457,7 +512,7 @@ class ParserIntake:
         )
         if success and parse_result is not None and selected_result is None:
             logger.warning(
-                "規則解析信心不足，進入 OCR fallback: "
+                "規則解析未通過品質檢查，進入 OCR fallback: "
                 "bank_code=%s pdf=%s confidence=%.2f",
                 bank_code,
                 pdf_filename,
@@ -483,6 +538,8 @@ class ParserIntake:
 
             if ocr_result.result is not None:
                 ocr_candidate = _with_method(ocr_result.result, "ocr")
+                active_parser = candidates[0] if candidates else None
+                ocr_candidate = _apply_bank_quality_checks(active_parser, ocr_candidate)
                 if is_parse_result_acceptable(ocr_candidate):
                     selected_result = ocr_candidate
                 else:
@@ -518,6 +575,10 @@ class ParserIntake:
                     )
                 if llm_candidate is not None:
                     llm_candidate = _with_method(llm_candidate, "llm")
+                    active_parser = candidates[0] if candidates else None
+                    llm_candidate = _apply_bank_quality_checks(
+                        active_parser, llm_candidate
+                    )
                     if is_parse_result_acceptable(llm_candidate):
                         selected_result = llm_candidate
                     else:

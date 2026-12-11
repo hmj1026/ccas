@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 from datetime import date
-from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -48,24 +46,17 @@ from .conftest import (
     UBOT_REAL_SUMMARY_TEXT,
     UBOT_REAL_TRANSACTIONS_TEXT,
     make_mock_page,
+    make_statement_pages,
 )
 
 
 def _parse_with_texts(
     parser: BankParser,
     page_texts: tuple[str, ...],
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch | None = None,
 ) -> ParseResult:
-    mock_pdf = MagicMock()
-    mock_pdf.pages = [make_mock_page(text) for text in page_texts]
-    mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-    mock_pdf.__exit__ = MagicMock(return_value=False)
-
-    def open_pdf(_path: Path) -> MagicMock:
-        return mock_pdf
-
-    monkeypatch.setattr("pdfplumber.open", open_pdf)
-    return parser.parse(Path("synthetic-statement.pdf"))
+    pages = make_statement_pages(*(make_mock_page(text) for text in page_texts))
+    return parser.parse(pages)
 
 
 def _replace_page_texts(
@@ -148,12 +139,12 @@ def test_parsers_extract_only_fixture_supported_summary_metadata(
     assert result.parse_confidence == 1.0
 
 
-def test_cathay_unlabelled_two_date_row_is_not_closing_date(
+def test_cathay_grid_two_date_row_extracts_closing_date(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     result = _parse_with_texts(CathayV1Parser(), (CATHAY_REAL_GRID_TEXT,), monkeypatch)
 
-    assert result.closing_date is None
+    assert result.closing_date == date(2023, 3, 15)
     assert result.needs_review is False
     assert result.parse_confidence == 1.0
 

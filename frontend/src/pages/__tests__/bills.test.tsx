@@ -263,4 +263,88 @@ describe('BillsPage', () => {
       expect(screen.getByText('此帳單無交易明細')).toBeInTheDocument()
     })
   })
+
+  it('renders multi-currency foreign balances in list row and expanded detail view', async () => {
+    const user = userEvent.setup()
+    mockApiGet.mockImplementation((path: string) => {
+      if (path === '/api/analytics/years') return Promise.resolve(MOCK_YEARS)
+      if (path === '/api/settings/banks') return Promise.resolve(MOCK_BANKS)
+      if (path === '/api/staged-attachments') return Promise.resolve(MOCK_STAGED_EMPTY)
+      if (path === '/api/bills/2/transactions')
+        return Promise.resolve({ success: true, data: [], message: '' })
+      return Promise.resolve({
+        ...MOCK_BILLS_RESPONSE,
+        data: [
+          {
+            id: 2,
+            bank_code: 'ESUN',
+            bank_name: '玉山銀行',
+            billing_month: '2026-03',
+            total_amount: -63,
+            due_date: '2026-04-15',
+            is_paid: false,
+            pdf_url: null,
+            created_at: '2026-03-20T10:00:00Z',
+            foreign_balances: [
+              {
+                currency: 'JPY',
+                total_amount: '6000.00',
+                min_payment: '3500.00',
+              },
+            ],
+          },
+        ],
+      })
+    })
+
+    renderWithProviders(<BillsPage />)
+
+    await waitFor(() => {
+      expect(screen.getByText('玉山銀行')).toBeInTheDocument()
+    })
+    expect(screen.getByText('$-63')).toBeInTheDocument()
+    expect(screen.getByText('JPY 6,000.00')).toBeInTheDocument()
+
+    await user.click(screen.getByLabelText('展開 玉山銀行 帳單明細'))
+
+    await waitFor(() => {
+      expect(screen.getByText('外幣應繳（JPY）')).toBeInTheDocument()
+    })
+    expect(screen.getByText('最低應繳（JPY）')).toBeInTheDocument()
+    expect(screen.getByText('JPY 3,500.00')).toBeInTheDocument()
+  })
+
+  it('renders TWD-only bill with empty foreign_balances without foreign balance labels', async () => {
+    const user = userEvent.setup()
+    mockApiGet.mockImplementation((path: string) => {
+      if (path === '/api/analytics/years') return Promise.resolve(MOCK_YEARS)
+      if (path === '/api/settings/banks') return Promise.resolve(MOCK_BANKS)
+      if (path === '/api/staged-attachments') return Promise.resolve(MOCK_STAGED_EMPTY)
+      if (path === '/api/bills/1/transactions') return Promise.resolve(MOCK_TRANSACTIONS_RESPONSE)
+      return Promise.resolve({
+        ...MOCK_BILLS_RESPONSE,
+        data: [
+          {
+            ...MOCK_BILLS_RESPONSE.data[0],
+            foreign_balances: [],
+          },
+        ],
+      })
+    })
+
+    renderWithProviders(<BillsPage />)
+
+    await waitFor(() => {
+      expect(screen.getByText('中國信託')).toBeInTheDocument()
+    })
+    expect(screen.getByText('$25,000')).toBeInTheDocument()
+
+    await user.click(screen.getByLabelText('展開 中國信託 帳單明細'))
+
+    await waitFor(() => {
+      expect(screen.getByText('Starbucks')).toBeInTheDocument()
+    })
+    expect(screen.queryByText(/外幣應繳/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/最低應繳/)).not.toBeInTheDocument()
+  })
 })

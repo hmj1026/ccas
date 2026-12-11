@@ -4,17 +4,22 @@ Tests internal methods (_identify, _extract_summary, _extract_transactions)
 using text fixtures, not real PDFs.
 """
 
+import re
 from datetime import date
-from pathlib import Path
 from typing import cast
 from unittest.mock import MagicMock, patch
 
-import pdfplumber.page
 import pytest
 
-from ccas.parser.banks.ctbc_v1 import _is_non_transaction_merchant
+from ccas.parser.banks.ctbc_v1 import (
+    _RE_TRANSACTION_LINE_ROC,
+    CtbcV1Parser,
+    _is_non_transaction_merchant,
+)
 from ccas.parser.base import ParseError
+from ccas.parser.pages import StatementPage
 from ccas.parser.refund_utils import is_refund_merchant
+from ccas.parser.result import ParseResult, QualityFinding
 
 from .conftest import (
     CTBC_FIRST_PAGE_TEXT,
@@ -37,6 +42,10 @@ from .conftest import (
     EXPECTED_ROC_TOTAL_AMOUNT,
     EXPECTED_TOTAL_AMOUNT,
     make_mock_page,
+    make_statement_pages,
+    parse_ctbc_fixture_summary,
+    parse_fixture_summary,
+    parse_fixture_transactions,
 )
 
 
@@ -47,19 +56,24 @@ def _make_parser():
     return CtbcV1Parser()
 
 
-def _parse_mock_pages(*pages: pdfplumber.page.Page):
+def _parse_mock_pages(*pages: StatementPage):
     parser = _make_parser()
-    mock_pdf = MagicMock()
-    mock_pdf.pages = pages
-    mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-    mock_pdf.__exit__ = MagicMock(return_value=False)
-
-    with patch("pdfplumber.open", return_value=mock_pdf):
-        return parser.parse(Path("bare-summary.pdf"))
+    return parser.parse(make_statement_pages(*pages))
 
 
 def _parse_text_pages(*page_texts: str):
     return _parse_mock_pages(*(make_mock_page(text) for text in page_texts))
+
+
+def _assert_unreadable_quality_finding(result: ParseResult, count: int) -> None:
+    findings = CtbcV1Parser().quality_checks(result)
+    if count == 0:
+        assert findings == ()
+        return
+
+    assert findings == (
+        QualityFinding(f"CTBC 有 {count} 筆交易的商家名稱無法辨識", blocking=False),
+    )
 
 
 def _set_roc_row_geometry(
@@ -114,9 +128,7 @@ def _set_roc_row_geometry(
             ]
         )
     page.search.return_value = positions
-    page.extract_words.return_value = words
-    page.width = 595
-    page.height = 842
+    page.words.return_value = words
     page.bbox = (0, 0, 595, 842)
     rendered_image = MagicMock()
     rendered_image.width = 595
@@ -166,19 +178,30 @@ _CTBC_UNREADABLE_MERCHANT_ROWS = "\n".join(
 class TestIdentify:
     def test_identifies_ctbc_statement(self):
         parser = _make_parser()
-        assert parser._identify(CTBC_FIRST_PAGE_TEXT) is True
+        assert (
+            parser.can_parse(make_statement_pages(make_mock_page(CTBC_FIRST_PAGE_TEXT)))
+            is True
+        )
 
     def test_rejects_non_ctbc_statement(self):
         parser = _make_parser()
-        assert parser._identify(CTBC_NON_CTBC_PAGE_TEXT) is False
+        assert (
+            parser.can_parse(
+                make_statement_pages(make_mock_page(CTBC_NON_CTBC_PAGE_TEXT))
+            )
+            is False
+        )
 
     def test_rejects_empty_text(self):
         parser = _make_parser()
-        assert parser._identify("") is False
+        assert parser.can_parse(make_statement_pages(make_mock_page(""))) is False
 
     def test_rejects_partial_match(self):
         parser = _make_parser()
-        assert parser._identify("中國信託 一般服務") is False
+        assert (
+            parser.can_parse(make_statement_pages(make_mock_page("中國信託 一般服務")))
+            is False
+        )
 
 
 # -- _extract_summary tests --
@@ -190,7 +213,7 @@ class TestExtractSummary:
         page = make_mock_page(CTBC_FIRST_PAGE_TEXT)
 
         billing_month, total_amount, due_date, due_date_estimated = (
-            parser._extract_summary([page])
+            parse_ctbc_fixture_summary(parser, [page])
         )
 
         assert billing_month == EXPECTED_BILLING_MONTH
@@ -204,14 +227,14 @@ class TestExtractSummary:
         page = make_mock_page(CTBC_SUMMARY_MISSING_DUE_DATE_TEXT)
 
         with pytest.raises(ParseError, match="繳費截止日"):
-            parser._extract_summary([page])
+            parse_fixture_summary(parser, [page])
 
     def test_raises_on_missing_total_amount(self):
         parser = _make_parser()
         page = make_mock_page(CTBC_SUMMARY_MISSING_TOTAL_TEXT)
 
         with pytest.raises(ParseError, match="應繳總額"):
-            parser._extract_summary([page])
+            parse_fixture_summary(parser, [page])
 
 
 class TestBareSummaryMetadata:
@@ -373,8 +396,10 @@ class TestUnreadableMerchant:
         assert [item.amount for item in result.transactions] == [91, 52, 188, 201, 63]
         assert [item.card_last4 for item in result.transactions] == ["0000"] * 5
         assert {item.merchant for item in result.transactions} == {"商家名稱無法辨識"}
-        assert result.needs_review is True
-        assert result.review_reasons == ("CTBC 有 5 筆交易的商家名稱無法辨識",)
+        assert result.needs_review is False
+        assert result.review_reasons == ()
+        assert result.non_blocking_review_reasons == ()
+        _assert_unreadable_quality_finding(result, 5)
         assert [
             record.getMessage()
             for record in caplog.records
@@ -394,8 +419,7 @@ class TestUnreadableMerchant:
 
         assert len(result.transactions) == 1
         assert result.transactions[0].merchant == "商家名稱無法辨識"
-        assert result.needs_review is True
-        assert result.review_reasons == ("CTBC 有 1 筆交易的商家名稱無法辨識",)
+        _assert_unreadable_quality_finding(result, 1)
 
     def test_parse_replaces_only_empty_merchants_and_keeps_single_letter(self):
         result = _parse_text_pages(
@@ -408,8 +432,7 @@ class TestUnreadableMerchant:
             "A",
             "商家名稱無法辨識",
         ]
-        assert result.needs_review is True
-        assert result.review_reasons == ("CTBC 有 1 筆交易的商家名稱無法辨識",)
+        _assert_unreadable_quality_finding(result, 1)
 
     def test_parse_with_readable_merchants_needs_no_merchant_review(self):
         result = _parse_text_pages(
@@ -421,6 +444,8 @@ class TestUnreadableMerchant:
         assert result.transactions[0].merchant == "A"
         assert result.needs_review is False
         assert result.review_reasons == ()
+        assert result.non_blocking_review_reasons == ()
+        _assert_unreadable_quality_finding(result, 0)
 
     def test_ocr_recovers_missing_descriptions_and_crops_between_row_words(self):
         page = make_mock_page(
@@ -482,8 +507,6 @@ class TestUnreadableMerchant:
                 ("115/02/15", "115/02/23", "228"),
             ],
         )
-        page.width = 595
-        page.height = 842
         page.bbox = (0, 0, 595, 842)
         rendered_image = MagicMock()
         rendered_image.width = 595
@@ -506,14 +529,14 @@ class TestUnreadableMerchant:
         ]
         assert ocr_text.call_count == 3
         page.to_image.assert_called_once_with(resolution=300)
-        page.extract_words.assert_called_once_with()
+        page.words.assert_called_once_with()
 
     def test_cell_geometry_without_row_words_logs_reason(self, caplog):
         page = make_mock_page(
             CTBC_ROC_FIRST_PAGE_TEXT + "\n115/02/09 115/02/11 28 6713 TW"
         )
         _set_roc_row_geometry(page, [("115/02/09", "115/02/11", "28")])
-        page.extract_words.return_value = []
+        page.words.return_value = []
         caplog.set_level("WARNING", logger="ccas.parser.banks.ctbc_v1")
 
         with patch("ccas.parser.banks.ctbc_v1.is_ocr_available", return_value=True):
@@ -534,7 +557,7 @@ class TestUnreadableMerchant:
             CTBC_ROC_FIRST_PAGE_TEXT + "\n115/02/09 115/02/11 28 6713 TW"
         )
         _set_roc_row_geometry(page, [("115/02/09", "115/02/11", "28")])
-        page.extract_words.return_value[2]["x0"] = 70.0
+        page.words.return_value[2]["x0"] = 70.0
         caplog.set_level("WARNING", logger="ccas.parser.banks.ctbc_v1")
 
         with patch("ccas.parser.banks.ctbc_v1.is_ocr_available", return_value=True):
@@ -580,8 +603,7 @@ class TestUnreadableMerchant:
             "商家名稱無法辨識",
             "商家名稱無法辨識",
         ]
-        assert result.needs_review is True
-        assert result.review_reasons == ("CTBC 有 2 筆交易的商家名稱無法辨識",)
+        _assert_unreadable_quality_finding(result, 2)
 
     def test_ocr_unavailable_keeps_placeholder_without_rendering(self):
         page = make_mock_page(
@@ -598,10 +620,10 @@ class TestUnreadableMerchant:
             result = _parse_mock_pages(page)
 
         assert result.transactions[0].merchant == "商家名稱無法辨識"
-        assert result.review_reasons == ("CTBC 有 1 筆交易的商家名稱無法辨識",)
+        _assert_unreadable_quality_finding(result, 1)
         page.crop.assert_not_called()
         page.search.assert_not_called()
-        page.extract_words.assert_not_called()
+        page.words.assert_not_called()
         page.to_image.assert_not_called()
         ocr_text.assert_not_called()
         ocr_available.assert_called_once_with()
@@ -634,7 +656,7 @@ class TestUnreadableMerchant:
             "商家名稱無法辨識",
             "Recovered name",
         ]
-        assert result.review_reasons == ("CTBC 有 1 筆交易的商家名稱無法辨識",)
+        _assert_unreadable_quality_finding(result, 1)
         failure_messages = [
             record.getMessage()
             for record in caplog.records
@@ -798,9 +820,9 @@ class TestUnreadableMerchant:
             "商家名稱無法辨識",
             "商家名稱無法辨識",
         ]
-        assert result.review_reasons == ("CTBC 有 2 筆交易的商家名稱無法辨識",)
+        _assert_unreadable_quality_finding(result, 2)
         ocr_text.assert_not_called()
-        page.extract_words.assert_not_called()
+        page.words.assert_not_called()
         page.to_image.assert_not_called()
         assert [
             record.getMessage()
@@ -859,7 +881,7 @@ class TestUnreadableMerchant:
         ocr_text.assert_not_called()
         page.crop.assert_not_called()
         page.to_image.assert_not_called()
-        page.extract_words.assert_not_called()
+        page.words.assert_not_called()
 
     def test_matched_merchant_image_does_not_trigger_cell_ocr(self):
         page = make_mock_page(
@@ -889,7 +911,7 @@ class TestUnreadableMerchant:
         assert result.needs_review is False
         assert ocr_text.call_count == 1
         page.crop.assert_called_once_with((125.0, 100.0, 155.0, 110.0))
-        page.extract_words.assert_not_called()
+        page.words.assert_not_called()
 
     def test_merchant_image_failure_keeps_legacy_warning_and_traceback(self, caplog):
         page = make_mock_page(
@@ -943,26 +965,23 @@ class TestUnreadableMerchant:
             "OCR MARKET",
             "商家名稱無法辨識",
         ]
-        assert result.needs_review is True
-        assert result.review_reasons == ("CTBC 有 1 筆交易的商家名稱無法辨識",)
+        _assert_unreadable_quality_finding(result, 1)
 
 
 # -- _extract_transactions tests --
 
 
 class TestExtractTransactions:
-    def _make_pages_with_table(
-        self, rows: list[list[str]]
-    ) -> list[pdfplumber.page.Page]:
+    def _make_pages_with_table(self, rows: list[list[str]]) -> list[StatementPage]:
         table = [CTBC_TABLE_HEADER_ROW, *rows]
         page = make_mock_page("", tables=[table])
-        return cast(list[pdfplumber.page.Page], [page])
+        return cast(list[StatementPage], [page])
 
     def test_extracts_basic_transactions(self):
         parser = _make_parser()
         pages = self._make_pages_with_table(CTBC_TRANSACTION_ROWS)
 
-        txns = parser._extract_transactions(pages, 2026)
+        txns = parse_fixture_transactions(parser, pages, 2026, 3)
 
         assert len(txns) == 3
         assert txns[0].merchant == "全聯福利中心"
@@ -975,7 +994,7 @@ class TestExtractTransactions:
         parser = _make_parser()
         pages = self._make_pages_with_table([CTBC_INSTALLMENT_ROW])
 
-        txns = parser._extract_transactions(pages, 2026)
+        txns = parse_fixture_transactions(parser, pages, 2026, 3)
 
         assert len(txns) == 1
         assert txns[0].amount == 1250
@@ -984,8 +1003,8 @@ class TestExtractTransactions:
         parser = _make_parser()
         page = make_mock_page("no table content")
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert txns == ()
@@ -995,7 +1014,7 @@ class TestExtractTransactions:
         bad_row = ["03/01", "", "", "", "not-a-number"]
         pages = self._make_pages_with_table([bad_row])
 
-        txns = parser._extract_transactions(pages, 2026)
+        txns = parse_fixture_transactions(parser, pages, 2026, 3)
 
         assert len(txns) == 0
         assert "跳過" in caplog.text or "warning" in caplog.text.lower()
@@ -1007,9 +1026,8 @@ class TestExtractTransactions:
         page1 = make_mock_page("", tables=[table1])
         page2 = make_mock_page("", tables=[table2])
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page1, page2]),
-            2026,
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page1, page2]), 2026, 3
         )
 
         assert len(txns) == 2
@@ -1021,38 +1039,22 @@ class TestExtractTransactions:
 class TestCanParse:
     def test_can_parse_returns_true_for_ctbc(self, tmp_path):
         parser = _make_parser()
-        pdf_path = tmp_path / "test.pdf"
 
-        with patch("pdfplumber.open") as mock_open:
-            mock_pdf = MagicMock()
-            mock_page = make_mock_page(CTBC_FIRST_PAGE_TEXT)
-            mock_pdf.pages = [mock_page]
-            mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-            mock_pdf.__exit__ = MagicMock(return_value=False)
-            mock_open.return_value = mock_pdf
-
-            assert parser.can_parse(pdf_path) is True
+        mock_page = make_mock_page(CTBC_FIRST_PAGE_TEXT)
+        assert parser.can_parse(make_statement_pages(mock_page)) is True
 
     def test_can_parse_returns_false_for_non_ctbc(self, tmp_path):
         parser = _make_parser()
-        pdf_path = tmp_path / "test.pdf"
 
-        with patch("pdfplumber.open") as mock_open:
-            mock_pdf = MagicMock()
-            mock_page = make_mock_page(CTBC_NON_CTBC_PAGE_TEXT)
-            mock_pdf.pages = [mock_page]
-            mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-            mock_pdf.__exit__ = MagicMock(return_value=False)
-            mock_open.return_value = mock_pdf
-
-            assert parser.can_parse(pdf_path) is False
+        mock_page = make_mock_page(CTBC_NON_CTBC_PAGE_TEXT)
+        assert parser.can_parse(make_statement_pages(mock_page)) is False
 
     def test_can_parse_returns_false_on_error(self, tmp_path):
         parser = _make_parser()
-        pdf_path = tmp_path / "corrupt.pdf"
 
-        with patch("pdfplumber.open", side_effect=Exception("corrupt")):
-            assert parser.can_parse(pdf_path) is False
+        mock_page = make_mock_page("")
+        mock_page.text.side_effect = Exception("page read failure")
+        assert parser.can_parse(make_statement_pages(mock_page)) is False
 
 
 # -- parse full flow test --
@@ -1061,19 +1063,11 @@ class TestCanParse:
 class TestParse:
     def test_parse_returns_complete_result(self, tmp_path):
         parser = _make_parser()
-        pdf_path = tmp_path / "test.pdf"
 
         table = [CTBC_TABLE_HEADER_ROW, *CTBC_TRANSACTION_ROWS]
         mock_page = make_mock_page(CTBC_FIRST_PAGE_TEXT, tables=[table])
 
-        with patch("pdfplumber.open") as mock_open:
-            mock_pdf = MagicMock()
-            mock_pdf.pages = [mock_page]
-            mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-            mock_pdf.__exit__ = MagicMock(return_value=False)
-            mock_open.return_value = mock_pdf
-
-            result = parser.parse(pdf_path)
+        result = parser.parse(make_statement_pages(mock_page))
 
         assert result.bank_code == "CTBC"
         assert result.billing_month == EXPECTED_BILLING_MONTH
@@ -1090,16 +1084,31 @@ class TestParse:
 class TestIdentifyRoc:
     def test_identifies_by_url_and_roc_header(self):
         parser = _make_parser()
-        assert parser._identify(CTBC_ROC_FIRST_PAGE_TEXT) is True
+        assert (
+            parser.can_parse(
+                make_statement_pages(make_mock_page(CTBC_ROC_FIRST_PAGE_TEXT))
+            )
+            is True
+        )
 
     def test_rejects_url_only_without_roc_header(self):
         parser = _make_parser()
-        assert parser._identify("some text https://ctbc.tw/link") is False
+        assert (
+            parser.can_parse(
+                make_statement_pages(make_mock_page("some text https://ctbc.tw/link"))
+            )
+            is False
+        )
 
     def test_accepts_roc_header_without_url(self):
         """Older CTBC PDFs (ROC 106-110) have ROC header but no ctbc.tw URL."""
         parser = _make_parser()
-        assert parser._identify("115 03 1 / 3\nsome text") is True
+        assert (
+            parser.can_parse(
+                make_statement_pages(make_mock_page("115 03 1 / 3\nsome text"))
+            )
+            is True
+        )
 
 
 class TestExtractSummaryRoc:
@@ -1108,7 +1117,9 @@ class TestExtractSummaryRoc:
         page1 = make_mock_page(CTBC_ROC_FIRST_PAGE_TEXT)
         page3 = make_mock_page(CTBC_ROC_PAYMENT_PAGE_TEXT)
 
-        billing_month, total, due, _estimated = parser._extract_summary([page1, page3])
+        billing_month, total, due, _estimated = parse_ctbc_fixture_summary(
+            parser, [page1, page3]
+        )
 
         assert billing_month == EXPECTED_ROC_BILLING_MONTH
 
@@ -1117,7 +1128,7 @@ class TestExtractSummaryRoc:
         page1 = make_mock_page(CTBC_ROC_FIRST_PAGE_TEXT)
         page3 = make_mock_page(CTBC_ROC_PAYMENT_PAGE_TEXT)
 
-        _, total, _, _ = parser._extract_summary([page1, page3])
+        _, total, _, _ = parse_ctbc_fixture_summary(parser, [page1, page3])
 
         assert total == EXPECTED_ROC_TOTAL_AMOUNT
 
@@ -1126,36 +1137,11 @@ class TestExtractSummaryRoc:
         page1 = make_mock_page(CTBC_ROC_FIRST_PAGE_TEXT)
         page3 = make_mock_page(CTBC_ROC_PAYMENT_PAGE_TEXT)
 
-        _, _, due, estimated = parser._extract_summary([page1, page3])
+        _, _, due, estimated = parse_ctbc_fixture_summary(parser, [page1, page3])
 
         assert due == EXPECTED_ROC_DUE_DATE
         # Payment-slip page provides the precise cutoff — not estimated.
         assert estimated is False
-
-
-class TestDueDateRocWindow:
-    """_extract_due_date_roc 候選範圍驗證（取代脆弱的 matches[-1]）。"""
-
-    def test_single_date_still_resolves(self):
-        from ccas.parser.banks.ctbc_v1 import _extract_due_date_roc
-
-        text = "$1,000 115/03/28\n"
-        assert _extract_due_date_roc(text, "2026-03") == date(2026, 3, 28)
-
-    def test_trailing_out_of_window_noise_is_ignored(self):
-        """A noise ROC date after the cutoff must not be taken as the due date."""
-        from ccas.parser.banks.ctbc_v1 import _extract_due_date_roc
-
-        # Cutoff 115/03/28 then a stray date two months later (outside window).
-        text = "$1,000 115/03/28\n備註 115/05/20\n"
-        assert _extract_due_date_roc(text, "2026-03") == date(2026, 3, 28)
-
-    def test_returns_none_when_no_candidate_in_window(self):
-        """All candidates out of window → None, so caller falls back to page 1."""
-        from ccas.parser.banks.ctbc_v1 import _extract_due_date_roc
-
-        text = "115/01/05\n"
-        assert _extract_due_date_roc(text, "2026-03") is None
 
 
 class TestExtractTransactionsRoc:
@@ -1163,8 +1149,8 @@ class TestExtractTransactionsRoc:
         parser = _make_parser()
         page = make_mock_page(CTBC_ROC_TXN_PAGE_TEXT)
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert len(txns) == 4
@@ -1178,8 +1164,8 @@ class TestExtractTransactionsRoc:
         parser = _make_parser()
         page = make_mock_page("114/09/03 114/09/05 A 123 5678 TW\n")
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2025
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2025, 3
         )
 
         assert len(txns) == 1
@@ -1199,8 +1185,8 @@ class TestExtractTransactionsRoc:
             "ccas.parser.banks.ctbc_v1._ocr_merchant_image",
             return_value="OCR MERCHANT",
         ):
-            txns = parser._extract_transactions(
-                cast(list[pdfplumber.page.Page], [page]), 2025
+            txns = parse_fixture_transactions(
+                parser, cast(list[StatementPage], [page]), 2025, 3
             )
 
         assert len(txns) == 1
@@ -1232,8 +1218,8 @@ class TestExtractTransactionsRoc:
                 140.0: "LAST IMAGE MERCHANT",
             }[float(img["top"])],
         ):
-            txns = parser._extract_transactions(
-                cast(list[pdfplumber.page.Page], [page]), 2025
+            txns = parse_fixture_transactions(
+                parser, cast(list[StatementPage], [page]), 2025, 3
             )
 
         assert [txn.merchant for txn in txns] == [
@@ -1260,8 +1246,8 @@ class TestExtractTransactionsRoc:
         # Pin OCR availability: the geometry warning is only emitted when the
         # description-cell OCR path runs, and CI has no tesseract binary.
         with patch("ccas.parser.banks.ctbc_v1.is_ocr_available", return_value=True):
-            txns = parser._extract_transactions(
-                cast(list[pdfplumber.page.Page], [page]), 2025
+            txns = parse_fixture_transactions(
+                parser, cast(list[StatementPage], [page]), 2025, 3
             )
 
         assert [txn.merchant for txn in txns] == [
@@ -1273,12 +1259,15 @@ class TestExtractTransactionsRoc:
             for record in caplog.records
             if record.name == "ccas.parser.banks.ctbc_v1"
             and record.levelname == "WARNING"
+            and "找不到摘要列" not in record.getMessage()
         ]
         assert warnings == [
             "CTBC description-cell geometry unavailable: page=1 row=2 "
             "reason=no_row_words",
             "CTBC ROC merchant image matching incomplete: page=1, "
             "unmatched_rows=1, unused_images=1",
+            "CTBC transactions have unreadable merchants: unreadable_count=1 "
+            "total_transaction_count=2",
         ]
 
     def test_warns_when_transaction_matches_and_search_positions_mismatch(self, caplog):
@@ -1290,8 +1279,8 @@ class TestExtractTransactionsRoc:
         caplog.set_level("WARNING", logger="ccas.parser.banks.ctbc_v1")
 
         with patch("ccas.parser.banks.ctbc_v1._ocr_merchant_image", return_value=""):
-            txns = parser._extract_transactions(
-                cast(list[pdfplumber.page.Page], [page]), 2025
+            txns = parse_fixture_transactions(
+                parser, cast(list[StatementPage], [page]), 2025, 3
             )
 
         assert [txn.merchant for txn in txns] == [
@@ -1321,17 +1310,19 @@ class TestExtractTransactionsRoc:
             "ccas.parser.banks.ctbc_v1._ocr_merchant_image",
             side_effect=["FIRST MERCHANT", "SECOND MERCHANT"],
         ):
-            txns = parser._extract_transactions(
-                cast(list[pdfplumber.page.Page], [page]), 2025
+            txns = parse_fixture_transactions(
+                parser, cast(list[StatementPage], [page]), 2025, 3
             )
 
         assert [txn.merchant for txn in txns] == ["FIRST MERCHANT", "SECOND MERCHANT"]
-        assert not [
-            record
+        warning_messages = [
+            record.getMessage()
             for record in caplog.records
             if record.name == "ccas.parser.banks.ctbc_v1"
             and record.levelname == "WARNING"
+            and "找不到摘要列" not in record.getMessage()
         ]
+        assert warning_messages == []
 
     def test_no_image_fallback_does_not_warn(self, caplog):
         parser = _make_parser()
@@ -1339,17 +1330,22 @@ class TestExtractTransactionsRoc:
         caplog.set_level("WARNING", logger="ccas.parser.banks.ctbc_v1")
 
         with patch("ccas.parser.banks.ctbc_v1.is_ocr_available", return_value=False):
-            txns = parser._extract_transactions(
-                cast(list[pdfplumber.page.Page], [page]), 2025
+            txns = parse_fixture_transactions(
+                parser, cast(list[StatementPage], [page]), 2025, 3
             )
 
         assert len(txns) == 1
         assert txns[0].merchant == "商家名稱無法辨識"
-        assert not [
-            record
+        warning_messages = [
+            record.getMessage()
             for record in caplog.records
             if record.name == "ccas.parser.banks.ctbc_v1"
             and record.levelname == "WARNING"
+            and "找不到摘要列" not in record.getMessage()
+        ]
+        assert warning_messages == [
+            "CTBC transactions have unreadable merchants: unreadable_count=1 "
+            "total_transaction_count=1"
         ]
 
     def test_skips_non_transaction_lines(self):
@@ -1358,8 +1354,8 @@ class TestExtractTransactionsRoc:
         text = "115/03/10 3,292 2,967 0 3,292 0 +2,967\n115/03/02 -3,292\n"
         page = make_mock_page(text)
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert len(txns) == 0
@@ -1370,8 +1366,8 @@ class TestExtractTransactionsRoc:
         text = "999/99/99 999/99/99 100 1234 TW\n"
         page = make_mock_page(text)
 
-        txns = parser._extract_transactions(
-            cast(list[pdfplumber.page.Page], [page]), 2026
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
         assert len(txns) == 0
@@ -1387,8 +1383,8 @@ class TestExtractTransactionsRoc:
             "ccas.parser.banks.ctbc_v1._match_merchant_to_transaction",
             side_effect=lambda *_a, **_kw: next(merchants),
         ):
-            txns = parser._extract_transactions(
-                cast(list[pdfplumber.page.Page], [page]), 2026
+            txns = parse_fixture_transactions(
+                parser, cast(list[StatementPage], [page]), 2026, 3
             )
 
         assert len(txns) == 1
@@ -1410,8 +1406,8 @@ class TestExtractTransactionsRoc:
             "ccas.parser.banks.ctbc_v1._match_merchant_to_transaction",
             side_effect=lambda *_a, **_kw: next(merchants),
         ):
-            txns = parser._extract_transactions(
-                cast(list[pdfplumber.page.Page], [page]), 2026
+            txns = parse_fixture_transactions(
+                parser, cast(list[StatementPage], [page]), 2026, 3
             )
 
         assert len(txns) == 2
@@ -1419,88 +1415,215 @@ class TestExtractTransactionsRoc:
         assert txns[1].merchant == "統一超商"
 
 
-class TestRefundNegation:
-    """CTBC 退款 / 貸方明細應保留為負數（與 refund_policy 一致）。
+class TestExtractTransactionsRocIssue211:
+    """Issue #211: ROC rows with signed amounts or optional card/country columns."""
 
-    兩條交易路徑（labeled 表格、ROC 文字行）此前完全不做負數化，退款被
-    記為正數消費，造成對帳金額膨脹。
-    """
-
-    def _make_pages_with_table(
-        self, rows: list[list[str]]
-    ) -> list[pdfplumber.page.Page]:
-        table = [CTBC_TABLE_HEADER_ROW, *rows]
-        page = make_mock_page("", tables=[table])
-        return cast(list[pdfplumber.page.Page], [page])
-
-    def test_labeled_refund_merchant_negated(self):
+    @pytest.mark.parametrize(
+        ("line", "expected_amount", "expected_merchant", "expected_card_last4"),
+        [
+            ("115/01/15 115/01/19 109 6713 TW", 109, None, "6713"),
+            ("115/01/17 115/01/19 -109 6713 TW", -109, None, "6713"),
+            (
+                "110/07/05 110/07/07 APPLE.COM/BILL -170 0813 IE TWD -170.00",
+                -170,
+                "APPLE.COM/BILL",
+                "0813",
+            ),
+            ("110/07/08 110/07/09 -153", -153, None, None),
+            ("113/04/10 113/04/10 1,800 3283", 1800, None, "3283"),
+            ("106/11/28 107/02/09 11,604", 11604, None, None),
+            ("107/01/12 107/01/17 A 59 6149 TW", 59, "A", "6149"),
+            (
+                "118/12/05 118/12/06 SHOP -1,234 9999 NL TWD -1,234.56",
+                -1234,
+                "SHOP",
+                "9999",
+            ),
+        ],
+    )
+    def test_parses_roc_transaction_shapes(
+        self,
+        line: str,
+        expected_amount: int,
+        expected_merchant: str | None,
+        expected_card_last4: str | None,
+    ):
         parser = _make_parser()
-        pages = self._make_pages_with_table(
-            [["03/01", "03/03", "1234", "退款-某商店", "500"]]
+        page = make_mock_page(f"{line}\n")
+
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
-        txns = parser._extract_transactions(pages, 2026)
-        assert len(txns) == 1
-        assert txns[0].amount == -500
 
-    def test_labeled_accounting_parentheses_negated(self):
+        assert len(txns) == 1
+        assert txns[0].amount == expected_amount
+        assert txns[0].currency == "TWD"
+        assert txns[0].card_last4 == expected_card_last4
+        if expected_merchant is not None:
+            assert expected_merchant in txns[0].merchant
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "115/01/28 -177",
+            "115/02/10 177 3,401 0 177 109 +3,292",
+            "115/02/28 90156xx4758x 3,292",
+        ],
+    )
+    def test_ignores_single_date_and_summary_rows(self, line: str):
         parser = _make_parser()
-        pages = self._make_pages_with_table(
-            [["03/01", "03/03", "1234", "一般消費", "(500)"]]
+        page = make_mock_page(f"{line}\n")
+
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
         )
-        txns = parser._extract_transactions(pages, 2026)
-        assert len(txns) == 1
-        assert txns[0].amount == -500
 
-    def test_labeled_empty_merchant_keeps_refund_sign_and_placeholder(self):
+        assert txns == ()
+
+    def test_reconciles_statement_rows_with_summary_lines_in_order(self):
         parser = _make_parser()
-        pages = self._make_pages_with_table([["03/01", "03/03", "1234", "", "(500)"]])
-
-        txns = parser._extract_transactions(pages, 2026)
-
-        assert len(txns) == 1
-        assert txns[0].merchant == "商家名稱無法辨識"
-        assert txns[0].amount == -500
-        assert is_refund_merchant(txns[0].merchant) is False
-        assert _is_non_transaction_merchant(txns[0].merchant) is False
-
-    def test_labeled_normal_purchase_stays_positive(self):
-        parser = _make_parser()
-        pages = self._make_pages_with_table(
-            [["03/01", "03/03", "1234", "全聯福利中心", "350"]]
+        page = make_mock_page(
+            "\n".join(
+                [
+                    "115/02/10 177 3,401 0 177 109 +3,292",
+                    "115/01/28 -177",
+                    "115/01/15 115/01/19 54 6713 TW",
+                    "115/01/16 115/01/19 195 6713 TW",
+                    "115/01/17 115/01/19 -109 6713 TW",
+                    "113/04/10 113/04/10 1,800 3283",
+                    "115/02/28 90156xx4758x 3,292",
+                ]
+            )
         )
-        txns = parser._extract_transactions(pages, 2026)
-        assert txns[0].amount == 350
 
-    def test_roc_refund_merchant_negated(self):
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
+        )
+
+        assert [txn.amount for txn in txns] == [54, 195, -109, 1800]
+
+    @pytest.mark.parametrize(
+        ("line", "expected_amount"),
+        [
+            ("115/01/15 115/01/19 SHOP 100 6713 TW TWD", 100),
+            ("115/01/15 115/01/19 SHOP 100 6713 TW 備註", 100),
+            ("115/01/15 115/01/19 SHOP 100 6713 TW", 100),
+            ("118/12/05 118/12/06 SHOP -1,234 9999 NL TWD -1,234.56", -1234),
+        ],
+    )
+    def test_parses_roc_rows_with_tolerant_tail(self, line: str, expected_amount: int):
         parser = _make_parser()
-        page = make_mock_page("115/02/09 115/02/11 28 6713 TW\n")
+        page = make_mock_page(f"{line}\n")
+
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
+        )
+
+        assert len(txns) == 1
+        assert txns[0].amount == expected_amount
+        assert "SHOP" in txns[0].merchant
+
+    def test_new_roc_regex_matches_every_line_matched_by_old_regex(self):
+        old_regex = re.compile(
+            r"(?P<trans_date>\d{3}/\d{2}/\d{2})\s+"
+            r"(?P<posting_date>\d{3}/\d{2}/\d{2})\s+"
+            r"(?:(?P<description>.*?)\s+)?"
+            r"(?P<amount>[\d,]+)\s+(?P<card_last4>\d{4})\s+"
+            r"(?P<currency>[A-Z]{2,4})"
+        )
+        candidate_lines = [
+            *CTBC_ROC_TXN_PAGE_TEXT.splitlines(),
+            *_BARE_TRANSACTION_PAGE.splitlines(),
+            *_CTBC_UNREADABLE_MERCHANT_ROWS.splitlines(),
+            "116/02/04 116/02/06 A 91 0000 TW",
+            "116/02/04 116/02/06 52 0000 TW",
+            "114/09/03 114/09/05 A 123 5678 TW",
+            "114/09/03 114/09/05 INLINE MARKET 123 5678 TW",
+            "114/09/03 114/09/04 INLINE COFFEE SHOP 20 1234 TW",
+            "115/02/09 115/02/11 28 6713 TW",
+            "115/01/15 115/01/19 109 6713 TW",
+            "107/01/12 107/01/17 A 59 6149 TW",
+            "115/01/15 115/01/19 SHOP 100 6713 TW TWD",
+            "115/01/15 115/01/19 SHOP 100 6713 TW 備註",
+            "115/01/15 115/01/19 SHOP 100 6713 TW",
+        ]
+
+        for line in candidate_lines:
+            if old_regex.search(line) is not None:
+                assert _RE_TRANSACTION_LINE_ROC.search(line) is not None, line
+
+    def test_warns_on_unmatched_two_date_roc_line_without_pii(self, caplog):
+        parser = _make_parser()
+        page = make_mock_page("header\n115/01/15 115/01/19 SECRET MERCHANT NO_AMOUNT\n")
+
+        with caplog.at_level("WARNING"):
+            txns = parse_fixture_transactions(
+                parser, cast(list[StatementPage], [page]), 2026, 3
+            )
+
+        assert txns == ()
+        warnings = [
+            rec.getMessage()
+            for rec in caplog.records
+            if rec.levelname == "WARNING" and "找不到摘要列" not in rec.getMessage()
+        ]
+        assert len(warnings) == 1
+        assert "1" in warnings[0]
+        assert "2" in warnings[0]
+        assert "SECRET" not in warnings[0]
+        assert "MERCHANT" not in warnings[0]
+        assert "NO_AMOUNT" not in warnings[0]
+
+    def test_previous_payment_single_date_row_does_not_become_transaction(self):
+        parser = _make_parser()
+        page = make_mock_page("115/01/28 -177\n110/07/08 110/07/09 -153\n")
+
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2026, 3
+        )
+
+        assert len(txns) == 1
+        assert txns[0].amount == -153
+
+    def test_consecutive_amount_only_rows_with_same_dates_are_all_kept(self):
+        parser = _make_parser()
+        page = make_mock_page(
+            "\n".join(
+                [
+                    "107/05/28 107/06/08 150",
+                    "107/05/28 107/06/08 6,226",
+                    "107/05/09 107/05/11 128 6149 TW",
+                ]
+            )
+        )
+
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2018, 3
+        )
+
+        assert [txn.amount for txn in txns] == [150, 6226, 128]
+
+    def test_roc_installment_principal_ocr_merchant_is_not_dropped(self):
+        parser = _make_parser()
+        page = make_mock_page(
+            "\n".join(
+                [
+                    "107/05/28 107/06/08 150",
+                    "107/05/28 107/06/08 6,226",
+                ]
+            )
+        )
+
         with patch(
             "ccas.parser.banks.ctbc_v1._match_merchant_to_transaction",
-            return_value="退款-某商店",
+            side_effect=["帳分利息", "帳單分期"],
         ):
-            txns = parser._extract_transactions(
-                cast(list[pdfplumber.page.Page], [page]), 2026
+            txns = parse_fixture_transactions(
+                parser, cast(list[StatementPage], [page]), 2018, 3
             )
-        assert len(txns) == 1
-        assert txns[0].amount == -28
 
-
-class TestIsNonTransactionMerchant:
-    """Tests for the _is_non_transaction_merchant helper."""
-
-    @pytest.mark.parametrize(
-        "merchant",
-        ["消費暨收費摘要表", "帳單分期入帳", "帳單分期"],
-    )
-    def test_rejects_known_headers(self, merchant: str):
-        assert _is_non_transaction_merchant(merchant) is True
-
-    @pytest.mark.parametrize(
-        "merchant",
-        ["全聯福利中心", "統一超商", "本行扣繳", ""],
-    )
-    def test_accepts_real_merchants(self, merchant: str):
-        assert _is_non_transaction_merchant(merchant) is False
+        assert [txn.amount for txn in txns] == [150, 6226]
+        assert txns[1].merchant == "帳單分期"
 
 
 # -- New tests for OCR normalization, zero-balance bills, and garbled PDFs --
@@ -1534,6 +1657,148 @@ class TestNormalizeOcrMerchant:
         from ccas.parser.banks.ctbc.ocr_postprocess import normalize_ocr_merchant
 
         assert normalize_ocr_merchant(raw) == expected
+
+
+class TestExtractSummaryZeroBalanceFallback:
+    """Integration test: 2-page zero-balance bill uses page1 fallbacks."""
+
+    def test_two_page_zero_balance_parses_correctly(self):
+        parser = _make_parser()
+        page1 = make_mock_page(CTBC_ROC_ZERO_BALANCE_PAGE1_TEXT)
+        page2 = make_mock_page(CTBC_ROC_ZERO_BALANCE_TXN_PAGE_TEXT)
+
+        billing_month, total_amount, due_date, due_date_estimated = (
+            parse_ctbc_fixture_summary(parser, [page1, page2])
+        )
+
+        assert billing_month == "2024-01"
+        assert total_amount == 0
+        assert due_date.day == 28
+        assert due_date.month == 1
+        assert due_date.year == 2024
+        # Day-28 fallback path → due date is estimated.
+        assert due_date_estimated is True
+
+    def test_two_page_zero_balance_sets_estimated_flag_on_parse_result(self):
+        """End-to-end parse() threads due_date_estimated=True into ParseResult."""
+        parser = _make_parser()
+        page1 = make_mock_page(CTBC_ROC_ZERO_BALANCE_PAGE1_TEXT)
+        page2 = make_mock_page(CTBC_ROC_ZERO_BALANCE_TXN_PAGE_TEXT)
+
+        result = parser.parse(make_statement_pages(page1, page2))
+
+        assert result.due_date == date(2024, 1, 28)
+        assert result.due_date_estimated is True
+
+
+# internal seam
+
+
+class TestDueDateRocWindow:
+    """_extract_due_date_roc 候選範圍驗證（取代脆弱的 matches[-1]）。"""
+
+    def test_single_date_still_resolves(self):
+        from ccas.parser.banks.ctbc_v1 import _extract_due_date_roc
+
+        text = "$1,000 115/03/28\n"
+        assert _extract_due_date_roc(text, "2026-03") == date(2026, 3, 28)
+
+    def test_trailing_out_of_window_noise_is_ignored(self):
+        """A noise ROC date after the cutoff must not be taken as the due date."""
+        from ccas.parser.banks.ctbc_v1 import _extract_due_date_roc
+
+        # Cutoff 115/03/28 then a stray date two months later (outside window).
+        text = "$1,000 115/03/28\n備註 115/05/20\n"
+        assert _extract_due_date_roc(text, "2026-03") == date(2026, 3, 28)
+
+    def test_returns_none_when_no_candidate_in_window(self):
+        """All candidates out of window → None, so caller falls back to page 1."""
+        from ccas.parser.banks.ctbc_v1 import _extract_due_date_roc
+
+        text = "115/01/05\n"
+        assert _extract_due_date_roc(text, "2026-03") is None
+
+
+class TestRefundNegation:
+    """CTBC 退款 / 貸方明細應保留為負數（與 refund_policy 一致）。
+
+    兩條交易路徑（labeled 表格、ROC 文字行）此前完全不做負數化，退款被
+    記為正數消費，造成對帳金額膨脹。
+    """
+
+    def _make_pages_with_table(self, rows: list[list[str]]) -> list[StatementPage]:
+        table = [CTBC_TABLE_HEADER_ROW, *rows]
+        page = make_mock_page("", tables=[table])
+        return cast(list[StatementPage], [page])
+
+    def test_labeled_refund_merchant_negated(self):
+        parser = _make_parser()
+        pages = self._make_pages_with_table(
+            [["03/01", "03/03", "1234", "退款-某商店", "500"]]
+        )
+        txns = parse_fixture_transactions(parser, pages, 2026, 3)
+        assert len(txns) == 1
+        assert txns[0].amount == -500
+
+    def test_labeled_accounting_parentheses_negated(self):
+        parser = _make_parser()
+        pages = self._make_pages_with_table(
+            [["03/01", "03/03", "1234", "一般消費", "(500)"]]
+        )
+        txns = parse_fixture_transactions(parser, pages, 2026, 3)
+        assert len(txns) == 1
+        assert txns[0].amount == -500
+
+    def test_labeled_empty_merchant_keeps_refund_sign_and_placeholder(self):
+        parser = _make_parser()
+        pages = self._make_pages_with_table([["03/01", "03/03", "1234", "", "(500)"]])
+
+        txns = parse_fixture_transactions(parser, pages, 2026, 3)
+
+        assert len(txns) == 1
+        assert txns[0].merchant == "商家名稱無法辨識"
+        assert txns[0].amount == -500
+        assert is_refund_merchant(txns[0].merchant) is False
+        assert _is_non_transaction_merchant(txns[0].merchant) is False
+
+    def test_labeled_normal_purchase_stays_positive(self):
+        parser = _make_parser()
+        pages = self._make_pages_with_table(
+            [["03/01", "03/03", "1234", "全聯福利中心", "350"]]
+        )
+        txns = parse_fixture_transactions(parser, pages, 2026, 3)
+        assert txns[0].amount == 350
+
+    def test_roc_refund_merchant_negated(self):
+        parser = _make_parser()
+        page = make_mock_page("115/02/09 115/02/11 28 6713 TW\n")
+        with patch(
+            "ccas.parser.banks.ctbc_v1._match_merchant_to_transaction",
+            return_value="退款-某商店",
+        ):
+            txns = parse_fixture_transactions(
+                parser, cast(list[StatementPage], [page]), 2026, 3
+            )
+        assert len(txns) == 1
+        assert txns[0].amount == -28
+
+
+class TestIsNonTransactionMerchant:
+    """Tests for the _is_non_transaction_merchant helper."""
+
+    @pytest.mark.parametrize(
+        "merchant",
+        ["消費暨收費摘要表", "帳單分期入帳", "帳單分期"],
+    )
+    def test_rejects_known_headers(self, merchant: str):
+        assert _is_non_transaction_merchant(merchant) is True
+
+    @pytest.mark.parametrize(
+        "merchant",
+        ["全聯福利中心", "統一超商", "本行扣繳", ""],
+    )
+    def test_accepts_real_merchants(self, merchant: str):
+        assert _is_non_transaction_merchant(merchant) is False
 
 
 class TestIsGarbled:
@@ -1616,97 +1881,39 @@ class TestExtractDueDatePage1:
         assert result == (date(2024, 1, 20), False)
 
 
-class TestExtractSummaryZeroBalanceFallback:
-    """Integration test: 2-page zero-balance bill uses page1 fallbacks."""
-
-    def test_two_page_zero_balance_parses_correctly(self):
-        parser = _make_parser()
-        page1 = make_mock_page(CTBC_ROC_ZERO_BALANCE_PAGE1_TEXT)
-        page2 = make_mock_page(CTBC_ROC_ZERO_BALANCE_TXN_PAGE_TEXT)
-
-        billing_month, total_amount, due_date, due_date_estimated = (
-            parser._extract_summary([page1, page2])
-        )
-
-        assert billing_month == "2024-01"
-        assert total_amount == 0
-        assert due_date.day == 28
-        assert due_date.month == 1
-        assert due_date.year == 2024
-        # Day-28 fallback path → due date is estimated.
-        assert due_date_estimated is True
-
-    def test_two_page_zero_balance_sets_estimated_flag_on_parse_result(self):
-        """End-to-end parse() threads due_date_estimated=True into ParseResult."""
-        parser = _make_parser()
-        pdf_path = Path("dummy.pdf")
-        page1 = make_mock_page(CTBC_ROC_ZERO_BALANCE_PAGE1_TEXT)
-        page2 = make_mock_page(CTBC_ROC_ZERO_BALANCE_TXN_PAGE_TEXT)
-
-        with patch("ccas.parser.banks.ctbc_v1.pdfplumber") as mock_plumber:
-            mock_pdf = MagicMock()
-            mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-            mock_pdf.__exit__ = MagicMock(return_value=False)
-            mock_pdf.pages = [page1, page2]
-            mock_plumber.open.return_value = mock_pdf
-
-            result = parser.parse(pdf_path)
-
-        assert result.due_date == date(2024, 1, 28)
-        assert result.due_date_estimated is True
-
-
 class TestCanParseOcrFallback:
     """Tests for can_parse() OCR fallback on garbled PDFs."""
 
     def test_can_parse_uses_ocr_when_text_fails(self):
         """can_parse returns True when pdfplumber text fails but OCR identifies CTBC."""
-        from pathlib import Path
-        from unittest.mock import MagicMock
         from unittest.mock import patch as _patch
 
         from ccas.parser.banks.ctbc_v1 import CtbcV1Parser
 
         parser = CtbcV1Parser()
-        mock_page = MagicMock()
-        mock_page.extract_text.return_value = CTBC_GARBLED_TEXT
-        mock_pdf = MagicMock()
-        mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-        mock_pdf.__exit__ = MagicMock(return_value=False)
-        mock_pdf.pages = [mock_page]
+        mock_page = make_mock_page(CTBC_GARBLED_TEXT)
 
         with (
-            _patch("ccas.parser.banks.ctbc_v1.pdfplumber") as mock_plumber,
             _patch("ccas.parser.banks.ctbc_v1.is_ocr_available", return_value=True),
             _patch(
                 "ccas.parser.banks.ctbc_v1._ocr_page_full",
                 return_value=CTBC_ROC_FIRST_PAGE_TEXT,
             ),
         ):
-            mock_plumber.open.return_value = mock_pdf
-            assert parser.can_parse(Path("dummy.pdf")) is True
+            assert parser.can_parse(make_statement_pages(mock_page)) is True
 
     def test_can_parse_returns_false_when_both_text_and_ocr_fail(self):
         """can_parse returns False when both pdfplumber and OCR yield
         unrecognized text."""
-        from pathlib import Path
-        from unittest.mock import MagicMock
         from unittest.mock import patch as _patch
 
         from ccas.parser.banks.ctbc_v1 import CtbcV1Parser
 
         parser = CtbcV1Parser()
-        mock_page = MagicMock()
-        mock_page.extract_text.return_value = CTBC_GARBLED_TEXT
-        mock_pdf = MagicMock()
-        mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-        mock_pdf.__exit__ = MagicMock(return_value=False)
-        mock_pdf.pages = [mock_page]
+        mock_page = make_mock_page(CTBC_GARBLED_TEXT)
 
         with (
-            _patch("ccas.parser.banks.ctbc_v1.pdfplumber") as mock_plumber,
             _patch("ccas.parser.banks.ctbc_v1.is_ocr_available", return_value=True),
             _patch("ccas.parser.banks.ctbc_v1._ocr_page_full", return_value=""),
         ):
-            mock_plumber.open.return_value = mock_pdf
-            assert parser.can_parse(Path("dummy.pdf")) is False
+            assert parser.can_parse(make_statement_pages(mock_page)) is False

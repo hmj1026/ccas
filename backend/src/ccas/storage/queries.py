@@ -5,7 +5,7 @@ from collections.abc import Sequence
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ccas.shared.payment_rows import exclude_payment_rows_condition
+from ccas.shared.payment_rows import TransactionKind
 from ccas.storage.models import BankConfig, Bill, Budget, BudgetScope, Transaction
 
 
@@ -45,11 +45,7 @@ async def aggregate_current_periods(
             select(func.coalesce(func.sum(Transaction.amount), 0))
             .join(Bill, Transaction.bill_id == Bill.id)
             .where(Bill.billing_month == period_ym)
-            .where(
-                exclude_payment_rows_condition(
-                    Bill.bank_code, Transaction.merchant, Transaction.amount
-                )
-            )
+            .where(Transaction.kind == TransactionKind.SPENDING)
         )
         # COALESCE 保證非 NULL（空表回 0）；int() 僅為收斂 driver 的聚合回傳型別。
         total_amount = int((await session.execute(stmt)).scalar_one())
@@ -62,11 +58,7 @@ async def aggregate_current_periods(
             )
             .join(Bill, Transaction.bill_id == Bill.id)
             .where(Bill.billing_month == period_ym)
-            .where(
-                exclude_payment_rows_condition(
-                    Bill.bank_code, Transaction.merchant, Transaction.amount
-                )
-            )
+            .where(Transaction.kind == TransactionKind.SPENDING)
             .group_by(Transaction.category)
         )
         for category, amount in (await session.execute(cat_stmt)).all():
@@ -81,11 +73,7 @@ async def aggregate_current_periods(
             )
             .join(Transaction, Transaction.bill_id == Bill.id)
             .where(Bill.billing_month == period_ym)
-            .where(
-                exclude_payment_rows_condition(
-                    Bill.bank_code, Transaction.merchant, Transaction.amount
-                )
-            )
+            .where(Transaction.kind == TransactionKind.SPENDING)
             .group_by(Bill.bank_code)
         )
         for bank_code, amount in (await session.execute(bank_stmt)).all():

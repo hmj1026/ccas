@@ -2,7 +2,8 @@
 
 import pytest
 
-from ccas.parser.base import BankParser, PdfInput
+from ccas.parser.base import BankParser
+from ccas.parser.pages import StatementPages
 from ccas.parser.registry import ParserNotFoundError, _ParserRegistry
 from ccas.parser.result import ParseResult
 
@@ -14,10 +15,10 @@ class FakeParser(BankParser):
         self.bank_code = bank_code
         self.version = version
 
-    def can_parse(self, pdf_path: PdfInput) -> bool:
+    def can_parse(self, pages: StatementPages) -> bool:
         return True
 
-    def parse(self, pdf_path: PdfInput) -> ParseResult:
+    def parse(self, pages: StatementPages) -> ParseResult:
         raise NotImplementedError
 
 

@@ -27,6 +27,19 @@ GENERAL_REFUND_KEYWORDS: tuple[str, ...] = (
 # 明確標示貸方的行首符號（半形/全形負號、(-)）。
 REFUND_LINE_PREFIXES: tuple[str, ...] = ("(-)", "－", "(−)")
 
+# 永豐自扣是永豐帳單專屬的自動扣款措辭；UBOT 額外使用回饋／折抵詞彙。
+SINOPAC_EXTRA_REFUND_KEYWORDS: tuple[str, ...] = ("永豐自扣",)
+UBOT_CASHBACK_KEYWORDS: tuple[str, ...] = (
+    "現金回饋",
+    "回饋入帳",
+    "紅利折抵",
+    "抵扣",
+    "退款",
+    "退貨",
+    "退費",
+    "沖銷",
+)
+
 _AMOUNT_DIGITS = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)"
 _OPTIONAL_AMOUNT_PATTERN = re.compile(
     rf"^(?:[+-－−]?{_AMOUNT_DIGITS}|[（(]{_AMOUNT_DIGITS}[）)])$"
@@ -44,6 +57,30 @@ def is_refund_merchant(merchant: str, *, extra_keywords: tuple[str, ...] = ()) -
     if not stripped:
         return False
     return stripped.startswith(GENERAL_REFUND_KEYWORDS + extra_keywords)
+
+
+def is_refund_row(
+    raw_line: str,
+    merchant: str,
+    amount: int,
+    *,
+    extra_keywords: tuple[str, ...] = (),
+    keywords: tuple[str, ...] | None = None,
+) -> bool:
+    """Return whether a source row is a refund or another credit row.
+
+    ``keywords`` replaces the general merchant set for banks such as UBOT that
+    own a complete ordered vocabulary; ``extra_keywords`` extends the shared
+    merchant vocabulary for banks such as SinoPac.
+    """
+    stripped = merchant.lstrip()
+    if keywords is None:
+        is_credit_merchant = is_refund_merchant(merchant, extra_keywords=extra_keywords)
+    else:
+        is_credit_merchant = bool(stripped) and stripped.startswith(keywords)
+    if is_credit_merchant or amount < 0:
+        return True
+    return raw_line.lstrip().startswith(REFUND_LINE_PREFIXES)
 
 
 def parse_amount_cell(raw: str) -> int:

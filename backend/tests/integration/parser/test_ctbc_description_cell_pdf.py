@@ -8,12 +8,14 @@ the words actually present in the PDF.
 from pathlib import Path
 from unittest.mock import patch
 
-import pdfplumber
 import pytest
 from fpdf import FPDF
 
 from ccas.parser.banks import ctbc_v1
+from ccas.parser.pages import open_statement_pages
 from ccas.parser.registry import registry
+
+from .conftest import parse_pdf
 
 _GAP_WIDTHS = [60, 90, 40]
 _AMOUNTS = ["91", "52", "52"]
@@ -96,7 +98,7 @@ def test_crop_boxes_lie_between_second_date_and_amount_on_distinct_rows(
             side_effect=recording_bbox,
         ),
     ):
-        result = ctbc_v1.CtbcV1Parser().parse(pdf_path)
+        result = parse_pdf(ctbc_v1.CtbcV1Parser(), pdf_path)
 
     assert [item.merchant for item in result.transactions] == [
         "First",
@@ -107,8 +109,8 @@ def test_crop_boxes_lie_between_second_date_and_amount_on_distinct_rows(
     assert ocr_text.call_count == 3
     assert len(recorded_boxes) == 3
 
-    with pdfplumber.open(pdf_path) as pdf:
-        words = pdf.pages[1].extract_words()
+    with open_statement_pages(pdf_path) as pages:
+        words = pages[1].words()
     for index, box in enumerate(recorded_boxes):
         posting = next(
             w

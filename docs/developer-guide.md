@@ -287,6 +287,21 @@ python3 -m unittest discover -s tests/scripts -p 'test_*.py'
 python3 scripts/ci_plan.py --base origin/develop --head HEAD
 ```
 
+修改銀行 parser 或解析品質檢查時，用本機的真實帳單比對修改前後的解析結果：
+
+```bash
+cd backend
+uv run python ../scripts/parse_snapshot.py run --out /path/outside/repo/base   # 在基準 commit 執行
+uv run python ../scripts/parse_snapshot.py run --out /path/outside/repo/new    # 在修改後的程式碼執行
+python3 ../scripts/parse_snapshot.py diff /path/outside/repo/base /path/outside/repo/new
+```
+
+`run` 讀取 `backend/data/staging/<銀行代碼>/` 下的 PDF（可用 `--staging` 指定其他目錄），以目前 checkout 的 rules parser 解析並寫出每份帳單的 JSON。
+`diff` 依「銀行、欄位、舊值、新值」彙整差異並列出份數，有差異時以 1 結束；`--ignore-key <欄位>` 可略過預期中新增的欄位。
+兩個指令在無法得出結果時以 2 結束：路徑不可用、輸出目錄非空、快照檔讀不出來，或某家銀行的 PDF 全部解析失敗。
+在 linked worktree 執行時 `backend/data/staging/` 不存在，請用 `--staging` 指向主 checkout 的目錄。
+快照含帳單內容，`run` 拒絕寫入 repository 內的路徑；請勿提交或貼到 PR。
+
 監看 PR 預設只讀，只有明確加上 `--merge` 才合併：
 
 ```bash
@@ -355,8 +370,11 @@ uv run python -m ccas.pipeline --from parse --to classify
 [`mcp-installation.md`](mcp-installation.md)。本節只保留 runtime 契約摘要。
 
 唯讀 agent 查詢可使用 ccas-agent（或 python -m ccas.cli），支援 JSON 與 table 輸出。
-兩者共用 ccas.services 安全投影，不會輸出 secrets，也不提供寫入工具。
-`AGENT_WRITE_ENABLED=true` 目前仍不會啟用寫入操作。
+查詢命令共用 ccas.services 安全投影，不會輸出 secrets，也不提供 Agent 寫入工具。
+另有本機維護命令 `ccas-agent reclassify-transactions`，依目前銀行規則預覽所有交易的
+`kind` 變更，預設只回報 `old_kind -> new_kind` 各轉換筆數、不寫入資料庫；加上
+`--apply` 才會寫入，並回報相同的轉換筆數。它不受 `AGENT_WRITE_ENABLED` 控制。
+`AGENT_WRITE_ENABLED=true` 目前仍不會啟用 Agent 寫入工具。
 
 MCP tools：`list_bills`、`get_bill`、`query_transactions`、`get_payment_due`、
 `budget_status`、`pipeline_status`。MCP 有兩個本機 adapter，共用 `create_server()`：

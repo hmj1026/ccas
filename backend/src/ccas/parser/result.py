@@ -5,19 +5,21 @@
 """
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from enum import StrEnum
 from typing import Literal
 
-from ccas.shared.payment_rows import is_payment_row
+from ccas.shared.payment_rows import TransactionKind, classify_transaction
 
 ParseMethod = Literal["rules", "ocr", "llm"]
 PARSE_CONFIDENCE_THRESHOLD = 0.85
 _CONFIDENCE_QUANTUM = Decimal("0.01")
 _BILLING_MONTH_RE = re.compile(r"^(\d{4})-(\d{2})$")
 _CARD_LAST4_RE = re.compile(r"^\d{4}$")
+_ISO_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 
 
 @dataclass(frozen=True)
@@ -48,6 +50,43 @@ class TransactionItem:
 
 
 @dataclass(frozen=True)
+class StatementBalance:
+    """帳單摘要勾稽所需的金額欄位。"""
+
+    carried_balance: int
+    new_charges: int | None
+    other_charges: int = 0
+    payments_received: int | None = None
+
+
+@dataclass(frozen=True)
+class ForeignCurrencyBalance:
+    """非臺幣幣別的帳單摘要應繳餘額。"""
+
+    currency: str
+    total_amount: Decimal
+    min_payment: Decimal | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.currency, str)
+            or not _ISO_CURRENCY_RE.fullmatch(self.currency)
+            or self.currency == "TWD"
+        ):
+            raise ValueError(f"Invalid foreign currency: {self.currency!r}")
+        if (
+            not isinstance(self.total_amount, Decimal)
+            or not self.total_amount.is_finite()
+        ):
+            raise ValueError(f"Invalid foreign total_amount: {self.total_amount!r}")
+        if self.min_payment is not None and (
+            not isinstance(self.min_payment, Decimal)
+            or not self.min_payment.is_finite()
+        ):
+            raise ValueError(f"Invalid foreign min_payment: {self.min_payment!r}")
+
+
+@dataclass(frozen=True)
 class ParseResult:
     """Parser 解析結果。
 
@@ -71,6 +110,7 @@ class ParseResult:
         needs_review: 是否需要人工審查。
         review_reasons: 觸發人工審查的可讀原因。
         non_blocking_review_reasons: 可持續顯示給人工審查、但不需另一解析候選的原因。
+        statement_balance: 僅供解析品質檢查使用，不存入 Bill 或外部 schema。
     """
 
     bank_code: str
@@ -86,6 +126,17 @@ class ParseResult:
     min_payment: int | None = None
     closing_date: date | None = None
     non_blocking_review_reasons: tuple[str, ...] = ()
+    statement_balance: StatementBalance | None = None
+    foreign_balances: tuple[ForeignCurrencyBalance, ...] = ()
+    skipped_foreign_txn_count: int = 0
+
+
+@dataclass(frozen=True)
+class QualityFinding:
+    """A bank-specific quality finding attached to a parse candidate."""
+
+    reason: str
+    blocking: bool
 
 
 @dataclass(frozen=True)
@@ -97,6 +148,34 @@ class ParseAssessment:
     parse_confidence: float
     needs_review: bool
     review_reasons: tuple[str, ...]
+
+
+def apply_quality_findings(
+    result: ParseResult, findings: Sequence[QualityFinding]
+) -> ParseResult:
+    """Merge bank-specific quality findings into a parse result."""
+    if not findings:
+        return result
+
+    review_reasons = tuple(
+        dict.fromkeys(
+            (*result.review_reasons, *(finding.reason for finding in findings))
+        )
+    )
+    non_blocking_reasons = tuple(
+        dict.fromkeys(
+            (
+                *result.non_blocking_review_reasons,
+                *(finding.reason for finding in findings if not finding.blocking),
+            )
+        )
+    )
+    return replace(
+        result,
+        needs_review=True,
+        review_reasons=review_reasons,
+        non_blocking_review_reasons=non_blocking_reasons,
+    )
 
 
 def _is_valid_billing_month(value: object) -> bool:
@@ -113,36 +192,93 @@ def _field_validity(result: ParseResult) -> tuple[bool, bool, bool, bool]:
     return (
         isinstance(result.bank_code, str) and bool(result.bank_code.strip()),
         _is_valid_billing_month(result.billing_month),
-        isinstance(result.total_amount, int) and result.total_amount >= 0,
+        isinstance(result.total_amount, int)
+        and not isinstance(result.total_amount, bool),
         isinstance(result.due_date, date) and result.due_date > date.min,
     )
 
 
-def _applicable_checks(result: ParseResult) -> tuple[int, int, tuple[str, ...]]:
+def _applicable_checks(
+    result: ParseResult, *, check_total_sum: bool = True
+) -> tuple[int, int, tuple[str, ...]]:
     """Return passed checks, total checks and human-readable failures."""
     passed = 0
     total = 0
     reasons: list[str] = []
 
-    if (
-        result.bank_code == "CATHAY"
-        and result.total_amount != 0
-        and not result.transactions
-    ):
-        reasons.append("CATHAY 帳單總額非零但未擷取到交易明細")
-
-    if result.transactions:
+    if check_total_sum and result.statement_balance is not None:
+        balance = result.statement_balance
+        payment_amount = sum(
+            item.amount
+            for item in result.transactions
+            if classify_transaction(result.bank_code, item.merchant, item.amount)
+            is TransactionKind.PAYMENT
+        )
+        non_payment_amount = sum(
+            item.amount
+            for item in result.transactions
+            if classify_transaction(result.bank_code, item.merchant, item.amount)
+            is not TransactionKind.PAYMENT
+        )
+        failures: list[str] = []
+        if balance.new_charges is not None:
+            summary_total = (
+                balance.carried_balance + balance.new_charges + balance.other_charges
+            )
+            if summary_total != result.total_amount:
+                failures.append(
+                    "摘要勾稽不符：摘要計算金額 "
+                    f"{summary_total:,} ≠ 本期應繳 {result.total_amount:,}"
+                )
+            if non_payment_amount != balance.new_charges:
+                failures.append(
+                    "摘要勾稽不符：交易明細合計 "
+                    f"{non_payment_amount:,} ≠ 本期新增 {balance.new_charges:,}"
+                )
+        else:
+            calculated_total = (
+                balance.carried_balance + non_payment_amount + balance.other_charges
+            )
+            if calculated_total != result.total_amount:
+                failures.append(
+                    "摘要勾稽不符：結轉餘額與交易明細合計 "
+                    f"{calculated_total:,} ≠ 本期應繳 {result.total_amount:,}"
+                )
+        if balance.payments_received is not None:
+            received_from_rows = -payment_amount
+            if received_from_rows != balance.payments_received:
+                failures.append(
+                    "摘要勾稽不符：繳款列合計 "
+                    f"{received_from_rows:,} ≠ 摘要已繳金額 "
+                    f"{balance.payments_received:,}"
+                )
         total += 1
+        if failures:
+            reasons.extend(failures)
+        else:
+            passed += 1
+    elif check_total_sum and result.parse_method == "rules":
+        if result.transactions:
+            reasons.append("讀不到帳單摘要，未執行摘要勾稽")
+        elif result.total_amount != 0:
+            total += 1
+            reasons.append("讀不到帳單摘要且沒有交易明細")
+    elif check_total_sum and result.transactions:
         spending_amount = sum(
             item.amount
             for item in result.transactions
-            if not is_payment_row(result.bank_code, item.merchant, item.amount)
+            if (
+                classify_transaction(result.bank_code, item.merchant, item.amount)
+                is TransactionKind.SPENDING
+            )
         )
+        total += 1
         if spending_amount == result.total_amount:
             passed += 1
         else:
             reasons.append("交易明細加總與帳單總額不一致")
 
+    if result.transactions:
         total += 1
         if all(item.trans_date <= result.due_date for item in result.transactions):
             passed += 1
@@ -162,7 +298,9 @@ def _applicable_checks(result: ParseResult) -> tuple[int, int, tuple[str, ...]]:
     return passed, total, tuple(reasons)
 
 
-def assess_parse_result(result: ParseResult) -> ParseAssessment:
+def assess_parse_result(
+    result: ParseResult, *, check_total_sum: bool = True
+) -> ParseAssessment:
     """Calculate the fixed confidence gate for a parse candidate.
 
     The score is ``round_half_up(0.7 * field_score + 0.3 * check_score, 2)``.
@@ -171,7 +309,9 @@ def assess_parse_result(result: ParseResult) -> ParseAssessment:
     """
     fields = _field_validity(result)
     field_score = Decimal(sum(fields)) / Decimal(4)
-    passed_checks, total_checks, check_reasons = _applicable_checks(result)
+    passed_checks, total_checks, check_reasons = _applicable_checks(
+        result, check_total_sum=check_total_sum
+    )
     check_score = (
         Decimal(passed_checks) / Decimal(total_checks) if total_checks else Decimal(1)
     )
@@ -207,13 +347,22 @@ def finalize_parse_result(
     method: ParseMethod,
 ) -> ParseResult:
     """Attach deterministic metadata to a rules/OCR/LLM candidate."""
-    assessment = assess_parse_result(result)
+    candidate = replace(result, parse_method=method)
+    assessment = assess_parse_result(candidate)
+    non_blocking_reasons = list(candidate.non_blocking_review_reasons)
+    if (
+        method == "rules"
+        and candidate.statement_balance is None
+        and candidate.transactions
+    ):
+        non_blocking_reasons.append("讀不到帳單摘要，未執行摘要勾稽")
     return replace(
-        result,
+        candidate,
         parse_method=method,
         parse_confidence=assessment.parse_confidence,
         needs_review=assessment.needs_review,
         review_reasons=assessment.review_reasons,
+        non_blocking_review_reasons=tuple(dict.fromkeys(non_blocking_reasons)),
     )
 
 

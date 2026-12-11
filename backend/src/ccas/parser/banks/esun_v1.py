@@ -8,20 +8,45 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from datetime import date
+from decimal import Decimal
 
-import pdfplumber
-import pdfplumber.page
-
-from ccas.parser.base import BankParser, ParseError, PdfInput
-from ccas.parser.dates import ROC_OFFSET, parse_mmdd, parse_mmdd_loose, parse_slash_date
+from ccas.parser.base import BankParser, ParseError
+from ccas.parser.bill_summary import (
+    SummaryLayout,
+    SummarySource,
+    amount,
+    extract_bill_summary,
+    first_value,
+    roc_billing_month,
+    roc_date,
+    select_consistent_statement_row,
+    western_billing_month,
+    western_date,
+)
+from ccas.parser.dates import ROC_OFFSET, parse_mmdd_loose
+from ccas.parser.pages import StatementPage, StatementPages
 from ccas.parser.refund_utils import (
     is_refund_merchant,
     parse_amount_cell,
     parse_optional_amount,
 )
 from ccas.parser.registry import registry
-from ccas.parser.result import ParseResult, TransactionItem
+from ccas.parser.result import (
+    ForeignCurrencyBalance,
+    ParseResult,
+    QualityFinding,
+    StatementBalance,
+    TransactionItem,
+)
+from ccas.parser.transaction_rows import (
+    RowLayout,
+    TableRowColumns,
+    extract_legacy_text_transactions,
+    extract_transactions_table,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -47,24 +72,48 @@ _RE_DUE_DATE = re.compile(r"繳[費款]截止日[：:]\s*(\d{4})[/-](\d{1,2})[/-
 _RE_ESUN_REAL_DUE_DATE = re.compile(
     r"(?<!\d)(\d{2,3}|\d{4})/(\d{1,2})/(\d{1,2})\s+\d+\.\d+\s*%"
 )
-# Prefer "本期應繳總金額： TWD 26,920" on later pages (real format). The
-# first-pass regex is strict to avoid matching "本期最低應繳金額" header rows.
-_RE_TOTAL_AMOUNT_REAL = re.compile(r"本期應繳總金額[：:]?\s*(?:NT\$?|TWD)\s*([\d,]+)")
+# Prefer "本期應繳總金額： TWD 26,920" on later pages (real format), including
+# negative TWD overpayments. The first-pass regex avoids minimum-payment headers.
+_RE_TOTAL_AMOUNT_REAL = re.compile(
+    r"本期應繳總金額[：:]?\s*(?:NT\$?|TWD)\s*([+\-−]?[\d,]+)"
+)
 # Summary table fallback: currency, previous balance, new charges, total due,
 # minimum payment. The total due is the third amount following the currency.
 _RE_TOTAL_AMOUNT_REAL_TABLE = re.compile(
     r"繳款幣別\s+上期未繳餘額\s+本期新增款項\s+本期應繳總金額\s+本期最低應繳金額"
-    r"\s+TWD\s+-?[\d,]+\s+-?[\d,]+\s+([\d,]+)\s+[\d,]+"
+    r"\s+TWD\s+[-−]?[\d,]+\s+[-−]?[\d,]+\s+([+\-−]?[\d,]+)\s+[\d,]+"
 )
 # Real summary table: minimum payment is the fourth amount after the TWD marker.
 _RE_ESUN_MIN_PAYMENT = re.compile(
     r"繳款幣別[ \t]+上期未繳餘額[ \t]+本期新增款項[ \t]+本期應繳總金額"
     r"[ \t]+本期最低應繳金額[ \t]*\r?\n"
-    r"[ \t]*TWD[ \t]+-?[\d,]+[ \t]+-?[\d,]+[ \t]+-?[\d,]+[ \t]+([+-]?[\d,]+)"
+    r"[ \t]*TWD[ \t]+[+\-−－]?[\d,]+[ \t]+[+\-−－]?[\d,]+[ \t]+[+\-−－]?[\d,]+"
+    r"[ \t]+([+-]?[\d,]+)"
 )
-# Fallback: legacy synthetic formats like "本期應繳總額：NT$ 12,345".
+_FOREIGN_CURRENCIES = "JPY|USD|EUR|GBP|AUD|CNY|HKD|KRW|SGD|THB|CAD|NZD|CHF"
+_SUMMARY_CURRENCIES = f"TWD|{_FOREIGN_CURRENCIES}"
+_STATEMENT_AMOUNT = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)"
+_DECIMAL_STATEMENT_AMOUNT = rf"{_STATEMENT_AMOUNT}(?:\.[0-9]+)?"
+_RE_STATEMENT_BALANCE = re.compile(
+    rf"^[ \t]*TWD[ \t]+([+\-−－]?{_STATEMENT_AMOUNT})"
+    rf"[ \t]+([+\-−－]?{_STATEMENT_AMOUNT})"
+    rf"[ \t]+([+\-−－]?{_STATEMENT_AMOUNT})"
+    rf"[ \t]+([+\-−－]?{_STATEMENT_AMOUNT})[ \t]*$",
+    re.MULTILINE,
+)
+_RE_SUMMARY_CURRENCY_ROW = re.compile(
+    rf"^[ \t]*({_SUMMARY_CURRENCIES})"
+    rf"[ \t]+([+\-−－]?{_DECIMAL_STATEMENT_AMOUNT})"
+    rf"[ \t]+([+\-−－]?{_DECIMAL_STATEMENT_AMOUNT})"
+    rf"[ \t]+([+\-−－]?{_DECIMAL_STATEMENT_AMOUNT})"
+    rf"[ \t]+([+\-−－]?{_DECIMAL_STATEMENT_AMOUNT})[ \t]*$",
+    re.MULTILINE,
+)
+# Fallback: standalone legacy labels only; notice prose is not a bill total.
 _RE_TOTAL_AMOUNT = re.compile(
-    r"(?:本期)?應繳(?:總金額|總額|金額)[：:]?\s*(?:NT\$?|TWD)?\s*([\d,]+)"
+    r"(?m)(?:^[ \t]*|(?<=\u200b))(?:本期)?應繳(?:總金額|總額|金額)"
+    r"(?:[：:][ \t]*(?:(?:NT\$?|TWD)[ \t]*)?|[ \t]+(?:NT\$?|TWD)[ \t]+)"
+    r"([\d,]+)(?![\d,])(?![ \t]*元)"
 )
 
 # -- ROC date support --
@@ -77,17 +126,23 @@ _RE_ROC_BILLING_MONTH = re.compile(r"(\d{2,3})\s*年\s*(\d{1,2})\s*月")
 
 # -- Transaction patterns --
 
-_TRANSACTION_HEADER_KEYWORDS = ("交易日", "金額")
-
-# Real ESUN format: MM/DD MM/DD MERCHANT TWD AMOUNT
+# Real ESUN format: MM/DD MM/DD MERCHANT TWD AMOUNT [MARKER]
 _RE_ESUN_TXN_LINE = re.compile(
     r"^(\d{1,2}/\d{1,2})\s+(\d{1,2}/\d{1,2})\s+"
-    r"(.+?)(?:\s+TWD\s+[\d,]+)?\s+TWD\s+(-?[\d,]+)\s*$",
+    r"(.+?)(?:\s+TWD\s+[\d,]+)?\s+TWD\s+(-?[\d,]+)(?:\s+[A-Z])?\s*$",
     re.MULTILINE,
 )
 # Single-date refund/payment row (e.g. "03/09 感謝您辦理本行自動轉帳繳款！ TWD -10,615")
 _RE_ESUN_TXN_SINGLE_DATE = re.compile(
-    r"^(\d{1,2}/\d{1,2})\s+(.+?)\s+TWD\s+(-?[\d,]+)\s*$",
+    r"^(\d{1,2}/\d{1,2})\s+(.+?)\s+TWD\s+(-?[\d,]+)(?:\s+[A-Z])?\s*$",
+    re.MULTILINE,
+)
+# Foreign-currency ESUN transaction row (e.g. dual-currency card JPY section).
+# Intentionally skipped (not stored), but counted so we log a warning.
+_RE_ESUN_FOREIGN_TXN_LINE = re.compile(
+    rf"^\d{{1,2}}/\d{{1,2}}(?:\s+\d{{1,2}}/\d{{1,2}})?\s+"
+    rf".+?\s+({_FOREIGN_CURRENCIES})"
+    r"\s+-?[\d,]+(?:\.\d+)?(?:\s+[A-Z])?\s*$",
     re.MULTILINE,
 )
 
@@ -109,20 +164,171 @@ _RE_TRANSACTION_LINE_SIMPLE = re.compile(
     re.MULTILINE,
 )
 
-
-def _parse_date(raw: str, billing_year: int, billing_month_num: int = 0) -> date | None:
-    """Parse ``YYYY/MM/DD``, ROC ``YYY/MM/DD`` or ``M/D``; see ccas.parser.dates."""
-    return parse_slash_date(raw, billing_year, billing_month_num)
-
-
-def _parse_mmdd(raw: str, billing_year: int, billing_month_num: int = 0) -> date | None:
-    """Parse a zero-padded ``MM/DD``; see ccas.parser.dates.parse_mmdd."""
-    return parse_mmdd(raw, billing_year, billing_month_num)
+_ROW_LAYOUT = RowLayout(
+    header_requirements=(("交易日", "金額"),),
+    row_shapes=(
+        TableRowColumns(
+            5, transaction_date=0, merchant=3, amount=4, posting_date=1, card_last4=2
+        ),
+        TableRowColumns(3, transaction_date=0, merchant=1, amount=2),
+    ),
+    amount_parser=parse_amount_cell,
+    full_text_pattern=_RE_TRANSACTION_LINE,
+    simple_text_pattern=_RE_TRANSACTION_LINE_SIMPLE,
+)
 
 
 def _extract_min_payment(text: str) -> int | None:
     match = _RE_ESUN_MIN_PAYMENT.search(text)
     return parse_optional_amount(match.group(1)) if match else None
+
+
+def _extract_statement_balance(
+    text: str, billing_month: str
+) -> StatementBalance | None:
+    rows = tuple(
+        tuple(parse_amount_cell(value) for value in match.groups())
+        for match in _RE_STATEMENT_BALANCE.finditer(text)
+    )
+    if not rows:
+        logger.warning("ESUN %s 找不到摘要列", billing_month)
+        return None
+    values = select_consistent_statement_row(rows, "ESUN", billing_month)
+    if values is None:
+        return None
+    carried, new, _total, _minimum = values
+    return StatementBalance(carried_balance=carried, new_charges=new)
+
+
+def _esun_real_due_date(source: SummarySource) -> date | None:
+    match = _RE_ESUN_REAL_DUE_DATE.search(source.full_text)
+    if match is None:
+        return None
+    year = int(match.group(1))
+    if year < 200:
+        year += _ROC_OFFSET
+    return date(year, int(match.group(2)), int(match.group(3)))
+
+
+def _esun_summary_amount(
+    pattern: re.Pattern[str],
+) -> Callable[[SummarySource], int | None]:
+    def extract(source: SummarySource) -> int | None:
+        match = pattern.search(source.full_text)
+        return parse_optional_amount(match.group(1)) if match is not None else None
+
+    return extract
+
+
+_ESUN_TOTAL_AMOUNT_EXTRACTORS = (
+    _esun_summary_amount(_RE_TOTAL_AMOUNT_REAL),
+    _esun_summary_amount(_RE_TOTAL_AMOUNT_REAL_TABLE),
+    amount(_RE_TOTAL_AMOUNT),
+)
+
+
+@dataclass(frozen=True)
+class EsunSummaryCurrencyRow:
+    """One currency row from the E.SUN statement summary table."""
+
+    currency: str
+    carried_balance: Decimal
+    new_charges: Decimal
+    total_due: Decimal
+    min_payment: Decimal
+
+
+def _parse_decimal_cell(raw: str) -> Decimal:
+    normalized = raw.strip().replace(",", "").replace("−", "-").replace("－", "-")
+    return Decimal(normalized)
+
+
+def parse_esun_summary_currency_rows(text: str) -> tuple[EsunSummaryCurrencyRow, ...]:
+    """Parse consistent currency rows from the E.SUN statement summary table."""
+    rows_by_currency: dict[str, list[EsunSummaryCurrencyRow]] = {}
+    for match in _RE_SUMMARY_CURRENCY_ROW.finditer(text):
+        row = EsunSummaryCurrencyRow(
+            currency=match.group(1),
+            carried_balance=_parse_decimal_cell(match.group(2)),
+            new_charges=_parse_decimal_cell(match.group(3)),
+            total_due=_parse_decimal_cell(match.group(4)),
+            min_payment=_parse_decimal_cell(match.group(5)),
+        )
+        rows_by_currency.setdefault(row.currency, []).append(row)
+
+    consistent: list[EsunSummaryCurrencyRow] = []
+    for currency, group in rows_by_currency.items():
+        first = group[0]
+        if any(row != first for row in group[1:]):
+            logger.warning(
+                "ESUN 摘要列幣別 %s 出現 %d 筆且數值不一致，略過",
+                currency,
+                len(group),
+            )
+            continue
+        consistent.append(first)
+    return tuple(consistent)
+
+
+def _raise_if_zero_balance(
+    total_amount: int | None,
+    summary_rows: Sequence[EsunSummaryCurrencyRow],
+    transactions: Sequence[TransactionItem],
+    foreign_txn_count: int,
+    *,
+    cause: Exception | None = None,
+) -> None:
+    if (
+        total_amount == 0
+        and bool(summary_rows)
+        and all(row.total_due == 0 for row in summary_rows)
+        and not transactions
+        and foreign_txn_count == 0
+    ):
+        raise ParseError(
+            "zero-balance historical bill",
+            reason="ESUN 本期無消費且各幣別應繳皆為 0，略過",
+        ) from cause
+
+
+def _count_foreign_txn_lines(pages: Sequence[StatementPage]) -> int:
+    skipped_foreign_counts: dict[str, int] = {}
+    for page in pages:
+        text = page.text() or ""
+        for match in _RE_ESUN_FOREIGN_TXN_LINE.finditer(text):
+            currency = match.group(1)
+            skipped_foreign_counts[currency] = (
+                skipped_foreign_counts.get(currency, 0) + 1
+            )
+    for currency, count in skipped_foreign_counts.items():
+        logger.warning("略過外幣 (%s) 交易明細區塊，共 %d 筆", currency, count)
+    return sum(skipped_foreign_counts.values())
+
+
+def _extract_all_transactions(
+    pages: StatementPages, billing_year: int, billing_month_num: int
+) -> tuple[list[TransactionItem], int]:
+    transactions = extract_transactions_table(
+        pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
+    )
+    if transactions:
+        return transactions, _count_foreign_txn_lines(pages)
+    return _extract_transactions_text(pages, billing_year, billing_month_num)
+
+
+_SUMMARY_LAYOUT = SummaryLayout(
+    billing_month_extractors=(
+        roc_billing_month(_RE_ESUN_REAL_BILLING, guard=True),
+        western_billing_month(_RE_BILLING_MONTH),
+        roc_billing_month(_RE_ROC_BILLING_MONTH),
+    ),
+    due_date_extractors=(
+        western_date(_RE_DUE_DATE),
+        roc_date(_RE_ROC_DUE_DATE),
+        _esun_real_due_date,
+    ),
+    total_amount_extractors=_ESUN_TOTAL_AMOUNT_EXTRACTORS,
+)
 
 
 class EsunV1Parser(BankParser):
@@ -131,280 +337,123 @@ class EsunV1Parser(BankParser):
     bank_code = "ESUN"
     version = "v1"
 
-    def can_parse(self, pdf_path: PdfInput) -> bool:
+    def can_parse(self, pages: StatementPages) -> bool:
         """Check if PDF is an E.SUN credit card statement.
 
         Scans all pages because some ESUN bills only mention "玉山銀行" on
         later pages (e.g. in the account-debit footer on page 3).
         """
         try:
-            with pdfplumber.open(pdf_path) as pdf:
-                if not pdf.pages:
-                    return False
-                full_text = "\n".join(page.extract_text() or "" for page in pdf.pages)
-                return self._identify(full_text)
+            if not pages:
+                return False
+            full_text = "\n".join(page.text() for page in pages)
+            return self._identify(full_text)
         except Exception:
-            logger.debug("無法開啟 PDF: %s", pdf_path, exc_info=True)
+            logger.debug("無法讀取帳單頁面: %s", pages.source_name, exc_info=True)
             return False
 
-    def parse(self, pdf_path: PdfInput) -> ParseResult:
-        """Parse E.SUN statement PDF into structured result."""
-        with pdfplumber.open(pdf_path) as pdf:
-            pages = pdf.pages
-            summary_text = "\n".join(page.extract_text() or "" for page in pages)
-            billing_month, total_amount, due_date = self._extract_summary(
-                pages, full_text=summary_text
+    def quality_checks(self, result: ParseResult) -> tuple[QualityFinding, ...]:
+        if result.skipped_foreign_txn_count > 0 and not result.foreign_balances:
+            return (
+                QualityFinding(
+                    f"ESUN 帳單含 {result.skipped_foreign_txn_count} 筆外幣交易明細，"
+                    "但未擷取到外幣應繳餘額",
+                    blocking=False,
+                ),
             )
-            billing_year = int(billing_month.split("-")[0])
-            billing_month_num = int(billing_month.split("-")[1])
-            transactions = self._extract_transactions(
+        return ()
+
+    def parse(self, pages: StatementPages) -> ParseResult:
+        """Parse E.SUN statement PDF into structured result."""
+        source = SummarySource.from_pages(pages)
+        summary_rows = parse_esun_summary_currency_rows(source.full_text)
+        try:
+            summary = extract_bill_summary(source, _SUMMARY_LAYOUT)
+        except ParseError as exc:
+            if "找不到繳費截止日" not in exc.message:
+                raise
+            billing_month = first_value(
+                _SUMMARY_LAYOUT.billing_month_extractors, source
+            )
+            total_amount = first_value(_ESUN_TOTAL_AMOUNT_EXTRACTORS, source)
+            if billing_month is None or total_amount != 0:
+                raise
+            billing_year, billing_month_num = (
+                int(part) for part in billing_month.split("-")
+            )
+            transactions, foreign_txn_count = _extract_all_transactions(
                 pages, billing_year, billing_month_num
             )
+            _raise_if_zero_balance(
+                total_amount, summary_rows, transactions, foreign_txn_count, cause=exc
+            )
+            raise
+
+        billing_year, billing_month_num = (
+            int(part) for part in summary.billing_month.split("-")
+        )
+        transactions, foreign_txn_count = _extract_all_transactions(
+            pages, billing_year, billing_month_num
+        )
+        _raise_if_zero_balance(
+            summary.total_amount, summary_rows, transactions, foreign_txn_count
+        )
+
+        foreign_balances = tuple(
+            ForeignCurrencyBalance(
+                currency=row.currency,
+                total_amount=row.total_due,
+                min_payment=row.min_payment,
+            )
+            for row in summary_rows
+            if row.currency != "TWD"
+        )
+        summary = replace(
+            summary,
+            min_payment=_extract_min_payment(source.full_text),
+            statement_balance=_extract_statement_balance(
+                source.full_text, summary.billing_month
+            ),
+            foreign_balances=foreign_balances,
+        )
 
         return ParseResult(
             bank_code=self.bank_code,
-            billing_month=billing_month,
-            total_amount=total_amount,
-            due_date=due_date,
-            transactions=transactions,
-            min_payment=_extract_min_payment(summary_text),
+            billing_month=summary.billing_month,
+            total_amount=summary.total_amount,
+            due_date=summary.due_date,
+            transactions=tuple(transactions),
+            min_payment=summary.min_payment,
+            statement_balance=summary.statement_balance,
+            foreign_balances=summary.foreign_balances,
+            skipped_foreign_txn_count=foreign_txn_count,
         )
 
     def _identify(self, text: str) -> bool:
         """Check if first-page text contains E.SUN statement markers."""
         return all(kw in text for kw in _ESUN_KEYWORDS)
 
-    def _extract_summary(
-        self, pages: list[pdfplumber.page.Page], *, full_text: str | None = None
-    ) -> tuple[str, int, date]:
-        """Extract billing_month, total_amount, due_date from page text.
-
-        Raises:
-            ParseError: If any mandatory summary field is missing.
-        """
-        if full_text is None:
-            full_text = "\n".join(page.extract_text() or "" for page in pages)
-
-        has_zero_balance_marker = "無需繳款" in full_text
-        total_amount = (
-            self._extract_total_amount(full_text) if has_zero_balance_marker else None
-        )
-
-        # "無需繳款" also appears in a standing delivery footnote. Treat it as
-        # a zero-balance marker only when no positive total can be extracted.
-        if has_zero_balance_marker and (total_amount is None or total_amount <= 0):
-            raise ParseError(
-                "zero-balance historical bill",
-                reason="ESUN 無消費帳單無 due_date 與金額，略過",
-            )
-
-        billing_month = self._extract_billing_month(full_text)
-        if billing_month is None:
-            raise ParseError("帳單摘要缺失", reason="找不到帳單月份")
-
-        due_date = self._extract_due_date(full_text)
-        if due_date is None:
-            raise ParseError("帳單摘要缺失", reason="找不到繳費截止日")
-
-        if total_amount is None:
-            total_amount = self._extract_total_amount(full_text)
-        if total_amount is None:
-            raise ParseError("帳單摘要缺失", reason="找不到應繳總額")
-
-        return billing_month, total_amount, due_date
-
-    def _extract_billing_month(self, text: str) -> str | None:
-        """Extract billing month from text."""
-        # Prefer real-format ROC year pattern anchored on "信用卡帳單".
-        match = _RE_ESUN_REAL_BILLING.search(text)
-        if match:
-            roc_year = int(match.group(1))
-            if roc_year < 200:
-                ad_year = roc_year + _ROC_OFFSET
-                return f"{ad_year}-{int(match.group(2)):02d}"
-        match = _RE_BILLING_MONTH.search(text)
-        if match:
-            return f"{match.group(1)}-{int(match.group(2)):02d}"
-        match = _RE_ROC_BILLING_MONTH.search(text)
-        if match:
-            roc_year = int(match.group(1))
-            month = int(match.group(2))
-            ad_year = roc_year + _ROC_OFFSET
-            return f"{ad_year}-{month:02d}"
-        return None
-
-    def _extract_due_date(self, text: str) -> date | None:
-        """Extract due date from text."""
-        match = _RE_DUE_DATE.search(text)
-        if match:
-            return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
-        match = _RE_ROC_DUE_DATE.search(text)
-        if match:
-            roc_year = int(match.group(1))
-            if roc_year < 200:
-                return date(
-                    roc_year + _ROC_OFFSET,
-                    int(match.group(2)),
-                    int(match.group(3)),
-                )
-        # Real ESUN page-0 format: "115/04/07 7.88%" with no label; anchor on
-        # the percent-rate to avoid matching unrelated dates.
-        match = _RE_ESUN_REAL_DUE_DATE.search(text)
-        if match:
-            year = int(match.group(1))
-            if year < 200:
-                year += _ROC_OFFSET
-            return date(year, int(match.group(2)), int(match.group(3)))
-        return None
-
-    def _extract_total_amount(self, text: str) -> int | None:
-        """Extract total payable amount from text."""
-        match = _RE_TOTAL_AMOUNT_REAL.search(text)
-        if match:
-            return int(match.group(1).replace(",", ""))
-        match = _RE_TOTAL_AMOUNT_REAL_TABLE.search(text)
-        if match:
-            return int(match.group(1).replace(",", ""))
-        match = _RE_TOTAL_AMOUNT.search(text)
-        if not match:
-            return None
-        return int(match.group(1).replace(",", ""))
-
-    def _extract_transactions(
-        self,
-        pages: list[pdfplumber.page.Page],
-        billing_year: int,
-        billing_month_num: int = 0,
-    ) -> tuple[TransactionItem, ...]:
-        """Extract transaction items from all pages.
-
-        Tries table extraction first, then text line parsing.
-        """
-        items = _extract_transactions_table(pages, billing_year, billing_month_num)
-        if items:
-            return tuple(items)
-
-        items = _extract_transactions_text(pages, billing_year, billing_month_num)
-        return tuple(items)
-
 
 # -- Table extraction helpers --
-
-
-def _extract_transactions_table(
-    pages: list[pdfplumber.page.Page],
-    billing_year: int,
-    billing_month_num: int = 0,
-) -> list[TransactionItem]:
-    """Extract transactions from tables."""
-    items: list[TransactionItem] = []
-    for page in pages:
-        for table in page.extract_tables():
-            if not _is_transaction_table(table):
-                continue
-            for row in table[1:]:
-                item = _parse_transaction_row(row, billing_year, billing_month_num)
-                if item is not None:
-                    items.append(item)
-    return items
-
-
-def _is_transaction_table(table: list[list[str | None]]) -> bool:
-    """Return True if the table header contains transaction keywords."""
-    if not table:
-        return False
-    header = [str(cell or "") for cell in table[0]]
-    header_text = " ".join(header)
-    return all(kw in header_text for kw in _TRANSACTION_HEADER_KEYWORDS)
-
-
-def _parse_transaction_row(
-    row: list[str | None],
-    year: int,
-    billing_month_num: int = 0,
-) -> TransactionItem | None:
-    """Parse a single table row into a TransactionItem.
-
-    Expected columns: [trans_date (MM/DD), posting_date (MM/DD), card_last4,
-    merchant, amount]. Rows with fewer than 5 columns fall back to
-    [trans_date, merchant, amount] for 3-column tables.
-    """
-    try:
-        cells = [str(cell or "").strip() for cell in row]
-        if len(cells) >= 5:
-            raw_trans_date = cells[0]
-            raw_posting_date = cells[1]
-            raw_card_last4 = cells[2]
-            merchant = cells[3]
-            raw_amount = cells[4]
-
-            trans_date = _parse_mmdd(raw_trans_date, year, billing_month_num)
-            if trans_date is None:
-                trans_date = _parse_date(raw_trans_date, year, billing_month_num)
-            if trans_date is None:
-                logger.warning("跳過無法解析交易日的行: %s", cells)
-                return None
-
-            amount = parse_amount_cell(raw_amount)
-            if is_refund_merchant(merchant):
-                amount = -abs(amount)
-            posting_date = _parse_mmdd(raw_posting_date, year, billing_month_num)
-            if posting_date is None:
-                posting_date = _parse_date(raw_posting_date, year, billing_month_num)
-            is_valid_card = raw_card_last4.isdigit() and len(raw_card_last4) == 4
-            card_last4 = raw_card_last4 if is_valid_card else None
-
-            return TransactionItem(
-                trans_date=trans_date,
-                merchant=merchant,
-                amount=amount,
-                posting_date=posting_date,
-                card_last4=card_last4,
-            )
-        if len(cells) >= 3:
-            raw_trans_date = cells[0]
-            merchant = cells[1]
-            raw_amount = cells[2]
-
-            trans_date = _parse_mmdd(raw_trans_date, year, billing_month_num)
-            if trans_date is None:
-                trans_date = _parse_date(raw_trans_date, year, billing_month_num)
-            if trans_date is None:
-                logger.warning("跳過無法解析交易日的行: %s", cells)
-                return None
-
-            amount = parse_amount_cell(raw_amount)
-            if is_refund_merchant(merchant):
-                amount = -abs(amount)
-            return TransactionItem(
-                trans_date=trans_date,
-                merchant=merchant,
-                amount=amount,
-            )
-
-        logger.warning("跳過欄位不足的交易行: %s", cells)
-        return None
-    except (ValueError, IndexError):
-        logger.warning("跳過無法解析的交易行: %s", row)
-        return None
 
 
 # -- Text line extraction helpers --
 
 
 def _extract_transactions_text(
-    pages: list[pdfplumber.page.Page],
+    pages: Sequence[StatementPage],
     billing_year: int,
     billing_month_num: int = 0,
-) -> list[TransactionItem]:
-    """Extract transactions from text lines.
+) -> tuple[list[TransactionItem], int]:
+    """Extract transactions from text lines and count skipped foreign rows.
 
     Tries the real ESUN MM/DD + TWD format first, then falls back to the
     older full-date patterns for synthetic/test fixtures.
     """
     items: list[TransactionItem] = []
+    skipped_foreign_counts: dict[str, int] = {}
     for page in pages:
-        text = page.extract_text() or ""
+        text = page.text() or ""
         page_spans: list[tuple[int, int]] = []
         for match in _RE_ESUN_TXN_LINE.finditer(text):
             item = _parse_esun_real_transaction(match, billing_year, billing_month_num)
@@ -421,36 +470,29 @@ def _extract_transactions_text(
             )
             if item is not None:
                 items.append(item)
+                page_spans.append(match.span())
+        for match in _RE_ESUN_FOREIGN_TXN_LINE.finditer(text):
+            if any(s <= match.start() < e for s, e in page_spans):
+                continue
+            currency = match.group(1)
+            skipped_foreign_counts[currency] = (
+                skipped_foreign_counts.get(currency, 0) + 1
+            )
+    for currency, count in skipped_foreign_counts.items():
+        logger.warning("略過外幣 (%s) 交易明細區塊，共 %d 筆", currency, count)
+    foreign_txn_count = sum(skipped_foreign_counts.values())
     if items:
-        return items
+        return items, foreign_txn_count
 
     # Legacy text fallback. Full format across all pages first; the simple-format
     # guard must sit OUTSIDE the page loop so a multi-page bill does not skip the
     # fallback on later pages once an earlier page matched full format.
-    for page in pages:
-        text = page.extract_text() or ""
-        for match in _RE_TRANSACTION_LINE.finditer(text):
-            item = _parse_text_transaction(match, billing_year, billing_month_num)
-            if item is not None:
-                items.append(item)
-
-    if not items:
-        for page in pages:
-            text = page.extract_text() or ""
-            for match in _RE_TRANSACTION_LINE_SIMPLE.finditer(text):
-                item = _parse_simple_text_transaction(
-                    match, billing_year, billing_month_num
-                )
-                if item is not None:
-                    items.append(item)
-    return items
-
-
-def _parse_mmdd_loose(
-    raw: str, billing_year: int, billing_month_num: int = 0
-) -> date | None:
-    """Parse ``M/D`` or ``MM/DD`` loosely; see ccas.parser.dates."""
-    return parse_mmdd_loose(raw, billing_year, billing_month_num)
+    return (
+        extract_legacy_text_transactions(
+            pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
+        ),
+        foreign_txn_count,
+    )
 
 
 def _parse_esun_real_transaction(
@@ -460,10 +502,8 @@ def _parse_esun_real_transaction(
 ) -> TransactionItem | None:
     """Parse a real-ESUN MM/DD + TWD transaction line."""
     try:
-        trans_date = _parse_mmdd_loose(match.group(1), billing_year, billing_month_num)
-        posting_date = _parse_mmdd_loose(
-            match.group(2), billing_year, billing_month_num
-        )
+        trans_date = parse_mmdd_loose(match.group(1), billing_year, billing_month_num)
+        posting_date = parse_mmdd_loose(match.group(2), billing_year, billing_month_num)
         merchant = match.group(3).strip()
         amount = parse_amount_cell(match.group(4))
 
@@ -497,7 +537,7 @@ def _parse_esun_single_date_transaction(
 ) -> TransactionItem | None:
     """Parse a single-date ESUN refund/payment line."""
     try:
-        trans_date = _parse_mmdd_loose(match.group(1), billing_year, billing_month_num)
+        trans_date = parse_mmdd_loose(match.group(1), billing_year, billing_month_num)
         merchant = match.group(2).strip()
         amount = parse_amount_cell(match.group(3))
 
@@ -520,62 +560,6 @@ def _parse_esun_single_date_transaction(
         )
     except (ValueError, IndexError):
         logger.warning("跳過無法解析的 ESUN 單日期交易行: %s", match.group(0))
-        return None
-
-
-def _parse_text_transaction(
-    match: re.Match[str],
-    billing_year: int,
-    billing_month_num: int = 0,
-) -> TransactionItem | None:
-    """Parse a full-format text transaction line."""
-    try:
-        trans_date = _parse_date(match.group(1), billing_year, billing_month_num)
-        posting_date = _parse_date(match.group(2), billing_year, billing_month_num)
-        merchant = match.group(3).strip()
-        amount = parse_amount_cell(match.group(4))
-
-        if trans_date is None:
-            return None
-
-        if is_refund_merchant(merchant):
-            amount = -abs(amount)
-
-        return TransactionItem(
-            trans_date=trans_date,
-            merchant=merchant,
-            amount=amount,
-            posting_date=posting_date,
-        )
-    except (ValueError, IndexError):
-        logger.warning("跳過無法解析的交易行: %s", match.group(0))
-        return None
-
-
-def _parse_simple_text_transaction(
-    match: re.Match[str],
-    billing_year: int,
-    billing_month_num: int = 0,
-) -> TransactionItem | None:
-    """Parse a simple-format text transaction line."""
-    try:
-        trans_date = _parse_date(match.group(1), billing_year, billing_month_num)
-        merchant = match.group(2).strip()
-        amount = parse_amount_cell(match.group(3))
-
-        if trans_date is None:
-            return None
-
-        if is_refund_merchant(merchant):
-            amount = -abs(amount)
-
-        return TransactionItem(
-            trans_date=trans_date,
-            merchant=merchant,
-            amount=amount,
-        )
-    except (ValueError, IndexError):
-        logger.warning("跳過無法解析的交易行: %s", match.group(0))
         return None
 
 

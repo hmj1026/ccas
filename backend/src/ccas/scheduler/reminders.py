@@ -13,7 +13,6 @@ from functools import partial
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.config import get_settings
-from ccas.messaging import render_due_reminder
 from ccas.outbox import DeliveryStatus, Outbox, PaymentReminderClaim
 from ccas.services.payment_reminders import (
     SCHEDULED_BANNER_TTL,
@@ -21,6 +20,7 @@ from ccas.services.payment_reminders import (
     plan_due_reminders,
     purge_expired_banners,
     record_banner,
+    render_reminder_message,
 )
 from ccas.storage.queries import fetch_bank_names
 
@@ -83,14 +83,7 @@ async def send_payment_reminders(
 async def _deliver_telegram(
     outbox: Outbox, reminder: DueReminder, bank_name: str, stats: dict[str, int]
 ) -> None:
-    render = partial(
-        render_due_reminder,
-        bank_name,
-        reminder.total_amount,
-        reminder.due_date,
-        reminder.bill_id,
-        reminder.days_before,
-    )
+    render = partial(render_reminder_message, reminder, bank_name)
     outcome = await outbox.deliver(
         PaymentReminderClaim(reminder.bill_id, reminder.reminder_type), render
     )

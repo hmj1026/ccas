@@ -11,6 +11,7 @@ from typing import Any
 
 from sqlalchemy import asc, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from ccas.storage.models import (
     Bill,
@@ -23,7 +24,11 @@ from ccas.storage.models import (
 
 async def get_bill_by_id(session: AsyncSession, bill_id: int) -> Bill | None:
     """Fetch a single Bill by primary key."""
-    stmt = select(Bill).where(Bill.id == bill_id)
+    stmt = (
+        select(Bill)
+        .options(selectinload(Bill.foreign_balances))
+        .where(Bill.id == bill_id)
+    )
     result = await session.execute(stmt)
     return result.scalar_one_or_none()
 
@@ -90,7 +95,11 @@ async def list_bills_query(
     total_pages = max(1, (total + page_size - 1) // page_size)
     has_next = page < total_pages
 
-    paged_stmt = stmt.offset((page - 1) * page_size).limit(page_size)
+    paged_stmt = (
+        stmt.options(selectinload(Bill.foreign_balances))
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    )
     bills = (await session.execute(paged_stmt)).scalars().all()
 
     return bills, total, total_pages, has_next
@@ -122,6 +131,7 @@ async def get_payment_due_query(session: AsyncSession) -> Sequence[Bill]:
     """Query all unpaid bills ordered by due_date ascending."""
     stmt = (
         select(Bill)
+        .options(selectinload(Bill.foreign_balances))
         .where(Bill.is_paid.is_(False))
         .order_by(Bill.due_date.asc(), Bill.id.asc())
     )

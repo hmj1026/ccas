@@ -6,17 +6,24 @@ bills-management-and-insights §5.5：CRUD settings + test push 端點覆蓋。
 from __future__ import annotations
 
 from datetime import date, timedelta
+from decimal import Decimal
 from unittest.mock import AsyncMock, patch
 
 from httpx import AsyncClient
 from pydantic import SecretStr
-from sqlalchemy import select
+from sqlalchemy import inspect, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.config import get_settings
+from ccas.services.payment_reminders import (
+    build_due_reminder,
+    load_bill_for_reminder,
+    render_reminder_message,
+)
 from ccas.storage.models import (
     BankConfig,
     Bill,
+    BillForeignBalance,
     ReminderBanner,
     ReminderChannel,
     ReminderSetting,
@@ -31,6 +38,32 @@ def _telegram_configured():
         telegram_bot_token=SecretStr("token"),
         telegram_chat_id="chat",
     )
+
+
+async def test_loaded_bill_can_render_reminder_after_expunge(
+    db_session: AsyncSession,
+) -> None:
+    bill = await _seed_bill(db_session, bank_code="ESUN")
+    db_session.add(
+        BillForeignBalance(
+            bill_id=bill.id,
+            currency="JPY",
+            total_amount=Decimal("6000.00"),
+            min_payment=Decimal("3500.00"),
+        )
+    )
+    await db_session.commit()
+    db_session.expire(bill, ["foreign_balances"])
+
+    loaded_bill = await load_bill_for_reminder(db_session, bill.id)
+
+    assert loaded_bill is not None
+    assert "foreign_balances" not in inspect(loaded_bill).unloaded
+    db_session.expunge(loaded_bill)
+    reminder = build_due_reminder(loaded_bill, 3)
+    message = render_reminder_message(reminder, "玉山銀行")
+
+    assert "$12,345 / JPY 6,000.00" in message
 
 
 async def _seed_setting(
@@ -240,6 +273,37 @@ class TestPushReminderTest:
         assert mock_send.await_args is not None
         _, _, text = mock_send.await_args.args
         assert text.startswith("[測試] ")
+
+    async def test_pushes_foreign_balances_in_test_telegram_reminder(
+        self, client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        bill = await _seed_bill(db_session, bank_code="ESUN")
+        db_session.add(
+            BillForeignBalance(
+                bill_id=bill.id,
+                currency="JPY",
+                total_amount=Decimal("6000.00"),
+                min_payment=Decimal("3500.00"),
+            )
+        )
+        await db_session.commit()
+
+        with (
+            _telegram_configured(),
+            patch(
+                "ccas.api.routers.reminders_settings.send_message",
+                new=AsyncMock(return_value=None),
+            ) as mock_send,
+        ):
+            resp = await client.post(
+                f"/api/reminders/{bill.id}/test",
+                headers=auth_headers(),
+            )
+        assert resp.status_code == 200, resp.text
+        assert mock_send.await_count == 1
+        assert mock_send.await_args is not None
+        _, _, text = mock_send.await_args.args
+        assert "$12,345 / JPY 6,000.00" in text
 
     async def test_ui_banner_channel_writes_short_lived_test_banner(
         self, client: AsyncClient, db_session: AsyncSession

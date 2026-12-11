@@ -12,49 +12,86 @@ from __future__ import annotations
 
 import logging
 import threading
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import date
-from io import BytesIO
 from pathlib import Path
 from typing import Any, NamedTuple
 from unittest.mock import AsyncMock, MagicMock
 
-import pdfplumber
 import pytest
 from fpdf import FPDF
 
+import ccas.parser.intake as intake_module
 from ccas.parser.base import BankParser, ParseError, PdfInput
 from ccas.parser.intake import OcrFallbackResult, ParserIntake, ParseSummary
+from ccas.parser.pages import StatementPages
 from ccas.parser.registry import _ParserRegistry
 from ccas.parser.result import (
     ParseResult,
+    QualityFinding,
+    StatementBalance,
     StatementWriteOutcome,
     TransactionItem,
-    finalize_parse_result,
 )
 from ccas.storage.models import StagedAttachmentStatus
 from ccas.storage.paths import resolve_staged_path
 from ccas.storage.secrets import MasterKeyManager
 
+from .conftest import make_mock_page, make_statement_pages
+
 TEST_STAGING_DIR = "/tmp/test-staging-intake"
+
+
+@pytest.fixture(autouse=True)
+def _provide_statement_pages_for_fixture_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Use the real adapter for valid PDFs and fixture pages for fake bytes."""
+    real_open = intake_module.open_statement_pages
+
+    @contextmanager
+    def open_test_pages(pdf: PdfInput):
+        opened = False
+        try:
+            with real_open(pdf) as pages:
+                opened = True
+                yield pages
+        except Exception:
+            if opened:
+                raise
+            source_name = getattr(pdf, "name", Path(str(pdf)).name)
+            yield make_statement_pages(
+                make_mock_page("test parser fixture"), source_name=source_name
+            )
+
+    monkeypatch.setattr(intake_module, "open_statement_pages", open_test_pages)
 
 
 class FakeParser(BankParser):
     """成功解析的假 parser。"""
 
     def __init__(
-        self, bank_code: str, version: str, result: ParseResult | None = None
+        self,
+        bank_code: str,
+        version: str,
+        result: ParseResult | None = None,
+        quality_findings: tuple[QualityFinding, ...] = (),
     ) -> None:
         self.bank_code = bank_code
         self.version = version
         self._result = result
+        self._quality_findings = quality_findings
 
-    def can_parse(self, pdf_path: PdfInput) -> bool:
+    def can_parse(self, pages: StatementPages) -> bool:
         return True
 
-    def parse(self, pdf_path: PdfInput) -> ParseResult:
+    def parse(self, pages: StatementPages) -> ParseResult:
         assert self._result is not None
         return self._result
+
+    def quality_checks(self, result: ParseResult) -> tuple[QualityFinding, ...]:
+        return self._quality_findings
 
 
 class FakeCannotParseParser(BankParser):
@@ -64,10 +101,10 @@ class FakeCannotParseParser(BankParser):
         self.bank_code = bank_code
         self.version = version
 
-    def can_parse(self, pdf_path: PdfInput) -> bool:
+    def can_parse(self, pages: StatementPages) -> bool:
         return False
 
-    def parse(self, pdf_path: PdfInput) -> ParseResult:
+    def parse(self, pages: StatementPages) -> ParseResult:
         raise ParseError("不應被呼叫")
 
 
@@ -78,10 +115,10 @@ class FakeZeroBalanceParser(BankParser):
         self.bank_code = bank_code
         self.version = version
 
-    def can_parse(self, pdf_path: PdfInput) -> bool:
+    def can_parse(self, pages: StatementPages) -> bool:
         return True
 
-    def parse(self, pdf_path: PdfInput) -> ParseResult:
+    def parse(self, pages: StatementPages) -> ParseResult:
         raise ParseError("zero-balance historical bill")
 
 
@@ -93,10 +130,10 @@ class SlowParser(BankParser):
         self.version = version
         self._release = release
 
-    def can_parse(self, pdf_path: PdfInput) -> bool:
+    def can_parse(self, pages: StatementPages) -> bool:
         return True
 
-    def parse(self, pdf_path: PdfInput) -> ParseResult:
+    def parse(self, pages: StatementPages) -> ParseResult:
         self._release.wait(timeout=5.0)
         return _make_parse_result()
 
@@ -112,7 +149,48 @@ def _make_parse_result(
         transactions=(
             TransactionItem(trans_date=date(2026, 3, 1), merchant="星巴克", amount=150),
         ),
+        statement_balance=StatementBalance(carried_balance=4850, new_charges=150),
     )
+
+
+def test_try_parse_opens_once_and_shares_statement_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pages = make_statement_pages(make_mock_page("shared page"), source_name="bill.pdf")
+    result = _make_parse_result()
+    opened_inputs: list[PdfInput] = []
+    seen_pages: list[StatementPages] = []
+
+    @contextmanager
+    def open_pages(pdf: PdfInput):
+        opened_inputs.append(pdf)
+        yield pages
+
+    class RecordingParser(BankParser):
+        def __init__(self, bank_code: str, matches: bool) -> None:
+            self.bank_code = bank_code
+            self.version = "v1"
+            self.matches = matches
+
+        def can_parse(self, pages: StatementPages) -> bool:
+            seen_pages.append(pages)
+            return self.matches
+
+        def parse(self, pages: StatementPages) -> ParseResult:
+            seen_pages.append(pages)
+            return result
+
+    monkeypatch.setattr(intake_module, "open_statement_pages", open_pages)
+    success, parsed, error = intake_module._try_parse(
+        [RecordingParser("ESUN", False), RecordingParser("CTBC", True)],
+        Path("/tmp/bill.pdf"),
+    )
+
+    assert success is True
+    assert parsed == replace(result, parse_method="rules", parse_confidence=1.0)
+    assert error == ""
+    assert len(opened_inputs) == 1
+    assert all(candidate_pages is pages for candidate_pages in seen_pages)
 
 
 class FakeOcrFallback:
@@ -271,13 +349,11 @@ async def test_legacy_and_encrypted_staged_pdfs_parse_to_the_same_result(
         def __init__(self) -> None:
             self.parsed_text: list[str] = []
 
-        def can_parse(self, pdf_path: Path | BytesIO) -> bool:
-            with pdfplumber.open(pdf_path) as pdf:
-                return "Synthetic statement layout" in pdf.pages[0].extract_text()
+        def can_parse(self, pages: StatementPages) -> bool:
+            return "Synthetic statement layout" in pages[0].text()
 
-        def parse(self, pdf_path: Path | BytesIO) -> ParseResult:
-            with pdfplumber.open(pdf_path) as pdf:
-                self.parsed_text.append(pdf.pages[0].extract_text())
+        def parse(self, pages: StatementPages) -> ParseResult:
+            self.parsed_text.append(pages[0].text())
             return _make_parse_result()
 
     parser = ContentParser()
@@ -455,7 +531,7 @@ class TestProcessOneParseOutcomes:
         assert any("所有 parser 皆失敗" in e for e in summary.errors)
         assert persist.status_calls[-1][1] == StagedAttachmentStatus.PARSE_FAILED
 
-    async def test_rules_success_stops_before_ocr(self) -> None:
+    async def test_rules_statement_balance_passes_with_full_confidence(self) -> None:
         registry = _ParserRegistry()
         registry.register(FakeParser("CTBC", "v1", _make_parse_result()))
         calls: list[str] = []
@@ -470,20 +546,101 @@ class TestProcessOneParseOutcomes:
 
         assert calls == []
         assert persist.writes
+        saved = persist.writes[-1].result
+        assert saved.parse_method == "rules"
+        assert saved.parse_confidence == 1.0
+        assert saved.statement_balance == StatementBalance(4850, 150)
+        assert saved.review_reasons == ()
+
+    async def test_rules_statement_balance_mismatch_reaches_ocr(self) -> None:
+        raw_result = replace(
+            _make_parse_result(),
+            statement_balance=StatementBalance(carried_balance=0, new_charges=151),
+        )
+        registry = _ParserRegistry()
+        registry.register(FakeParser("CTBC", "v1", raw_result))
+        calls: list[str] = []
+        intake, _cfg, persist = _make_intake(
+            registry=registry,
+            ocr_fallback=FakeOcrFallback(_make_parse_result(), calls),
+        )
+
+        await intake.process_one(AsyncMock(), _make_attachment(), ParseSummary(), None)
+
+        assert calls == ["ocr"]
+        assert persist.writes[-1].result.parse_method == "ocr"
+
+    async def test_rules_without_summary_and_empty_nonzero_result_reaches_ocr(
+        self,
+    ) -> None:
+        raw_result = replace(
+            _make_parse_result(), transactions=(), statement_balance=None
+        )
+        registry = _ParserRegistry()
+        registry.register(FakeParser("CTBC", "v1", raw_result))
+        calls: list[str] = []
+        intake, _cfg, persist = _make_intake(
+            registry=registry,
+            ocr_fallback=FakeOcrFallback(_make_parse_result(), calls),
+        )
+
+        await intake.process_one(AsyncMock(), _make_attachment(), ParseSummary(), None)
+
+        assert calls == ["ocr"]
+        assert persist.writes[-1].result.parse_method == "ocr"
+
+    async def test_rules_without_summary_and_transactions_is_persisted_for_review(
+        self,
+    ) -> None:
+        raw_result = replace(_make_parse_result(), statement_balance=None)
+        registry = _ParserRegistry()
+        registry.register(FakeParser("CTBC", "v1", raw_result))
+        calls: list[str] = []
+        intake, _cfg, persist = _make_intake(
+            registry=registry, ocr_fallback=FakeOcrFallback(None, calls)
+        )
+
+        await intake.process_one(AsyncMock(), _make_attachment(), ParseSummary(), None)
+
+        saved = persist.writes[-1].result
+        assert calls == []
+        assert saved.parse_method == "rules"
+        assert saved.parse_confidence == 1.0
+        assert saved.needs_review is True
+        assert saved.review_reasons == ("讀不到帳單摘要，未執行摘要勾稽",)
+        assert saved.non_blocking_review_reasons == saved.review_reasons
+
+    async def test_rules_transaction_after_due_date_reaches_ocr(self) -> None:
+        raw_result = _make_parse_result()
+        future_transaction = replace(
+            raw_result.transactions[0], trans_date=date(2026, 4, 16)
+        )
+        raw_result = replace(raw_result, transactions=(future_transaction,))
+        registry = _ParserRegistry()
+        registry.register(FakeParser("CTBC", "v1", raw_result))
+        calls: list[str] = []
+        intake, _cfg, persist = _make_intake(
+            registry=registry,
+            ocr_fallback=FakeOcrFallback(_make_parse_result(), calls),
+        )
+
+        await intake.process_one(AsyncMock(), _make_attachment(), ParseSummary(), None)
+
+        assert calls == ["ocr"]
+        assert persist.writes[-1].result.parse_method == "ocr"
 
     async def test_reviewable_rules_result_is_persisted_without_ocr(self) -> None:
         base = _make_parse_result()
         reason = "CTBC 有 1 筆交易的商家名稱無法辨識"
+        finding = QualityFinding(reason, blocking=False)
         result = replace(
             base,
             total_amount=150,
             transactions=(replace(base.transactions[0], merchant="商家名稱無法辨識"),),
-            needs_review=True,
-            review_reasons=(reason,),
-            non_blocking_review_reasons=(reason,),
+            statement_balance=StatementBalance(carried_balance=0, new_charges=150),
         )
         registry = _ParserRegistry()
-        registry.register(FakeParser("CTBC", "v1", result))
+        registry.register(FakeParser("CTBC", "v1", result, quality_findings=(finding,)))
         calls: list[str] = []
         intake, _cfg, persist = _make_intake(
             registry=registry, ocr_fallback=FakeOcrFallback(None, calls)
@@ -495,21 +652,24 @@ class TestProcessOneParseOutcomes:
         assert calls == []
         assert summary.parsed_count == 1
         assert persist.writes[-1].result.needs_review is True
+        assert persist.writes[-1].result.parse_method == "rules"
+        assert persist.writes[-1].result.parse_confidence == 1.0
         assert persist.writes[-1].result.review_reasons == (reason,)
+        assert persist.writes[-1].result.non_blocking_review_reasons == (reason,)
 
-    async def test_low_confidence_rules_result_reaches_ocr(self) -> None:
-        low = _make_parse_result()
-        low = low.__class__(
-            **{
-                **low.__dict__,
-                "parse_confidence": 0.83,
-                "needs_review": True,
-                "review_reasons": ("低信心",),
-            }
-        )
+    async def test_invalid_billing_month_rules_result_reaches_ocr(self) -> None:
+        invalid = replace(_make_parse_result(), billing_month="2026-13")
         high = _make_parse_result()
+        reason = "CTBC 有 1 筆交易的商家名稱無法辨識"
         registry = _ParserRegistry()
-        registry.register(FakeParser("CTBC", "v1", low))
+        registry.register(
+            FakeParser(
+                "CTBC",
+                "v1",
+                invalid,
+                quality_findings=(QualityFinding(reason, blocking=False),),
+            )
+        )
         calls: list[str] = []
         intake, _cfg, persist = _make_intake(
             registry=registry, ocr_fallback=FakeOcrFallback(high, calls)
@@ -519,6 +679,8 @@ class TestProcessOneParseOutcomes:
 
         assert calls == ["ocr"]
         assert persist.writes[-1].result.parse_method == "ocr"
+        assert persist.writes[-1].result.review_reasons == (reason,)
+        assert persist.writes[-1].result.non_blocking_review_reasons == (reason,)
 
     async def test_low_confidence_ocr_reaches_llm_only_when_enabled(self) -> None:
         low = _make_parse_result()
@@ -531,8 +693,16 @@ class TestProcessOneParseOutcomes:
             }
         )
         llm_result = _make_parse_result()
+        reason = "CTBC 有 1 筆交易的商家名稱無法辨識"
         registry = _ParserRegistry()
-        registry.register(FakeCannotParseParser("CTBC", "v1"))
+        registry.register(
+            FakeParser(
+                "CTBC",
+                "v1",
+                low,
+                quality_findings=(QualityFinding(reason, blocking=False),),
+            )
+        )
         calls: list[str] = []
         intake, _cfg, persist = _make_intake(
             registry=registry,
@@ -545,6 +715,8 @@ class TestProcessOneParseOutcomes:
 
         assert calls == ["ocr", "llm"]
         assert persist.writes[-1].result.parse_method == "llm"
+        assert persist.writes[-1].result.review_reasons == (reason,)
+        assert persist.writes[-1].result.non_blocking_review_reasons == (reason,)
 
     async def test_llm_off_stops_after_low_confidence_ocr(self) -> None:
         low = _make_parse_result()
@@ -577,18 +749,23 @@ class TestProcessOneParseOutcomes:
     async def test_cathay_zero_transactions_with_no_fallback_is_parse_failed(
         self,
     ) -> None:
-        cathay_result = finalize_parse_result(
-            ParseResult(
-                bank_code="CATHAY",
-                billing_month="2026-03",
-                total_amount=5000,
-                due_date=date(2026, 4, 15),
-                transactions=(),
-            ),
-            method="rules",
+        reason = "CATHAY 帳單總額非零但未擷取到交易明細"
+        cathay_result = ParseResult(
+            bank_code="CATHAY",
+            billing_month="2026-03",
+            total_amount=5000,
+            due_date=date(2026, 4, 15),
+            transactions=(),
         )
         registry = _ParserRegistry()
-        registry.register(FakeParser("CATHAY", "v1", cathay_result))
+        registry.register(
+            FakeParser(
+                "CATHAY",
+                "v1",
+                cathay_result,
+                quality_findings=(QualityFinding(reason, blocking=True),),
+            )
+        )
         calls: list[str] = []
         intake, _cfg, persist = _make_intake(
             registry=registry,
@@ -753,11 +930,11 @@ class TestRun:
             bank_code = "CTBC"
             version = "v1"
 
-            def can_parse(self, pdf_path: PdfInput) -> bool:
+            def can_parse(self, pages: StatementPages) -> bool:
                 return True
 
-            def parse(self, pdf_path: PdfInput) -> ParseResult:
-                month = "03" if pdf_path.name == "a.pdf" else "04"
+            def parse(self, pages: StatementPages) -> ParseResult:
+                month = "03" if pages.source_name == "a.pdf" else "04"
                 return _make_parse_result(billing_month=f"2026-{month}")
 
         registry = _ParserRegistry()

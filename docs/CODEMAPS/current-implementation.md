@@ -49,7 +49,7 @@ CCAS 是一個以 SQLite 為資料來源、以 Redis/RQ 執行非同步工作、
 | Pipeline CLI | `python -m ccas.pipeline` | 直接執行 pipeline；使用 `NoopProgressReporter`，不建立 `pipeline_runs` |
 | Scheduler | `python -m ccas.scheduler` | 每日觸發 pipeline、付款提醒、預算評估；每 30 秒寫 heartbeat |
 | Telegram bot | `python -m ccas.bot` | long polling、白名單指令、查詢與標記帳單已繳 |
-| Agent CLI | `ccas-agent` / `python -m ccas.cli` | 唯讀 agent 查詢，JSON/table 輸出 |
+| Agent CLI | `ccas-agent` / `python -m ccas.cli` | 唯讀 agent 查詢，JSON/table 輸出；本機 `reclassify-transactions` 預設預覽轉換筆數，僅 `--apply` 寫入 |
 | Agent MCP | `ccas-mcp` / `python -m ccas.mcp` 與 `ccas-mcp-http` / `python -m ccas.mcp.http` | stdio 與 loopback Streamable HTTP 共用 create_server()；HTTP 綁 127.0.0.1:8001 /mcp；serverInfo version 與 package metadata 同步；能力面為 6 個唯讀 tool + resources（`ccas://pipeline/status`、`ccas://payment-due`、template `ccas://bill/{bill_id}`）+ 2 個 prompt + argument completions |
 | Frontend | Vite dev / Nginx production | React Router、React Query、頁面與設定中心 |
 
@@ -108,11 +108,11 @@ CLI 直接在同一個 async process 中呼叫 orchestrator，輸出 JSON summar
 
 ## 4. Parser 與來源擴充點
 
-Parser 對外只需要 `BankParser.can_parse()` 與 `BankParser.parse()`，回傳與 ORM 無關的 `ParseResult`。`parser/banks/__init__.py` 會自動探索符合 `{bank}_v{N}.py` 的模組並註冊至 registry，目前有 7 個 v1 parser：CTBC、E.SUN、Taishin、UBOT、Cathay、SinoPac、Fubon。各 parser 只辨識欄位與日期格式；省略年份的交易日／入帳日依帳單月份補年（晚於帳單月份即屬前一年）、民國年轉換與曆日有效性集中在 `parser/dates.py`。
+Parser 對外只需要 `BankParser.can_parse()` 與 `BankParser.parse()`，接收唯讀的 `StatementPages` 並回傳與 ORM 無關的 `ParseResult`。`parser/pages.py` 提供 `StatementPage` protocol、頁面序列 `StatementPages` 與 `open_statement_pages()` pdfplumber adapter；intake 每份 PDF 只開啟一次，並讓所有候選 parser 共用同一份 pages。`parser/pages.py` 是 `ccas` production package 中唯一可 import `pdfplumber` 的 module。`parser/banks/__init__.py` 會自動探索符合 `{bank}_v{N}.py` 的模組並註冊至 registry，目前有 7 個 v1 parser：CTBC、E.SUN、Taishin、UBOT、Cathay、SinoPac、Fubon。各 parser 只辨識欄位與日期格式；省略年份的交易日／入帳日依帳單月份補年（晚於帳單月份即屬前一年）、民國年轉換與曆日有效性集中在 `parser/dates.py`。
 
 解析流程會先依 `bank_configs.active_parser_version` 排候選，再以 `can_parse()` 判斷格式，成功後才建立資料庫資料。每筆 PDF 的同步解析工作放入 thread，並受 `PDF_PARSE_TIMEOUT_SECONDS` 保護；逾時會標成 `parse_failed`，worker 可繼續下一筆。
 
-`assess_parse_result()` 為 OCR/LLM 候選執行解析品質檢查；規則 parser 的 intake 路徑目前不執行這項評估。明細加總只計入非帳單繳款列，日期區間與卡號末四碼檢查仍涵蓋全部交易。已辨識的帳單繳款列仍保留在 `Transaction`。
+`assess_parse_result()` 評估規則、OCR 與 LLM 候選。Rules 路徑先套用銀行專屬品質檢查，再完成必要欄位、日期與卡號末四碼檢查；有摘要勾稽資料時，使用帳單摘要等式檢查摘要自洽、非繳款明細完整度及可辨識的繳款列，即使沒有交易也會執行。Rules 結果沒有摘要時，有交易會附非阻擋的待審原因且不降低信心；零筆交易但應繳總額非零會阻擋並進入 OCR fallback。OCR 與 LLM 結果沒有摘要時，仍只在有交易時檢查消費交易加總。每筆交易寫入時依帳單銀行、商家與金額判定 `Transaction.kind`；帳單繳款列與分期本金仍保留在 `Transaction`。
 
 Ingestor 同時支援兩種帳單來源：一般 Gmail MIME PDF attachment，以及從 Gmail HTML 內連結觸發的 web-fetch。web-fetch 目前實作 FUBON，透過 fetcher registry、銀行登入憑證、captcha OCR／可選 LLM fallback 取得 PDF；來源記錄在 `staged_attachments.source_type`。
 
@@ -137,7 +137,7 @@ PipelineRun                  （獨立執行歷史，不與 Bill 建 FK）
 
 重要持久化集合：
 
-- `bills` / `transactions`：解析後的帳單與交易；金額以 NTD 整數元保存。`bills` 另保留
+- `bills` / `transactions`：解析後的帳單與交易；金額以 NTD 整數元保存。`transactions.kind` 由 parser 建立交易時依銀行規則判定，值為 `spending`、`payment` 或 `installment_principal`；下游消費彙總只篩選 `spending`。`bills` 另保留
   nullable 的 `min_payment`、`closing_date`，以及 `parse_method`、`parse_confidence`、
   `needs_review`、`review_reasons` 解析觀測欄位。未知摘要值為 NULL；只有強制重新解析
   會更新既有帳單，沒有自動回填。
@@ -179,14 +179,14 @@ metadata。Agent 只序列化安全 `payload`，不包含 PDF 路徑或可用性
 的 `min_payment` 與 `closing_date`，未知時輸出 NULL。
 
 消費類別統計由 `services/category_spending.py` 決定：依帳單月份歸期、未分類歸入預設
-消費類別、退款以負數相抵為交易淨額，已辨識的帳單繳款列則不計入消費總和。網頁 `/api/analytics/categories`、
+消費類別、退款以負數相抵為交易淨額，`Transaction.kind` 為帳單繳款列或分期本金時不計入消費總和。網頁 `/api/analytics/categories`、
 `/categories/compare` 與 Telegram `/category` 只是呈現層 adapter。銀行應繳總額
 （趨勢、銀行比較）仍以 `Bill.total_amount` 加總，屬於不同指標。
 
 付款提醒的有效設定、到期判定與總覽頁橫幅由 `services/payment_reminders.py` 決定，
 每日排程與 `/api/reminders/*` 共用。
 
-Agent surfaces 共用 `ccas.services` 的安全投影；REST 提供 `/api/bills/payment-due` 與 `/api/pipeline/status`，CLI/MCP 僅允許唯讀查詢。loopback Streamable HTTP MCP 只接受與 REST 相同來源的 Bearer API token，不接受儀表板 session cookie。Agent response DTO 的 datetime 在 JSON serialization boundary 統一輸出 UTC RFC3339 `Z`；`AGENT_WRITE_ENABLED` 預設為 false，且目前不會暴露任何寫入工具。MCP 的 resources／prompts 與 tools 走同一組 service 投影，同樣唯讀；RFC 9728 protected resource metadata 一律不發布，舊 issuer 設定忽略並在非空時輸出固定棄用警告。現行 `2026-07-28` HTTP 協定為逐請求無 session；中斷後重建 SDK transport 並重新帶 Bearer（見 [`mcp-installation.md`](../mcp-installation.md)）。
+Agent surfaces 共用 `ccas.services` 的安全投影；REST 提供 `/api/bills/payment-due` 與 `/api/pipeline/status`，Agent 查詢命令與 MCP tools 維持唯讀。`ccas-agent reclassify-transactions` 是獨立的本機維護命令，預設只預覽依目前規則重新分類後的 `old_kind -> new_kind` 筆數，只有傳入 `--apply` 才會寫入交易性質。loopback Streamable HTTP MCP 只接受與 REST 相同來源的 Bearer API token，不接受儀表板 session cookie。Agent response DTO 的 datetime 在 JSON serialization boundary 統一輸出 UTC RFC3339 `Z`；`AGENT_WRITE_ENABLED` 預設為 false，且目前不會暴露任何 Agent 寫入工具。MCP 的 resources／prompts 與 tools 走同一組 service 投影，同樣唯讀；RFC 9728 protected resource metadata 一律不發布，舊 issuer 設定忽略並在非空時輸出固定棄用警告。現行 `2026-07-28` HTTP 協定為逐請求無 session；中斷後重建 SDK transport 並重新帶 Bearer（見 [`mcp-installation.md`](../mcp-installation.md)）。
 
 REST／MCP／CLI 的 Agent 查詢錯誤共用 `services/query_errors.py`：錯誤只能以封閉的 `QueryErrorKind` 建立，對外訊息由範本產生（唯一參數是 1–12 位數的呼叫端識別），`public_query_error()` 僅公開 code、message 與必要的 needs_human；非預期例外經 `public_unexpected_error()` 投影（REST 僅套用在 Agent 查詢路由的 `AgentQueryRoute`）。月份 query DTO 與 prompts 共用有效 ASCII `YYYY-MM` 驗證。`budget_status(month=...)`／CLI `budget-status --month` 增加指定帳單月份的 assessment，以目前設定（budget_basis=current_settings）評估帳單月份消費；current_period 仍獨立表示本月，未指定 month 時不輸出 assessment。REST 本月預算契約保持相容。
 

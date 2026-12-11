@@ -9,22 +9,44 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Sequence
+from dataclasses import replace
 from datetime import date
+from functools import partial
 
-import pdfplumber
-import pdfplumber.page
-from pdfplumber.utils.exceptions import PdfminerException
-
-from ccas.parser.base import BankParser, ParseError, PdfInput
+from ccas.parser.base import BankParser, ParseError
+from ccas.parser.bill_summary import (
+    DueDateValue,
+    SummaryLayout,
+    SummarySource,
+    amount,
+    extract_bill_summary,
+    first_value,
+    roc_date,
+    select_consistent_statement_row,
+    western_date,
+)
 from ccas.parser.dates import (
     ROC_OFFSET,
-    parse_mmdd,
     parse_mmdd_loose,
     parse_slash_date,
     to_ad_year,
 )
+from ccas.parser.pages import StatementPage, StatementPages
+from ccas.parser.refund_utils import (
+    UBOT_CASHBACK_KEYWORDS,
+    is_refund_row,
+    parse_amount_cell,
+)
 from ccas.parser.registry import registry
-from ccas.parser.result import ParseResult, TransactionItem
+from ccas.parser.result import ParseResult, StatementBalance, TransactionItem
+from ccas.parser.transaction_rows import (
+    RowLayout,
+    TableRowColumns,
+    extract_legacy_text_transactions,
+    extract_transactions_table,
+    parse_integer_amount,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +72,16 @@ _RE_TOTAL_AMOUNT_EXACT = re.compile(r"本期應繳總額[：:]?\s*(?:NT\$?\s*)?(
 # minimum-due figure is never mistaken for the total payable.
 _RE_TOTAL_AMOUNT = re.compile(
     r"(?<!最低)(?:本期)?應繳[總金][額額][：:]?\s*(?:NT\$?\s*)?([\d,]+)"
+)
+_STATEMENT_AMOUNT = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)"
+_RE_STATEMENT_PREVIOUS = re.compile(
+    rf"^[ \t]*上期金額[ \t]+(?P<amount>[+\-−－]?{_STATEMENT_AMOUNT})[ \t]*$",
+    re.MULTILINE,
+)
+_RE_STATEMENT_PAYMENT = re.compile(
+    rf"^[ \t]*上期付款金額已收到[^\r\n]*?"
+    rf"(?<![\d/])(?P<amount>[+\-−－]?{_STATEMENT_AMOUNT})[ \t]*$",
+    re.MULTILINE,
 )
 
 # -- ROC date support --
@@ -97,8 +129,6 @@ _RE_UBOT_TXN_REAL = re.compile(
 
 # -- Transaction patterns --
 
-_TRANSACTION_HEADER_KEYWORDS = ("交易日", "金額")
-
 _RE_TRANSACTION_LINE = re.compile(
     r"(\d{2,4}/\d{1,2}/\d{1,2})\s+"  # trans_date
     r"(\d{2,4}/\d{1,2}/\d{1,2})\s+"  # posting_date
@@ -114,48 +144,131 @@ _RE_TRANSACTION_LINE_SIMPLE = re.compile(
     re.MULTILINE,
 )
 
-# Kept per-bank (not shared with SINOPAC) because the failure modes differ:
-# UBOT uses "現金回饋", "紅利折抵", "專案：想分調整..." which SINOPAC never emits.
-_CASHBACK_KEYWORDS = (
-    "現金回饋",
-    "回饋入帳",
-    "紅利折抵",
-    "抵扣",
-    "退款",
-    "退貨",
-    "退費",
-    "沖銷",
+_ROW_LAYOUT = RowLayout(
+    header_requirements=(("交易日", "金額"),),
+    row_shapes=(
+        TableRowColumns(
+            5, transaction_date=0, merchant=3, amount=4, posting_date=1, card_last4=2
+        ),
+        TableRowColumns(3, transaction_date=0, merchant=1, amount=2),
+    ),
+    amount_parser=parse_integer_amount,
+    refund_predicate=partial(is_refund_row, keywords=UBOT_CASHBACK_KEYWORDS),
+    table_refund_uses_amount_text=True,
+    full_text_pattern=_RE_TRANSACTION_LINE,
+    simple_text_pattern=_RE_TRANSACTION_LINE_SIMPLE,
+    table_date_warning="Skipping row with unparseable trans_date: %s",
+    table_short_warning="Skipping row with insufficient columns: %s",
+    table_unparseable_warning="Skipping unparseable transaction row: %s",
+    text_unparseable_warning="Skipping unparseable transaction line: %s",
 )
-_CASHBACK_LINE_PREFIXES = ("(-)", "－", "(−)")
 
 
-def _is_cashback_row(raw_line: str, merchant: str, amount: int) -> bool:
-    """Return True if the row represents a cashback / refund / adjustment."""
-    stripped = merchant.lstrip()
-    if stripped.startswith(_CASHBACK_KEYWORDS):
-        return True
-    if amount < 0:
-        return True
-    if raw_line.lstrip().startswith(_CASHBACK_LINE_PREFIXES):
-        return True
-    return False
+def _ubot_real_due_date(source: SummarySource) -> date | None:
+    match = _RE_UBOT_DUE_REAL.search(source.full_text)
+    if match is None:
+        return None
+    return date(
+        to_ad_year(int(match.group(1))),
+        int(match.group(2)),
+        int(match.group(3)),
+    )
 
 
-def _parse_date(raw: str, billing_year: int, billing_month_num: int = 0) -> date | None:
-    """Parse ``YYYY/MM/DD``, ROC ``YYY/MM/DD`` or ``M/D``; see ccas.parser.dates."""
-    return parse_slash_date(raw, billing_year, billing_month_num)
+_UBOT_DUE_DATE_EXTRACTORS = (
+    _ubot_real_due_date,
+    western_date(_RE_DUE_DATE),
+    roc_date(_RE_ROC_DUE_DATE),
+)
 
 
-def _parse_mmdd(raw: str, billing_year: int, billing_month_num: int = 0) -> date | None:
-    """Parse a zero-padded ``MM/DD``; see ccas.parser.dates.parse_mmdd."""
-    return parse_mmdd(raw, billing_year, billing_month_num)
+def _ubot_billing_month(source: SummarySource) -> str | None:
+    text = source.full_text
+    month_match = _RE_UBOT_MONTH_REAL.search(text)
+    close_match = _RE_UBOT_CLOSE_DATE.search(text)
+    if month_match and close_match:
+        month = int(month_match.group(1))
+        year = to_ad_year(int(close_match.group(1)))
+        return f"{year}-{month:02d}"
+
+    match = _RE_BILLING_MONTH.search(text)
+    if match:
+        return f"{match.group(1)}-{int(match.group(2)):02d}"
+    match = _RE_ROC_BILLING_MONTH.search(text)
+    if match:
+        year = int(match.group(1)) + _ROC_OFFSET
+        return f"{year}-{int(match.group(2)):02d}"
+
+    if close_match:
+        year = to_ad_year(int(close_match.group(1)))
+        month = int(close_match.group(2))
+        logger.warning(
+            "UBOT 帳單缺月份 marker，退化以利率列推導帳單月份：%d-%02d",
+            year,
+            month,
+        )
+        return f"{year}-{month:02d}"
+
+    if month_match:
+        due_date = first_value(_UBOT_DUE_DATE_EXTRACTORS, source)
+        if isinstance(due_date, DueDateValue):
+            due_date = due_date.value
+        if due_date is not None:
+            month = int(month_match.group(1))
+            billing_year = due_date.year - int(month > due_date.month)
+            return f"{billing_year}-{month:02d}"
+    return None
 
 
-def _parse_mmdd_loose(
-    raw: str, billing_year: int, billing_month_num: int = 0
-) -> date | None:
-    """Parse ``M/D`` or ``MM/DD`` loosely; see ccas.parser.dates."""
-    return parse_mmdd_loose(raw, billing_year, billing_month_num)
+def _extract_statement_balance(
+    text: str, billing_month: str
+) -> StatementBalance | None:
+    previous_rows = tuple(
+        (parse_amount_cell(match.group("amount")),)
+        for match in _RE_STATEMENT_PREVIOUS.finditer(text)
+    )
+    if not previous_rows:
+        logger.warning("UBOT %s 找不到摘要列", billing_month)
+        return None
+    previous_values = select_consistent_statement_row(
+        previous_rows, "UBOT", billing_month
+    )
+    if previous_values is None:
+        return None
+    previous = previous_values[0]
+    received = 0
+    for line in text.splitlines():
+        if "上期付款金額已收到" not in line:
+            continue
+        match = _RE_STATEMENT_PAYMENT.fullmatch(line)
+        if match is None:
+            logger.warning("UBOT %s 上期付款金額已收到列無法解析金額", billing_month)
+            return None
+        received += abs(parse_amount_cell(match.group("amount")))
+    return StatementBalance(
+        carried_balance=previous - received,
+        new_charges=None,
+    )
+
+
+def _ubot_zero_balance_precheck(source: SummarySource) -> None:
+    if "無需繳款" in source.full_text:
+        raise ParseError(
+            "zero-balance historical bill",
+            reason="UBOT 無需繳款零結帳單，略過",
+        )
+
+
+_SUMMARY_LAYOUT = SummaryLayout(
+    billing_month_extractors=(_ubot_billing_month,),
+    due_date_extractors=_UBOT_DUE_DATE_EXTRACTORS,
+    total_amount_extractors=(
+        amount(_RE_UBOT_TOTAL_REAL, amount_group="total"),
+        amount(_RE_TOTAL_AMOUNT_EXACT),
+        amount(_RE_TOTAL_AMOUNT),
+    ),
+    before_extract=_ubot_zero_balance_precheck,
+)
 
 
 class UbotV1Parser(BankParser):
@@ -164,47 +277,49 @@ class UbotV1Parser(BankParser):
     bank_code = "UBOT"
     version = "v1"
 
-    def can_parse(self, pdf_path: PdfInput) -> bool:
+    def can_parse(self, pages: StatementPages) -> bool:
         """Check if PDF is a UBOT credit card statement.
 
-        Scans text from all pages because newer UBOT layouts drop the legacy
-        ``聯邦銀行`` header from page 0 and only reveal card-product naming
-        on subsequent pages.
+        Scans all pages because newer UBOT layouts may omit the legacy header.
         """
         try:
-            with pdfplumber.open(pdf_path) as pdf:
-                if not pdf.pages:
-                    return False
-                text = "\n".join(page.extract_text() or "" for page in pdf.pages)
-                return self._identify(text)
-        except (OSError, PdfminerException):
-            logger.debug("Cannot open PDF: %s", pdf_path, exc_info=True)
+            if not pages:
+                return False
+            text = "\n".join(page.text() for page in pages)
+            return self._identify(text)
+        except Exception:
+            logger.debug(
+                "Cannot read statement pages: %s", pages.source_name, exc_info=True
+            )
             return False
 
-    def parse(self, pdf_path: PdfInput) -> ParseResult:
+    def parse(self, pages: StatementPages) -> ParseResult:
         """Parse UBOT statement PDF into structured result."""
-        with pdfplumber.open(pdf_path) as pdf:
-            pages = pdf.pages
-            full_text = "\n".join(page.extract_text() or "" for page in pages)
-            billing_month, total_amount, due_date = self._extract_summary(
-                pages, full_text=full_text
-            )
-            min_payment = self._extract_min_payment(full_text)
-            closing_date = self._extract_closing_date(full_text)
-            billing_year = int(billing_month.split("-")[0])
-            billing_month_num = int(billing_month.split("-")[1])
-            transactions = self._extract_transactions(
-                pages, billing_year, billing_month_num
-            )
+        source = SummarySource.from_pages(pages)
+        summary = extract_bill_summary(source, _SUMMARY_LAYOUT)
+        summary = replace(
+            summary,
+            min_payment=self._extract_min_payment(source.full_text),
+            closing_date=self._extract_closing_date(source.full_text),
+            statement_balance=_extract_statement_balance(
+                source.full_text, summary.billing_month
+            ),
+        )
+        billing_year = int(summary.billing_month.split("-")[0])
+        billing_month_num = int(summary.billing_month.split("-")[1])
+        transactions = self._extract_transactions(
+            pages, billing_year, billing_month_num
+        )
 
         return ParseResult(
             bank_code=self.bank_code,
-            billing_month=billing_month,
-            total_amount=total_amount,
-            min_payment=min_payment,
-            due_date=due_date,
-            closing_date=closing_date,
-            transactions=transactions,
+            billing_month=summary.billing_month,
+            total_amount=summary.total_amount,
+            min_payment=summary.min_payment,
+            due_date=summary.due_date,
+            closing_date=summary.closing_date,
+            transactions=tuple(transactions),
+            statement_balance=summary.statement_balance,
         )
 
     def _identify(self, text: str) -> bool:
@@ -217,95 +332,6 @@ class UbotV1Parser(BankParser):
             return True
         return all(kw in text for kw in _UBOT_KEYWORDS_REAL)
 
-    def _extract_summary(
-        self,
-        pages: list[pdfplumber.page.Page],
-        *,
-        full_text: str | None = None,
-    ) -> tuple[str, int, date]:
-        """Extract billing_month, total_amount, due_date from page text.
-
-        Raises:
-            ParseError: If any mandatory summary field is missing.
-        """
-        if full_text is None:
-            full_text = "\n".join(page.extract_text() or "" for page in pages)
-
-        # Zero-balance historical bills show "無需繳款" and have no due_date
-        # or amount; skip them as not-an-error (routed to parse_skipped by
-        # parser/job.py via the "zero-balance" reason tag).
-        if "無需繳款" in full_text:
-            raise ParseError(
-                "zero-balance historical bill",
-                reason="UBOT 無需繳款零結帳單，略過",
-            )
-
-        billing_month = self._extract_billing_month(full_text)
-        if billing_month is None:
-            raise ParseError("帳單摘要缺失", reason="找不到帳單月份")
-
-        due_date = self._extract_due_date(full_text)
-        if due_date is None:
-            raise ParseError("帳單摘要缺失", reason="找不到繳費截止日")
-
-        total_amount = self._extract_total_amount(full_text)
-        if total_amount is None:
-            raise ParseError("帳單摘要缺失", reason="找不到應繳總額")
-
-        return billing_month, total_amount, due_date
-
-    def _extract_billing_month(self, text: str) -> str | None:
-        """Extract billing month from text.
-
-        Real UBOT PDFs encode the month as ``為您XX月份`` with the year derived
-        from the ROC year in the interest-rate row (``115/01/27 2.1% 起``),
-        which is also the closing date. If that row is absent, use the due-date
-        year, adjusting for a December bill due in January. Legacy
-        ``YYYY年MM月份`` / ``ROC年MM月`` patterns remain supported.
-        """
-        month_match = _RE_UBOT_MONTH_REAL.search(text)
-        close_match = _RE_UBOT_CLOSE_DATE.search(text)
-        if month_match and close_match:
-            month = int(month_match.group(1))
-            roc_year = int(close_match.group(1))
-            ad_year = to_ad_year(roc_year)
-            return f"{ad_year}-{month:02d}"
-
-        match = _RE_BILLING_MONTH.search(text)
-        if match:
-            return f"{match.group(1)}-{int(match.group(2)):02d}"
-        match = _RE_ROC_BILLING_MONTH.search(text)
-        if match:
-            roc_year = int(match.group(1))
-            month = int(match.group(2))
-            ad_year = roc_year + _ROC_OFFSET
-            return f"{ad_year}-{month:02d}"
-
-        if close_match:
-            # Degraded path: every month marker is missing (layout drift) but
-            # the rate row is present. Derive the billing month from its ROC
-            # year and month rather than failing with "找不到帳單月份".
-            roc_year = int(close_match.group(1))
-            month = int(close_match.group(2))
-            ad_year = to_ad_year(roc_year)
-            logger.warning(
-                "UBOT 帳單缺月份 marker，退化以利率列推導帳單月份：%d-%02d",
-                ad_year,
-                month,
-            )
-            return f"{ad_year}-{month:02d}"
-
-        if month_match:
-            # Newer layouts expose only the month number in the header. When
-            # the rate row is missing, the auto-debit date still anchors the
-            # year (except for December bills due the following January).
-            due_date = self._extract_due_date(text)
-            if due_date is not None:
-                month = int(month_match.group(1))
-                billing_year = due_date.year - int(month > due_date.month)
-                return f"{billing_year}-{month:02d}"
-        return None
-
     def _extract_closing_date(self, text: str) -> date | None:
         """Extract the date immediately following the real UBOT due-date row."""
         match = _RE_UBOT_CLOSING_DATE_REAL.search(text)
@@ -316,51 +342,6 @@ class UbotV1Parser(BankParser):
         if not 50 <= roc_year < 200:
             return None
         return parse_slash_date(raw_date, billing_year=0)
-
-    def _extract_due_date(self, text: str) -> date | None:
-        """Extract due date from text.
-
-        Real UBOT PDFs use an unlabeled anchor ``ROC/MM/DD 已申請自動轉帳``.
-        Falls back to the legacy labelled ``繳[費款]截止日：`` patterns.
-        """
-        match = _RE_UBOT_DUE_REAL.search(text)
-        if match:
-            roc_year = int(match.group(1))
-            ad_year = to_ad_year(roc_year)
-            return date(ad_year, int(match.group(2)), int(match.group(3)))
-
-        match = _RE_DUE_DATE.search(text)
-        if match:
-            return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
-        match = _RE_ROC_DUE_DATE.search(text)
-        if match:
-            roc_year = int(match.group(1))
-            if roc_year < 200:
-                return date(
-                    roc_year + _ROC_OFFSET,
-                    int(match.group(2)),
-                    int(match.group(3)),
-                )
-        return None
-
-    def _extract_total_amount(self, text: str) -> int | None:
-        """Extract total payable amount from text.
-
-        Prefers the real-PDF ``優惠注意事項`` anchor row (first column is the
-        current total), falling back to the legacy labelled pattern.
-        """
-        match = _RE_UBOT_TOTAL_REAL.search(text)
-        if match:
-            return int(match.group("total").replace(",", ""))
-
-        match = _RE_TOTAL_AMOUNT_EXACT.search(text)
-        if match:
-            return int(match.group(1).replace(",", ""))
-
-        match = _RE_TOTAL_AMOUNT.search(text)
-        if not match:
-            return None
-        return int(match.group(1).replace(",", ""))
 
     def _extract_min_payment(self, text: str) -> int | None:
         """Extract UBOT's unlabelled minimum payment from the page-1 header row."""
@@ -389,7 +370,7 @@ class UbotV1Parser(BankParser):
 
     def _extract_transactions(
         self,
-        pages: list[pdfplumber.page.Page],
+        pages: Sequence[StatementPage],
         billing_year: int,
         billing_month_num: int = 0,
     ) -> tuple[TransactionItem, ...]:
@@ -397,7 +378,9 @@ class UbotV1Parser(BankParser):
 
         Tries table extraction first, then text line parsing.
         """
-        items = _extract_transactions_table(pages, billing_year, billing_month_num)
+        items = extract_transactions_table(
+            pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
+        )
         if items:
             return tuple(items)
 
@@ -405,118 +388,17 @@ class UbotV1Parser(BankParser):
         if items:
             return tuple(items)
 
-        items = _extract_transactions_text(pages, billing_year, billing_month_num)
+        items = extract_legacy_text_transactions(
+            pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
+        )
         return tuple(items)
-
-
-# -- Table extraction helpers --
-
-
-def _extract_transactions_table(
-    pages: list[pdfplumber.page.Page],
-    billing_year: int,
-    billing_month_num: int = 0,
-) -> list[TransactionItem]:
-    """Extract transactions from tables."""
-    items: list[TransactionItem] = []
-    for page in pages:
-        for table in page.extract_tables():
-            if not _is_transaction_table(table):
-                continue
-            for row in table[1:]:
-                item = _parse_transaction_row(row, billing_year, billing_month_num)
-                if item is not None:
-                    items.append(item)
-    return items
-
-
-def _is_transaction_table(table: list[list[str | None]]) -> bool:
-    """Return True if the table header contains transaction keywords."""
-    if not table:
-        return False
-    header = [str(cell or "") for cell in table[0]]
-    header_text = " ".join(header)
-    return all(kw in header_text for kw in _TRANSACTION_HEADER_KEYWORDS)
-
-
-def _parse_transaction_row(
-    row: list[str | None],
-    year: int,
-    billing_month_num: int = 0,
-) -> TransactionItem | None:
-    """Parse a single table row into a TransactionItem.
-
-    Expected columns: [trans_date (MM/DD), posting_date (MM/DD), card_last4,
-    merchant, amount]. Falls back to [trans_date, merchant, amount] for
-    3-column tables.
-    """
-    try:
-        cells = [str(cell or "").strip() for cell in row]
-        if len(cells) >= 5:
-            raw_trans_date = cells[0]
-            raw_posting_date = cells[1]
-            raw_card_last4 = cells[2]
-            merchant = cells[3]
-            raw_amount = cells[4]
-
-            trans_date = _parse_mmdd(raw_trans_date, year, billing_month_num)
-            if trans_date is None:
-                trans_date = _parse_date(raw_trans_date, year, billing_month_num)
-            if trans_date is None:
-                logger.warning("Skipping row with unparseable trans_date: %s", cells)
-                return None
-
-            amount = int(raw_amount.replace(",", ""))
-            # 回饋 / 退款 / 沖銷：保留為負數明細（R26），與 real/text 路徑一致。
-            if _is_cashback_row(raw_amount, merchant, amount):
-                amount = -abs(amount)
-            posting_date = _parse_mmdd(raw_posting_date, year, billing_month_num)
-            if posting_date is None:
-                posting_date = _parse_date(raw_posting_date, year, billing_month_num)
-            is_valid_card = raw_card_last4.isdigit() and len(raw_card_last4) == 4
-            card_last4 = raw_card_last4 if is_valid_card else None
-
-            return TransactionItem(
-                trans_date=trans_date,
-                merchant=merchant,
-                amount=amount,
-                posting_date=posting_date,
-                card_last4=card_last4,
-            )
-        if len(cells) >= 3:
-            raw_trans_date = cells[0]
-            merchant = cells[1]
-            raw_amount = cells[2]
-
-            trans_date = _parse_mmdd(raw_trans_date, year, billing_month_num)
-            if trans_date is None:
-                trans_date = _parse_date(raw_trans_date, year, billing_month_num)
-            if trans_date is None:
-                logger.warning("Skipping row with unparseable trans_date: %s", cells)
-                return None
-
-            amount = int(raw_amount.replace(",", ""))
-            # 回饋 / 退款 / 沖銷：保留為負數明細（R26），與 real/text 路徑一致。
-            if _is_cashback_row(raw_amount, merchant, amount):
-                amount = -abs(amount)
-            return TransactionItem(
-                trans_date=trans_date,
-                merchant=merchant,
-                amount=amount,
-            )
-
-        logger.warning("Skipping row with insufficient columns: %s", cells)
-        return None
-    except (ValueError, IndexError):
-        logger.warning("Skipping unparseable transaction row: %s", row)
-        return None
 
 
 # -- Real UBOT text extraction (unlabeled grid layout) --
 
 
 def _extract_transactions_real(
-    pages: list[pdfplumber.page.Page],
+    pages: Sequence[StatementPage],
     billing_year: int,
     billing_month_num: int = 0,
 ) -> list[TransactionItem]:
@@ -530,7 +412,7 @@ def _extract_transactions_real(
     """
     items: list[TransactionItem] = []
     for page in pages:
-        text = page.extract_text() or ""
+        text = page.text() or ""
         current_card: str | None = None
         for raw_line in text.split("\n"):
             line = raw_line.rstrip()
@@ -563,10 +445,8 @@ def _parse_ubot_real_transaction(
 ) -> TransactionItem | None:
     """Build a TransactionItem from a real-format UBOT regex match."""
     try:
-        trans_date = _parse_mmdd_loose(match.group(1), billing_year, billing_month_num)
-        posting_date = _parse_mmdd_loose(
-            match.group(2), billing_year, billing_month_num
-        )
+        trans_date = parse_mmdd_loose(match.group(1), billing_year, billing_month_num)
+        posting_date = parse_mmdd_loose(match.group(2), billing_year, billing_month_num)
         merchant = match.group(3).strip()
         amount = int(match.group(4).replace(",", ""))
     except (ValueError, IndexError):
@@ -577,7 +457,7 @@ def _parse_ubot_real_transaction(
         return None
 
     # 回饋 / 退款 / 沖銷：保留為負數明細（利於對帳），而非整筆丟棄（R26）。
-    if _is_cashback_row(match.group(0), merchant, amount):
+    if is_refund_row(match.group(0), merchant, amount, keywords=UBOT_CASHBACK_KEYWORDS):
         amount = -abs(amount)
 
     return TransactionItem(
@@ -587,97 +467,6 @@ def _parse_ubot_real_transaction(
         posting_date=posting_date,
         card_last4=card_last4,
     )
-
-
-# -- Text line extraction helpers --
-
-
-def _extract_transactions_text(
-    pages: list[pdfplumber.page.Page],
-    billing_year: int,
-    billing_month_num: int = 0,
-) -> list[TransactionItem]:
-    """Extract transactions from text lines.
-
-    Tries full format (date date merchant amount) across all pages first,
-    then falls back to simple format (date merchant amount) if none found.
-    """
-    items: list[TransactionItem] = []
-    for page in pages:
-        text = page.extract_text() or ""
-        for match in _RE_TRANSACTION_LINE.finditer(text):
-            item = _parse_text_transaction(match, billing_year, billing_month_num)
-            if item is not None:
-                items.append(item)
-
-    if not items:
-        for page in pages:
-            text = page.extract_text() or ""
-            for match in _RE_TRANSACTION_LINE_SIMPLE.finditer(text):
-                item = _parse_simple_text_transaction(
-                    match, billing_year, billing_month_num
-                )
-                if item is not None:
-                    items.append(item)
-    return items
-
-
-def _parse_text_transaction(
-    match: re.Match[str],
-    billing_year: int,
-    billing_month_num: int = 0,
-) -> TransactionItem | None:
-    """Parse a full-format text transaction line."""
-    try:
-        trans_date = _parse_date(match.group(1), billing_year, billing_month_num)
-        posting_date = _parse_date(match.group(2), billing_year, billing_month_num)
-        merchant = match.group(3).strip()
-        amount = int(match.group(4).replace(",", ""))
-
-        if trans_date is None:
-            return None
-
-        # 回饋 / 退款 / 沖銷：保留為負數明細（R26），與 real-format 路徑一致。
-        if _is_cashback_row(match.group(0), merchant, amount):
-            amount = -abs(amount)
-
-        return TransactionItem(
-            trans_date=trans_date,
-            merchant=merchant,
-            amount=amount,
-            posting_date=posting_date,
-        )
-    except (ValueError, IndexError):
-        logger.warning("Skipping unparseable transaction line: %s", match.group(0))
-        return None
-
-
-def _parse_simple_text_transaction(
-    match: re.Match[str],
-    billing_year: int,
-    billing_month_num: int = 0,
-) -> TransactionItem | None:
-    """Parse a simple-format text transaction line."""
-    try:
-        trans_date = _parse_date(match.group(1), billing_year, billing_month_num)
-        merchant = match.group(2).strip()
-        amount = int(match.group(3).replace(",", ""))
-
-        if trans_date is None:
-            return None
-
-        # 回饋 / 退款 / 沖銷：保留為負數明細（R26），與 real-format 路徑一致。
-        if _is_cashback_row(match.group(0), merchant, amount):
-            amount = -abs(amount)
-
-        return TransactionItem(
-            trans_date=trans_date,
-            merchant=merchant,
-            amount=amount,
-        )
-    except (ValueError, IndexError):
-        logger.warning("Skipping unparseable transaction line: %s", match.group(0))
-        return None
 
 
 # Module-level registration

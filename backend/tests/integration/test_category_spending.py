@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ccas.bot.queries import fetch_category_summary
 from ccas.constants import DEFAULT_CATEGORY
 from ccas.services.category_spending import category_totals, category_totals_by_month
+from ccas.shared.payment_rows import TransactionKind
 from ccas.storage.models import BankConfig, Bill, Transaction
 from tests.integration.conftest import auth_headers
 
@@ -193,6 +194,7 @@ async def test_payment_rows_are_excluded_from_category_sum_queries(
                 trans_date=date(2026, 3, 5),
                 merchant="本行自動扣繳",
                 amount=-30,
+                kind=TransactionKind.PAYMENT,
                 category="餐飲",
             ),
         ]

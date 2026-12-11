@@ -16,6 +16,7 @@ from datetime import date
 from PIL import Image
 
 from ccas.parser.base import PdfInput
+from ccas.parser.pages import open_statement_pages
 from ccas.parser.result import ParseResult, finalize_parse_result
 
 logger = logging.getLogger(__name__)
@@ -96,11 +97,9 @@ def extract_text_from_pdf(
         return ""
 
     try:
-        import pdfplumber
-
-        with pdfplumber.open(pdf_path) as pdf:
+        with open_statement_pages(pdf_path) as pages:
             page_texts: list[str] = []
-            for page_number, page in enumerate(pdf.pages, start=1):
+            for page_number, page in enumerate(pages, start=1):
                 try:
                     image = page.to_image(resolution=resolution).original
                     text = extract_text_from_image(image, lang=lang, config="--psm 3")
@@ -108,7 +107,7 @@ def extract_text_from_pdf(
                     logger.warning(
                         "整頁 OCR 失敗: page=%d pdf=%s",
                         page_number,
-                        pdf_path.name,
+                        pages.source_name,
                         exc_info=True,
                     )
                     continue

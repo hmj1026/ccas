@@ -14,10 +14,11 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from ccas.ingestor.staging import resolve_staged_path
-from ccas.parser.base import BankParser, ParseError, PdfInput
+from ccas.parser.base import BankParser, ParseError
 from ccas.parser.job import run_parse_job
+from ccas.parser.pages import StatementPages
 from ccas.parser.registry import _ParserRegistry
-from ccas.parser.result import ParseResult, TransactionItem
+from ccas.parser.result import ParseResult, StatementBalance, TransactionItem
 from ccas.storage.models import (
     BankConfig,
     Base,
@@ -26,6 +27,8 @@ from ccas.storage.models import (
     Transaction,
 )
 from tests.integration.conftest import fail_first_commit
+
+from .conftest import _minimal_pdf_bytes
 
 os.environ.setdefault("TELEGRAM_BOT_TOKEN", "test")
 os.environ.setdefault("TELEGRAM_CHAT_ID", "12345")
@@ -40,15 +43,19 @@ class FakeSuccessParser(BankParser):
     bank_code = "CTBC"
     version = "v1"
 
-    def can_parse(self, pdf_path: PdfInput) -> bool:
+    def can_parse(self, pages: StatementPages) -> bool:
         return True
 
-    def parse(self, pdf_path: PdfInput) -> ParseResult:
+    def parse(self, pages: StatementPages) -> ParseResult:
         return ParseResult(
             bank_code="CTBC",
             billing_month="2026-03",
             total_amount=5000,
             due_date=date(2026, 4, 15),
+            statement_balance=StatementBalance(
+                carried_balance=4500,
+                new_charges=500,
+            ),
             transactions=(
                 TransactionItem(
                     trans_date=date(2026, 3, 1),
@@ -71,10 +78,10 @@ class FakeFailParser(BankParser):
     bank_code = "ESUN"
     version = "v1"
 
-    def can_parse(self, pdf_path: PdfInput) -> bool:
+    def can_parse(self, pages: StatementPages) -> bool:
         return False
 
-    def parse(self, pdf_path: PdfInput) -> ParseResult:
+    def parse(self, pages: StatementPages) -> ParseResult:
         raise ParseError("不應被呼叫")
 
 
@@ -84,10 +91,10 @@ class FakeCanParseButFailParser(BankParser):
     bank_code = "ESUN"
     version = "v2"
 
-    def can_parse(self, pdf_path: PdfInput) -> bool:
+    def can_parse(self, pages: StatementPages) -> bool:
         return True
 
-    def parse(self, pdf_path: PdfInput) -> ParseResult:
+    def parse(self, pages: StatementPages) -> ParseResult:
         raise ParseError("格式不支援")
 
 
@@ -164,7 +171,7 @@ class TestSuccessfulParse:
                     _resolved_test_path("/tmp/ctbc.pdf", str(staging_root))
                 )
                 staged_pdf.parent.mkdir(parents=True, exist_ok=True)
-                staged_pdf.write_bytes(b"%PDF-1.7 synthetic parser fixture")
+                staged_pdf.write_bytes(_minimal_pdf_bytes())
                 summary = await run_parse_job(session)
 
             assert summary.parsed_count == 1

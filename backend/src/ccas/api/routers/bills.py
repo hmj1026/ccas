@@ -8,6 +8,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from ccas.api.agent_route import AgentQueryRoute
 from ccas.api.deps import PaginationParams
@@ -47,6 +48,7 @@ def _bill_read_to_bill_item(bill: BillRead) -> BillItem:
         billing_month=bill.billing_month,
         total_amount=bill.total_amount,
         min_payment=bill.min_payment,
+        foreign_balances=list(bill.foreign_balances),
         closing_date=bill.closing_date,
         due_date=bill.due_date,
         is_paid=bill.is_paid,
@@ -146,7 +148,7 @@ async def update_bill(
 
     bill.is_paid = body.is_paid
     await session.commit()
-    await session.refresh(bill)
+    bill = await _get_bill_or_404(session, bill_id)
 
     native_bill = BillRead.from_bill(
         bill,
@@ -282,7 +284,11 @@ async def _get_bill_or_404(session: AsyncSession, bill_id: int) -> Bill:
     Raises:
         HTTPException: 404 if no bill with the given ID exists.
     """
-    stmt = select(Bill).where(Bill.id == bill_id)
+    stmt = (
+        select(Bill)
+        .options(selectinload(Bill.foreign_balances))
+        .where(Bill.id == bill_id)
+    )
     result = await session.execute(stmt)
     bill = result.scalar_one_or_none()
     if bill is None:

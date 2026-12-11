@@ -29,14 +29,17 @@ from ccas.api.schemas import (
     ReminderTestResult,
 )
 from ccas.config import get_settings
-from ccas.messaging import render_due_reminder, send_message
+from ccas.messaging import send_message
 from ccas.services.payment_reminders import (
     DEFAULT_CHANNEL,
     DEFAULT_DAYS_BEFORE,
     MAX_DAYS_BEFORE,
     TEST_BANNER_KIND,
     TEST_BANNER_TTL,
+    build_due_reminder,
+    load_bill_for_reminder,
     record_banner,
+    render_reminder_message,
 )
 from ccas.storage.database import get_db_session
 from ccas.storage.models import (
@@ -133,7 +136,7 @@ async def list_reminder_settings(
 
 
 async def _get_bill_or_404(session: AsyncSession, bill_id: int) -> Bill:
-    bill = await session.get(Bill, bill_id)
+    bill = await load_bill_for_reminder(session, bill_id)
     if bill is None:
         raise HTTPException(status_code=404, detail=f"找不到帳單 #{bill_id}")
     return bill
@@ -251,10 +254,8 @@ async def _push_test_telegram(session: AsyncSession, bill: Bill) -> tuple[bool, 
     bank_names = await fetch_bank_names(session)
     bank_name = bank_names.get(bill.bank_code, bill.bank_code)
     try:
-        # 測試推播不是通知投遞事件（不認領、不去重），直接送出。
-        text = "[測試] " + render_due_reminder(
-            bank_name, bill.total_amount, bill.due_date, bill.id, 3
-        )
+        reminder = build_due_reminder(bill, 3)
+        text = render_reminder_message(reminder, bank_name, is_test=True)
         await send_message(
             settings.telegram_bot_token.get_secret_value(),
             settings.telegram_chat_id,

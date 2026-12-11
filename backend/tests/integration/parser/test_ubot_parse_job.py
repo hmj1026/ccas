@@ -14,8 +14,9 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from ccas.parser.base import BankParser, PdfInput
+from ccas.parser.base import BankParser
 from ccas.parser.job import run_parse_job
+from ccas.parser.pages import StatementPages
 from ccas.parser.registry import _ParserRegistry
 from ccas.parser.result import ParseResult, TransactionItem
 from ccas.storage.models import (
@@ -37,10 +38,10 @@ class FakeUbotParser(BankParser):
     bank_code = "UBOT"
     version = "v1"
 
-    def can_parse(self, pdf_path: PdfInput) -> bool:
+    def can_parse(self, pages: StatementPages) -> bool:
         return True
 
-    def parse(self, pdf_path: PdfInput) -> ParseResult:
+    def parse(self, pages: StatementPages) -> ParseResult:
         return ParseResult(
             bank_code="UBOT",
             billing_month="2026-03",

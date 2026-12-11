@@ -11,28 +11,46 @@ from __future__ import annotations
 import logging
 import math
 import re
+from collections.abc import Sequence
+from dataclasses import replace
 from datetime import date, timedelta
 
-import pdfplumber
-import pdfplumber.page
 from PIL import Image
 
 from ccas.parser.banks.ctbc.ocr_postprocess import normalize_ocr_merchant
-from ccas.parser.base import BankParser, ParseError, PdfInput
+from ccas.parser.base import BankParser
+from ccas.parser.bill_summary import (
+    DueDateValue,
+    SummaryLayout,
+    SummarySource,
+    extract_bill_summary,
+    select_consistent_statement_row,
+)
 from ccas.parser.dates import (
     ROC_OFFSET,
     parse_labelled_closing_date,
-    parse_mmdd,
     parse_slash_date,
 )
 from ccas.parser.ocr import extract_text_from_image, is_ocr_available
+from ccas.parser.pages import StatementPage, StatementPages
 from ccas.parser.refund_utils import (
     is_refund_merchant,
     parse_amount_cell,
     parse_optional_amount,
 )
 from ccas.parser.registry import registry
-from ccas.parser.result import ParseResult, TransactionItem
+from ccas.parser.result import (
+    ParseResult,
+    QualityFinding,
+    StatementBalance,
+    TransactionItem,
+)
+from ccas.parser.transaction_rows import (
+    UNREADABLE_MERCHANT_PLACEHOLDER,
+    RowLayout,
+    TableRowColumns,
+    extract_transactions_table,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -40,14 +58,12 @@ logger = logging.getLogger(__name__)
 
 _CTBC_KEYWORDS = ("中國信託", "信用卡")
 _CTBC_URL_MARKER = "ctbc.tw"
-_UNREADABLE_MERCHANT_PLACEHOLDER = "商家名稱無法辨識"
 
 # -- Labeled format (synthetic test PDFs) --
 
 _RE_DUE_DATE = re.compile(r"繳費截止日[：:]\s*(\d{4})/(\d{2})/(\d{2})")
 _RE_TOTAL_AMOUNT = re.compile(r"本期應繳總額[：:]\s*NT\$\s*([\d,]+)")
 _RE_BILLING_MONTH = re.compile(r"帳單月份[：:]\s*(\d{4})年(\d{2})月")
-_TRANSACTION_HEADER_KEYWORDS = ("交易日", "金額")
 
 # -- ROC format (real CTBC PDFs) --
 
@@ -60,6 +76,17 @@ _RE_SUMMARY_ROW_CLOSING_DATE = re.compile(
     r"(?:\d[\d,]*[ \t]+){5}\+(?P<total>\d[\d,]*)[ \t]*$",
     re.MULTILINE,
 )
+_STATEMENT_AMOUNT = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)"
+_RE_STATEMENT_BALANCE = re.compile(
+    r"^[ \t]*\d{3}/\d{2}/\d{2}[ \t]+"
+    rf"(?P<previous>[+\-−－]?{_STATEMENT_AMOUNT})[ \t]+"
+    rf"(?P<new>[+\-−－]?{_STATEMENT_AMOUNT})[ \t]+"
+    rf"(?P<interest>[+\-−－]?{_STATEMENT_AMOUNT})[ \t]+"
+    rf"(?P<paid>[+\-−－]?{_STATEMENT_AMOUNT})[ \t]+"
+    rf"(?P<refund>[+\-−－]?{_STATEMENT_AMOUNT})[ \t]+"
+    rf"\+?(?P<total>[+\-−－]?{_STATEMENT_AMOUNT})[ \t]*$",
+    re.MULTILINE,
+)
 _RE_PAGE1_MINIMUM_TOTAL_RATE = re.compile(
     r"^\([ \t]*\)[ \t]+(?P<total>\d[\d,]*)[ \t]+[\d.]+%[ \t]*$",
     re.MULTILINE,
@@ -70,11 +97,19 @@ _RE_LAST_PAGE_MINIMUM_PAIR = re.compile(
     r"\$[ \t]*(?P<minimum>\d[\d,]*)[ \t]*\([ \t]*\)"
 )
 _RE_TRANSACTION_LINE_ROC = re.compile(
-    r"(?P<trans_date>\d{3}/\d{2}/\d{2})\s+"
-    r"(?P<posting_date>\d{3}/\d{2}/\d{2})\s+"
-    r"(?:(?P<description>.*?)\s+)?"
-    r"(?P<amount>[\d,]+)\s+(?P<card_last4>\d{4})\s+"
-    r"(?P<currency>[A-Z]{2,4})"
+    r"(?P<trans_date>\d{3}/\d{2}/\d{2})[ \t]+"
+    r"(?P<posting_date>\d{3}/\d{2}/\d{2})[ \t]+"
+    r"(?:(?P<description>.+?)[ \t]+)??"
+    r"(?P<amount>-?[\d,]+)"
+    r"(?:[ \t]+(?P<card_last4>\d{4})"
+    r"(?:[ \t]+(?P<currency>[A-Z]{2,4})"
+    r"(?:[ \t]+[A-Z]{3}(?:[ \t]+-?[\d,]+(?:\.\d+)?)?)?"
+    r"(?:[ \t]+[^\n]*)?)?)?"
+    r"[ \t]*$",
+    re.MULTILINE,
+)
+_RE_TWO_ROC_DATES_LINE = re.compile(
+    r"^[ \t]*\d{3}/\d{2}/\d{2}[ \t]+\d{3}/\d{2}/\d{2}(?=$|[ \t])"
 )
 
 # Garbled font detection: PDFs with embedded/non-unicode fonts produce (cid:N) tokens
@@ -111,6 +146,27 @@ def _extract_closing_date(
         if closing_date is not None:
             return closing_date
     return None
+
+
+def _extract_statement_balance(
+    text: str, billing_month: str
+) -> StatementBalance | None:
+    rows = tuple(
+        tuple(parse_amount_cell(value) for value in match.groups())
+        for match in _RE_STATEMENT_BALANCE.finditer(text)
+    )
+    if not rows:
+        logger.warning("CTBC %s 找不到摘要列", billing_month)
+        return None
+    values = select_consistent_statement_row(rows, "CTBC", billing_month)
+    if values is None:
+        return None
+    previous, new, interest, paid, refund_adjustment, _total = values
+    return StatementBalance(
+        carried_balance=previous - paid,
+        new_charges=new - refund_adjustment,
+        other_charges=interest,
+    )
 
 
 def _extract_min_payment(
@@ -162,7 +218,7 @@ def _is_garbled(text: str) -> bool:
     return len(_RE_CID.findall(text)) > 5
 
 
-def _ocr_page_full(page: pdfplumber.page.Page) -> str:
+def _ocr_page_full(page: StatementPage) -> str:
     """OCR an entire page for identification / full-text extraction.
 
     Uses --psm 3 (auto page layout) at 300 dpi to handle older PDFs
@@ -201,7 +257,20 @@ def _is_non_transaction_merchant(merchant: str) -> bool:
 def _normalize_merchant_or_placeholder(merchant: str) -> str:
     """Normalize a merchant name and replace blank results with a placeholder."""
     normalized = normalize_ocr_merchant(merchant)
-    return normalized if normalized.strip() else _UNREADABLE_MERCHANT_PLACEHOLDER
+    return normalized if normalized.strip() else UNREADABLE_MERCHANT_PLACEHOLDER
+
+
+_ROW_LAYOUT = RowLayout(
+    header_requirements=(("交易日", "金額"),),
+    row_shapes=(
+        TableRowColumns(
+            5, transaction_date=0, merchant=3, amount=4, posting_date=1, card_last4=2
+        ),
+    ),
+    amount_parser=parse_amount_cell,
+    table_date_fallback=False,
+    merchant_transform=_normalize_merchant_or_placeholder,
+)
 
 
 def _roc_to_date(roc_year: int, month: int, day: int) -> date:
@@ -215,51 +284,58 @@ class CtbcV1Parser(BankParser):
     bank_code = "CTBC"
     version = "v1"
 
-    def can_parse(self, pdf_path: PdfInput) -> bool:
+    def can_parse(self, pages: StatementPages) -> bool:
         """Check if PDF is a CTBC credit card statement."""
         try:
-            with pdfplumber.open(pdf_path) as pdf:
-                if not pdf.pages:
-                    return False
-                page = pdf.pages[0]
-                text = page.extract_text() or ""
-                if self._identify(text):
-                    return True
-                # Fallback: OCR page 1 for PDFs with garbled/embedded font encoding
-                if is_ocr_available():
-                    ocr_text = _ocr_page_full(page)
-                    return self._identify(ocr_text)
+            if not pages:
                 return False
+            page = pages[0]
+            text = page.text()
+            if self._identify(text):
+                return True
+            # Fallback: OCR page 1 for PDFs with garbled/embedded font encoding.
+            if is_ocr_available():
+                return self._identify(_ocr_page_full(page))
+            return False
         except Exception:
-            logger.debug("無法開啟 PDF: %s", pdf_path, exc_info=True)
+            logger.debug("無法讀取帳單頁面: %s", pages.source_name, exc_info=True)
             return False
 
-    def parse(self, pdf_path: PdfInput) -> ParseResult:
+    def parse(self, pages: StatementPages) -> ParseResult:
         """Parse CTBC statement PDF into structured result."""
-        with pdfplumber.open(pdf_path) as pdf:
-            pages = pdf.pages
-            summary_text = "\n".join(page.extract_text() or "" for page in pages)
-            billing_month, total_amount, due_date, due_date_estimated = (
-                self._extract_summary(pages, full_text=summary_text)
+        summary_text = "\n".join(page.text() for page in pages)
+        first_page_text = pages[0].text()
+        last_page_text = pages[-1].text()
+        source = SummarySource(summary_text, first_page_text, last_page_text)
+        if _is_garbled(source.full_text):
+            logger.info("偵測到亂碼字型，改用 OCR 全頁解析")
+            source = SummarySource(
+                full_text="\n".join(_ocr_page_full(page) for page in pages),
+                first_page_text=_ocr_page_full(pages[0]) if pages else "",
+                last_page_text=_ocr_page_full(pages[-1]) if pages else "",
             )
-            billing_year = int(billing_month.split("-")[0])
-            billing_month_num = int(billing_month.split("-")[1])
-            first_page_text = pages[0].extract_text() or ""
-            last_page_text = pages[-1].extract_text() or ""
-            min_payment = _extract_min_payment(
-                first_page_text, last_page_text, total_amount
-            )
-            transactions = self._extract_transactions(
-                pages, billing_year, billing_month_num
-            )
+        summary = extract_bill_summary(source, _SUMMARY_LAYOUT)
+        billing_year = int(summary.billing_month.split("-")[0])
+        billing_month_num = int(summary.billing_month.split("-")[1])
+        min_payment = _extract_min_payment(
+            first_page_text, last_page_text, summary.total_amount
+        )
+        summary = replace(
+            summary,
+            min_payment=min_payment,
+            closing_date=_extract_closing_date(
+                summary_text, summary.total_amount, billing_year
+            ),
+            statement_balance=_extract_statement_balance(
+                source.full_text, summary.billing_month
+            ),
+        )
+        transactions = self._extract_transactions(
+            pages, billing_year, billing_month_num
+        )
 
         unreadable_merchant_count = sum(
-            item.merchant == _UNREADABLE_MERCHANT_PLACEHOLDER for item in transactions
-        )
-        review_reasons = (
-            (f"CTBC 有 {unreadable_merchant_count} 筆交易的商家名稱無法辨識",)
-            if unreadable_merchant_count
-            else ()
+            item.merchant == UNREADABLE_MERCHANT_PLACEHOLDER for item in transactions
         )
         if unreadable_merchant_count:
             logger.warning(
@@ -270,18 +346,28 @@ class CtbcV1Parser(BankParser):
             )
         return ParseResult(
             bank_code=self.bank_code,
-            billing_month=billing_month,
-            total_amount=total_amount,
-            due_date=due_date,
-            transactions=transactions,
-            due_date_estimated=due_date_estimated,
-            min_payment=min_payment,
-            closing_date=_extract_closing_date(
-                summary_text, total_amount, billing_year
+            billing_month=summary.billing_month,
+            total_amount=summary.total_amount,
+            due_date=summary.due_date,
+            transactions=tuple(transactions),
+            due_date_estimated=summary.due_date_estimated,
+            min_payment=summary.min_payment,
+            closing_date=summary.closing_date,
+            statement_balance=summary.statement_balance,
+        )
+
+    def quality_checks(self, result: ParseResult) -> tuple[QualityFinding, ...]:
+        unreadable_merchant_count = sum(
+            item.merchant == UNREADABLE_MERCHANT_PLACEHOLDER
+            for item in result.transactions
+        )
+        if not unreadable_merchant_count:
+            return ()
+        return (
+            QualityFinding(
+                f"CTBC 有 {unreadable_merchant_count} 筆交易的商家名稱無法辨識",
+                blocking=False,
             ),
-            needs_review=bool(review_reasons),
-            review_reasons=review_reasons,
-            non_blocking_review_reasons=review_reasons,
         )
 
     def _identify(self, text: str) -> bool:
@@ -299,71 +385,9 @@ class CtbcV1Parser(BankParser):
         has_roc_header = _RE_BILLING_LINE_ROC.search(text) is not None
         return has_keywords or has_roc_header
 
-    def _extract_summary(
-        self, pages: list[pdfplumber.page.Page], *, full_text: str | None = None
-    ) -> tuple[str, int, date, bool]:
-        """Extract billing_month, total_amount, due_date, due_date_estimated.
-
-        Tries ROC format first (real PDFs), then labeled format (test PDFs).
-        ``due_date_estimated`` is ``True`` only when the due date had to be
-        estimated via the page-1 day-28 fallback (CTBC 2-page bills lacking a
-        precise cutoff); every other extraction path yields ``False``.
-
-        Raises:
-            ParseError: If any mandatory summary field is missing.
-        """
-        if full_text is None:
-            full_text = "\n".join(page.extract_text() or "" for page in pages)
-        first_page_text = pages[0].extract_text() or ""
-        last_page_text = pages[-1].extract_text() or ""
-
-        # Fallback: if font encoding is garbled, re-extract all pages via OCR
-        if _is_garbled(full_text):
-            logger.info("偵測到亂碼字型，改用 OCR 全頁解析")
-            full_text = "\n".join(_ocr_page_full(p) for p in pages)
-            first_page_text = _ocr_page_full(pages[0]) if pages else ""
-            last_page_text = _ocr_page_full(pages[-1]) if pages else ""
-
-        billing_month = _extract_billing_month_roc(first_page_text)
-        if billing_month is None:
-            billing_month = _extract_billing_month_labeled(full_text)
-        if billing_month is None:
-            billing_month = _extract_billing_month_ocr_legacy(full_text)
-        if billing_month is None:
-            raise ParseError("帳單摘要缺失", reason="找不到帳單月份")
-
-        due_date_estimated = False
-        due_date = _extract_due_date_labeled(full_text)
-        if due_date is None:
-            due_date = _extract_due_date_ocr_legacy(full_text)
-        if due_date is None:
-            # _extract_due_date_roc is only reliable when the last page is a
-            # payment slip (identified by the presence of a $AMOUNT marker).
-            # For 2-page bills the last page is a transaction page — skip it.
-            if _extract_total_amount_dollar(last_page_text) is not None:
-                due_date = _extract_due_date_roc(last_page_text, billing_month)
-        if due_date is None:
-            page1_due = _extract_due_date_page1(first_page_text)
-            if page1_due is not None:
-                due_date, due_date_estimated = page1_due
-        if due_date is None:
-            raise ParseError("帳單摘要缺失", reason="找不到繳費截止日")
-
-        total_amount = _extract_total_amount_labeled(full_text)
-        if total_amount is None:
-            total_amount = _extract_total_amount_ocr_legacy(full_text)
-        if total_amount is None:
-            total_amount = _extract_total_amount_dollar(last_page_text)
-        if total_amount is None:
-            total_amount = _extract_total_amount_page1(first_page_text)
-        if total_amount is None:
-            raise ParseError("帳單摘要缺失", reason="找不到應繳總額")
-
-        return billing_month, total_amount, due_date, due_date_estimated
-
     def _extract_transactions(
         self,
-        pages: list[pdfplumber.page.Page],
+        pages: Sequence[StatementPage],
         billing_year: int,
         billing_month_num: int = 0,
     ) -> tuple[TransactionItem, ...]:
@@ -378,7 +402,9 @@ class CtbcV1Parser(BankParser):
         for backward compatibility. The ROC path uses full 民國年 dates and
         is unaffected.
         """
-        items = _extract_transactions_table(pages, billing_year, billing_month_num)
+        items = extract_transactions_table(
+            pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
+        )
         if items:
             return tuple(items)
 
@@ -432,107 +458,6 @@ def _extract_total_amount_labeled(text: str) -> int | None:
     if not match:
         return None
     return int(match.group(1).replace(",", ""))
-
-
-def _extract_transactions_table(
-    pages: list[pdfplumber.page.Page],
-    billing_year: int,
-    billing_month_num: int = 0,
-) -> list[TransactionItem]:
-    """Extract transactions from tables (labeled/test format)."""
-    items: list[TransactionItem] = []
-    for page in pages:
-        for table in page.extract_tables():
-            if not _is_transaction_table(table):
-                continue
-            for row in table[1:]:
-                item = _parse_transaction_row(row, billing_year, billing_month_num)
-                if item is not None:
-                    items.append(item)
-    return items
-
-
-def _is_transaction_table(table: list[list[str | None]]) -> bool:
-    """Return True if the table header contains the expected transaction keywords.
-
-    Checks that both '交易日' and '金額' appear in the joined header row text,
-    distinguishing transaction tables from other tables in the PDF.
-
-    Args:
-        table: Raw table data extracted by pdfplumber, rows of optional strings.
-
-    Returns:
-        True if the table looks like a transaction detail table.
-    """
-    if not table:
-        return False
-    header = [str(cell or "") for cell in table[0]]
-    header_text = " ".join(header)
-    return all(kw in header_text for kw in _TRANSACTION_HEADER_KEYWORDS)
-
-
-def _parse_transaction_row(
-    row: list[str | None],
-    year: int,
-    billing_month_num: int = 0,
-) -> TransactionItem | None:
-    """Parse a single labeled-format table row into a TransactionItem.
-
-    Expected columns: [trans_date (MM/DD), posting_date (MM/DD), card_last4,
-    merchant, amount]. Rows with fewer than 5 columns or unparseable dates
-    are skipped with a warning log.
-
-    Args:
-        row: Raw table row cells (may contain None).
-        year: Calendar year to combine with MM/DD dates.
-        billing_month_num: Billing month (1-12) for cross-year correction;
-            ``0`` disables the shift.
-
-    Returns:
-        TransactionItem on success, or None if the row should be skipped.
-    """
-    try:
-        cells = [str(cell or "").strip() for cell in row]
-        if len(cells) < 5:
-            logger.warning("跳過欄位不足的交易行: %s", cells)
-            return None
-
-        raw_trans_date = cells[0]
-        raw_posting_date = cells[1]
-        raw_card_last4 = cells[2]
-        merchant = cells[3]
-        raw_amount = cells[4]
-
-        trans_date = _parse_mmdd(raw_trans_date, year, billing_month_num)
-        if trans_date is None:
-            logger.warning("跳過無法解析交易日的行: %s", cells)
-            return None
-
-        # 退款保留為負數明細（與 refund_policy 一致）：parse_amount_cell 先處理
-        # 會計括號 / 負號編碼，再依商戶名是否為退款措辭強制負數（-abs 防重複負數化）。
-        merchant_name = _normalize_merchant_or_placeholder(merchant)
-        amount = parse_amount_cell(raw_amount)
-        if is_refund_merchant(merchant_name):
-            amount = -abs(amount)
-        posting_date = _parse_mmdd(raw_posting_date, year, billing_month_num)
-        is_valid_card = raw_card_last4.isdigit() and len(raw_card_last4) == 4
-        card_last4 = raw_card_last4 if is_valid_card else None
-
-        return TransactionItem(
-            trans_date=trans_date,
-            merchant=merchant_name,
-            amount=amount,
-            posting_date=posting_date,
-            card_last4=card_last4,
-        )
-    except (ValueError, IndexError):
-        logger.warning("跳過無法解析的交易行: %s", row)
-        return None
-
-
-def _parse_mmdd(raw: str, year: int, billing_month_num: int = 0) -> date | None:
-    """Parse a zero-padded ``MM/DD``; see ccas.parser.dates.parse_mmdd."""
-    return parse_mmdd(raw, year, billing_month_num)
 
 
 def _extract_billing_month_roc(first_page_text: str) -> str | None:
@@ -676,6 +601,47 @@ def _extract_total_amount_ocr_legacy(text: str) -> int | None:
     return int(match.group(1).replace(",", ""))
 
 
+def _ctbc_billing_month(source: SummarySource) -> str | None:
+    return (
+        _extract_billing_month_roc(source.first_page_text)
+        or _extract_billing_month_labeled(source.full_text)
+        or _extract_billing_month_ocr_legacy(source.full_text)
+    )
+
+
+def _ctbc_due_date_payment_slip(source: SummarySource) -> date | None:
+    if _extract_total_amount_dollar(source.last_page_text) is None:
+        return None
+    billing_month = _ctbc_billing_month(source)
+    if billing_month is None:
+        return None
+    return _extract_due_date_roc(source.last_page_text, billing_month)
+
+
+def _ctbc_due_date_page1(source: SummarySource) -> DueDateValue | None:
+    result = _extract_due_date_page1(source.first_page_text)
+    if result is None:
+        return None
+    return DueDateValue(value=result[0], estimated=result[1])
+
+
+_SUMMARY_LAYOUT = SummaryLayout(
+    billing_month_extractors=(_ctbc_billing_month,),
+    due_date_extractors=(
+        lambda source: _extract_due_date_labeled(source.full_text),
+        lambda source: _extract_due_date_ocr_legacy(source.full_text),
+        _ctbc_due_date_payment_slip,
+        _ctbc_due_date_page1,
+    ),
+    total_amount_extractors=(
+        lambda source: _extract_total_amount_labeled(source.full_text),
+        lambda source: _extract_total_amount_ocr_legacy(source.full_text),
+        lambda source: _extract_total_amount_dollar(source.last_page_text),
+        lambda source: _extract_total_amount_page1(source.first_page_text),
+    ),
+)
+
+
 # Merchant image detection thresholds (CTBC PDF layout-specific).
 # Merchant name images start at x ~ 125, distinguishable from icons/logos
 # by their minimum width.
@@ -685,7 +651,7 @@ _MERCHANT_IMG_MIN_WIDTH = 30.0
 
 
 def _find_merchant_images(
-    page: pdfplumber.page.Page,
+    page: StatementPage,
 ) -> list[dict[str, float]]:
     """Find merchant name images in the transaction area.
 
@@ -694,17 +660,23 @@ def _find_merchant_images(
     """
     return sorted(
         [
-            img
+            {
+                "x0": float(img["x0"]),
+                "x1": float(img.get("x1", float(img["x0"]) + float(img["width"]))),
+                "width": float(img["width"]),
+                "top": img["top"],
+                "bottom": img["bottom"],
+            }
             for img in page.images
             if _MERCHANT_IMG_X0_MIN < float(img["x0"]) < _MERCHANT_IMG_X0_MAX
             and float(img["width"]) > _MERCHANT_IMG_MIN_WIDTH
         ],
-        key=lambda img: (float(img["top"]), float(img["x0"])),
+        key=lambda img: (img["top"], img["x0"]),
     )
 
 
 def _ocr_merchant_image(
-    page: pdfplumber.page.Page,
+    page: StatementPage,
     img_bbox: dict[str, float],
 ) -> str:
     """Crop a merchant image region and OCR it.
@@ -736,7 +708,7 @@ def _ocr_merchant_image(
 
 def _match_merchant_to_transaction(
     merchant_images: list[dict[str, float]],
-    page: pdfplumber.page.Page,
+    page: StatementPage,
     transaction_position: dict[str, float] | None,
     used_indices: set[int],
 ) -> str:
@@ -855,7 +827,7 @@ def _description_cell_bbox(
 
 
 def _scale_description_bbox(
-    page: pdfplumber.page.Page,
+    page: StatementPage,
     page_image: Image.Image,
     bbox: dict[str, float],
 ) -> tuple[int, int, int, int]:
@@ -896,11 +868,11 @@ def _ocr_description_cell(
 
 
 def _extract_transactions_roc(
-    pages: list[pdfplumber.page.Page],
+    pages: Sequence[StatementPage],
 ) -> list[TransactionItem]:
     """Extract transactions from text lines in ROC date format.
 
-    Pattern: 'YYY/MM/DD YYY/MM/DD [DESCRIPTION] AMOUNT CARD4 CURRENCY'.
+    Pattern: 'YYY/MM/DD YYY/MM/DD [DESCRIPTION] AMOUNT [CARD4 [CURRENCY]]'.
     Merchant names are extracted via OCR from embedded images when
     tesseract is available and inline text is absent; otherwise falls back
     to inline text or a visible placeholder when none is available.
@@ -908,10 +880,21 @@ def _extract_transactions_roc(
     items: list[TransactionItem] = []
     cell_ocr_available = is_ocr_available()
     for page_number, page in enumerate(pages, start=1):
-        text = page.extract_text() or ""
+        text = page.text() or ""
         merchant_images = _find_merchant_images(page)
         used_indices: set[int] = set()
         matches = list(_RE_TRANSACTION_LINE_ROC.finditer(text))
+        for line_number, line in enumerate(text.splitlines(), start=1):
+            if (
+                _RE_TWO_ROC_DATES_LINE.match(line)
+                and _RE_TRANSACTION_LINE_ROC.search(line) is None
+            ):
+                logger.warning(
+                    "CTBC ROC two-date line did not match transaction pattern: "
+                    "page=%d line=%d",
+                    page_number,
+                    line_number,
+                )
         needs_positions = bool(merchant_images) or any(
             cell_ocr_available and not (match.group("description") or "").strip()
             for match in matches
@@ -979,11 +962,13 @@ def _extract_transactions_roc(
                 if merchant_images and len(used_indices) == used_count:
                     unmatched_rows += 1
                 matched_image = len(used_indices) != used_count
-            if _is_non_transaction_merchant(merchant):
-                logger.debug(
-                    "跳過非交易行（已知標題）：merchant=%s, line=%s",
-                    merchant,
-                    match.group(0),
+            if _is_non_transaction_merchant(merchant) and not (
+                merchant.strip().startswith("帳單分期")
+            ):
+                logger.warning(
+                    "跳過非交易行（已知標題）：page=%d row=%d",
+                    page_number,
+                    index + 1,
                 )
                 continue
             # Cell-OCR text intentionally skips _is_non_transaction_merchant
@@ -997,7 +982,7 @@ def _extract_transactions_roc(
             ):
                 try:
                     if page_words is None:
-                        page_words = page.extract_words()
+                        page_words = page.words()
                     description_bbox = _description_cell_bbox(
                         page_words,
                         match,
@@ -1070,8 +1055,8 @@ def _parse_roc_transaction(
         py_, pm, pd = raw_posting.split("/")
         posting_date = _roc_to_date(int(py_), int(pm), int(pd))
 
-        # 退款保留為負數明細（與 refund_policy 一致）。ROC 行 regex 的金額僅含
-        # 數字，故負數化完全依 OCR 商戶名是否為退款措辭判定（-abs 防重複負數化）。
+        # 退款保留為負數明細（與 refund_policy 一致）。金額本身可能帶負號，
+        # 或依 OCR/內嵌商戶名是否為退款措辭判定（-abs 防重複負數化）。
         inline_merchant = (match.group("description") or "").strip()
         merchant_name = _normalize_merchant_or_placeholder(inline_merchant or merchant)
         amount = parse_amount_cell(raw_amount)

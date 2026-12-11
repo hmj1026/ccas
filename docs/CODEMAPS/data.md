@@ -60,6 +60,7 @@ CTBC 會用既有 Tesseract 路徑 OCR 文字層缺少描述的渲染欄位，�
 | posting_date | date? | |
 | merchant | str | |
 | amount | int | TWD（整數元） |
+| kind | str | `spending` / `payment` / `installment_principal`；解析時計算一次，消費彙總只查 `spending` |
 | currency | str | default "TWD" |
 | original_amount | int? | foreign currency |
 | card_last4 | str? | |
@@ -227,3 +228,4 @@ PipelineRun (no FK，獨立紀錄)
 | 076d4249c6f3 | Persist unconfirmed notification claims on reminders, alerts and attachments |
 | c7e2a9d4b6f1 | Add reminder_banners（付款提醒橫幅，UQ (bill_id, kind)） |
 | e91a72c4d608 | Add nullable bills.min_payment and bills.closing_date |
+| f21a8c4d9b73 | Add transactions.kind and backfill from bank-specific classification rules |
