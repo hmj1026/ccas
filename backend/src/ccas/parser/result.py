@@ -155,26 +155,30 @@ def _field_validity(result: ParseResult) -> tuple[bool, bool, bool, bool]:
     )
 
 
-def _applicable_checks(result: ParseResult) -> tuple[int, int, tuple[str, ...]]:
+def _applicable_checks(
+    result: ParseResult, *, check_total_sum: bool = True
+) -> tuple[int, int, tuple[str, ...]]:
     """Return passed checks, total checks and human-readable failures."""
     passed = 0
     total = 0
     reasons: list[str] = []
 
     if result.transactions:
-        total += 1
-        spending_amount = sum(
-            item.amount
-            for item in result.transactions
-            if (
-                classify_transaction(result.bank_code, item.merchant, item.amount)
-                is TransactionKind.SPENDING
+        if check_total_sum:
+            # TODO(#229): replace sum check with statement reconciliation (C7).
+            total += 1
+            spending_amount = sum(
+                item.amount
+                for item in result.transactions
+                if (
+                    classify_transaction(result.bank_code, item.merchant, item.amount)
+                    is TransactionKind.SPENDING
+                )
             )
-        )
-        if spending_amount == result.total_amount:
-            passed += 1
-        else:
-            reasons.append("交易明細加總與帳單總額不一致")
+            if spending_amount == result.total_amount:
+                passed += 1
+            else:
+                reasons.append("交易明細加總與帳單總額不一致")
 
         total += 1
         if all(item.trans_date <= result.due_date for item in result.transactions):
@@ -195,7 +199,9 @@ def _applicable_checks(result: ParseResult) -> tuple[int, int, tuple[str, ...]]:
     return passed, total, tuple(reasons)
 
 
-def assess_parse_result(result: ParseResult) -> ParseAssessment:
+def assess_parse_result(
+    result: ParseResult, *, check_total_sum: bool = True
+) -> ParseAssessment:
     """Calculate the fixed confidence gate for a parse candidate.
 
     The score is ``round_half_up(0.7 * field_score + 0.3 * check_score, 2)``.
@@ -204,7 +210,9 @@ def assess_parse_result(result: ParseResult) -> ParseAssessment:
     """
     fields = _field_validity(result)
     field_score = Decimal(sum(fields)) / Decimal(4)
-    passed_checks, total_checks, check_reasons = _applicable_checks(result)
+    passed_checks, total_checks, check_reasons = _applicable_checks(
+        result, check_total_sum=check_total_sum
+    )
     check_score = (
         Decimal(passed_checks) / Decimal(total_checks) if total_checks else Decimal(1)
     )
@@ -240,7 +248,7 @@ def finalize_parse_result(
     method: ParseMethod,
 ) -> ParseResult:
     """Attach deterministic metadata to a rules/OCR/LLM candidate."""
-    assessment = assess_parse_result(result)
+    assessment = assess_parse_result(result, check_total_sum=method != "rules")
     return replace(
         result,
         parse_method=method,

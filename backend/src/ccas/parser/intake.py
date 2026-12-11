@@ -208,8 +208,10 @@ def _try_parse(
                             f"{parser.bank_code}/{parser.version}: can_parse=False"
                         )
                         continue
-                    matched_result = _apply_bank_quality_checks(
-                        parser, parser.parse(pages)
+                    parsed_result = parser.parse(pages)
+                    checked_result = _apply_bank_quality_checks(parser, parsed_result)
+                    matched_result = finalize_parse_result(
+                        checked_result, method="rules"
                     )
                     logger.info(
                         "parser 匹配成功: parser=%s/%s, bank_code=%s, pdf=%s",
@@ -499,8 +501,8 @@ class ParserIntake:
             )
             return
 
-        # Rules results with insufficient confidence remain candidates only;
-        # they must pass through OCR before they can be persisted.
+        # Rules results must pass the parse-quality gate before persistence;
+        # candidates with invalid fields or checks continue through OCR fallback.
         selected_result = (
             parse_result
             if success
