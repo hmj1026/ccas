@@ -503,7 +503,9 @@ class TestRealPdfFormat:
         # Expect: refund -10615 + 2 consumption rows = 3 items
         assert len(txns) == 3
         refund = next(t for t in txns if t.amount == -10615)
-        assert refund.trans_date == date(2026, 3, 9)
+        # The public parser derives the February billing month from this real
+        # statement, so its March MM/DD row resolves to the prior year.
+        assert refund.trans_date == date(2025, 3, 9)
 
         consumption_142 = next(t for t in txns if t.amount == 142)
         assert consumption_142.trans_date == date(2026, 2, 12)

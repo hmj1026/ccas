@@ -10,7 +10,6 @@ from typing import cast
 
 import pytest
 
-from ccas.parser.banks.ubot_v1 import _parse_date, _parse_mmdd
 from ccas.parser.base import ParseError
 from ccas.parser.pages import StatementPage
 
@@ -48,6 +47,13 @@ def _make_parser():
 
 def _parse_summary_text(parser, text: str):
     return parser.parse(make_statement_pages(make_mock_page(text)))
+
+
+def _ubot_summary_with_body(body: str, *, total_amount: str | None = "6,530") -> str:
+    summary = "聯邦銀行信用卡帳單\n2026年03月份帳單\n繳費截止日：2026/04/18\n"
+    if total_amount is not None:
+        summary += f"本期應繳總額：NT$ {total_amount}\n"
+    return summary + body
 
 
 # -- _identify tests --
@@ -409,16 +415,27 @@ class TestTotalAmountMinimumDueGuard:
     def test_minimum_due_not_mistaken_for_total(self):
         parser = _make_parser()
         text = "本期最低應繳金額 1,000\n本期應繳總額：NT$ 8,500\n"
-        assert parser._extract_total_amount(text) == 8500
+        result = _parse_summary_text(
+            parser, _ubot_summary_with_body(text, total_amount=None)
+        )
+        assert result.total_amount == 8500
 
     def test_minimum_due_alone_returns_none(self):
         parser = _make_parser()
         # 只有最低應繳、無真實應繳總額 → 不得回傳最低應繳值。
-        assert parser._extract_total_amount("本期最低應繳金額 1,000\n") is None
+        with pytest.raises(ParseError, match="應繳總額"):
+            _parse_summary_text(
+                parser,
+                _ubot_summary_with_body("本期最低應繳金額 1,000\n", total_amount=None),
+            )
 
     def test_plain_total_still_parsed(self):
         parser = _make_parser()
-        assert parser._extract_total_amount("本期應繳總額：NT$ 6,530\n") == 6530
+        result = _parse_summary_text(
+            parser,
+            _ubot_summary_with_body("本期應繳總額：NT$ 6,530\n", total_amount=None),
+        )
+        assert result.total_amount == 6530
 
 
 class TestMinPayment:
@@ -426,64 +443,84 @@ class TestMinPayment:
         parser = _make_parser()
         text = "9,860 9,410 3,500,000 優惠注意事項\n"
 
-        assert parser._extract_min_payment(text) == 9410
+        result = _parse_summary_text(parser, _ubot_summary_with_body(text))
+        assert result.min_payment == 9410
 
     def test_equal_header_amounts_keep_minimum_equal_to_total(self):
         parser = _make_parser()
         text = "9,860 9,860 3,500,000 優惠注意事項\n"
 
-        assert parser._extract_min_payment(text) == 9860
+        result = _parse_summary_text(parser, _ubot_summary_with_body(text))
+        assert result.min_payment == 9860
 
     def test_two_amounts_before_header_anchor_return_none(self):
         parser = _make_parser()
         text = "9,860 9,410 優惠注意事項\n"
 
-        assert parser._extract_min_payment(text) is None
+        result = _parse_summary_text(parser, _ubot_summary_with_body(text))
+        assert result.min_payment is None
 
     def test_missing_header_row_returns_none(self):
         parser = _make_parser()
 
-        assert parser._extract_min_payment("沒有優惠列\n") is None
+        result = _parse_summary_text(parser, _ubot_summary_with_body("沒有優惠列\n"))
+        assert result.min_payment is None
 
     def test_header_row_with_fewer_than_two_amounts_returns_none(self):
         parser = _make_parser()
         text = "9,860 優惠注意事項\n"
 
-        assert parser._extract_min_payment(text) is None
+        result = _parse_summary_text(parser, _ubot_summary_with_body(text))
+        assert result.min_payment is None
 
     def test_second_header_amount_greater_than_total_returns_none(self):
         parser = _make_parser()
         text = "9,860 9,861 3,500,000 優惠注意事項\n"
 
-        assert parser._extract_min_payment(text) is None
+        result = _parse_summary_text(
+            parser, _ubot_summary_with_body(text, total_amount="9,860")
+        )
+        assert result.min_payment is None
 
     def test_numbers_only_line_above_header_does_not_shift_amounts(self):
         parser = _make_parser()
         text = "20,000\n9,860 9,410 3,500,000 優惠注意事項\n"
 
-        assert parser._extract_total_amount(text) == 9860
-        assert parser._extract_min_payment(text) == 9410
+        result = _parse_summary_text(
+            parser, _ubot_summary_with_body(text, total_amount=None)
+        )
+        assert result.total_amount == 9860
+        assert result.min_payment == 9410
 
     def test_single_number_line_above_header_does_not_shift_amounts(self):
         parser = _make_parser()
         text = "1,000\n9,860 9,410 3,500,000 優惠注意事項\n"
 
-        assert parser._extract_total_amount(text) == 9860
-        assert parser._extract_min_payment(text) == 9410
+        result = _parse_summary_text(
+            parser, _ubot_summary_with_body(text, total_amount=None)
+        )
+        assert result.total_amount == 9860
+        assert result.min_payment == 9410
 
     def test_extra_number_after_three_amounts_rejects_min_payment(self):
         parser = _make_parser()
         text = "9,860 9,410 3,500,000 1 優惠\n"
 
-        assert parser._extract_total_amount(text) is None
-        assert parser._extract_min_payment(text) is None
+        with pytest.raises(ParseError, match="應繳總額"):
+            _parse_summary_text(
+                parser,
+                _ubot_summary_with_body(text, total_amount=None),
+            )
 
     def test_header_anchor_on_next_line_rejects_min_payment(self):
         parser = _make_parser()
         text = "9,860 9,410\n優惠注意事項\n"
 
-        assert parser._extract_total_amount(text) is None
-        assert parser._extract_min_payment(text) is None
+        with pytest.raises(ParseError, match="應繳總額"):
+            _parse_summary_text(
+                parser,
+                _ubot_summary_with_body(text, total_amount=None),
+            )
 
     def test_parse_with_greater_min_payment_keeps_quality_unchanged(self, caplog):
         parser = _make_parser()
@@ -510,54 +547,6 @@ class TestMinPayment:
         assert all(
             "9,860" not in message and "9,861" not in message for message in messages
         )
-
-
-class TestParseDate:
-    def test_western_date(self):
-        assert _parse_date("2026/03/05", 2026) == date(2026, 3, 5)
-
-    def test_roc_date(self):
-        assert _parse_date("115/03/05", 2026) == date(2026, 3, 5)
-
-    def test_mmdd_two_parts(self):
-        assert _parse_date("03/05", 2026) == date(2026, 3, 5)
-
-    def test_invalid_returns_none(self):
-        assert _parse_date("abc", 2026) is None
-
-    def test_single_part_returns_none(self):
-        assert _parse_date("2026", 2026) is None
-
-    def test_invalid_date_values_returns_none(self):
-        assert _parse_date("2026/13/40", 2026) is None
-
-    def test_mmdd_cross_year_december_in_march_statement(self):
-        # billing_month=2026-03; December transaction belongs to 2025
-        assert _parse_date("12/30", 2026, 3) == date(2025, 12, 30)
-
-    def test_mmdd_same_year_within_billing_month(self):
-        assert _parse_date("03/05", 2026, 3) == date(2026, 3, 5)
-
-    def test_mmdd_no_cross_year_when_billing_month_num_zero(self):
-        # billing_month_num=0 disables cross-year logic
-        assert _parse_date("12/30", 2026, 0) == date(2026, 12, 30)
-
-
-class TestParseMmdd:
-    def test_valid_mmdd(self):
-        assert _parse_mmdd("03/05", 2026) == date(2026, 3, 5)
-
-    def test_invalid_format_returns_none(self):
-        assert _parse_mmdd("2026/03/05", 2026) is None
-
-    def test_non_date_returns_none(self):
-        assert _parse_mmdd("abc", 2026) is None
-
-    def test_cross_year_december_in_march_statement(self):
-        assert _parse_mmdd("12/30", 2026, 3) == date(2025, 12, 30)
-
-    def test_same_year_within_billing_month(self):
-        assert _parse_mmdd("02/15", 2026, 3) == date(2026, 2, 15)
 
 
 class TestRealPdfFormat:
@@ -647,7 +636,8 @@ class TestRealPdfFormat:
             "115/01/27", "2026/01/27"
         )
 
-        assert parser._extract_billing_month(text) is None
+        with pytest.raises(ParseError, match="帳單月份"):
+            _parse_summary_text(parser, text)
 
     def test_zero_balance_raises_parse_error(self):
         parser = _make_parser()

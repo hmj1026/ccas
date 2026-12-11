@@ -27,6 +27,13 @@ from ccas.parser.refund_utils import (
 )
 from ccas.parser.registry import registry
 from ccas.parser.result import ParseResult, TransactionItem
+from ccas.parser.transaction_rows import (
+    UNREADABLE_MERCHANT_PLACEHOLDER,
+    RowLayout,
+    TableRowColumns,
+    extract_legacy_text_transactions,
+    extract_transactions_table,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -92,15 +99,17 @@ _TRANSACTION_HEADER_AMOUNT_KEYWORDS = ("金額", "新臺幣金額", "款項")
 
 # Sections that follow the consumption table and share its date+amount shape,
 # so text-line regex would otherwise mis-capture their summary rows.
-_NON_TRANSACTION_SECTION_ANCHORS = (
-    "帳單分期資訊",
-    "台端本期帳單分期未到期本金",
-    "分期交易摘要",
-    "紅利點數",
-    "優惠回饋",
-    "本期回饋",
-    "累積紅利",
-    "循環信用",
+_NON_TRANSACTION_SECTION_ANCHORS = frozenset(
+    {
+        "帳單分期資訊",
+        "台端本期帳單分期未到期本金",
+        "分期交易摘要",
+        "紅利點數",
+        "優惠回饋",
+        "本期回饋",
+        "累積紅利",
+        "循環信用",
+    }
 )
 _RE_TABLE_START_SHORT_DATE = re.compile(
     r"^[ \t]*\d{1,2}/\d{1,2}[ \t]+\d{1,2}/\d{1,2}(?:[ \t]|$)", re.MULTILINE
@@ -215,8 +224,6 @@ _RE_SHORT_DATE_TRANSACTION_LINE = re.compile(
     r"(?:\s+[\d,.]+\s+\d{1,2}/\d{1,2})?\s*$",  # optional FX amount/date
     re.MULTILINE,
 )
-_UNREADABLE_MERCHANT_PLACEHOLDER = "商家名稱無法辨識"
-
 _RE_SHORT_DATE_ROW_START = re.compile(r"^\s*\d{1,2}/\d{1,2}\s+\d{1,2}/\d{1,2}(?:\s|$)")
 _RE_SHORT_DATE_NO_MERCHANT_LINE = re.compile(
     r"^[ \t]*(\d{1,2}/\d{1,2})[ \t]+"  # trans_date
@@ -260,14 +267,70 @@ _RE_SHORT_DATE_FOREIGN_FEE_LINE = re.compile(
 )
 
 
-def _parse_date(raw: str, billing_year: int, billing_month_num: int = 0) -> date | None:
-    """Parse ``YYYY/MM/DD``, ROC ``YYY/MM/DD`` or ``M/D``; see ccas.parser.dates."""
-    return parse_slash_date(raw, billing_year, billing_month_num)
+def _cathay_special_row_matches(cells: list[str]) -> bool:
+    matches_layout = (
+        len(cells) >= 8
+        and re.fullmatch(r"\d{1,2}/\d{1,2}", cells[0]) is not None
+        and re.fullmatch(r"\d{1,2}/\d{1,2}", cells[1]) is not None
+        and not (cells[2].isdigit() and len(cells[2]) == 4)
+        and (not cells[4] or (cells[4].isdigit() and len(cells[4]) == 4))
+        and cells[5].isdigit()
+        and len(cells[5]) == 4
+    )
+    if not matches_layout:
+        return False
+    try:
+        parse_amount_cell(cells[3])
+    except ValueError:
+        return False
+    return True
 
 
-def _parse_mmdd(raw: str, billing_year: int, billing_month_num: int = 0) -> date | None:
-    """Parse a zero-padded ``MM/DD``; see ccas.parser.dates.parse_mmdd."""
-    return parse_mmdd(raw, billing_year, billing_month_num)
+def _parse_cathay_special_row(
+    cells: list[str], billing_year: int, billing_month_num: int
+) -> TransactionItem | None:
+    try:
+        amount = parse_amount_cell(cells[3])
+    except ValueError:
+        return None
+    merchant = cells[2]
+    if "繳款小計" in merchant:
+        return None
+    trans_date = parse_mmdd(cells[0], billing_year, billing_month_num)
+    posting_date = parse_mmdd(cells[1], billing_year, billing_month_num)
+    if trans_date is None:
+        logger.warning("跳過無法解析交易日的行: %s", cells)
+        return None
+    if is_refund_merchant(merchant):
+        amount = -abs(amount)
+    return TransactionItem(
+        trans_date=trans_date,
+        merchant=merchant,
+        amount=amount,
+        posting_date=posting_date,
+        card_last4=cells[4] or None,
+    )
+
+
+_ROW_LAYOUT = RowLayout(
+    header_requirements=tuple(
+        (date_keyword, amount_keyword)
+        for date_keyword in _TRANSACTION_HEADER_DATE_KEYWORDS
+        for amount_keyword in _TRANSACTION_HEADER_AMOUNT_KEYWORDS
+    ),
+    excluded_header_tokens=("分期",),
+    row_shapes=(
+        TableRowColumns(
+            5, transaction_date=0, posting_date=1, card_last4=2, merchant=3, amount=4
+        ),
+        TableRowColumns(3, transaction_date=0, merchant=1, amount=2),
+    ),
+    amount_parser=parse_amount_cell,
+    full_text_pattern=_RE_TRANSACTION_LINE,
+    simple_text_pattern=_RE_TRANSACTION_LINE_SIMPLE,
+    special_row_matcher=_cathay_special_row_matches,
+    special_row_parser=_parse_cathay_special_row,
+)
 
 
 class CathayV1Parser(BankParser):
@@ -301,16 +364,20 @@ class CathayV1Parser(BankParser):
         )
         billing_year = int(billing_month.split("-")[0])
         billing_month_num = int(billing_month.split("-")[1])
-        transactions = self._extract_transactions(
-            pages, billing_year, billing_month_num
+        transactions = extract_transactions_table(
+            pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
         )
+        if not transactions:
+            transactions = _extract_transactions_text(
+                pages, billing_year, billing_month_num
+            )
 
         return ParseResult(
             bank_code=self.bank_code,
             billing_month=billing_month,
             total_amount=total_amount,
             due_date=due_date,
-            transactions=transactions,
+            transactions=tuple(transactions),
             min_payment=_extract_min_payment(summary_text),
             closing_date=_extract_closing_date(
                 summary_text, page1_text=page1_text, due_date=due_date
@@ -419,167 +486,8 @@ class CathayV1Parser(BankParser):
             return None
         return int(match.group(1).replace(",", ""))
 
-    def _extract_transactions(
-        self,
-        pages: Sequence[StatementPage],
-        billing_year: int,
-        billing_month_num: int = 0,
-    ) -> tuple[TransactionItem, ...]:
-        """Extract transaction items from all pages.
-
-        Tries table extraction first, then text line parsing.
-        """
-        items = _extract_transactions_table(pages, billing_year, billing_month_num)
-        if items:
-            return tuple(items)
-
-        items = _extract_transactions_text(pages, billing_year, billing_month_num)
-        return tuple(items)
-
 
 # -- Table extraction helpers --
-
-
-def _extract_transactions_table(
-    pages: Sequence[StatementPage],
-    billing_year: int,
-    billing_month_num: int = 0,
-) -> list[TransactionItem]:
-    """Extract transactions from tables."""
-    items: list[TransactionItem] = []
-    for page in pages:
-        for table in page.tables():
-            if not _is_transaction_table(table):
-                continue
-            for row in table[1:]:
-                item = _parse_transaction_row(row, billing_year, billing_month_num)
-                if item is not None:
-                    items.append(item)
-    return items
-
-
-def _is_transaction_table(table: list[list[str | None]]) -> bool:
-    """Return True if header has both a date-like and an amount-like keyword."""
-    if not table:
-        return False
-    header = [str(cell or "") for cell in table[0]]
-    header_text = " ".join(header)
-    has_date = any(kw in header_text for kw in _TRANSACTION_HEADER_DATE_KEYWORDS)
-    has_amount = any(kw in header_text for kw in _TRANSACTION_HEADER_AMOUNT_KEYWORDS)
-    if not (has_date and has_amount):
-        return False
-    # Installment detail tables also match date+amount; the "分期" token
-    # disambiguates them from regular consumption tables.
-    if "分期" in header_text:
-        return False
-    return True
-
-
-def _parse_transaction_row(
-    row: list[str | None],
-    year: int,
-    billing_month_num: int = 0,
-) -> TransactionItem | None:
-    """Parse a single table row into a TransactionItem.
-
-    Supports legacy columns [trans_date, posting_date, card_last4, merchant,
-    amount], newer rows with TWD amount before trailing metadata, and 3-column
-    [trans_date, merchant, amount] tables.
-    """
-    try:
-        cells = [str(cell or "").strip() for cell in row]
-        if (
-            len(cells) >= 8
-            and re.fullmatch(r"\d{1,2}/\d{1,2}", cells[0])
-            and re.fullmatch(r"\d{1,2}/\d{1,2}", cells[1])
-            and not (cells[2].isdigit() and len(cells[2]) == 4)
-            and (not cells[4] or (cells[4].isdigit() and len(cells[4]) == 4))
-            and cells[5].isdigit()
-            and len(cells[5]) == 4
-        ):
-            try:
-                amount = parse_amount_cell(cells[3])
-            except ValueError:
-                amount = None
-            if amount is not None:
-                raw_trans_date, raw_posting_date = cells[0], cells[1]
-                merchant = cells[2]
-                if "繳款小計" in merchant:
-                    return None
-
-                trans_date = _parse_mmdd(raw_trans_date, year, billing_month_num)
-                posting_date = _parse_mmdd(raw_posting_date, year, billing_month_num)
-                if trans_date is None:
-                    logger.warning("跳過無法解析交易日的行: %s", cells)
-                    return None
-
-                if is_refund_merchant(merchant):
-                    amount = -abs(amount)
-                return TransactionItem(
-                    trans_date=trans_date,
-                    merchant=merchant,
-                    amount=amount,
-                    posting_date=posting_date,
-                    card_last4=cells[4] or None,
-                )
-
-        if len(cells) >= 5:
-            raw_trans_date = cells[0]
-            raw_posting_date = cells[1]
-            raw_card_last4 = cells[2]
-            merchant = cells[3]
-            raw_amount = cells[4]
-
-            trans_date = _parse_mmdd(raw_trans_date, year, billing_month_num)
-            if trans_date is None:
-                trans_date = _parse_date(raw_trans_date, year, billing_month_num)
-            if trans_date is None:
-                logger.warning("跳過無法解析交易日的行: %s", cells)
-                return None
-
-            amount = parse_amount_cell(raw_amount)
-            if is_refund_merchant(merchant):
-                amount = -abs(amount)
-            posting_date = _parse_mmdd(raw_posting_date, year, billing_month_num)
-            if posting_date is None:
-                posting_date = _parse_date(raw_posting_date, year, billing_month_num)
-            is_valid_card = raw_card_last4.isdigit() and len(raw_card_last4) == 4
-            card_last4 = raw_card_last4 if is_valid_card else None
-
-            return TransactionItem(
-                trans_date=trans_date,
-                merchant=merchant,
-                amount=amount,
-                posting_date=posting_date,
-                card_last4=card_last4,
-            )
-        if len(cells) >= 3:
-            # Minimal: trans_date, merchant, amount
-            raw_trans_date = cells[0]
-            merchant = cells[1]
-            raw_amount = cells[2]
-
-            trans_date = _parse_mmdd(raw_trans_date, year, billing_month_num)
-            if trans_date is None:
-                trans_date = _parse_date(raw_trans_date, year, billing_month_num)
-            if trans_date is None:
-                logger.warning("跳過無法解析交易日的行: %s", cells)
-                return None
-
-            amount = parse_amount_cell(raw_amount)
-            if is_refund_merchant(merchant):
-                amount = -abs(amount)
-            return TransactionItem(
-                trans_date=trans_date,
-                merchant=merchant,
-                amount=amount,
-            )
-
-        logger.warning("跳過欄位不足的交易行: %s", cells)
-        return None
-    except (ValueError, IndexError):
-        logger.warning("跳過無法解析的交易行: %s", row)
-        return None
 
 
 # -- Text line extraction helpers --
@@ -635,57 +543,14 @@ def _extract_transactions_text(
     if items:
         return items
 
-    # Phase 1: full format across all pages.
-    for page in pages:
-        raw_text = page.text() or ""
-        text = _crop_transaction_section(raw_text)
-        for match in _RE_TRANSACTION_LINE.finditer(text):
-            item = _parse_text_transaction(match, billing_year, billing_month_num)
-            if item is not None:
-                items.append(item)
-
-    # Phase 2: simple-format fallback only when full format found nothing.
-    if not items:
-        for page in pages:
-            raw_text = page.text() or ""
-            text = _crop_transaction_section(raw_text)
-            for match in _RE_TRANSACTION_LINE_SIMPLE.finditer(text):
-                item = _parse_simple_text_transaction(
-                    match, billing_year, billing_month_num
-                )
-                if item is not None:
-                    items.append(item)
-    return items
-
-
-def _parse_text_transaction(
-    match: re.Match[str],
-    billing_year: int,
-    billing_month_num: int = 0,
-) -> TransactionItem | None:
-    """Parse a full-format text transaction line."""
-    try:
-        trans_date = _parse_date(match.group(1), billing_year, billing_month_num)
-        posting_date = _parse_date(match.group(2), billing_year, billing_month_num)
-        merchant = match.group(3).strip()
-        amount = int(match.group(4).replace(",", ""))
-
-        if trans_date is None:
-            return None
-
-        # 退款商戶（退款/退費/退貨/沖銷…）保留為負數明細，利於對帳。
-        if is_refund_merchant(merchant):
-            amount = -abs(amount)
-
-        return TransactionItem(
-            trans_date=trans_date,
-            merchant=merchant,
-            amount=amount,
-            posting_date=posting_date,
-        )
-    except (ValueError, IndexError):
-        logger.warning("跳過無法解析的交易行: %s", match.group(0))
-        return None
+    return extract_legacy_text_transactions(
+        pages,
+        billing_year,
+        billing_month_num,
+        _ROW_LAYOUT,
+        logger,
+        text_transform=_crop_transaction_section,
+    )
 
 
 def _parse_short_date_text_transaction(
@@ -695,14 +560,18 @@ def _parse_short_date_text_transaction(
 ) -> TransactionItem | None:
     """Parse one recognized short-date Cathay row."""
     try:
-        trans_date = _parse_mmdd(match.group(1), billing_year, billing_month_num)
+        trans_date = parse_mmdd(match.group(1), billing_year, billing_month_num)
         if trans_date is None:
-            trans_date = _parse_date(match.group(1), billing_year, billing_month_num)
-        posting_date = _parse_mmdd(match.group(2), billing_year, billing_month_num)
+            trans_date = parse_slash_date(
+                match.group(1), billing_year, billing_month_num
+            )
+        posting_date = parse_mmdd(match.group(2), billing_year, billing_month_num)
         if posting_date is None:
-            posting_date = _parse_date(match.group(2), billing_year, billing_month_num)
+            posting_date = parse_slash_date(
+                match.group(2), billing_year, billing_month_num
+            )
         if match.re is _RE_SHORT_DATE_NO_MERCHANT_LINE:
-            merchant = _UNREADABLE_MERCHANT_PLACEHOLDER
+            merchant = UNREADABLE_MERCHANT_PLACEHOLDER
             amount = parse_amount_cell(match.group(3))
             card_last4: str | None = match.group(4)
         else:
@@ -724,34 +593,6 @@ def _parse_short_date_text_transaction(
             amount=amount,
             posting_date=posting_date,
             card_last4=card_last4,
-        )
-    except (ValueError, IndexError):
-        logger.warning("跳過無法解析的交易行: %s", match.group(0))
-        return None
-
-
-def _parse_simple_text_transaction(
-    match: re.Match[str],
-    billing_year: int,
-    billing_month_num: int = 0,
-) -> TransactionItem | None:
-    """Parse a simple-format text transaction line."""
-    try:
-        trans_date = _parse_date(match.group(1), billing_year, billing_month_num)
-        merchant = match.group(2).strip()
-        amount = int(match.group(3).replace(",", ""))
-
-        if trans_date is None:
-            return None
-
-        # 退款商戶保留為負數明細，與其他路徑一致。
-        if is_refund_merchant(merchant):
-            amount = -abs(amount)
-
-        return TransactionItem(
-            trans_date=trans_date,
-            merchant=merchant,
-            amount=amount,
         )
     except (ValueError, IndexError):
         logger.warning("跳過無法解析的交易行: %s", match.group(0))

@@ -21,7 +21,6 @@ from ccas.parser.base import BankParser, ParseError
 from ccas.parser.dates import (
     ROC_OFFSET,
     parse_labelled_closing_date,
-    parse_mmdd,
     parse_slash_date,
 )
 from ccas.parser.ocr import extract_text_from_image, is_ocr_available
@@ -33,6 +32,12 @@ from ccas.parser.refund_utils import (
 )
 from ccas.parser.registry import registry
 from ccas.parser.result import ParseResult, TransactionItem
+from ccas.parser.transaction_rows import (
+    UNREADABLE_MERCHANT_PLACEHOLDER,
+    RowLayout,
+    TableRowColumns,
+    extract_transactions_table,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -40,14 +45,12 @@ logger = logging.getLogger(__name__)
 
 _CTBC_KEYWORDS = ("中國信託", "信用卡")
 _CTBC_URL_MARKER = "ctbc.tw"
-_UNREADABLE_MERCHANT_PLACEHOLDER = "商家名稱無法辨識"
 
 # -- Labeled format (synthetic test PDFs) --
 
 _RE_DUE_DATE = re.compile(r"繳費截止日[：:]\s*(\d{4})/(\d{2})/(\d{2})")
 _RE_TOTAL_AMOUNT = re.compile(r"本期應繳總額[：:]\s*NT\$\s*([\d,]+)")
 _RE_BILLING_MONTH = re.compile(r"帳單月份[：:]\s*(\d{4})年(\d{2})月")
-_TRANSACTION_HEADER_KEYWORDS = ("交易日", "金額")
 
 # -- ROC format (real CTBC PDFs) --
 
@@ -209,7 +212,20 @@ def _is_non_transaction_merchant(merchant: str) -> bool:
 def _normalize_merchant_or_placeholder(merchant: str) -> str:
     """Normalize a merchant name and replace blank results with a placeholder."""
     normalized = normalize_ocr_merchant(merchant)
-    return normalized if normalized.strip() else _UNREADABLE_MERCHANT_PLACEHOLDER
+    return normalized if normalized.strip() else UNREADABLE_MERCHANT_PLACEHOLDER
+
+
+_ROW_LAYOUT = RowLayout(
+    header_requirements=(("交易日", "金額"),),
+    row_shapes=(
+        TableRowColumns(
+            5, transaction_date=0, merchant=3, amount=4, posting_date=1, card_last4=2
+        ),
+    ),
+    amount_parser=parse_amount_cell,
+    table_date_fallback=False,
+    merchant_transform=_normalize_merchant_or_placeholder,
+)
 
 
 def _roc_to_date(roc_year: int, month: int, day: int) -> date:
@@ -258,7 +274,7 @@ class CtbcV1Parser(BankParser):
         )
 
         unreadable_merchant_count = sum(
-            item.merchant == _UNREADABLE_MERCHANT_PLACEHOLDER for item in transactions
+            item.merchant == UNREADABLE_MERCHANT_PLACEHOLDER for item in transactions
         )
         review_reasons = (
             (f"CTBC 有 {unreadable_merchant_count} 筆交易的商家名稱無法辨識",)
@@ -277,7 +293,7 @@ class CtbcV1Parser(BankParser):
             billing_month=billing_month,
             total_amount=total_amount,
             due_date=due_date,
-            transactions=transactions,
+            transactions=tuple(transactions),
             due_date_estimated=due_date_estimated,
             min_payment=min_payment,
             closing_date=_extract_closing_date(
@@ -382,7 +398,9 @@ class CtbcV1Parser(BankParser):
         for backward compatibility. The ROC path uses full 民國年 dates and
         is unaffected.
         """
-        items = _extract_transactions_table(pages, billing_year, billing_month_num)
+        items = extract_transactions_table(
+            pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
+        )
         if items:
             return tuple(items)
 
@@ -436,107 +454,6 @@ def _extract_total_amount_labeled(text: str) -> int | None:
     if not match:
         return None
     return int(match.group(1).replace(",", ""))
-
-
-def _extract_transactions_table(
-    pages: Sequence[StatementPage],
-    billing_year: int,
-    billing_month_num: int = 0,
-) -> list[TransactionItem]:
-    """Extract transactions from tables (labeled/test format)."""
-    items: list[TransactionItem] = []
-    for page in pages:
-        for table in page.tables():
-            if not _is_transaction_table(table):
-                continue
-            for row in table[1:]:
-                item = _parse_transaction_row(row, billing_year, billing_month_num)
-                if item is not None:
-                    items.append(item)
-    return items
-
-
-def _is_transaction_table(table: list[list[str | None]]) -> bool:
-    """Return True if the table header contains the expected transaction keywords.
-
-    Checks that both '交易日' and '金額' appear in the joined header row text,
-    distinguishing transaction tables from other tables in the PDF.
-
-    Args:
-        table: Raw table data extracted by pdfplumber, rows of optional strings.
-
-    Returns:
-        True if the table looks like a transaction detail table.
-    """
-    if not table:
-        return False
-    header = [str(cell or "") for cell in table[0]]
-    header_text = " ".join(header)
-    return all(kw in header_text for kw in _TRANSACTION_HEADER_KEYWORDS)
-
-
-def _parse_transaction_row(
-    row: list[str | None],
-    year: int,
-    billing_month_num: int = 0,
-) -> TransactionItem | None:
-    """Parse a single labeled-format table row into a TransactionItem.
-
-    Expected columns: [trans_date (MM/DD), posting_date (MM/DD), card_last4,
-    merchant, amount]. Rows with fewer than 5 columns or unparseable dates
-    are skipped with a warning log.
-
-    Args:
-        row: Raw table row cells (may contain None).
-        year: Calendar year to combine with MM/DD dates.
-        billing_month_num: Billing month (1-12) for cross-year correction;
-            ``0`` disables the shift.
-
-    Returns:
-        TransactionItem on success, or None if the row should be skipped.
-    """
-    try:
-        cells = [str(cell or "").strip() for cell in row]
-        if len(cells) < 5:
-            logger.warning("跳過欄位不足的交易行: %s", cells)
-            return None
-
-        raw_trans_date = cells[0]
-        raw_posting_date = cells[1]
-        raw_card_last4 = cells[2]
-        merchant = cells[3]
-        raw_amount = cells[4]
-
-        trans_date = _parse_mmdd(raw_trans_date, year, billing_month_num)
-        if trans_date is None:
-            logger.warning("跳過無法解析交易日的行: %s", cells)
-            return None
-
-        # 退款保留為負數明細（與 refund_policy 一致）：parse_amount_cell 先處理
-        # 會計括號 / 負號編碼，再依商戶名是否為退款措辭強制負數（-abs 防重複負數化）。
-        merchant_name = _normalize_merchant_or_placeholder(merchant)
-        amount = parse_amount_cell(raw_amount)
-        if is_refund_merchant(merchant_name):
-            amount = -abs(amount)
-        posting_date = _parse_mmdd(raw_posting_date, year, billing_month_num)
-        is_valid_card = raw_card_last4.isdigit() and len(raw_card_last4) == 4
-        card_last4 = raw_card_last4 if is_valid_card else None
-
-        return TransactionItem(
-            trans_date=trans_date,
-            merchant=merchant_name,
-            amount=amount,
-            posting_date=posting_date,
-            card_last4=card_last4,
-        )
-    except (ValueError, IndexError):
-        logger.warning("跳過無法解析的交易行: %s", row)
-        return None
-
-
-def _parse_mmdd(raw: str, year: int, billing_month_num: int = 0) -> date | None:
-    """Parse a zero-padded ``MM/DD``; see ccas.parser.dates.parse_mmdd."""
-    return parse_mmdd(raw, year, billing_month_num)
 
 
 def _extract_billing_month_roc(first_page_text: str) -> str | None:

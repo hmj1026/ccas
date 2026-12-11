@@ -10,15 +10,9 @@ from typing import cast
 
 import pytest
 
-from ccas.parser.banks.ctbc_v1 import _UNREADABLE_MERCHANT_PLACEHOLDER
-from ccas.parser.banks.taishin_v1 import (
-    _is_transaction_table,
-    _parse_date,
-    _parse_mmdd,
-    _parse_transaction_row,
-)
 from ccas.parser.base import ParseError
 from ccas.parser.pages import StatementPage
+from ccas.parser.transaction_rows import UNREADABLE_MERCHANT_PLACEHOLDER
 
 from .conftest import (
     EXPECTED_TAISHIN_BILLING_MONTH,
@@ -64,7 +58,7 @@ def test_real_fixture_non_transaction_lines_are_not_merchant_text(line, position
     parser = _make_parser()
     if position == "before":
         text = f"{line}\n114/10/01 114/10/01 100 TW\n"
-        expected_merchant = _UNREADABLE_MERCHANT_PLACEHOLDER
+        expected_merchant = UNREADABLE_MERCHANT_PLACEHOLDER
     else:
         text = f"商家A\n114/10/01 114/10/01 100 TW\n{line}\n"
         expected_merchant = "商家A"
@@ -384,13 +378,20 @@ class TestLegacyTextTiers:
 class TestRealPdfFormat:
     def test_extracts_due_date_with_space_separator(self):
         parser = _make_parser()
-        text = "帳務資訊\n繳款截止日 113/11/27\n"
-        assert parser._extract_due_date(text) == date(2024, 11, 27)
+        text = (
+            "台新銀行\n2024年11月份帳單\n"
+            "帳務資訊\n繳款截止日 113/11/27\n本期應繳總額 1,000元\n"
+        )
+        _, _, due_date = parse_fixture_summary(parser, [make_mock_page(text)])
+        assert due_date == date(2024, 11, 27)
 
     def test_extracts_due_date_with_colon(self):
         parser = _make_parser()
-        text = "繳款截止日：113/11/27\n"
-        assert parser._extract_due_date(text) == date(2024, 11, 27)
+        text = (
+            "台新銀行\n2024年11月份帳單\n繳款截止日：113/11/27\n本期應繳總額 1,000元\n"
+        )
+        _, _, due_date = parse_fixture_summary(parser, [make_mock_page(text)])
+        assert due_date == date(2024, 11, 27)
 
     def test_extracts_real_summary(self):
         parser = _make_parser()
@@ -474,7 +475,7 @@ class TestRealPdfFormat:
         )
 
         assert len(txns) == 1
-        assert txns[0].merchant == _UNREADABLE_MERCHANT_PLACEHOLDER
+        assert txns[0].merchant == UNREADABLE_MERCHANT_PLACEHOLDER
         assert txns[0].amount == 1234
         assert txns[0].trans_date == date(2025, 11, 3)
         assert txns[0].posting_date == date(2025, 11, 5)
@@ -489,8 +490,8 @@ class TestRealPdfFormat:
 
         assert len(txns) == 2
         assert [txn.merchant for txn in txns] == [
-            _UNREADABLE_MERCHANT_PLACEHOLDER,
-            _UNREADABLE_MERCHANT_PLACEHOLDER,
+            UNREADABLE_MERCHANT_PLACEHOLDER,
+            UNREADABLE_MERCHANT_PLACEHOLDER,
         ]
         assert [txn.amount for txn in txns] == [123, -45]
 
@@ -505,7 +506,7 @@ class TestRealPdfFormat:
         )
 
         assert len(txns) == 1
-        assert txns[0].merchant == _UNREADABLE_MERCHANT_PLACEHOLDER
+        assert txns[0].merchant == UNREADABLE_MERCHANT_PLACEHOLDER
         assert txns[0].card_last4 == "5678"
 
     def test_real_block_mixes_merchant_and_merchantless_transactions(self):
@@ -521,7 +522,7 @@ class TestRealPdfFormat:
         assert len(txns) == 2
         assert [txn.merchant for txn in txns] == [
             "SHOP123",
-            _UNREADABLE_MERCHANT_PLACEHOLDER,
+            UNREADABLE_MERCHANT_PLACEHOLDER,
         ]
         assert sum(txn.amount for txn in txns) == 1357
 
@@ -660,7 +661,7 @@ class TestRealPdfFormat:
         )
 
         assert len(txns) == 1
-        assert txns[0].merchant == _UNREADABLE_MERCHANT_PLACEHOLDER
+        assert txns[0].merchant == UNREADABLE_MERCHANT_PLACEHOLDER
         assert txns[0].amount == 100
 
     @pytest.mark.parametrize("label", _TAISHIN_NON_MERCHANT_TEST_LINES)
@@ -696,7 +697,7 @@ class TestRealPdfFormat:
         )
 
         assert len(txns) == 1
-        assert txns[0].merchant == _UNREADABLE_MERCHANT_PLACEHOLDER
+        assert txns[0].merchant == UNREADABLE_MERCHANT_PLACEHOLDER
 
     def test_real_brand_mention_in_payment_description_is_recovered_for_negative_row(
         self,
@@ -721,7 +722,7 @@ class TestRealPdfFormat:
         )
 
         assert len(txns) == 1
-        assert txns[0].merchant == _UNREADABLE_MERCHANT_PLACEHOLDER
+        assert txns[0].merchant == UNREADABLE_MERCHANT_PLACEHOLDER
 
     def test_real_interest_line_is_rejected_without_suffix_recovery(self):
         parser = _make_parser()
@@ -732,7 +733,7 @@ class TestRealPdfFormat:
         )
 
         assert len(txns) == 1
-        assert txns[0].merchant == _UNREADABLE_MERCHANT_PLACEHOLDER
+        assert txns[0].merchant == UNREADABLE_MERCHANT_PLACEHOLDER
 
     def test_real_name_with_standalone_number_is_rejected(self):
         parser = _make_parser()
@@ -743,7 +744,7 @@ class TestRealPdfFormat:
         )
 
         assert len(txns) == 1
-        assert txns[0].merchant == _UNREADABLE_MERCHANT_PLACEHOLDER
+        assert txns[0].merchant == UNREADABLE_MERCHANT_PLACEHOLDER
 
     def test_real_column_header_is_not_appended_as_suffix(self):
         parser = _make_parser()
@@ -764,7 +765,7 @@ class TestRealPdfFormat:
         assert len(txns) == 2
         assert [txn.merchant for txn in txns] == [
             "商家A",
-            _UNREADABLE_MERCHANT_PLACEHOLDER,
+            UNREADABLE_MERCHANT_PLACEHOLDER,
         ]
         assert [txn.amount for txn in txns] == [100, 200]
 
@@ -785,83 +786,7 @@ class TestRealPdfFormat:
         assert len(txns) == 3
         assert [txn.merchant for txn in txns] == [
             "商家A",
-            _UNREADABLE_MERCHANT_PLACEHOLDER,
-            _UNREADABLE_MERCHANT_PLACEHOLDER,
+            UNREADABLE_MERCHANT_PLACEHOLDER,
+            UNREADABLE_MERCHANT_PLACEHOLDER,
         ]
         assert [txn.amount for txn in txns] == [100, 200, 300]
-
-
-class TestParseDateHelper:
-    """Direct tests of the module-level _parse_date helper."""
-
-    def test_parses_mmdd(self):
-        assert _parse_date("03/03", 2026) == date(2026, 3, 3)
-
-    def test_mmdd_cross_year_shifts_back(self):
-        assert _parse_date("12/28", 2026, 1) == date(2025, 12, 28)
-
-    def test_parses_western_full_date(self):
-        assert _parse_date("2026/03/03", 2026) == date(2026, 3, 3)
-
-    def test_converts_roc_full_date(self):
-        # 民國 109 + 1911 = 西元 2020
-        assert _parse_date("109/01/30", 2020) == date(2020, 1, 30)
-
-    def test_returns_none_for_wrong_part_count(self):
-        assert _parse_date("2026", 2026) is None
-
-    def test_returns_none_for_invalid_values(self):
-        assert _parse_date("2026/13/45", 2026) is None
-        assert _parse_date("xx/yy", 2026) is None
-
-
-class TestParseMmddNoMatch:
-    def test_returns_none_for_non_mmdd_string(self):
-        assert _parse_mmdd("not-a-date", 2026) is None
-
-
-class TestIsTransactionTable:
-    def test_empty_table_returns_false(self):
-        assert _is_transaction_table([]) is False
-
-
-class TestParseTransactionRow:
-    def test_five_col_full_date_fallback(self):
-        row: list[str | None] = ["2026/03/03", "2026/03/05", "6789", "商店", "100"]
-        item = _parse_transaction_row(row, 2026)
-        assert item is not None
-        assert item.trans_date == date(2026, 3, 3)
-        assert item.posting_date == date(2026, 3, 5)
-        assert item.card_last4 == "6789"
-
-    def test_five_col_unparseable_date_returns_none(self):
-        assert _parse_transaction_row(["xx/yy", "", "", "商店", "100"], 2026) is None
-
-    def test_five_col_refund_merchant_negated(self):
-        row: list[str | None] = ["03/03", "03/05", "6789", "退款－某商店", "100"]
-        item = _parse_transaction_row(row, 2026)
-        assert item is not None
-        assert item.amount == -100
-
-    def test_three_col_basic(self):
-        item = _parse_transaction_row(["03/03", "商店", "520"], 2026)
-        assert item is not None
-        assert item.amount == 520
-        assert item.trans_date == date(2026, 3, 3)
-        assert item.posting_date is None
-
-    def test_three_col_full_date_fallback(self):
-        item = _parse_transaction_row(["2026/03/03", "商店", "100"], 2026)
-        assert item is not None
-        assert item.trans_date == date(2026, 3, 3)
-
-    def test_three_col_unparseable_date_returns_none(self):
-        assert _parse_transaction_row(["xx/yy", "商店", "100"], 2026) is None
-
-    def test_three_col_refund_merchant_negated(self):
-        item = _parse_transaction_row(["03/03", "退款－某店", "100"], 2026)
-        assert item is not None
-        assert item.amount == -100
-
-    def test_too_few_columns_returns_none(self):
-        assert _parse_transaction_row(["03/03", "100"], 2026) is None

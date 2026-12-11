@@ -1,0 +1,141 @@
+"""Structural guards for bank parser transaction-row sharing."""
+
+from __future__ import annotations
+
+import ast
+import io
+import tokenize
+from collections import defaultdict
+from pathlib import Path
+
+_PARSER_DIR = Path(__file__).parents[3] / "src/ccas/parser"
+_BANKS_DIR = _PARSER_DIR / "banks"
+
+# These summary extractors remain bank-owned until the separate BillSummary change.
+_BILLSUMMARY_DUPLICATE_ALLOWLIST = {
+    "_extract_summary",
+    "_extract_billing_month",
+    "_extract_due_date",
+}
+_FORBIDDEN_FUNCTIONS = {
+    "_parse_date",
+    "_parse_mmdd",
+    "_parse_mmdd_loose",
+    "_extract_transactions_table",
+}
+_REFUND_KEYWORD_PARTS = ("退款", "退費", "退貨", "沖銷", "回饋")
+
+
+def _function_nodes(module: ast.Module) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
+    return [
+        node
+        for node in ast.walk(module)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+
+
+def _normalized_function_source(
+    source: str, node: ast.FunctionDef | ast.AsyncFunctionDef
+) -> str:
+    """Normalize source text after removing comments and a leading docstring."""
+    segment = ast.get_source_segment(source, node)
+    assert segment is not None
+    lines = segment.splitlines()
+    parsed = ast.parse(segment)
+    parsed_function = parsed.body[0]
+    assert isinstance(parsed_function, (ast.FunctionDef, ast.AsyncFunctionDef))
+    if (
+        parsed_function.body
+        and isinstance(parsed_function.body[0], ast.Expr)
+        and isinstance(parsed_function.body[0].value, ast.Constant)
+        and isinstance(parsed_function.body[0].value.value, str)
+    ):
+        docstring = parsed_function.body[0]
+        del lines[docstring.lineno - 1 : docstring.end_lineno]
+
+    for comment in tokenize.generate_tokens(io.StringIO("\n".join(lines)).readline):
+        if comment.type != tokenize.COMMENT:
+            continue
+        line = lines[comment.start[0] - 1]
+        lines[comment.start[0] - 1] = line[: comment.start[1]]
+
+    return "\n".join(line.strip() for line in lines if line.strip())
+
+
+def _duplicate_function_bodies() -> list[str]:
+    definitions: dict[str, dict[str, list[str]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    for path in sorted(_BANKS_DIR.glob("*_v1.py")):
+        source = path.read_text()
+        module = ast.parse(source, filename=str(path))
+        for node in _function_nodes(module):
+            definitions[node.name][_normalized_function_source(source, node)].append(
+                f"{path.name}:{node.lineno}"
+            )
+
+    duplicates = []
+    for function_name, bodies in definitions.items():
+        if function_name in _BILLSUMMARY_DUPLICATE_ALLOWLIST:
+            continue
+        for locations in bodies.values():
+            if len(locations) > 1:
+                duplicates.append(f"{function_name}: {', '.join(locations)}")
+    return sorted(duplicates)
+
+
+def test_bank_parsers_have_no_duplicate_function_bodies() -> None:
+    duplicates = _duplicate_function_bodies()
+    assert not duplicates, "Duplicate bank parser function bodies:\n" + "\n".join(
+        duplicates
+    )
+
+
+def test_bank_parsers_do_not_define_removed_shared_helpers() -> None:
+    violations = []
+    for path in sorted(_BANKS_DIR.glob("*_v1.py")):
+        module = ast.parse(path.read_text(), filename=str(path))
+        for node in _function_nodes(module):
+            if node.name in _FORBIDDEN_FUNCTIONS:
+                violations.append(f"{path.name}:{node.lineno}: {node.name}")
+    assert not violations, "Bank parsers define removed helpers:\n" + "\n".join(
+        violations
+    )
+
+
+def test_refund_keyword_tuple_literals_live_only_in_refund_utils() -> None:
+    violations = []
+    for path in sorted(_PARSER_DIR.rglob("*.py")):
+        if path.name == "refund_utils.py":
+            continue
+        module = ast.parse(path.read_text(), filename=str(path))
+        for node in ast.walk(module):
+            if not isinstance(node, (ast.Tuple, ast.List)):
+                continue
+            words = [
+                value.value
+                for value in ast.walk(node)
+                if isinstance(value, ast.Constant) and isinstance(value.value, str)
+            ]
+            if any(part in word for part in _REFUND_KEYWORD_PARTS for word in words):
+                violations.append(f"{path.name}:{node.lineno}")
+    assert not violations, (
+        "Refund keyword tuples/lists found outside refund_utils.py:\n"
+        + "\n".join(violations)
+    )
+
+
+def test_bank_parsers_do_not_import_other_bank_v1_modules() -> None:
+    bank_modules = {path.stem for path in _BANKS_DIR.glob("*_v1.py")}
+    violations = []
+    for path in sorted(_BANKS_DIR.glob("*_v1.py")):
+        module = ast.parse(path.read_text(), filename=str(path))
+        for node in ast.walk(module):
+            if not isinstance(node, ast.ImportFrom) or node.module is None:
+                continue
+            imported_module = node.module.rsplit(".", 1)[-1]
+            if imported_module in bank_modules and imported_module != path.stem:
+                violations.append(
+                    f"{path.name}:{node.lineno}: imports {imported_module}"
+                )
+    assert not violations, "Cross-bank imports found:\n" + "\n".join(violations)
