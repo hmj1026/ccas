@@ -93,6 +93,12 @@ _RE_SINOPAC_REAL_TXN = re.compile(
     r"(?:\s+\d{1,2}/\d{1,2}\s+[A-Z]{3}[\d,]+\.\d+)?\s*$",
     re.MULTILINE,
 )
+_RE_SINOPAC_INSTALLMENT_PERIOD = re.compile(
+    r"(?P<total>[0-9]{1,2})\s*-\s*(?P<current>[0-9]{1,2})\s*期\s*[:：]"
+)
+# Real SINOPAC installment amounts use ASCII digits, no leading zero, and
+# comma groups for thousands; merchant codes do not match this shape.
+_RE_SINOPAC_INSTALLMENT_AMOUNT = re.compile(r"-?[1-9][0-9]{0,2}(?:,[0-9]{3})*")
 
 _FOREIGN_CURRENCY_LABELS = frozenset(
     {
@@ -341,6 +347,36 @@ def _parse_real_text_transaction(
         card_last4 = match.group(3)
         merchant = match.group(4).strip()
         amount = int(match.group(5).replace(",", ""))
+
+        installment = _RE_SINOPAC_INSTALLMENT_PERIOD.match(merchant)
+        installment_current = (
+            int(installment.group("current")) if installment is not None else None
+        )
+        installment_total = (
+            int(installment.group("total")) if installment is not None else None
+        )
+        if (
+            installment is not None
+            and installment_current is not None
+            and installment_total is not None
+            and installment_current < installment_total
+        ):
+            # On non-final installments the final two numeric columns are the
+            # current amount and the remaining installment balance. The general
+            # row regex treats the latter as amount and leaves the former in the
+            # merchant text; move it only when it matches SINOPAC's printed amount.
+            current_amount = re.search(r"\s+(-?[0-9,]+)$", merchant)
+            if current_amount is not None and _RE_SINOPAC_INSTALLMENT_AMOUNT.fullmatch(
+                current_amount.group(1)
+            ):
+                merchant = merchant[: current_amount.start()].rstrip()
+                amount = int(current_amount.group(1).replace(",", ""))
+            else:
+                logger.warning(
+                    "SINOPAC 非末期分期列無法辨識當期金額（期數 %d/%d）",
+                    installment_current,
+                    installment_total,
+                )
 
         if trans_date is None:
             return None
