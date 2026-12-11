@@ -14,7 +14,7 @@
 cd ~/ccas    # 你 docker-compose.yml 所在的目錄
 
 # 1) 修改 .env 的版本
-sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.16.0/' .env
+sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.17.0/' .env
 
 # 2) 拉新 image 並重啟
 docker compose -f docker-compose.yml pull
@@ -79,7 +79,7 @@ if uv run --directory backend --no-sync supervisorctl \
 fi
 
 git fetch --tags
-git checkout v0.16.0    # 改成目標 tag
+git checkout v0.17.0    # 改成目標 tag
 
 cd backend
 uv sync --frozen --extra supervisor
@@ -112,7 +112,7 @@ cd ..
 [`non-docker-agent-host.md`](non-docker-agent-host.md) 與
 [`non-docker-host-services.md`](non-docker-host-services.md)。
 `host-services.sh` 不會跑 alembic；有 schema 變更時先在 `backend/` 執行
-`uv run alembic upgrade head`。v0.15.0 含資料庫 schema 變更（`bills` 表新增可空的 `min_payment` 與 `closing_date`）；v0.16.0、v0.15.3、v0.15.2、v0.15.1 與 v0.14.1 無 schema 變更。自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表；v0.15.0 新增帳單繳款摘要欄位）。
+`uv run alembic upgrade head`。v0.17.0 含資料庫 schema 變更（`transactions.kind` 與 `bill_foreign_balances` 表）；v0.15.0 含資料庫 schema 變更（`bills` 表新增可空的 `min_payment` 與 `closing_date`）；v0.16.0、v0.15.3、v0.15.2、v0.15.1 與 v0.14.1 無 schema 變更。自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表；v0.15.0 新增帳單繳款摘要欄位）。
 
 升級後**不必**重跑 seed 命令，但重跑無害：已初始化的資料庫升級時沿用既有資料；只有
 全新資料庫（migration 後資料表為空）必須執行一次 `./scripts/host-services.sh bootstrap`。
@@ -134,6 +134,31 @@ CCAS 採 [SemVer](https://semver.org/)：
 | Major（`v0.x.x` → `v1.0.0`） | 可能 breaking change；release notes 會明示 | 升級前**閱讀 release notes**、備份 |
 
 每次 release 的詳細 changelog 見 [GitHub Releases](https://github.com/<owner>/ccas/releases)。
+
+---
+
+## v0.17.0（Minor）— 2026-12-11 — Parser 深化、交易種類與多幣別帳單餘額
+
+**適用對象**：v0.16.0 升級至 v0.17.0。**含資料庫 schema 變更**；Docker 會在 backend 啟動時跑 alembic，非 Docker 須在 `backend/` 執行 `uv run alembic upgrade head`。升級前請**備份** `${CCAS_DATA_LOCATION}`（含 `master.key`）。建議所有 v0.16.0 部署升級，以取得多銀行 parser 修正、帳單勾稽與持久化的交易分類。
+
+**資料庫（#224、#247）**：
+- `transactions` 新增 `kind` 欄位，於 parse 時寫入 canonical 交易分類（既有列會在 migration 中回填）。
+- 新增 `bill_foreign_balances` 表，存放非 TWD 幣別的帳單餘額與最低應繳（支援玉山等多幣別摘要）。
+
+**Parser 架構（#225、#227、#230、#233）**：
+- 共用 `StatementPages` 邊界、交易列版面與 declarative `BillSummary` 抽取，降低各銀行重複邏輯。
+- 各銀行 parser 以 `BankParser.quality_checks` 宣告品質檢查。
+
+**Parser：多銀行修正（#216–#221、#238–#242）**：
+- 聯邦／玉山／新光／台新／國泰／中信等：修正遺漏列、分期金額、繳款列分類、外幣區段與摘要總額來源等問題。
+
+**解析品質（#232、#243）**：
+- rules 解析結果須通過 parse-quality gate 才會持久化。
+- 以帳單摘要勾稽取代僅靠 rules 的交易加總檢查。
+
+**工具與通知（#244、#248）**：
+- `scripts/parse_snapshot.py`：以真實帳單 PDF 比對解析快照，協助回歸驗證。
+- Telegram 到期提醒訊息改為單一路徑渲染，避免重複格式。
 
 ---
 
