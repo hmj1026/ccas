@@ -287,6 +287,21 @@ python3 -m unittest discover -s tests/scripts -p 'test_*.py'
 python3 scripts/ci_plan.py --base origin/develop --head HEAD
 ```
 
+修改銀行 parser 或解析品質檢查時，用本機的真實帳單比對修改前後的解析結果：
+
+```bash
+cd backend
+uv run python ../scripts/parse_snapshot.py run --out /path/outside/repo/base   # 在基準 commit 執行
+uv run python ../scripts/parse_snapshot.py run --out /path/outside/repo/new    # 在修改後的程式碼執行
+python3 ../scripts/parse_snapshot.py diff /path/outside/repo/base /path/outside/repo/new
+```
+
+`run` 讀取 `backend/data/staging/<銀行代碼>/` 下的 PDF（可用 `--staging` 指定其他目錄），以目前 checkout 的 rules parser 解析並寫出每份帳單的 JSON。
+`diff` 依「銀行、欄位、舊值、新值」彙整差異並列出份數，有差異時以 1 結束；`--ignore-key <欄位>` 可略過預期中新增的欄位。
+兩個指令在無法得出結果時以 2 結束：路徑不可用、輸出目錄非空、快照檔讀不出來，或某家銀行的 PDF 全部解析失敗。
+在 linked worktree 執行時 `backend/data/staging/` 不存在，請用 `--staging` 指向主 checkout 的目錄。
+快照含帳單內容，`run` 拒絕寫入 repository 內的路徑；請勿提交或貼到 PR。
+
 監看 PR 預設只讀，只有明確加上 `--merge` 才合併：
 
 ```bash
