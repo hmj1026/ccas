@@ -11,7 +11,22 @@ PAYMENT_ROWS = (
     ("CATHAY", "本行自動扣繳"),
     ("ESUN", "感謝您辦理本行自動轉帳繳款！"),
     ("TAISHIN", "您的付款已收到，謝謝您！"),
+    ("TAISHIN", "台新自動扣款"),
+    ("TAISHIN", "台新銀行帳戶自動轉帳扣繳台新信用 卡款"),
+    ("TAISHIN", "Richart數位銀行繳款"),
+    ("TAISHIN", "CASH PAYMENT TSB-DD"),
     ("SINOPAC", "永豐自扣已入帳，謝謝！"),
+)
+
+TAISHIN_NEGATIVE_SPENDING_ROWS = (
+    "GR 卡年費減免",
+    "街口晶緻卡年費減免",
+    "隨意折_紅利折抵消費",
+    "隨意折_台新Ｐｏｉｎｔ折抵消費",
+    "折帳單_信用卡點數折抵消費",
+    "折帳單_台新Ｐｏｉｎｔ折抵消費",
+    "商店甲＠ＧｏＧｏ權益類數位加碼回饋",
+    "海外當地餐飲回饋金",
 )
 
 
@@ -50,6 +65,13 @@ def test_esun_wording_without_fullwidth_exclamation_is_spending() -> None:
     assert classify_transaction("ESUN", "感謝您辦理本行自動轉帳繳款", -1) is (
         TransactionKind.SPENDING
     )
+
+
+@pytest.mark.parametrize("merchant", TAISHIN_NEGATIVE_SPENDING_ROWS)
+def test_taishin_negative_discount_and_reward_rows_remain_spending(
+    merchant: str,
+) -> None:
+    assert classify_transaction("TAISHIN", merchant, -1) is TransactionKind.SPENDING
 
 
 def test_surrounding_whitespace_is_trimmed_before_matching() -> None:
