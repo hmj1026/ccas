@@ -110,7 +110,7 @@ def test_close_failure_does_not_discard_successful_parse(
     )
 
     assert success is True
-    assert result is expected
+    assert result == expected
     assert error == ""
     assert any(
         record.levelno == logging.DEBUG

@@ -6,8 +6,8 @@ pdf_filename, bank_code, error_type, and error_detail fields.
 
 import logging
 from contextlib import contextmanager
+from datetime import date
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -50,7 +50,13 @@ class _FakeParser(BankParser):
     def parse(self, pages: StatementPages) -> ParseResult:
         if self._parse_error:
             raise self._parse_error
-        return MagicMock(spec=ParseResult)  # type: ignore[return-value]
+        return ParseResult(
+            bank_code=self.bank_code,
+            billing_month="2026-03",
+            total_amount=0,
+            due_date=date(2026, 4, 15),
+            transactions=(),
+        )
 
 
 class TestTryParseLogging:

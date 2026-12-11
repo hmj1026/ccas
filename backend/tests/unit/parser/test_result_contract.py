@@ -73,13 +73,38 @@ def test_cross_check_failure_requires_review() -> None:
     result = _result(total_amount=101)
 
     assessment = assess_parse_result(result)
+    finalized = finalize_parse_result(result, method="ocr")
 
     assert assessment.parse_confidence == 0.9
     assert assessment.needs_review is True
     assert any("總額" in reason for reason in assessment.review_reasons)
-    assert (
-        is_parse_result_acceptable(finalize_parse_result(result, method="ocr")) is False
-    )
+    assert "交易明細加總與帳單總額不一致" in finalized.review_reasons
+    assert is_parse_result_acceptable(finalized) is False
+
+
+def test_sum_check_is_excluded_when_disabled() -> None:
+    result = _result(total_amount=101)
+
+    assessment = assess_parse_result(result, check_total_sum=False)
+
+    assert assessment.check_score == 1.0
+    assert assessment.parse_confidence == 1.0
+    assert not any("加總" in reason for reason in assessment.review_reasons)
+
+
+def test_rules_finalization_skips_sum_check() -> None:
+    result = finalize_parse_result(_result(total_amount=101), method="rules")
+
+    assert result.parse_confidence == 1.0
+    assert result.needs_review is False
+    assert result.review_reasons == ()
+
+
+def test_llm_finalization_keeps_sum_check() -> None:
+    result = finalize_parse_result(_result(total_amount=101), method="llm")
+
+    assert result.parse_confidence == 0.9
+    assert "交易明細加總與帳單總額不一致" in result.review_reasons
 
 
 def test_parser_review_reason_survives_finalization_and_is_persistable() -> None:
@@ -107,7 +132,7 @@ def test_non_blocking_reason_does_not_override_an_assessment_failure() -> None:
         non_blocking_review_reasons=(reason,),
     )
 
-    finalized = finalize_parse_result(result, method="rules")
+    finalized = finalize_parse_result(result, method="ocr")
 
     assert finalized.needs_review is True
     assert len(finalized.review_reasons) == 2

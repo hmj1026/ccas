@@ -185,7 +185,7 @@ def test_try_parse_opens_once_and_shares_statement_pages(
     )
 
     assert success is True
-    assert parsed is result
+    assert parsed == replace(result, parse_method="rules", parse_confidence=1.0)
     assert error == ""
     assert len(opened_inputs) == 1
     assert all(candidate_pages is pages for candidate_pages in seen_pages)
@@ -544,6 +544,29 @@ class TestProcessOneParseOutcomes:
 
         assert calls == []
         assert persist.writes
+        saved = persist.writes[-1].result
+        assert saved.parse_method == "rules"
+        assert saved.parse_confidence == 1.0
+        assert not any("加總" in reason for reason in saved.review_reasons)
+
+    async def test_rules_transaction_after_due_date_reaches_ocr(self) -> None:
+        raw_result = _make_parse_result()
+        future_transaction = replace(
+            raw_result.transactions[0], trans_date=date(2026, 4, 16)
+        )
+        raw_result = replace(raw_result, transactions=(future_transaction,))
+        registry = _ParserRegistry()
+        registry.register(FakeParser("CTBC", "v1", raw_result))
+        calls: list[str] = []
+        intake, _cfg, persist = _make_intake(
+            registry=registry,
+            ocr_fallback=FakeOcrFallback(_make_parse_result(), calls),
+        )
+
+        await intake.process_one(AsyncMock(), _make_attachment(), ParseSummary(), None)
+
+        assert calls == ["ocr"]
+        assert persist.writes[-1].result.parse_method == "ocr"
 
     async def test_reviewable_rules_result_is_persisted_without_ocr(self) -> None:
         base = _make_parse_result()
@@ -567,19 +590,13 @@ class TestProcessOneParseOutcomes:
         assert calls == []
         assert summary.parsed_count == 1
         assert persist.writes[-1].result.needs_review is True
+        assert persist.writes[-1].result.parse_method == "rules"
+        assert persist.writes[-1].result.parse_confidence == 1.0
         assert persist.writes[-1].result.review_reasons == (reason,)
         assert persist.writes[-1].result.non_blocking_review_reasons == (reason,)
 
-    async def test_low_confidence_rules_result_reaches_ocr(self) -> None:
-        low = _make_parse_result()
-        low = low.__class__(
-            **{
-                **low.__dict__,
-                "parse_confidence": 0.83,
-                "needs_review": True,
-                "review_reasons": ("低信心",),
-            }
-        )
+    async def test_invalid_billing_month_rules_result_reaches_ocr(self) -> None:
+        invalid = replace(_make_parse_result(), billing_month="2026-13")
         high = _make_parse_result()
         reason = "CTBC 有 1 筆交易的商家名稱無法辨識"
         registry = _ParserRegistry()
@@ -587,7 +604,7 @@ class TestProcessOneParseOutcomes:
             FakeParser(
                 "CTBC",
                 "v1",
-                low,
+                invalid,
                 quality_findings=(QualityFinding(reason, blocking=False),),
             )
         )
