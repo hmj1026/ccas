@@ -5,12 +5,20 @@ using text fixtures, not real PDFs.
 """
 
 from datetime import date
+from decimal import Decimal
 from typing import cast
 
 import pytest
 
 from ccas.parser.base import ParseError
 from ccas.parser.pages import StatementPage
+from ccas.parser.result import (
+    ForeignCurrencyBalance,
+    QualityFinding,
+    apply_quality_findings,
+    finalize_parse_result,
+    is_parse_result_acceptable,
+)
 
 from .conftest import (
     ESUN_FIRST_PAGE_TEXT,
@@ -401,7 +409,7 @@ class TestParse:
 
         assert result.total_amount == 1500
 
-    def test_negative_summary_total_precedes_notice_and_uses_zero_balance_path(self):
+    def test_negative_summary_total_with_notice_parses_instead_of_skipping(self):
         from ccas.parser.banks.esun_v1 import _ESUN_TOTAL_AMOUNT_EXTRACTORS
         from ccas.parser.bill_summary import SummarySource, first_value
 
@@ -416,10 +424,14 @@ class TestParse:
             table_only_text, table_only_text, table_only_text
         )
         assert first_value(_ESUN_TOTAL_AMOUNT_EXTRACTORS, table_only_source) == -63
-        with pytest.raises(ParseError, match="zero-balance historical bill"):
-            _parse_synthetic_text(_make_parser(), text)
 
-    def test_notice_threshold_without_summary_total_uses_zero_balance_error(self):
+        result = _parse_synthetic_text(_make_parser(), text)
+        assert result.total_amount == -63
+        assert result.statement_balance is not None
+        assert result.statement_balance.carried_balance == 0
+        assert result.statement_balance.new_charges == -63
+
+    def test_notice_threshold_without_summary_total_raises_missing_total_error(self):
         from ccas.parser.banks.esun_v1 import _ESUN_TOTAL_AMOUNT_EXTRACTORS
         from ccas.parser.bill_summary import SummarySource, first_value
 
@@ -432,14 +444,16 @@ class TestParse:
                 "玉山 信用卡帳單",
                 "這是您 2026年10月 信用卡帳單",
                 "2026/12/07 7.88%",
+                "本期應繳總金額： 新台幣 5,000",
                 notice,
             ]
         )
         source = SummarySource(text, text, text)
 
         assert first_value(_ESUN_TOTAL_AMOUNT_EXTRACTORS, source) is None
-        with pytest.raises(ParseError, match="zero-balance historical bill"):
+        with pytest.raises(ParseError, match="應繳總額") as exc_info:
             _parse_synthetic_text(_make_parser(), text)
+        assert "zero-balance" not in str(exc_info.value)
 
     def test_legacy_labeled_total_format_still_parses(self):
         text = "\n".join(
@@ -503,15 +517,39 @@ class TestParse:
 
         assert result.total_amount == 500
 
-    def test_footnote_with_zero_total_raises_zero_balance_parse_error(self):
-        text = ESUN_2026_OCT_REPORTER_TEXT.replace(
-            "TWD 0 12,345 12,345 1,234", "TWD 0 0 0 0"
-        ).replace("本期應繳總金額： TWD 12,345", "本期應繳總金額： TWD 0")
+    def test_zero_total_without_transactions_raises_zero_balance_parse_error(self):
+        text = "\n".join(
+            [
+                "玉山 信用卡帳單",
+                "這是您 2026年10月 信用卡帳單",
+                "2026/12/07 7.88%",
+                "繳款幣別 上期未繳餘額 本期新增款項 本期應繳總金額 本期最低應繳金額",
+                "TWD 0 0 0 0",
+                "本期應繳總金額： TWD 0",
+            ]
+        )
 
         with pytest.raises(ParseError, match="zero-balance historical bill"):
             _parse_synthetic_text(_make_parser(), text)
 
-    def test_footnote_without_extractable_total_raises_zero_balance_parse_error(
+    def test_zero_total_without_due_date_and_without_transactions_raises_zero_balance(
+        self,
+    ):
+        text = "\n".join(
+            [
+                "玉山 信用卡帳單",
+                "這是您 2026年10月 信用卡帳單",
+                "繳款幣別 上期未繳餘額 本期新增款項 本期應繳總金額 本期最低應繳金額",
+                "TWD 0 0 0 0",
+                "JPY 0.00 0.00 0.00 0.00",
+                "本期應繳總金額： TWD 0",
+            ]
+        )
+
+        with pytest.raises(ParseError, match="zero-balance historical bill"):
+            _parse_synthetic_text(_make_parser(), text)
+
+    def test_footnote_without_extractable_total_does_not_raise_zero_balance(
         self,
     ):
         text = (
@@ -519,8 +557,9 @@ class TestParse:
             "※紙本帳單當期臺幣應繳總金額為「無需繳款」或「1,234元（含）以下」，將以郵簡專函寄送。"
         )
 
-        with pytest.raises(ParseError, match="zero-balance historical bill"):
+        with pytest.raises(ParseError, match="帳單摘要缺失") as exc_info:
             _parse_synthetic_text(_make_parser(), text)
+        assert "zero-balance" not in str(exc_info.value)
 
     @pytest.mark.parametrize(
         ("due_line", "expected_due_date"),
@@ -729,3 +768,288 @@ class TestIssue213TrailingMarkerAndJpySection:
         for msg in warnings:
             assert "KFC" not in msg
             assert "SHOP" not in msg
+
+
+class TestIssue239ZeroBalanceAndMultiCurrency:
+    def test_parse_esun_summary_currency_rows_extracts_twd_and_foreign(self):
+        from ccas.parser.banks.esun_v1 import (
+            EsunSummaryCurrencyRow,
+            parse_esun_summary_currency_rows,
+        )
+
+        text = "\n".join(
+            [
+                "繳款幣別 上期未繳餘額 本期新增款項 本期應繳總金額 本期最低應繳金額",
+                "TWD 0 −63 −63 0",
+                "JPY 0.00 6,000.00 6,000.00 3,500.00",
+                "USD -10.50 25.00 14.50 5.00",
+                "TWD 0 −63 −63 0",
+            ]
+        )
+
+        rows = parse_esun_summary_currency_rows(text)
+
+        assert rows == (
+            EsunSummaryCurrencyRow(
+                currency="TWD",
+                carried_balance=Decimal("0"),
+                new_charges=Decimal("-63"),
+                total_due=Decimal("-63"),
+                min_payment=Decimal("0"),
+            ),
+            EsunSummaryCurrencyRow(
+                currency="JPY",
+                carried_balance=Decimal("0.00"),
+                new_charges=Decimal("6000.00"),
+                total_due=Decimal("6000.00"),
+                min_payment=Decimal("3500.00"),
+            ),
+            EsunSummaryCurrencyRow(
+                currency="USD",
+                carried_balance=Decimal("-10.50"),
+                new_charges=Decimal("25.00"),
+                total_due=Decimal("14.50"),
+                min_payment=Decimal("5.00"),
+            ),
+        )
+
+    def test_twd_zero_with_nonzero_jpy_is_captured_without_transitional_finding(
+        self,
+    ):
+        parser = _make_parser()
+        text = "\n".join(
+            [
+                "玉山 信用卡帳單",
+                "這是您 114年11月 信用卡帳單",
+                "2025/12/07 7.88%",
+                "※紙本帳單當期臺幣應繳總金額為「無需繳款」或應繳總金額999元以下者，將以「郵簡專函」方式寄送帳單。",
+                "繳款幣別 上期未繳餘額 本期新增款項 本期應繳總金額 本期最低應繳金額",
+                "TWD 0 0 0 0",
+                "JPY 0.00 6,000.00 6,000.00 3,500.00",
+                "本期應繳總金額： TWD 0",
+                "本期應繳總金額： JPY 6,000.00",
+            ]
+        )
+
+        parsed = _parse_synthetic_text(parser, text)
+        findings = parser.quality_checks(parsed)
+        checked = apply_quality_findings(parsed, findings)
+        finalized = finalize_parse_result(checked, method="rules")
+
+        assert parsed.total_amount == 0
+        assert parsed.foreign_balances == (
+            ForeignCurrencyBalance(
+                currency="JPY",
+                total_amount=Decimal("6000.00"),
+                min_payment=Decimal("3500.00"),
+            ),
+        )
+        assert findings == ()
+        assert finalized.needs_review is False
+        assert finalized.review_reasons == ()
+        assert is_parse_result_acceptable(finalized) is True
+
+    def test_twd_overpayment_with_nonzero_jpy_captures_foreign_balances_cleanly(
+        self,
+    ):
+        parser = _make_parser()
+        text = "\n".join(
+            [
+                "玉山 信用卡帳單",
+                "這是您 114年11月 信用卡帳單",
+                "2025/12/07 7.88%",
+                "※紙本帳單當期臺幣應繳總金額為「無需繳款」或應繳總金額999元以下者，將以「郵簡專函」方式寄送帳單。",
+                "繳款幣別 上期未繳餘額 本期新增款項 本期應繳總金額 本期最低應繳金額",
+                "TWD 0 -63 -63 0",
+                "JPY 0.00 6,000.00 6,000.00 3,500.00",
+                "本期應繳總金額： TWD -63",
+                "11/21 11/21 現金回饋折抵 TWD -63",
+            ]
+        )
+
+        parsed = _parse_synthetic_text(parser, text)
+        findings = parser.quality_checks(parsed)
+        finalized = finalize_parse_result(
+            apply_quality_findings(parsed, findings), method="rules"
+        )
+
+        assert parsed.total_amount == -63
+        assert parsed.foreign_balances == (
+            ForeignCurrencyBalance(
+                currency="JPY",
+                total_amount=Decimal("6000.00"),
+                min_payment=Decimal("3500.00"),
+            ),
+        )
+        assert findings == ()
+        assert finalized.parse_confidence == 1.0
+        assert finalized.needs_review is False
+        assert finalized.review_reasons == ()
+        assert is_parse_result_acceptable(finalized) is True
+
+    def test_foreign_transactions_without_foreign_summary_row_emit_non_blocking_finding(
+        self,
+    ):
+        parser = _make_parser()
+        text = "\n".join(
+            [
+                "玉山 信用卡帳單",
+                "這是您 114年11月 信用卡帳單",
+                "2025/12/07 7.88%",
+                "繳款幣別 上期未繳餘額 本期新增款項 本期應繳總金額 本期最低應繳金額",
+                "TWD 0 404 404 404",
+                "本期應繳總金額： TWD 404",
+                "10/26 10/29 家樂福量販店－自助 TWD 404 A",
+                "11/06 11/13 SUICA KEITAIKESSAI JPN 11/11 JPY 1,000.00 JPY 1,000.00 A",
+            ]
+        )
+
+        parsed = _parse_synthetic_text(parser, text)
+        findings = parser.quality_checks(parsed)
+        finalized = finalize_parse_result(
+            apply_quality_findings(parsed, findings), method="rules"
+        )
+
+        assert parsed.foreign_balances == ()
+        assert len(findings) == 1
+        assert findings[0] == QualityFinding(findings[0].reason, blocking=False)
+        assert finalized.needs_review is True
+        assert finalized.non_blocking_review_reasons == (findings[0].reason,)
+        assert is_parse_result_acceptable(finalized) is True
+
+    def test_twd_zero_with_netting_transactions_is_persisted_not_skipped(self):
+        parser = _make_parser()
+        text = "\n".join(
+            [
+                "玉山 信用卡帳單",
+                "這是您 2026年10月 信用卡帳單",
+                "2026/12/07 7.88%",
+                "※紙本帳單當期臺幣應繳總金額為「無需繳款」",
+                "繳款幣別 上期未繳餘額 本期新增款項 本期應繳總金額 本期最低應繳金額",
+                "TWD 0 0 0 0",
+                "本期應繳總金額： TWD 0",
+                "10/10 10/12 某商店消費 TWD 500",
+                "10/15 10/17 某商店退款 TWD -500",
+            ]
+        )
+
+        parsed = _parse_synthetic_text(parser, text)
+        finalized = finalize_parse_result(
+            apply_quality_findings(parsed, parser.quality_checks(parsed)),
+            method="rules",
+        )
+
+        assert parsed.total_amount == 0
+        assert [t.amount for t in parsed.transactions] == [500, -500]
+        assert finalized.needs_review is False
+        assert is_parse_result_acceptable(finalized) is True
+
+    def test_twd_zero_with_payment_row_is_persisted_not_skipped(self):
+        parser = _make_parser()
+        text = "\n".join(
+            [
+                "玉山 信用卡帳單",
+                "這是您 2026年10月 信用卡帳單",
+                "2026/12/07 7.88%",
+                "繳款幣別 上期未繳餘額 本期新增款項 本期應繳總金額 本期最低應繳金額",
+                "TWD 0 0 0 0",
+                "本期應繳總金額： TWD 0",
+                "11/06 感謝您辦理本行自動轉帳繳款！ TWD -12,345",
+            ]
+        )
+
+        parsed = _parse_synthetic_text(parser, text)
+        finalized = finalize_parse_result(
+            apply_quality_findings(parsed, parser.quality_checks(parsed)),
+            method="rules",
+        )
+
+        assert parsed.total_amount == 0
+        assert len(parsed.transactions) == 1
+        assert finalized.needs_review is False
+        assert is_parse_result_acceptable(finalized) is True
+
+    def test_zero_summary_with_foreign_transactions_only_is_not_skipped(self):
+        parser = _make_parser()
+        text = "\n".join(
+            [
+                "玉山 信用卡帳單",
+                "這是您 114年11月 信用卡帳單",
+                "2025/12/07 7.88%",
+                "繳款幣別 上期未繳餘額 本期新增款項 本期應繳總金額 本期最低應繳金額",
+                "TWD 0 0 0 0",
+                "JPY 0.00 0.00 0.00 0.00",
+                "本期應繳總金額： TWD 0",
+                "11/06 11/13 SUICA JPN 11/11 JPY 1,000.00 JPY 1,000.00 A",
+                "11/08 11/13 SUICA REFUND JPN 11/11 JPY -1,000.00 JPY -1,000.00 A",
+            ]
+        )
+
+        parsed = _parse_synthetic_text(parser, text)
+
+        assert parsed.total_amount == 0
+        assert parser.quality_checks(parsed) == ()
+
+    def test_conflicting_duplicate_currency_summary_rows_are_excluded(self):
+        from ccas.parser.banks.esun_v1 import (
+            EsunSummaryCurrencyRow,
+            parse_esun_summary_currency_rows,
+        )
+
+        text = "\n".join(
+            [
+                "繳款幣別 上期未繳餘額 本期新增款項 本期應繳總金額 本期最低應繳金額",
+                "TWD 0 500 500 500",
+                "JPY 0.00 6,000.00 6,000.00 3,500.00",
+                "JPY 0.00 7,000.00 7,000.00 3,500.00",
+                "USD 0.00 12.34 12.34 5.00",
+                "USD 0.00 12.34 12.34 5.00",
+            ]
+        )
+
+        rows = parse_esun_summary_currency_rows(text)
+
+        assert rows == (
+            EsunSummaryCurrencyRow(
+                currency="TWD",
+                carried_balance=Decimal("0"),
+                new_charges=Decimal("500"),
+                total_due=Decimal("500"),
+                min_payment=Decimal("500"),
+            ),
+            EsunSummaryCurrencyRow(
+                currency="USD",
+                carried_balance=Decimal("0.00"),
+                new_charges=Decimal("12.34"),
+                total_due=Decimal("12.34"),
+                min_payment=Decimal("5.00"),
+            ),
+        )
+
+    def test_table_parsed_transactions_still_count_foreign_txn_lines(self):
+        parser = _make_parser()
+        text = "\n".join(
+            [
+                "玉山 信用卡帳單",
+                "這是您 2026年03月 信用卡帳單",
+                "繳費截止日：2026/04/15",
+                "繳款幣別 上期未繳餘額 本期新增款項 本期應繳總金額 本期最低應繳金額",
+                "TWD 0 500 500 500",
+                "本期應繳總金額： TWD 500",
+                "03/06 03/13 SUICA KEITAIKESSAI JPN 03/11 JPY 1,000.00 JPY 1,000.00 A",
+            ]
+        )
+        table = [
+            ["交易日", "商店名稱", "金額"],
+            ["2026/03/10", "全聯福利中心", "500"],
+        ]
+        page = make_mock_page(text, tables=[table])
+
+        parsed = parser.parse(make_statement_pages(page))
+        findings = parser.quality_checks(parsed)
+
+        assert [t.amount for t in parsed.transactions] == [500]
+        assert parsed.foreign_balances == ()
+        assert parsed.skipped_foreign_txn_count == 1
+        assert len(findings) == 1
+        assert findings[0].blocking is False

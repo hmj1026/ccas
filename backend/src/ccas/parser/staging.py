@@ -18,6 +18,7 @@ from ccas.shared.pipeline_types import PipelineOptions
 from ccas.storage.models import (
     BankConfig,
     Bill,
+    BillForeignBalance,
     PaymentReminder,
     ReminderBanner,
     ReminderChannel,
@@ -133,20 +134,7 @@ async def delete_existing_bill(
     bank_code: str,
     billing_month: str,
 ) -> bool:
-    """刪除指定銀行月份的既有帳單及關聯資料。
-
-    用於 force 模式：先刪除舊帳單再重新解析。
-    刪除順序：PaymentReminder / ReminderSetting / ReminderBanner -> Bill
-    (cascade Transaction)。
-
-    Args:
-        session: 非同步 DB Session。
-        bank_code: 銀行代碼。
-        billing_month: 帳單月份。
-
-    Returns:
-        True 表示有刪除舊帳單，False 表示不存在。
-    """
+    """刪除指定銀行月份的既有帳單及關聯資料。"""
     stmt = select(Bill).where(
         Bill.bank_code == bank_code,
         Bill.billing_month == billing_month,
@@ -160,7 +148,12 @@ async def delete_existing_bill(
     # 先刪除參照該帳單的提醒資料（FK 無 cascade）：寄送紀錄、設定與橫幅。
     # 重建後的帳單會取得新 id，故設定列一併刪除；使用者自訂的提醒設定由
     # write_parsed_statement 先行快照、重建後再寫回（#103）。
-    for model in (PaymentReminder, ReminderSetting, ReminderBanner):
+    for model in (
+        BillForeignBalance,
+        PaymentReminder,
+        ReminderSetting,
+        ReminderBanner,
+    ):
         await session.execute(sa_delete(model).where(model.bill_id == bill.id))
 
     # Delete bill (cascade deletes transactions)
@@ -200,6 +193,16 @@ async def create_bill_and_transactions(
     )
     session.add(bill)
     await session.flush()
+
+    for balance in parse_result.foreign_balances:
+        session.add(
+            BillForeignBalance(
+                bill_id=bill.id,
+                currency=balance.currency,
+                total_amount=balance.total_amount,
+                min_payment=balance.min_payment,
+            )
+        )
 
     for item in parse_result.transactions:
         txn = Transaction(

@@ -9,8 +9,9 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import date
+from decimal import Decimal
 
 from ccas.parser.base import BankParser, ParseError
 from ccas.parser.bill_summary import (
@@ -33,7 +34,13 @@ from ccas.parser.refund_utils import (
     parse_optional_amount,
 )
 from ccas.parser.registry import registry
-from ccas.parser.result import ParseResult, StatementBalance, TransactionItem
+from ccas.parser.result import (
+    ForeignCurrencyBalance,
+    ParseResult,
+    QualityFinding,
+    StatementBalance,
+    TransactionItem,
+)
 from ccas.parser.transaction_rows import (
     RowLayout,
     TableRowColumns,
@@ -80,14 +87,26 @@ _RE_TOTAL_AMOUNT_REAL_TABLE = re.compile(
 _RE_ESUN_MIN_PAYMENT = re.compile(
     r"繳款幣別[ \t]+上期未繳餘額[ \t]+本期新增款項[ \t]+本期應繳總金額"
     r"[ \t]+本期最低應繳金額[ \t]*\r?\n"
-    r"[ \t]*TWD[ \t]+-?[\d,]+[ \t]+-?[\d,]+[ \t]+-?[\d,]+[ \t]+([+-]?[\d,]+)"
+    r"[ \t]*TWD[ \t]+[+\-−－]?[\d,]+[ \t]+[+\-−－]?[\d,]+[ \t]+[+\-−－]?[\d,]+"
+    r"[ \t]+([+-]?[\d,]+)"
 )
+_FOREIGN_CURRENCIES = "JPY|USD|EUR|GBP|AUD|CNY|HKD|KRW|SGD|THB|CAD|NZD|CHF"
+_SUMMARY_CURRENCIES = f"TWD|{_FOREIGN_CURRENCIES}"
 _STATEMENT_AMOUNT = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)"
+_DECIMAL_STATEMENT_AMOUNT = rf"{_STATEMENT_AMOUNT}(?:\.[0-9]+)?"
 _RE_STATEMENT_BALANCE = re.compile(
     rf"^[ \t]*TWD[ \t]+([+\-−－]?{_STATEMENT_AMOUNT})"
     rf"[ \t]+([+\-−－]?{_STATEMENT_AMOUNT})"
     rf"[ \t]+([+\-−－]?{_STATEMENT_AMOUNT})"
     rf"[ \t]+([+\-−－]?{_STATEMENT_AMOUNT})[ \t]*$",
+    re.MULTILINE,
+)
+_RE_SUMMARY_CURRENCY_ROW = re.compile(
+    rf"^[ \t]*({_SUMMARY_CURRENCIES})"
+    rf"[ \t]+([+\-−－]?{_DECIMAL_STATEMENT_AMOUNT})"
+    rf"[ \t]+([+\-−－]?{_DECIMAL_STATEMENT_AMOUNT})"
+    rf"[ \t]+([+\-−－]?{_DECIMAL_STATEMENT_AMOUNT})"
+    rf"[ \t]+([+\-−－]?{_DECIMAL_STATEMENT_AMOUNT})[ \t]*$",
     re.MULTILINE,
 )
 # Fallback: standalone legacy labels only; notice prose is not a bill total.
@@ -121,8 +140,8 @@ _RE_ESUN_TXN_SINGLE_DATE = re.compile(
 # Foreign-currency ESUN transaction row (e.g. dual-currency card JPY section).
 # Intentionally skipped (not stored), but counted so we log a warning.
 _RE_ESUN_FOREIGN_TXN_LINE = re.compile(
-    r"^\d{1,2}/\d{1,2}(?:\s+\d{1,2}/\d{1,2})?\s+"
-    r".+?\s+(JPY|USD|EUR|GBP|AUD|CNY|HKD|KRW|SGD|THB|CAD|NZD|CHF)"
+    rf"^\d{{1,2}}/\d{{1,2}}(?:\s+\d{{1,2}}/\d{{1,2}})?\s+"
+    rf".+?\s+({_FOREIGN_CURRENCIES})"
     r"\s+-?[\d,]+(?:\.\d+)?(?:\s+[A-Z])?\s*$",
     re.MULTILINE,
 )
@@ -208,15 +227,93 @@ _ESUN_TOTAL_AMOUNT_EXTRACTORS = (
 )
 
 
-def _esun_zero_balance_precheck(source: SummarySource) -> None:
-    if "無需繳款" not in source.full_text:
-        return
-    total_amount = first_value(_ESUN_TOTAL_AMOUNT_EXTRACTORS, source)
-    if total_amount is None or total_amount <= 0:
+@dataclass(frozen=True)
+class EsunSummaryCurrencyRow:
+    """One currency row from the E.SUN statement summary table."""
+
+    currency: str
+    carried_balance: Decimal
+    new_charges: Decimal
+    total_due: Decimal
+    min_payment: Decimal
+
+
+def _parse_decimal_cell(raw: str) -> Decimal:
+    normalized = raw.strip().replace(",", "").replace("−", "-").replace("－", "-")
+    return Decimal(normalized)
+
+
+def parse_esun_summary_currency_rows(text: str) -> tuple[EsunSummaryCurrencyRow, ...]:
+    """Parse consistent currency rows from the E.SUN statement summary table."""
+    rows_by_currency: dict[str, list[EsunSummaryCurrencyRow]] = {}
+    for match in _RE_SUMMARY_CURRENCY_ROW.finditer(text):
+        row = EsunSummaryCurrencyRow(
+            currency=match.group(1),
+            carried_balance=_parse_decimal_cell(match.group(2)),
+            new_charges=_parse_decimal_cell(match.group(3)),
+            total_due=_parse_decimal_cell(match.group(4)),
+            min_payment=_parse_decimal_cell(match.group(5)),
+        )
+        rows_by_currency.setdefault(row.currency, []).append(row)
+
+    consistent: list[EsunSummaryCurrencyRow] = []
+    for currency, group in rows_by_currency.items():
+        first = group[0]
+        if any(row != first for row in group[1:]):
+            logger.warning(
+                "ESUN 摘要列幣別 %s 出現 %d 筆且數值不一致，略過",
+                currency,
+                len(group),
+            )
+            continue
+        consistent.append(first)
+    return tuple(consistent)
+
+
+def _raise_if_zero_balance(
+    total_amount: int | None,
+    summary_rows: Sequence[EsunSummaryCurrencyRow],
+    transactions: Sequence[TransactionItem],
+    foreign_txn_count: int,
+    *,
+    cause: Exception | None = None,
+) -> None:
+    if (
+        total_amount == 0
+        and bool(summary_rows)
+        and all(row.total_due == 0 for row in summary_rows)
+        and not transactions
+        and foreign_txn_count == 0
+    ):
         raise ParseError(
             "zero-balance historical bill",
-            reason="ESUN 無消費帳單無 due_date 與金額，略過",
-        )
+            reason="ESUN 本期無消費且各幣別應繳皆為 0，略過",
+        ) from cause
+
+
+def _count_foreign_txn_lines(pages: Sequence[StatementPage]) -> int:
+    skipped_foreign_counts: dict[str, int] = {}
+    for page in pages:
+        text = page.text() or ""
+        for match in _RE_ESUN_FOREIGN_TXN_LINE.finditer(text):
+            currency = match.group(1)
+            skipped_foreign_counts[currency] = (
+                skipped_foreign_counts.get(currency, 0) + 1
+            )
+    for currency, count in skipped_foreign_counts.items():
+        logger.warning("略過外幣 (%s) 交易明細區塊，共 %d 筆", currency, count)
+    return sum(skipped_foreign_counts.values())
+
+
+def _extract_all_transactions(
+    pages: StatementPages, billing_year: int, billing_month_num: int
+) -> tuple[list[TransactionItem], int]:
+    transactions = extract_transactions_table(
+        pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
+    )
+    if transactions:
+        return transactions, _count_foreign_txn_lines(pages)
+    return _extract_transactions_text(pages, billing_year, billing_month_num)
 
 
 _SUMMARY_LAYOUT = SummaryLayout(
@@ -231,7 +328,6 @@ _SUMMARY_LAYOUT = SummaryLayout(
         _esun_real_due_date,
     ),
     total_amount_extractors=_ESUN_TOTAL_AMOUNT_EXTRACTORS,
-    before_extract=_esun_zero_balance_precheck,
 )
 
 
@@ -256,26 +352,70 @@ class EsunV1Parser(BankParser):
             logger.debug("無法讀取帳單頁面: %s", pages.source_name, exc_info=True)
             return False
 
+    def quality_checks(self, result: ParseResult) -> tuple[QualityFinding, ...]:
+        if result.skipped_foreign_txn_count > 0 and not result.foreign_balances:
+            return (
+                QualityFinding(
+                    f"ESUN 帳單含 {result.skipped_foreign_txn_count} 筆外幣交易明細，"
+                    "但未擷取到外幣應繳餘額",
+                    blocking=False,
+                ),
+            )
+        return ()
+
     def parse(self, pages: StatementPages) -> ParseResult:
         """Parse E.SUN statement PDF into structured result."""
         source = SummarySource.from_pages(pages)
-        summary = extract_bill_summary(source, _SUMMARY_LAYOUT)
+        summary_rows = parse_esun_summary_currency_rows(source.full_text)
+        try:
+            summary = extract_bill_summary(source, _SUMMARY_LAYOUT)
+        except ParseError as exc:
+            if "找不到繳費截止日" not in exc.message:
+                raise
+            billing_month = first_value(
+                _SUMMARY_LAYOUT.billing_month_extractors, source
+            )
+            total_amount = first_value(_ESUN_TOTAL_AMOUNT_EXTRACTORS, source)
+            if billing_month is None or total_amount != 0:
+                raise
+            billing_year, billing_month_num = (
+                int(part) for part in billing_month.split("-")
+            )
+            transactions, foreign_txn_count = _extract_all_transactions(
+                pages, billing_year, billing_month_num
+            )
+            _raise_if_zero_balance(
+                total_amount, summary_rows, transactions, foreign_txn_count, cause=exc
+            )
+            raise
+
+        billing_year, billing_month_num = (
+            int(part) for part in summary.billing_month.split("-")
+        )
+        transactions, foreign_txn_count = _extract_all_transactions(
+            pages, billing_year, billing_month_num
+        )
+        _raise_if_zero_balance(
+            summary.total_amount, summary_rows, transactions, foreign_txn_count
+        )
+
+        foreign_balances = tuple(
+            ForeignCurrencyBalance(
+                currency=row.currency,
+                total_amount=row.total_due,
+                min_payment=row.min_payment,
+            )
+            for row in summary_rows
+            if row.currency != "TWD"
+        )
         summary = replace(
             summary,
             min_payment=_extract_min_payment(source.full_text),
             statement_balance=_extract_statement_balance(
                 source.full_text, summary.billing_month
             ),
+            foreign_balances=foreign_balances,
         )
-        billing_year = int(summary.billing_month.split("-")[0])
-        billing_month_num = int(summary.billing_month.split("-")[1])
-        transactions = extract_transactions_table(
-            pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
-        )
-        if not transactions:
-            transactions = _extract_transactions_text(
-                pages, billing_year, billing_month_num
-            )
 
         return ParseResult(
             bank_code=self.bank_code,
@@ -285,6 +425,8 @@ class EsunV1Parser(BankParser):
             transactions=tuple(transactions),
             min_payment=summary.min_payment,
             statement_balance=summary.statement_balance,
+            foreign_balances=summary.foreign_balances,
+            skipped_foreign_txn_count=foreign_txn_count,
         )
 
     def _identify(self, text: str) -> bool:
@@ -302,8 +444,8 @@ def _extract_transactions_text(
     pages: Sequence[StatementPage],
     billing_year: int,
     billing_month_num: int = 0,
-) -> list[TransactionItem]:
-    """Extract transactions from text lines.
+) -> tuple[list[TransactionItem], int]:
+    """Extract transactions from text lines and count skipped foreign rows.
 
     Tries the real ESUN MM/DD + TWD format first, then falls back to the
     older full-date patterns for synthetic/test fixtures.
@@ -338,14 +480,18 @@ def _extract_transactions_text(
             )
     for currency, count in skipped_foreign_counts.items():
         logger.warning("略過外幣 (%s) 交易明細區塊，共 %d 筆", currency, count)
+    foreign_txn_count = sum(skipped_foreign_counts.values())
     if items:
-        return items
+        return items, foreign_txn_count
 
     # Legacy text fallback. Full format across all pages first; the simple-format
     # guard must sit OUTSIDE the page loop so a multi-page bill does not skip the
     # fallback on later pages once an earlier page matched full format.
-    return extract_legacy_text_transactions(
-        pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
+    return (
+        extract_legacy_text_transactions(
+            pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
+        ),
+        foreign_txn_count,
     )
 
 

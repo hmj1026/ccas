@@ -20,6 +20,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from ccas.api.schemas import (
     ApiResponse,
@@ -30,6 +31,7 @@ from ccas.api.schemas import (
 )
 from ccas.config import get_settings
 from ccas.messaging import render_due_reminder, send_message
+from ccas.parser.result import ForeignCurrencyBalance
 from ccas.services.payment_reminders import (
     DEFAULT_CHANNEL,
     DEFAULT_DAYS_BEFORE,
@@ -133,7 +135,12 @@ async def list_reminder_settings(
 
 
 async def _get_bill_or_404(session: AsyncSession, bill_id: int) -> Bill:
-    bill = await session.get(Bill, bill_id)
+    stmt = (
+        select(Bill)
+        .options(selectinload(Bill.foreign_balances))
+        .where(Bill.id == bill_id)
+    )
+    bill = (await session.execute(stmt)).scalar_one_or_none()
     if bill is None:
         raise HTTPException(status_code=404, detail=f"找不到帳單 #{bill_id}")
     return bill
@@ -252,8 +259,21 @@ async def _push_test_telegram(session: AsyncSession, bill: Bill) -> tuple[bool, 
     bank_name = bank_names.get(bill.bank_code, bill.bank_code)
     try:
         # 測試推播不是通知投遞事件（不認領、不去重），直接送出。
+        foreign_balances = tuple(
+            ForeignCurrencyBalance(
+                currency=fb.currency,
+                total_amount=fb.total_amount,
+                min_payment=fb.min_payment,
+            )
+            for fb in bill.foreign_balances
+        )
         text = "[測試] " + render_due_reminder(
-            bank_name, bill.total_amount, bill.due_date, bill.id, 3
+            bank_name,
+            bill.total_amount,
+            bill.due_date,
+            bill.id,
+            3,
+            foreign_balances=foreign_balances,
         )
         await send_message(
             settings.telegram_bot_token.get_secret_value(),

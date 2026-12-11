@@ -13,6 +13,7 @@
 """
 
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from enum import StrEnum
 from typing import Any, Literal
 
@@ -31,7 +32,9 @@ from sqlalchemy import (
     UniqueConstraint,
     text,
 )
+from sqlalchemy.engine import Dialect
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from sqlalchemy.types import TypeDecorator
 
 from ccas.shared.payment_rows import TransactionKind
 
@@ -42,6 +45,30 @@ def _utcnow() -> datetime:
 
 class Base(DeclarativeBase):
     pass
+
+
+class ExactDecimalText(TypeDecorator[Decimal]):
+    """Store Decimal as exact non-scientific text in SQLite."""
+
+    impl = Text
+    cache_ok = True
+
+    def process_bind_param(
+        self, value: Decimal | str | None, dialect: Dialect
+    ) -> str | None:
+        if value is None:
+            return None
+        decimal_value = value if isinstance(value, Decimal) else Decimal(str(value))
+        if not decimal_value.is_finite():
+            raise ValueError(f"Non-finite decimal value: {value!r}")
+        return format(decimal_value, "f")
+
+    def process_result_value(
+        self, value: str | None, dialect: Dialect
+    ) -> Decimal | None:
+        if value is None:
+            return None
+        return Decimal(value)
 
 
 class Bill(Base):
@@ -91,6 +118,42 @@ class Bill(Base):
     transactions: Mapped[list["Transaction"]] = relationship(
         back_populates="bill", cascade="all, delete-orphan"
     )
+    foreign_balances: Mapped[list["BillForeignBalance"]] = relationship(
+        back_populates="bill",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="BillForeignBalance.currency",
+    )
+
+
+class BillForeignBalance(Base):
+    """非臺幣幣別的帳單摘要應繳餘額。"""
+
+    __tablename__ = "bill_foreign_balances"
+    __table_args__ = (
+        UniqueConstraint(
+            "bill_id",
+            "currency",
+            name="uq_bill_foreign_balances_bill_currency",
+        ),
+        CheckConstraint(
+            "currency != 'TWD'",
+            name="ck_bill_foreign_balances_non_twd",
+        ),
+        Index("ix_bill_foreign_balances_bill_id", "bill_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    bill_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("bills.id", ondelete="CASCADE"), nullable=False
+    )
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    total_amount: Mapped[Decimal] = mapped_column(ExactDecimalText(), nullable=False)
+    min_payment: Mapped[Decimal | None] = mapped_column(
+        ExactDecimalText(), nullable=True
+    )
+
+    bill: Mapped["Bill"] = relationship(back_populates="foreign_balances")
 
 
 class Transaction(Base):

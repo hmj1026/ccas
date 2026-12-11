@@ -2,13 +2,13 @@
  * Bills 頁面 -- 帳單列表、付款狀態切換、PDF 連結與手風琴展開明細。
  * 預設：全部帳單，依 billing_month 降序。
  */
-import { memo, useCallback, useMemo, useState } from 'react'
+import { Fragment, memo, useCallback, useMemo, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { ExternalLink, Check, Clock, ChevronLeft, ChevronRight, ChevronDown, ChevronUp } from 'lucide-react'
 import { useSearchParams } from 'react-router'
 import { apiGet, apiPatch } from '@/lib/api-client'
 import type { ApiResponse, BillItem, PaginatedResponse, TransactionItem } from '@/lib/types'
-import { cn, formatAmount, formatDate } from '@/lib/utils'
+import { cn, formatAmount, formatDate, formatForeignBalanceAmount } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Collapsible, CollapsibleTrigger, CollapsiblePanel } from '@/components/ui/collapsible'
 import { LoadingState, ErrorState, EmptyState } from '@/components/shared/states'
@@ -167,6 +167,7 @@ interface BillRowProps {
 const BillRow = memo(function BillRow({ bill, onTogglePaid, isPending }: BillRowProps) {
   const [isOpen, setIsOpen] = useState(false)
   const name = bill.bank_name ?? bill.bank_code
+  const foreignBalances = bill.foreign_balances ?? []
 
   const { data: txData, isLoading: txLoading } = useQuery({
     queryKey: ['bill-transactions', bill.id],
@@ -184,7 +185,21 @@ const BillRow = memo(function BillRow({ bill, onTogglePaid, isPending }: BillRow
             <p className="text-sm text-muted-foreground">
               {formatDate(bill.billing_month)} / 到期日: {formatDate(bill.due_date)}
             </p>
-            <p className="text-lg font-bold">{formatAmount(bill.total_amount)}</p>
+            <div className="flex flex-wrap items-baseline gap-2">
+              <p className="text-lg font-bold">{formatAmount(bill.total_amount)}</p>
+              {foreignBalances.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {foreignBalances.map((fb) => (
+                    <span
+                      key={fb.currency}
+                      className="rounded-md bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground"
+                    >
+                      {formatForeignBalanceAmount(fb.total_amount, fb.currency)}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="flex items-center gap-2">
@@ -248,6 +263,22 @@ const BillRow = memo(function BillRow({ bill, onTogglePaid, isPending }: BillRow
               <dd className={cn('font-medium', bill.is_paid ? 'text-green-600' : 'text-amber-600')}>
                 {bill.is_paid ? '已繳' : '未繳'}
               </dd>
+              {foreignBalances.map((fb) => (
+                <Fragment key={fb.currency}>
+                  <dt className="text-muted-foreground">外幣應繳（{fb.currency}）</dt>
+                  <dd className="font-bold">
+                    {formatForeignBalanceAmount(fb.total_amount, fb.currency)}
+                  </dd>
+                  {fb.min_payment !== null && (
+                    <>
+                      <dt className="text-muted-foreground">最低應繳（{fb.currency}）</dt>
+                      <dd className="font-medium">
+                        {formatForeignBalanceAmount(fb.min_payment, fb.currency)}
+                      </dd>
+                    </>
+                  )}
+                </Fragment>
+              ))}
             </dl>
 
             {txLoading ? (

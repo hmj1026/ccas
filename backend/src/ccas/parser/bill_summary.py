@@ -11,7 +11,7 @@ from re import Pattern
 from ccas.parser.base import ParseError
 from ccas.parser.dates import ROC_OFFSET
 from ccas.parser.pages import StatementPage
-from ccas.parser.result import StatementBalance
+from ccas.parser.result import ForeignCurrencyBalance, StatementBalance
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +25,7 @@ class BillSummary:
     min_payment: int | None = None
     closing_date: date | None = None
     statement_balance: StatementBalance | None = None
+    foreign_balances: tuple[ForeignCurrencyBalance, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -19,6 +19,7 @@ PARSE_CONFIDENCE_THRESHOLD = 0.85
 _CONFIDENCE_QUANTUM = Decimal("0.01")
 _BILLING_MONTH_RE = re.compile(r"^(\d{4})-(\d{2})$")
 _CARD_LAST4_RE = re.compile(r"^\d{4}$")
+_ISO_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 
 
 @dataclass(frozen=True)
@@ -56,6 +57,33 @@ class StatementBalance:
     new_charges: int | None
     other_charges: int = 0
     payments_received: int | None = None
+
+
+@dataclass(frozen=True)
+class ForeignCurrencyBalance:
+    """非臺幣幣別的帳單摘要應繳餘額。"""
+
+    currency: str
+    total_amount: Decimal
+    min_payment: Decimal | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.currency, str)
+            or not _ISO_CURRENCY_RE.fullmatch(self.currency)
+            or self.currency == "TWD"
+        ):
+            raise ValueError(f"Invalid foreign currency: {self.currency!r}")
+        if (
+            not isinstance(self.total_amount, Decimal)
+            or not self.total_amount.is_finite()
+        ):
+            raise ValueError(f"Invalid foreign total_amount: {self.total_amount!r}")
+        if self.min_payment is not None and (
+            not isinstance(self.min_payment, Decimal)
+            or not self.min_payment.is_finite()
+        ):
+            raise ValueError(f"Invalid foreign min_payment: {self.min_payment!r}")
 
 
 @dataclass(frozen=True)
@@ -99,6 +127,8 @@ class ParseResult:
     closing_date: date | None = None
     non_blocking_review_reasons: tuple[str, ...] = ()
     statement_balance: StatementBalance | None = None
+    foreign_balances: tuple[ForeignCurrencyBalance, ...] = ()
+    skipped_foreign_txn_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -162,7 +192,8 @@ def _field_validity(result: ParseResult) -> tuple[bool, bool, bool, bool]:
     return (
         isinstance(result.bank_code, str) and bool(result.bank_code.strip()),
         _is_valid_billing_month(result.billing_month),
-        isinstance(result.total_amount, int) and result.total_amount >= 0,
+        isinstance(result.total_amount, int)
+        and not isinstance(result.total_amount, bool),
         isinstance(result.due_date, date) and result.due_date > date.min,
     )
 
@@ -229,7 +260,7 @@ def _applicable_checks(
     elif check_total_sum and result.parse_method == "rules":
         if result.transactions:
             reasons.append("讀不到帳單摘要，未執行摘要勾稽")
-        elif result.total_amount > 0:
+        elif result.total_amount != 0:
             total += 1
             reasons.append("讀不到帳單摘要且沒有交易明細")
     elif check_total_sum and result.transactions:

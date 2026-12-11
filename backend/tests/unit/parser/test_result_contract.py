@@ -2,6 +2,7 @@
 
 import json
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ from ccas.parser.banks.cathay_v1 import CathayV1Parser
 from ccas.parser.bill_summary import StatementBalance
 from ccas.parser.result import (
     PARSE_CONFIDENCE_THRESHOLD,
+    ForeignCurrencyBalance,
     ParseResult,
     QualityFinding,
     TransactionItem,
@@ -523,3 +525,104 @@ def test_ocr_and_llm_without_summary_keep_detail_sum_check(method: str) -> None:
     assert result.parse_confidence == 0.9
     assert result.needs_review is True
     assert "交易明細加總與帳單總額不一致" in result.review_reasons
+
+
+@pytest.mark.parametrize(
+    ("total_amount", "carried_balance", "new_charges", "txn_amount"),
+    [
+        (-63, 0, -63, -63),
+        (-500, 0, -500, -500),
+    ],
+)
+def test_negative_total_amount_overpayment_is_valid_and_acceptable(
+    total_amount: int, carried_balance: int, new_charges: int, txn_amount: int
+) -> None:
+    result = _result(
+        bank_code="ESUN",
+        total_amount=total_amount,
+        transactions=(
+            TransactionItem(
+                trans_date=date(2026, 3, 10),
+                merchant="退款商店",
+                amount=txn_amount,
+            ),
+        ),
+        statement_balance=_balance(
+            carried_balance=carried_balance, new_charges=new_charges
+        ),
+    )
+
+    assessment = assess_parse_result(result)
+    finalized = finalize_parse_result(result, method="rules")
+
+    assert assessment.field_score == 1.0
+    assert assessment.check_score == 1.0
+    assert assessment.parse_confidence == 1.0
+    assert assessment.needs_review is False
+    assert assessment.review_reasons == ()
+    assert is_parse_result_acceptable(finalized) is True
+
+
+def test_bool_total_amount_is_invalid() -> None:
+    result = _result(total_amount=True)
+
+    assessment = assess_parse_result(result)
+
+    assert assessment.field_score == 0.75
+    assert assessment.needs_review is True
+    assert any("total_amount" in reason for reason in assessment.review_reasons)
+
+
+def test_negative_total_without_summary_and_without_transactions_requires_review() -> (
+    None
+):
+    result = finalize_parse_result(
+        _result(total_amount=-500, transactions=(), statement_balance=None),
+        method="rules",
+    )
+
+    assert result.needs_review is True
+    assert "讀不到帳單摘要且沒有交易明細" in result.review_reasons
+    assert is_parse_result_acceptable(result) is False
+
+
+@pytest.mark.parametrize("bad_currency", ["", "TWD", "jpy", "US", "USDT", "123", None])
+def test_foreign_currency_balance_rejects_invalid_currency(
+    bad_currency: object,
+) -> None:
+    with pytest.raises(ValueError, match="Invalid foreign currency"):
+        ForeignCurrencyBalance(
+            currency=bad_currency,  # type: ignore[arg-type]
+            total_amount=Decimal("12.34"),
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_amount",
+    [12.34, 100, "12.34", Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity")],
+)
+def test_foreign_currency_balance_rejects_invalid_amounts(
+    bad_amount: object,
+) -> None:
+    with pytest.raises(ValueError, match="Invalid foreign total_amount"):
+        ForeignCurrencyBalance(
+            currency="USD",
+            total_amount=bad_amount,  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="Invalid foreign min_payment"):
+        ForeignCurrencyBalance(
+            currency="USD",
+            total_amount=Decimal("12.34"),
+            min_payment=bad_amount,  # type: ignore[arg-type]
+        )
+
+
+def test_foreign_currency_balance_accepts_exact_decimal_and_none_min_payment() -> None:
+    balance = ForeignCurrencyBalance(
+        currency="USD",
+        total_amount=Decimal("-50.00"),
+        min_payment=None,
+    )
+    assert balance.currency == "USD"
+    assert balance.total_amount == Decimal("-50.00")
+    assert balance.min_payment is None

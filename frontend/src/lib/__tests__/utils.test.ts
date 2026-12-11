@@ -1,8 +1,14 @@
 /**
- * utils 純函式測試 -- 覆蓋 cn / formatDate / formatAmount / currencyFormatter。
+ * utils 純函式測試 -- 覆蓋 cn / formatDate / formatAmount / formatForeignBalanceAmount / currencyFormatter。
  */
 import { describe, expect, it } from 'vitest'
-import { cn, currencyFormatter, formatAmount, formatDate } from '@/lib/utils'
+import {
+  cn,
+  currencyFormatter,
+  formatAmount,
+  formatDate,
+  formatForeignBalanceAmount,
+} from '@/lib/utils'
 
 describe('cn', () => {
   it('merges multiple classes into one string', () => {
@@ -61,6 +67,28 @@ describe('formatAmount', () => {
 
   it('formats a non-TWD amount with the currency code prefix', () => {
     expect(formatAmount(50, 'USD')).toBe('USD 50')
+  })
+})
+
+describe('formatForeignBalanceAmount', () => {
+  it('formats exact decimal strings with thousands separators and trailing zeros preserved', () => {
+    expect(formatForeignBalanceAmount('6000.00', 'JPY')).toBe('JPY 6,000.00')
+    expect(formatForeignBalanceAmount('12.34', 'USD')).toBe('USD 12.34')
+  })
+
+  it('formats negative decimal strings consistently', () => {
+    expect(formatForeignBalanceAmount('-50.00', 'JPY')).toBe('JPY -50.00')
+  })
+
+  it('formats large numbers without floating-point precision loss', () => {
+    expect(formatForeignBalanceAmount('1234567.89', 'USD')).toBe('USD 1,234,567.89')
+    expect(formatForeignBalanceAmount('9007199254740993.01', 'USD')).toBe(
+      'USD 9,007,199,254,740,993.01',
+    )
+  })
+
+  it('formats integer decimal strings without adding fractional digits', () => {
+    expect(formatForeignBalanceAmount('1000', 'JPY')).toBe('JPY 1,000')
   })
 })
 
