@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import replace
 from datetime import date
-from typing import cast
 
 import pytest
 
@@ -15,15 +13,12 @@ from ccas.parser.bill_summary import (
     SummarySource,
     amount,
     extract_bill_summary,
+    first_value,
     roc_billing_month,
     roc_date,
     western_billing_month,
     western_date,
 )
-
-
-def _none(source: SummarySource) -> None:
-    return None
 
 
 def test_extract_bill_summary_tries_extractors_in_order_and_uses_first_match() -> None:
@@ -86,6 +81,52 @@ def test_common_regex_extractors_parse_western_and_roc_values() -> None:
     assert roc_due(SummarySource("200/04/15")) is None
 
 
+def test_roc_billing_month_guard_is_opt_in_and_roc_date_accepts_custom_groups() -> None:
+    month_pattern = re.compile(r"(\d{2,3})年(\d{1,2})月")
+    source = SummarySource("200年04月")
+    assert roc_billing_month(month_pattern)(source) == "2111-04"
+    assert roc_billing_month(month_pattern, guard=True)(source) is None
+
+    fubon_date = SummarySource("繳款截止日\n113/03/10 115/04/15")
+    custom_roc_date = roc_date(
+        re.compile(r"繳款截止日\n(\d{3})/(\d{2})/(\d{2})\s+(\d{3})/(\d{2})/(\d{2})"),
+        year_group=4,
+        month_group=5,
+        day_group=6,
+    )
+    assert custom_roc_date(fubon_date) == date(2026, 4, 15)
+
+
+def test_regex_extractors_only_read_full_text() -> None:
+    source = SummarySource(
+        full_text="",
+        first_page_text="2026年03月",
+        last_page_text="2026/04/15 1,234",
+    )
+    assert western_billing_month(re.compile(r"(\d{4})年(\d{1,2})月"))(source) is None
+    assert western_date(re.compile(r"(\d{4})/(\d{1,2})/(\d{1,2})"))(source) is None
+    assert amount(re.compile(r"([\d,]+)"))(source) is None
+
+
+def test_first_value_returns_the_first_non_none_result() -> None:
+    calls: list[str] = []
+
+    def empty(source: SummarySource) -> None:
+        calls.append("empty")
+        return None
+
+    def found(source: SummarySource) -> int:
+        calls.append("found")
+        return 42
+
+    def ignored(source: SummarySource) -> int:
+        calls.append("ignored")
+        return 99
+
+    assert first_value((empty, found, ignored), SummarySource("")) == 42
+    assert calls == ["empty", "found"]
+
+
 def test_precheck_runs_before_required_fields() -> None:
     calls: list[str] = []
 
@@ -118,16 +159,16 @@ def test_missing_required_field_raises_consistent_parse_error(
     missing: str, reason: str
 ) -> None:
     layout = SummaryLayout(
-        billing_month_extractors=(lambda source: "2026-03",),
-        due_date_extractors=(lambda source: date(2026, 4, 15),),
-        total_amount_extractors=(lambda source: 1,),
+        billing_month_extractors=(
+            () if missing == "billing_month" else (lambda source: "2026-03",)
+        ),
+        due_date_extractors=(
+            () if missing == "due_date" else (lambda source: date(2026, 4, 15),)
+        ),
+        total_amount_extractors=(
+            () if missing == "total_amount" else (lambda source: 1,)
+        ),
     )
-    field_name = {
-        "billing_month": "billing_month_extractors",
-        "due_date": "due_date_extractors",
-        "total_amount": "total_amount_extractors",
-    }[missing]
-    layout = replace(layout, **{field_name: (_none,)})
 
     with pytest.raises(ParseError) as exc_info:
         extract_bill_summary(SummarySource(""), layout)
@@ -150,9 +191,9 @@ def test_missing_required_field_raises_consistent_parse_error(
 @pytest.mark.parametrize(
     ("missing_field", "expected_reason"),
     [
-        ("billing_month_extractors", "找不到帳單月份"),
-        ("due_date_extractors", "找不到繳費截止日"),
-        ("total_amount_extractors", "找不到應繳總額"),
+        ("billing_month", "找不到帳單月份"),
+        ("due_date", "找不到繳費截止日"),
+        ("total_amount", "找不到應繳總額"),
     ],
 )
 def test_each_bank_layout_uses_the_shared_missing_field_error(
@@ -161,15 +202,45 @@ def test_each_bank_layout_uses_the_shared_missing_field_error(
     import importlib
 
     module = importlib.import_module(bank_module)
-    layout = cast(SummaryLayout, module._SUMMARY_LAYOUT)
-    overrides: dict[str, object] = {missing_field: (_none,)}
-    if missing_field != "billing_month_extractors":
-        overrides["billing_month_extractors"] = (lambda source: "2026-03",)
-    if missing_field == "total_amount_extractors":
-        overrides["due_date_extractors"] = (lambda source: date(2026, 4, 15),)
-    layout = replace(layout, **overrides)
+    layout = module._SUMMARY_LAYOUT
+    summary_lines = {
+        "billing_month": "帳單月份：2026年03月",
+        "due_date": "繳費截止日：2026/04/15",
+        "total_amount": "本期應繳總額：NT$ 1,234",
+    }
+    source_text = "\n".join(
+        line for field, line in summary_lines.items() if field != missing_field
+    )
 
     with pytest.raises(ParseError) as exc_info:
-        extract_bill_summary(SummarySource(""), layout)
+        extract_bill_summary(
+            SummarySource(source_text, source_text, source_text), layout
+        )
     assert str(exc_info.value) == f"[Parse] 帳單摘要缺失: {expected_reason}"
     assert exc_info.value.context == {}
+
+
+def test_ctbc_page_one_due_date_fallback_sets_estimated_through_shared_flow() -> None:
+    import importlib
+
+    module = importlib.import_module("ccas.parser.banks.ctbc_v1")
+    layout = module._SUMMARY_LAYOUT
+    first_page_text = "115 03 1 / 3\n115/03 7.7\n2,967 7.7%"
+
+    estimated = extract_bill_summary(
+        SummarySource(first_page_text, first_page_text, ""), layout
+    )
+    assert estimated.due_date == date(2026, 3, 28)
+    assert estimated.due_date_estimated is True
+
+    payment_slip_text = "$2,967 115 03\n$1,000 115/03/28"
+    payment_slip_summary = extract_bill_summary(
+        SummarySource(
+            f"{first_page_text}\n{payment_slip_text}",
+            first_page_text,
+            payment_slip_text,
+        ),
+        layout,
+    )
+    assert payment_slip_summary.due_date == date(2026, 3, 28)
+    assert payment_slip_summary.due_date_estimated is False

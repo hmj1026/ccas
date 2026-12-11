@@ -6,7 +6,6 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date
 from re import Pattern
-from typing import Literal
 
 from ccas.parser.base import ParseError
 from ccas.parser.dates import ROC_OFFSET
@@ -59,32 +58,15 @@ class SummaryLayout:
     before_extract: SummaryHook | None = None
 
 
-type TextScope = Literal["full_text", "first_page_text", "last_page_text"]
 type Group = str | int
 
 
-def _text(source: SummarySource, scope: TextScope) -> str:
-    if scope == "full_text":
-        return source.full_text
-    if scope == "first_page_text":
-        return source.first_page_text
-    if scope == "last_page_text":
-        return source.last_page_text
-    raise ValueError(f"Unknown summary text scope: {scope}")
-
-
-def western_billing_month(
-    pattern: Pattern[str],
-    *,
-    year_group: Group = 1,
-    month_group: Group = 2,
-    text_scope: TextScope = "full_text",
-) -> BillingMonthExtractor:
+def western_billing_month(pattern: Pattern[str]) -> BillingMonthExtractor:
     def extract(source: SummarySource) -> str | None:
-        match = pattern.search(_text(source, text_scope))
+        match = pattern.search(source.full_text)
         if match is None:
             return None
-        return f"{match.group(year_group)}-{int(match.group(month_group)):02d}"
+        return f"{match.group(1)}-{int(match.group(2)):02d}"
 
     return extract
 
@@ -92,36 +74,30 @@ def western_billing_month(
 def roc_billing_month(
     pattern: Pattern[str],
     *,
-    year_group: Group = 1,
-    month_group: Group = 2,
-    text_scope: TextScope = "full_text",
+    guard: bool = False,
 ) -> BillingMonthExtractor:
     def extract(source: SummarySource) -> str | None:
-        match = pattern.search(_text(source, text_scope))
+        match = pattern.search(source.full_text)
         if match is None:
             return None
-        year = int(match.group(year_group)) + ROC_OFFSET
-        return f"{year}-{int(match.group(month_group)):02d}"
+        roc_year = int(match.group(1))
+        if guard and roc_year >= 200:
+            return None
+        year = roc_year + ROC_OFFSET
+        return f"{year}-{int(match.group(2)):02d}"
 
     return extract
 
 
-def western_date(
-    pattern: Pattern[str],
-    *,
-    year_group: Group = 1,
-    month_group: Group = 2,
-    day_group: Group = 3,
-    text_scope: TextScope = "full_text",
-) -> DueDateExtractor:
+def western_date(pattern: Pattern[str]) -> DueDateExtractor:
     def extract(source: SummarySource) -> date | None:
-        match = pattern.search(_text(source, text_scope))
+        match = pattern.search(source.full_text)
         if match is None:
             return None
         return date(
-            int(match.group(year_group)),
-            int(match.group(month_group)),
-            int(match.group(day_group)),
+            int(match.group(1)),
+            int(match.group(2)),
+            int(match.group(3)),
         )
 
     return extract
@@ -133,10 +109,9 @@ def roc_date(
     year_group: Group = 1,
     month_group: Group = 2,
     day_group: Group = 3,
-    text_scope: TextScope = "full_text",
 ) -> DueDateExtractor:
     def extract(source: SummarySource) -> date | None:
-        match = pattern.search(_text(source, text_scope))
+        match = pattern.search(source.full_text)
         if match is None:
             return None
         year = int(match.group(year_group))
@@ -155,10 +130,9 @@ def amount(
     pattern: Pattern[str],
     *,
     amount_group: Group = 1,
-    text_scope: TextScope = "full_text",
 ) -> AmountExtractor:
     def extract(source: SummarySource) -> int | None:
-        match = pattern.search(_text(source, text_scope))
+        match = pattern.search(source.full_text)
         if match is None:
             return None
         return int(match.group(amount_group).replace(",", ""))
@@ -166,7 +140,7 @@ def amount(
     return extract
 
 
-def _first_value[T](
+def first_value[T](
     extractors: Sequence[Callable[[SummarySource], T | None]], source: SummarySource
 ) -> T | None:
     for extractor in extractors:
@@ -180,11 +154,11 @@ def extract_bill_summary(source: SummarySource, layout: SummaryLayout) -> BillSu
     if layout.before_extract is not None:
         layout.before_extract(source)
 
-    billing_month = _first_value(layout.billing_month_extractors, source)
+    billing_month = first_value(layout.billing_month_extractors, source)
     if billing_month is None:
         raise ParseError("帳單摘要缺失", reason="找不到帳單月份")
 
-    due_value = _first_value(layout.due_date_extractors, source)
+    due_value = first_value(layout.due_date_extractors, source)
     if due_value is None:
         raise ParseError("帳單摘要缺失", reason="找不到繳費截止日")
     if isinstance(due_value, DueDateValue):
@@ -194,7 +168,7 @@ def extract_bill_summary(source: SummarySource, layout: SummaryLayout) -> BillSu
         due_date = due_value
         due_date_estimated = False
 
-    total_amount = _first_value(layout.total_amount_extractors, source)
+    total_amount = first_value(layout.total_amount_extractors, source)
     if total_amount is None:
         raise ParseError("帳單摘要缺失", reason="找不到應繳總額")
 

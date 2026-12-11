@@ -24,7 +24,6 @@ from ccas.parser.bill_summary import (
     western_date,
 )
 from ccas.parser.dates import (
-    ROC_OFFSET,
     parse_full_date_token,
     parse_labelled_closing_date,
     parse_mmdd,
@@ -78,7 +77,6 @@ _RE_MIN_PAYMENT_AMOUNT = re.compile(r"\$[ \t]*([\d,]+)[ \t]*元")
 
 # -- ROC date support --
 
-_ROC_OFFSET = ROC_OFFSET
 _RE_ROC_DUE_DATE = re.compile(
     r"繳[費款]截止日[：:]\s*(\d{2,3})[/-](\d{1,2})[/-](\d{1,2})"
 )
@@ -342,22 +340,12 @@ _ROW_LAYOUT = RowLayout(
 )
 
 
-def _cathay_grid_billing_month(source: SummarySource) -> str | None:
-    match = _RE_ROC_CLOSING_DUE_PAIR.search(source.full_text)
-    if match is None:
-        return None
-    roc_year = int(match.group(1))
-    if roc_year >= 200:
-        return None
-    return f"{roc_year + _ROC_OFFSET}-{int(match.group(2)):02d}"
-
-
 _SUMMARY_LAYOUT = SummaryLayout(
     billing_month_extractors=(
         western_billing_month(_RE_BILLING_MONTH),
         roc_billing_month(_RE_ROC_BILLING_MONTH_REAL),
         roc_billing_month(_RE_ROC_BILLING_MONTH_HEADER),
-        _cathay_grid_billing_month,
+        roc_billing_month(_RE_ROC_CLOSING_DUE_PAIR, guard=True),
         roc_billing_month(_RE_ROC_BILLING_MONTH),
     ),
     due_date_extractors=(

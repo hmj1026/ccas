@@ -16,10 +16,14 @@ from functools import partial
 
 from ccas.parser.base import BankParser, ParseError
 from ccas.parser.bill_summary import (
+    DueDateValue,
     SummaryLayout,
     SummarySource,
     amount,
     extract_bill_summary,
+    first_value,
+    roc_date,
+    western_date,
 )
 from ccas.parser.dates import (
     ROC_OFFSET,
@@ -145,28 +149,22 @@ _ROW_LAYOUT = RowLayout(
 )
 
 
-def _ubot_due_date(source: SummarySource) -> date | None:
-    text = source.full_text
-    match = _RE_UBOT_DUE_REAL.search(text)
-    if match:
-        return date(
-            to_ad_year(int(match.group(1))),
-            int(match.group(2)),
-            int(match.group(3)),
-        )
-    match = _RE_DUE_DATE.search(text)
-    if match:
-        return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
-    match = _RE_ROC_DUE_DATE.search(text)
-    if match:
-        roc_year = int(match.group(1))
-        if roc_year < 200:
-            return date(
-                roc_year + _ROC_OFFSET,
-                int(match.group(2)),
-                int(match.group(3)),
-            )
-    return None
+def _ubot_real_due_date(source: SummarySource) -> date | None:
+    match = _RE_UBOT_DUE_REAL.search(source.full_text)
+    if match is None:
+        return None
+    return date(
+        to_ad_year(int(match.group(1))),
+        int(match.group(2)),
+        int(match.group(3)),
+    )
+
+
+_UBOT_DUE_DATE_EXTRACTORS = (
+    _ubot_real_due_date,
+    western_date(_RE_DUE_DATE),
+    roc_date(_RE_ROC_DUE_DATE),
+)
 
 
 def _ubot_billing_month(source: SummarySource) -> str | None:
@@ -197,7 +195,9 @@ def _ubot_billing_month(source: SummarySource) -> str | None:
         return f"{year}-{month:02d}"
 
     if month_match:
-        due_date = _ubot_due_date(source)
+        due_date = first_value(_UBOT_DUE_DATE_EXTRACTORS, source)
+        if isinstance(due_date, DueDateValue):
+            due_date = due_date.value
         if due_date is not None:
             month = int(month_match.group(1))
             billing_year = due_date.year - int(month > due_date.month)
@@ -215,7 +215,7 @@ def _ubot_zero_balance_precheck(source: SummarySource) -> None:
 
 _SUMMARY_LAYOUT = SummaryLayout(
     billing_month_extractors=(_ubot_billing_month,),
-    due_date_extractors=(_ubot_due_date,),
+    due_date_extractors=_UBOT_DUE_DATE_EXTRACTORS,
     total_amount_extractors=(
         amount(_RE_UBOT_TOTAL_REAL, amount_group="total"),
         amount(_RE_TOTAL_AMOUNT_EXACT),

@@ -192,16 +192,6 @@ def _fubon_tabular_billing_month(source: SummarySource) -> str | None:
     return f"{int(match.group(1)) + _ROC_OFFSET}-{month:02d}"
 
 
-def _fubon_tabular_due_date(source: SummarySource) -> date | None:
-    match = _RE_FUBON_DUE_DATE.search(source.full_text)
-    if match is None:
-        return None
-    year = int(match.group(4))
-    if year >= 200:
-        return None
-    return date(year + _ROC_OFFSET, int(match.group(5)), int(match.group(6)))
-
-
 _SUMMARY_LAYOUT = SummaryLayout(
     billing_month_extractors=(
         _fubon_tabular_billing_month,
@@ -211,7 +201,12 @@ _SUMMARY_LAYOUT = SummaryLayout(
     due_date_extractors=(
         western_date(_RE_DUE_DATE),
         roc_date(_RE_ROC_DUE_DATE),
-        _fubon_tabular_due_date,
+        roc_date(
+            _RE_FUBON_DUE_DATE,
+            year_group=4,
+            month_group=5,
+            day_group=6,
+        ),
     ),
     total_amount_extractors=(
         amount(_RE_TOTAL_AMOUNT_REAL),

@@ -18,6 +18,7 @@ from ccas.parser.bill_summary import (
     SummarySource,
     amount,
     extract_bill_summary,
+    first_value,
     roc_billing_month,
     roc_date,
     western_billing_month,
@@ -150,16 +151,6 @@ def _extract_min_payment(text: str) -> int | None:
     return parse_optional_amount(match.group(1)) if match else None
 
 
-def _esun_real_billing_month(source: SummarySource) -> str | None:
-    match = _RE_ESUN_REAL_BILLING.search(source.full_text)
-    if match is None:
-        return None
-    roc_year = int(match.group(1))
-    if roc_year >= 200:
-        return None
-    return f"{roc_year + _ROC_OFFSET}-{int(match.group(2)):02d}"
-
-
 def _esun_real_due_date(source: SummarySource) -> date | None:
     match = _RE_ESUN_REAL_DUE_DATE.search(source.full_text)
     if match is None:
@@ -180,11 +171,7 @@ _ESUN_TOTAL_AMOUNT_EXTRACTORS = (
 def _esun_zero_balance_precheck(source: SummarySource) -> None:
     if "無需繳款" not in source.full_text:
         return
-    total_amount = None
-    for extractor in _ESUN_TOTAL_AMOUNT_EXTRACTORS:
-        total_amount = extractor(source)
-        if total_amount is not None:
-            break
+    total_amount = first_value(_ESUN_TOTAL_AMOUNT_EXTRACTORS, source)
     if total_amount is None or total_amount <= 0:
         raise ParseError(
             "zero-balance historical bill",
@@ -194,7 +181,7 @@ def _esun_zero_balance_precheck(source: SummarySource) -> None:
 
 _SUMMARY_LAYOUT = SummaryLayout(
     billing_month_extractors=(
-        _esun_real_billing_month,
+        roc_billing_month(_RE_ESUN_REAL_BILLING, guard=True),
         western_billing_month(_RE_BILLING_MONTH),
         roc_billing_month(_RE_ROC_BILLING_MONTH),
     ),
