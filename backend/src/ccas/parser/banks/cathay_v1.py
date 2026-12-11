@@ -240,7 +240,14 @@ _RE_SHORT_DATE_FOREIGN_REFUND_LINE = re.compile(
     r"-[\d,.]+\s+\d{1,2}/\d{1,2}\s*$",  # negative FX amount and date
     re.MULTILINE,
 )
-_RE_SHORT_DATE_ROW_START = re.compile(r"^\s*\d{1,2}/\d{1,2}\s+\d{1,2}/\d{1,2}(?:\s|$)")
+_TRANSACTION_DATE_TOKEN = r"(?:\d{1,4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2})"
+_RE_TRANSACTION_ROW_START = re.compile(
+    rf"^\s*{_TRANSACTION_DATE_TOKEN}\s+{_TRANSACTION_DATE_TOKEN}(?:\s|$)"
+)
+_RE_TRANSACTION_DATE_START = re.compile(rf"^{_TRANSACTION_DATE_TOKEN}(?:\s|$)")
+_RE_PAGE_HEADER_FOOTER = re.compile(
+    r"^(?:第\s*\d+\s*頁|\d+\s*頁|Page(?:\s+\d+)?\b)", re.IGNORECASE
+)
 _RE_SHORT_DATE_NO_MERCHANT_LINE = re.compile(
     r"^[ \t]*(\d{1,2}/\d{1,2})[ \t]+"  # trans_date
     r"(\d{1,2}/\d{1,2})[ \t]+"  # posting_date
@@ -285,9 +292,42 @@ _RE_SHORT_DATE_SPLIT_FOREIGN_FEE_LINE = re.compile(
     r"^[ \t]*(國外(?:交易|退貨)手續費[ \t]*-[ \t]*)\n"
     r"[ \t]*(\d{1,2}/\d{1,2})[ \t]+(\d{1,2}/\d{1,2})[ \t]+"
     r"([+-]?\(?[\d,]+\)?)[ \t]+(\d{4})[ \t]*\n"
-    r"[ \t]*([^\s][^\n]*?)[ \t]*$",
+    r"(?:[ \t]*([^\n]+?)[ \t]*)?$",
     re.MULTILINE,
 )
+
+
+def _is_split_fee_merchant_tail(line: str) -> bool:
+    """Accept a one-token merchant suffix, never another row or page marker."""
+    tail = line.strip()
+    if not tail or _RE_TRANSACTION_DATE_START.match(tail):
+        return False
+    if _RE_PAGE_HEADER_FOOTER.match(tail):
+        return False
+    if any(anchor in tail for anchor in _NON_TRANSACTION_SECTION_ANCHORS):
+        return False
+    allowed_punctuation = ".*#&'()+,-/_@$%"
+    return (
+        tail[0].isalpha()
+        and not any(char.isspace() for char in tail)
+        and all(char.isalnum() or char in allowed_punctuation for char in tail)
+    )
+
+
+def _replace_split_foreign_fee(match: re.Match[str]) -> str:
+    """Join a split fee row while leaving a non-merchant next line available."""
+    tail = match.group(6)
+    merchant = match.group(1).rstrip()
+    if tail is not None and _is_split_fee_merchant_tail(tail):
+        merchant += tail.strip()
+
+    fee_row = (
+        f"{match.group(2)} {match.group(3)} {merchant} "
+        f"{match.group(4)} {match.group(5)}"
+    )
+    if tail is not None and not _is_split_fee_merchant_tail(tail):
+        return f"{fee_row}\n{tail}"
+    return fee_row
 
 
 def _cathay_special_row_matches(cells: list[str]) -> bool:
@@ -464,7 +504,7 @@ def _extract_transactions_text(
 
     Explicit payment and foreign-fee descriptions use their own short row
     shapes. Purchase rows retain the existing amount-plus-currency columns.
-    Unknown lines starting with two short dates emit a position-only warning.
+    Unknown lines starting with a date pair emit a position-only warning.
     If no page yields any short-date row, the parser tries the older text
     formats across all pages. The fallback guard must live OUTSIDE the page
     loop — otherwise a multi-page bill whose first page is full-format would
@@ -478,12 +518,7 @@ def _extract_transactions_text(
         raw_text = page.text() or ""
         text = _crop_transaction_section(raw_text)
         text = _RE_SHORT_DATE_SPLIT_FOREIGN_FEE_LINE.sub(
-            lambda match: (
-                f"{match.group(2)} {match.group(3)} "
-                f"{match.group(1).rstrip()}{match.group(6).strip()} "
-                f"{match.group(4)} {match.group(5)}"
-            ),
-            text,
+            _replace_split_foreign_fee, text
         )
         for line_index, line in enumerate(text.splitlines(), start=1):
             match = _RE_SHORT_DATE_PAYMENT_LINE.match(line)
@@ -500,9 +535,9 @@ def _extract_transactions_text(
             if match is None:
                 match = _RE_SHORT_DATE_INSTALLMENT_INTEREST_LINE.match(line)
             if match is None:
-                if _RE_SHORT_DATE_ROW_START.match(line):
+                if _RE_TRANSACTION_ROW_START.match(line):
                     logger.warning(
-                        "忽略無法辨識的短日期交易列（頁次 %d，行次 %d）",
+                        "忽略無法辨識的交易列（頁次 %d，行次 %d）",
                         page_index,
                         line_index,
                     )
