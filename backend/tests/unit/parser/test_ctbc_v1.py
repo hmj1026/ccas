@@ -13,11 +13,13 @@ import pytest
 
 from ccas.parser.banks.ctbc_v1 import (
     _RE_TRANSACTION_LINE_ROC,
+    CtbcV1Parser,
     _is_non_transaction_merchant,
 )
 from ccas.parser.base import ParseError
 from ccas.parser.pages import StatementPage
 from ccas.parser.refund_utils import is_refund_merchant
+from ccas.parser.result import ParseResult, QualityFinding
 
 from .conftest import (
     CTBC_FIRST_PAGE_TEXT,
@@ -61,6 +63,17 @@ def _parse_mock_pages(*pages: StatementPage):
 
 def _parse_text_pages(*page_texts: str):
     return _parse_mock_pages(*(make_mock_page(text) for text in page_texts))
+
+
+def _assert_unreadable_quality_finding(result: ParseResult, count: int) -> None:
+    findings = CtbcV1Parser().quality_checks(result)
+    if count == 0:
+        assert findings == ()
+        return
+
+    assert findings == (
+        QualityFinding(f"CTBC 有 {count} 筆交易的商家名稱無法辨識", blocking=False),
+    )
 
 
 def _set_roc_row_geometry(
@@ -383,8 +396,10 @@ class TestUnreadableMerchant:
         assert [item.amount for item in result.transactions] == [91, 52, 188, 201, 63]
         assert [item.card_last4 for item in result.transactions] == ["0000"] * 5
         assert {item.merchant for item in result.transactions} == {"商家名稱無法辨識"}
-        assert result.needs_review is True
-        assert result.review_reasons == ("CTBC 有 5 筆交易的商家名稱無法辨識",)
+        assert result.needs_review is False
+        assert result.review_reasons == ()
+        assert result.non_blocking_review_reasons == ()
+        _assert_unreadable_quality_finding(result, 5)
         assert [
             record.getMessage()
             for record in caplog.records
@@ -404,8 +419,7 @@ class TestUnreadableMerchant:
 
         assert len(result.transactions) == 1
         assert result.transactions[0].merchant == "商家名稱無法辨識"
-        assert result.needs_review is True
-        assert result.review_reasons == ("CTBC 有 1 筆交易的商家名稱無法辨識",)
+        _assert_unreadable_quality_finding(result, 1)
 
     def test_parse_replaces_only_empty_merchants_and_keeps_single_letter(self):
         result = _parse_text_pages(
@@ -418,8 +432,7 @@ class TestUnreadableMerchant:
             "A",
             "商家名稱無法辨識",
         ]
-        assert result.needs_review is True
-        assert result.review_reasons == ("CTBC 有 1 筆交易的商家名稱無法辨識",)
+        _assert_unreadable_quality_finding(result, 1)
 
     def test_parse_with_readable_merchants_needs_no_merchant_review(self):
         result = _parse_text_pages(
@@ -431,6 +444,8 @@ class TestUnreadableMerchant:
         assert result.transactions[0].merchant == "A"
         assert result.needs_review is False
         assert result.review_reasons == ()
+        assert result.non_blocking_review_reasons == ()
+        _assert_unreadable_quality_finding(result, 0)
 
     def test_ocr_recovers_missing_descriptions_and_crops_between_row_words(self):
         page = make_mock_page(
@@ -588,8 +603,7 @@ class TestUnreadableMerchant:
             "商家名稱無法辨識",
             "商家名稱無法辨識",
         ]
-        assert result.needs_review is True
-        assert result.review_reasons == ("CTBC 有 2 筆交易的商家名稱無法辨識",)
+        _assert_unreadable_quality_finding(result, 2)
 
     def test_ocr_unavailable_keeps_placeholder_without_rendering(self):
         page = make_mock_page(
@@ -606,7 +620,7 @@ class TestUnreadableMerchant:
             result = _parse_mock_pages(page)
 
         assert result.transactions[0].merchant == "商家名稱無法辨識"
-        assert result.review_reasons == ("CTBC 有 1 筆交易的商家名稱無法辨識",)
+        _assert_unreadable_quality_finding(result, 1)
         page.crop.assert_not_called()
         page.search.assert_not_called()
         page.words.assert_not_called()
@@ -642,7 +656,7 @@ class TestUnreadableMerchant:
             "商家名稱無法辨識",
             "Recovered name",
         ]
-        assert result.review_reasons == ("CTBC 有 1 筆交易的商家名稱無法辨識",)
+        _assert_unreadable_quality_finding(result, 1)
         failure_messages = [
             record.getMessage()
             for record in caplog.records
@@ -806,7 +820,7 @@ class TestUnreadableMerchant:
             "商家名稱無法辨識",
             "商家名稱無法辨識",
         ]
-        assert result.review_reasons == ("CTBC 有 2 筆交易的商家名稱無法辨識",)
+        _assert_unreadable_quality_finding(result, 2)
         ocr_text.assert_not_called()
         page.words.assert_not_called()
         page.to_image.assert_not_called()
@@ -951,8 +965,7 @@ class TestUnreadableMerchant:
             "OCR MARKET",
             "商家名稱無法辨識",
         ]
-        assert result.needs_review is True
-        assert result.review_reasons == ("CTBC 有 1 筆交易的商家名稱無法辨識",)
+        _assert_unreadable_quality_finding(result, 1)
 
 
 # -- _extract_transactions tests --

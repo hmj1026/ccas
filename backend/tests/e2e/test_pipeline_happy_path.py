@@ -151,6 +151,7 @@ class TestParseStage:
         mock_parser.version = "v1"
         mock_parser.can_parse.return_value = True
         mock_parser.parse.return_value = fake_result
+        mock_parser.quality_checks.return_value = ()
 
         with patch(
             "ccas.parser.intake.registry.resolve",

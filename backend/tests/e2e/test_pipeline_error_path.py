@@ -124,6 +124,7 @@ class TestParseFailureIsolation:
         mock_parser = MagicMock()
         mock_parser.bank_code = "TESTBANK"
         mock_parser.version = "v1"
+        mock_parser.quality_checks.return_value = ()
 
         call_count = 0
         can_parse_count = 0

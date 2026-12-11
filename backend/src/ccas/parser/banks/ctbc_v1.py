@@ -31,7 +31,7 @@ from ccas.parser.refund_utils import (
     parse_optional_amount,
 )
 from ccas.parser.registry import registry
-from ccas.parser.result import ParseResult, TransactionItem
+from ccas.parser.result import ParseResult, QualityFinding, TransactionItem
 from ccas.parser.transaction_rows import (
     UNREADABLE_MERCHANT_PLACEHOLDER,
     RowLayout,
@@ -276,11 +276,6 @@ class CtbcV1Parser(BankParser):
         unreadable_merchant_count = sum(
             item.merchant == UNREADABLE_MERCHANT_PLACEHOLDER for item in transactions
         )
-        review_reasons = (
-            (f"CTBC 有 {unreadable_merchant_count} 筆交易的商家名稱無法辨識",)
-            if unreadable_merchant_count
-            else ()
-        )
         if unreadable_merchant_count:
             logger.warning(
                 "CTBC transactions have unreadable merchants: "
@@ -299,9 +294,20 @@ class CtbcV1Parser(BankParser):
             closing_date=_extract_closing_date(
                 summary_text, total_amount, billing_year
             ),
-            needs_review=bool(review_reasons),
-            review_reasons=review_reasons,
-            non_blocking_review_reasons=review_reasons,
+        )
+
+    def quality_checks(self, result: ParseResult) -> tuple[QualityFinding, ...]:
+        unreadable_merchant_count = sum(
+            item.merchant == UNREADABLE_MERCHANT_PLACEHOLDER
+            for item in result.transactions
+        )
+        if not unreadable_merchant_count:
+            return ()
+        return (
+            QualityFinding(
+                f"CTBC 有 {unreadable_merchant_count} 筆交易的商家名稱無法辨識",
+                blocking=False,
+            ),
         )
 
     def _identify(self, text: str) -> bool:

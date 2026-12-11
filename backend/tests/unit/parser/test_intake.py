@@ -29,9 +29,9 @@ from ccas.parser.pages import StatementPages
 from ccas.parser.registry import _ParserRegistry
 from ccas.parser.result import (
     ParseResult,
+    QualityFinding,
     StatementWriteOutcome,
     TransactionItem,
-    finalize_parse_result,
 )
 from ccas.storage.models import StagedAttachmentStatus
 from ccas.storage.paths import resolve_staged_path
@@ -71,11 +71,16 @@ class FakeParser(BankParser):
     """成功解析的假 parser。"""
 
     def __init__(
-        self, bank_code: str, version: str, result: ParseResult | None = None
+        self,
+        bank_code: str,
+        version: str,
+        result: ParseResult | None = None,
+        quality_findings: tuple[QualityFinding, ...] = (),
     ) -> None:
         self.bank_code = bank_code
         self.version = version
         self._result = result
+        self._quality_findings = quality_findings
 
     def can_parse(self, pages: StatementPages) -> bool:
         return True
@@ -83,6 +88,9 @@ class FakeParser(BankParser):
     def parse(self, pages: StatementPages) -> ParseResult:
         assert self._result is not None
         return self._result
+
+    def quality_checks(self, result: ParseResult) -> tuple[QualityFinding, ...]:
+        return self._quality_findings
 
 
 class FakeCannotParseParser(BankParser):
@@ -540,16 +548,14 @@ class TestProcessOneParseOutcomes:
     async def test_reviewable_rules_result_is_persisted_without_ocr(self) -> None:
         base = _make_parse_result()
         reason = "CTBC 有 1 筆交易的商家名稱無法辨識"
+        finding = QualityFinding(reason, blocking=False)
         result = replace(
             base,
             total_amount=150,
             transactions=(replace(base.transactions[0], merchant="商家名稱無法辨識"),),
-            needs_review=True,
-            review_reasons=(reason,),
-            non_blocking_review_reasons=(reason,),
         )
         registry = _ParserRegistry()
-        registry.register(FakeParser("CTBC", "v1", result))
+        registry.register(FakeParser("CTBC", "v1", result, quality_findings=(finding,)))
         calls: list[str] = []
         intake, _cfg, persist = _make_intake(
             registry=registry, ocr_fallback=FakeOcrFallback(None, calls)
@@ -562,6 +568,7 @@ class TestProcessOneParseOutcomes:
         assert summary.parsed_count == 1
         assert persist.writes[-1].result.needs_review is True
         assert persist.writes[-1].result.review_reasons == (reason,)
+        assert persist.writes[-1].result.non_blocking_review_reasons == (reason,)
 
     async def test_low_confidence_rules_result_reaches_ocr(self) -> None:
         low = _make_parse_result()
@@ -574,8 +581,16 @@ class TestProcessOneParseOutcomes:
             }
         )
         high = _make_parse_result()
+        reason = "CTBC 有 1 筆交易的商家名稱無法辨識"
         registry = _ParserRegistry()
-        registry.register(FakeParser("CTBC", "v1", low))
+        registry.register(
+            FakeParser(
+                "CTBC",
+                "v1",
+                low,
+                quality_findings=(QualityFinding(reason, blocking=False),),
+            )
+        )
         calls: list[str] = []
         intake, _cfg, persist = _make_intake(
             registry=registry, ocr_fallback=FakeOcrFallback(high, calls)
@@ -585,6 +600,8 @@ class TestProcessOneParseOutcomes:
 
         assert calls == ["ocr"]
         assert persist.writes[-1].result.parse_method == "ocr"
+        assert persist.writes[-1].result.review_reasons == (reason,)
+        assert persist.writes[-1].result.non_blocking_review_reasons == (reason,)
 
     async def test_low_confidence_ocr_reaches_llm_only_when_enabled(self) -> None:
         low = _make_parse_result()
@@ -597,8 +614,16 @@ class TestProcessOneParseOutcomes:
             }
         )
         llm_result = _make_parse_result()
+        reason = "CTBC 有 1 筆交易的商家名稱無法辨識"
         registry = _ParserRegistry()
-        registry.register(FakeCannotParseParser("CTBC", "v1"))
+        registry.register(
+            FakeParser(
+                "CTBC",
+                "v1",
+                low,
+                quality_findings=(QualityFinding(reason, blocking=False),),
+            )
+        )
         calls: list[str] = []
         intake, _cfg, persist = _make_intake(
             registry=registry,
@@ -611,6 +636,8 @@ class TestProcessOneParseOutcomes:
 
         assert calls == ["ocr", "llm"]
         assert persist.writes[-1].result.parse_method == "llm"
+        assert persist.writes[-1].result.review_reasons == (reason,)
+        assert persist.writes[-1].result.non_blocking_review_reasons == (reason,)
 
     async def test_llm_off_stops_after_low_confidence_ocr(self) -> None:
         low = _make_parse_result()
@@ -643,18 +670,23 @@ class TestProcessOneParseOutcomes:
     async def test_cathay_zero_transactions_with_no_fallback_is_parse_failed(
         self,
     ) -> None:
-        cathay_result = finalize_parse_result(
-            ParseResult(
-                bank_code="CATHAY",
-                billing_month="2026-03",
-                total_amount=5000,
-                due_date=date(2026, 4, 15),
-                transactions=(),
-            ),
-            method="rules",
+        reason = "CATHAY 帳單總額非零但未擷取到交易明細"
+        cathay_result = ParseResult(
+            bank_code="CATHAY",
+            billing_month="2026-03",
+            total_amount=5000,
+            due_date=date(2026, 4, 15),
+            transactions=(),
         )
         registry = _ParserRegistry()
-        registry.register(FakeParser("CATHAY", "v1", cathay_result))
+        registry.register(
+            FakeParser(
+                "CATHAY",
+                "v1",
+                cathay_result,
+                quality_findings=(QualityFinding(reason, blocking=True),),
+            )
+        )
         calls: list[str] = []
         intake, _cfg, persist = _make_intake(
             registry=registry,

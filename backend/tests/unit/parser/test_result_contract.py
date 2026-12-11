@@ -4,10 +4,13 @@ import json
 from datetime import date
 from pathlib import Path
 
+from ccas.parser.banks.cathay_v1 import CathayV1Parser
 from ccas.parser.result import (
     PARSE_CONFIDENCE_THRESHOLD,
     ParseResult,
+    QualityFinding,
     TransactionItem,
+    apply_quality_findings,
     assess_parse_result,
     finalize_parse_result,
     is_parse_result_acceptable,
@@ -203,12 +206,17 @@ def test_only_payment_row_with_zero_total_passes_sum_check() -> None:
 
 
 def test_cathay_nonzero_total_without_transactions_requires_review() -> None:
-    result = finalize_parse_result(
-        _result(bank_code="CATHAY", transactions=()), method="rules"
+    result = _result(bank_code="CATHAY", transactions=())
+    findings = CathayV1Parser().quality_checks(result)
+
+    assert findings == (
+        QualityFinding("CATHAY 帳單總額非零但未擷取到交易明細", blocking=True),
     )
+    result = apply_quality_findings(result, findings)
 
     assert result.needs_review is True
-    assert any("交易明細" in reason for reason in result.review_reasons)
+    assert result.review_reasons == ("CATHAY 帳單總額非零但未擷取到交易明細",)
+    assert result.non_blocking_review_reasons == ()
 
 
 def test_non_cathay_zero_transactions_do_not_trigger_cathay_review_reason() -> None:
@@ -221,12 +229,20 @@ def test_non_cathay_zero_transactions_do_not_trigger_cathay_review_reason() -> N
 
 
 def test_cathay_zero_total_without_transactions_does_not_require_review() -> None:
-    result = finalize_parse_result(
-        _result(bank_code="CATHAY", total_amount=0, transactions=()), method="rules"
-    )
+    result = _result(bank_code="CATHAY", total_amount=0, transactions=())
+
+    findings = CathayV1Parser().quality_checks(result)
+    result = apply_quality_findings(result, findings)
 
     assert result.needs_review is False
     assert result.review_reasons == ()
+
+
+def test_cathay_result_with_transactions_does_not_trigger_quality_finding() -> None:
+    result = _result(bank_code="CATHAY")
+
+    assert CathayV1Parser().quality_checks(result) == ()
+    assert apply_quality_findings(result, ()) is result
 
 
 def test_full_valid_result_is_acceptable_with_confidence_one() -> None:

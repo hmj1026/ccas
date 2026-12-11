@@ -9,7 +9,7 @@ from pathlib import Path
 
 from ccas.errors import ParseError as _CcasParseError
 from ccas.parser.pages import StatementPages
-from ccas.parser.result import ParseResult
+from ccas.parser.result import ParseResult, QualityFinding
 
 
 class InMemoryPdf(BytesIO):
@@ -68,6 +68,10 @@ class BankParser(ABC):
         Raises:
             ParseError: 解析過程發生不可恢復的錯誤。
         """
+
+    def quality_checks(self, result: ParseResult) -> tuple[QualityFinding, ...]:
+        """Return bank-specific quality findings for a parsed candidate."""
+        return ()
 
 
 class ParseError(_CcasParseError):
