@@ -2,16 +2,13 @@
 
 import logging
 from datetime import date
-from typing import cast
 
 import pytest
 
-from ccas.parser.banks.ctbc_v1 import _UNREADABLE_MERCHANT_PLACEHOLDER
 from ccas.parser.banks.taishin_v1 import (
     TaishinV1Parser,
-    _is_taishin_merchant_name_candidate,
 )
-from ccas.parser.pages import StatementPage
+from ccas.parser.transaction_rows import UNREADABLE_MERCHANT_PLACEHOLDER
 
 from .conftest import make_mock_page, make_statement_pages
 
@@ -27,7 +24,7 @@ _SUMMARY_HEADER = (
     "113年 07月 信用卡電子帳單\n"
     "帳單結帳日 113/07/12\n"
     "繳款截止日 113/07/30\n"
-    "=本期累計應繳金額 1,000\n"
+    "=本期累計應繳金額 1,000元\n"
 )
 
 
@@ -35,52 +32,39 @@ class TestTaishinV1Issue214Rows:
     """Test table T1-T7 for GitHub issue #214."""
 
     def test_t1_split_installment_interest_description(self):
-        parser = TaishinV1Parser()
         page = make_mock_page(
             "連加＊店家甲－ 05/06期利\n113/02/07 113/06/14 39 TW\n息 /TW\n"
         )
 
-        txns = parser._extract_transactions(
-            cast(list[StatementPage], [page]),
-            2024,
-        )
+        txns = _parse_pages(_SUMMARY_HEADER, page.text()).transactions
 
         assert len(txns) == 1
         assert txns[0].amount == 39
         assert txns[0].merchant == "連加＊店家甲－ 05/06期利息"
 
     def test_t2_split_fullwidth_reward_description(self):
-        parser = TaishinV1Parser()
         page = make_mock_page(
             "１１０＠ＧｏＧｏ權益類數位加碼回\n110/02/23 110/02/23 -29 TW\n饋\n"
         )
 
-        txns = parser._extract_transactions(
-            cast(list[StatementPage], [page]),
-            2021,
-        )
+        txns = _parse_pages(_SUMMARY_HEADER, page.text()).transactions
 
         assert len(txns) == 1
         assert txns[0].amount == -29
         assert "加碼回饋" in txns[0].merchant
 
     def test_t3_split_fullwidth_number_merchant_and_city(self):
-        parser = TaishinV1Parser()
         page = make_mock_page(
             "聯信－台灣餐廳－５３０\n112/05/12 112/05/16 70 TW\nTAICHU\n"
         )
 
-        txns = parser._extract_transactions(
-            cast(list[StatementPage], [page]),
-            2023,
-        )
+        txns = _parse_pages(_SUMMARY_HEADER, page.text()).transactions
 
         assert len(txns) == 1
         assert txns[0].amount == 70
         assert "台灣餐廳" in txns[0].merchant
 
     def test_t4_non_merchant_neighbours_are_not_used(self):
-        parser = TaishinV1Parser()
         page = make_mock_page(
             "113/08/01 113/08/02 商家甲 100 TW\n"
             "113/08/03 113/08/04 200 TW\n"
@@ -90,17 +74,14 @@ class TestTaishinV1Issue214Rows:
             "113/08/07 113/08/08 400 TW\n"
         )
 
-        txns = parser._extract_transactions(
-            cast(list[StatementPage], [page]),
-            2024,
-        )
+        txns = _parse_pages(_SUMMARY_HEADER, page.text()).transactions
 
         assert len(txns) == 4
         assert [t.merchant for t in txns] == [
             "商家甲",
-            _UNREADABLE_MERCHANT_PLACEHOLDER,
-            _UNREADABLE_MERCHANT_PLACEHOLDER,
-            _UNREADABLE_MERCHANT_PLACEHOLDER,
+            UNREADABLE_MERCHANT_PLACEHOLDER,
+            UNREADABLE_MERCHANT_PLACEHOLDER,
+            UNREADABLE_MERCHANT_PLACEHOLDER,
         ]
 
     def test_t5_undated_interest_row_uses_closing_date_once(self):
@@ -117,17 +98,13 @@ class TestTaishinV1Issue214Rows:
         assert interest_txns[0].trans_date == date(2024, 7, 12)
 
     def test_t6_negative_foreign_rows_with_and_without_inline_merchant(self):
-        parser = TaishinV1Parser()
         page = make_mock_page(
             "113/08/20 113/08/22 SHOPJP -99 1234 JP JPY -456.00\n"
             "店家丙\n"
             "114/03/20 114/03/22 -999 1234 JP JPY -4,560.00\n"
         )
 
-        txns = parser._extract_transactions(
-            cast(list[StatementPage], [page]),
-            2025,
-        )
+        txns = _parse_pages(_SUMMARY_HEADER, page.text()).transactions
 
         assert len(txns) == 2
         assert txns[0].amount == -99
@@ -160,7 +137,14 @@ class TestTaishinV1Issue214Rows:
         ],
     )
     def test_merchant_name_candidate_rules(self, line: str, expected: bool):
-        assert _is_taishin_merchant_name_candidate(line) is expected
+        page = make_mock_page(f"{line}\n113/07/01 113/07/02 100 TW\n")
+        txns = _parse_pages(_SUMMARY_HEADER, page.text()).transactions
+
+        assert len(txns) == 1
+        if expected:
+            assert txns[0].merchant.startswith(line)
+        else:
+            assert txns[0].merchant == UNREADABLE_MERCHANT_PLACEHOLDER
 
     def test_zero_interest_row_does_not_create_transaction(self):
         txn_page = (
@@ -173,18 +157,17 @@ class TestTaishinV1Issue214Rows:
         assert [t.merchant for t in result.transactions] == ["店家乙"]
 
     def test_interest_row_without_closing_date_warns_with_page_and_line(self, caplog):
-        parser = TaishinV1Parser()
         page = make_mock_page("循環信用利息 246\n113/07/01 113/07/02 店家乙 500 TW\n")
+        summary_without_closing_date = _SUMMARY_HEADER.replace(
+            "帳單結帳日 113/07/12\n", ""
+        )
 
         with caplog.at_level(logging.WARNING):
-            txns = parser._extract_transactions(
-                cast(list[StatementPage], [page]),
-                2024,
-            )
+            txns = _parse_pages(summary_without_closing_date, page.text()).transactions
 
         assert [t.merchant for t in txns] == ["店家乙"]
         assert any(
-            "page=0" in rec.message
+            "page=1" in rec.message
             and "line=0" in rec.message
             and "246" not in rec.message
             for rec in caplog.records
@@ -192,18 +175,14 @@ class TestTaishinV1Issue214Rows:
         )
 
     def test_skipped_dated_row_warns_with_page_and_line_without_details(self, caplog):
-        parser = TaishinV1Parser()
         page = make_mock_page("113/13/45 113/07/02 秘密商家 999 TW\n")
 
         with caplog.at_level(logging.WARNING):
-            txns = parser._extract_transactions(
-                cast(list[StatementPage], [page]),
-                2024,
-            )
+            txns = _parse_pages(_SUMMARY_HEADER, page.text()).transactions
 
         assert txns == ()
         assert any(
-            "page=0" in rec.message
+            "page=1" in rec.message
             and "line=0" in rec.message
             and "秘密商家" not in rec.message
             and "999" not in rec.message

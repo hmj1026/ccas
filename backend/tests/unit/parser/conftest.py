@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 from datetime import date
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -90,16 +90,23 @@ def parse_fixture_transactions(
         if billing_month == 12
         else date(billing_year, billing_month + 1, 15)
     )
-    summary = (
-        f"{billing_date:%Y-%m}",
-        0,
-        following_month,
-        False,
+    statement_pages = make_statement_pages(
+        *pages, source_name=f"{parser.bank_code.lower()}-fixture.pdf"
     )
-    summary_result = summary if parser.bank_code == "CTBC" else summary[:3]
-    with patch.object(parser, "_extract_summary", return_value=summary_result):
-        result = parse_fixture_result(parser, pages)
-    return result.transactions
+    if pages and parser.can_parse(statement_pages):
+        parsed_pages = list(pages)
+    else:
+        # Keep the compact fallback outside transaction pages. The zero-width
+        # separator after the due date prevents a simple row regex from
+        # treating the summary labels as a transaction.
+        summary = (
+            f"帳單月份：{billing_date:%Y年%m月}　"
+            f"繳費截止日：{following_month:%Y/%m/%d}\u200b"
+            "本期應繳總額：NT$ 0\n"
+        )
+        parsed_pages = [*pages, make_mock_page(summary)]
+    result = parse_fixture_result(parser, parsed_pages)
+    return tuple(result.transactions)
 
 
 def parse_cathay_fixture_transactions(
