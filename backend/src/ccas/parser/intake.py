@@ -28,6 +28,7 @@ from ccas.parser.registry import ParserNotFoundError, registry
 from ccas.parser.result import (
     ParseResult,
     StatementWriteOutcome,
+    apply_quality_findings,
     finalize_parse_result,
     is_parse_result_acceptable,
 )
@@ -135,6 +136,15 @@ def _with_method(result: ParseResult, method: str) -> ParseResult:
     return replace(result, parse_method=method)  # type: ignore[arg-type]
 
 
+def _apply_bank_quality_checks(
+    parser: BankParser | None, result: ParseResult
+) -> ParseResult:
+    """Apply the selected parser's bank-specific checks when one is available."""
+    if parser is None:
+        return result
+    return apply_quality_findings(result, parser.quality_checks(result))
+
+
 def _try_parse(
     candidates: Sequence[BankParser], pdf_path: Path, pdf_bytes: bytes | None = None
 ) -> tuple[bool, ParseResult | None, str]:
@@ -198,7 +208,9 @@ def _try_parse(
                             f"{parser.bank_code}/{parser.version}: can_parse=False"
                         )
                         continue
-                    matched_result = parser.parse(pages)
+                    matched_result = _apply_bank_quality_checks(
+                        parser, parser.parse(pages)
+                    )
                     logger.info(
                         "parser 匹配成功: parser=%s/%s, bank_code=%s, pdf=%s",
                         parser.bank_code,
@@ -524,6 +536,8 @@ class ParserIntake:
 
             if ocr_result.result is not None:
                 ocr_candidate = _with_method(ocr_result.result, "ocr")
+                active_parser = candidates[0] if candidates else None
+                ocr_candidate = _apply_bank_quality_checks(active_parser, ocr_candidate)
                 if is_parse_result_acceptable(ocr_candidate):
                     selected_result = ocr_candidate
                 else:
@@ -559,6 +573,10 @@ class ParserIntake:
                     )
                 if llm_candidate is not None:
                     llm_candidate = _with_method(llm_candidate, "llm")
+                    active_parser = candidates[0] if candidates else None
+                    llm_candidate = _apply_bank_quality_checks(
+                        active_parser, llm_candidate
+                    )
                     if is_parse_result_acceptable(llm_candidate):
                         selected_result = llm_candidate
                     else:

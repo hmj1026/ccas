@@ -5,6 +5,7 @@
 """
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
@@ -89,6 +90,14 @@ class ParseResult:
 
 
 @dataclass(frozen=True)
+class QualityFinding:
+    """A bank-specific quality finding attached to a parse candidate."""
+
+    reason: str
+    blocking: bool
+
+
+@dataclass(frozen=True)
 class ParseAssessment:
     """解析結果的可重現品質評估。"""
 
@@ -97,6 +106,34 @@ class ParseAssessment:
     parse_confidence: float
     needs_review: bool
     review_reasons: tuple[str, ...]
+
+
+def apply_quality_findings(
+    result: ParseResult, findings: Sequence[QualityFinding]
+) -> ParseResult:
+    """Merge bank-specific quality findings into a parse result."""
+    if not findings:
+        return result
+
+    review_reasons = tuple(
+        dict.fromkeys(
+            (*result.review_reasons, *(finding.reason for finding in findings))
+        )
+    )
+    non_blocking_reasons = tuple(
+        dict.fromkeys(
+            (
+                *result.non_blocking_review_reasons,
+                *(finding.reason for finding in findings if not finding.blocking),
+            )
+        )
+    )
+    return replace(
+        result,
+        needs_review=True,
+        review_reasons=review_reasons,
+        non_blocking_review_reasons=non_blocking_reasons,
+    )
 
 
 def _is_valid_billing_month(value: object) -> bool:
@@ -123,13 +160,6 @@ def _applicable_checks(result: ParseResult) -> tuple[int, int, tuple[str, ...]]:
     passed = 0
     total = 0
     reasons: list[str] = []
-
-    if (
-        result.bank_code == "CATHAY"
-        and result.total_amount != 0
-        and not result.transactions
-    ):
-        reasons.append("CATHAY 帳單總額非零但未擷取到交易明細")
 
     if result.transactions:
         total += 1

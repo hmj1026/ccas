@@ -26,7 +26,7 @@ from ccas.parser.refund_utils import (
     parse_optional_amount,
 )
 from ccas.parser.registry import registry
-from ccas.parser.result import ParseResult, TransactionItem
+from ccas.parser.result import ParseResult, QualityFinding, TransactionItem
 from ccas.parser.transaction_rows import (
     UNREADABLE_MERCHANT_PLACEHOLDER,
     RowLayout,
@@ -351,6 +351,17 @@ class CathayV1Parser(BankParser):
         except Exception:
             logger.debug("無法讀取帳單頁面: %s", pages.source_name, exc_info=True)
             return False
+
+    def quality_checks(self, result: ParseResult) -> tuple[QualityFinding, ...]:
+        if (
+            result.bank_code == self.bank_code
+            and result.total_amount != 0
+            and not result.transactions
+        ):
+            return (
+                QualityFinding("CATHAY 帳單總額非零但未擷取到交易明細", blocking=True),
+            )
+        return ()
 
     def parse(self, pages: StatementPages) -> ParseResult:
         """Parse Cathay United Bank statement PDF into structured result."""

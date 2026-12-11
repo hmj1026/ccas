@@ -158,6 +158,7 @@ class TestBankParserContract:
         assert parser.can_parse(pages)
         result = parser.parse(pages)
         assert result.bank_code == "TEST"
+        assert parser.quality_checks(result) == ()
 
     def test_parse_error_exception(self) -> None:
         """ParseError 可正確拋出。"""
