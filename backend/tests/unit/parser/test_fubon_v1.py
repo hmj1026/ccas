@@ -585,6 +585,27 @@ class TestExtractTransactions:
 
         assert len(txns) == 0
 
+    @pytest.mark.parametrize(
+        ("text", "expected_amount"),
+        [
+            ("114/09/03 富邦momo-EC (退貨) 114/09/04 TWD -21\n", -21),
+            ("114/11/29 好市多台中店 (退貨) 114/12/01 TWD -259\n", -259),
+        ],
+    )
+    def test_fubon_return_rows_are_preserved_as_negative_transactions(
+        self, text, expected_amount
+    ):
+        parser = _make_parser()
+        page = make_mock_page(text)
+
+        txns = parse_fixture_transactions(
+            parser, cast(list[StatementPage], [page]), 2025, 9
+        )
+
+        assert len(txns) == 1
+        assert txns[0].amount == expected_amount
+        assert txns[0].merchant.endswith("(退貨)")
+
 
 # -- can_parse tests --
 

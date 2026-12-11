@@ -119,7 +119,7 @@ _RE_FUBON_TRANSACTION_LINE = re.compile(
     r"(.+?)\s+"  # merchant
     r"(\d{2,3}/\d{1,2}/\d{1,2})\s+"  # posting_date (ROC)
     r"(?:TWD\s+)?"  # optional currency
-    r"([\d,]+)\s*$",  # amount
+    r"([+-]?[\d,]+)\s*$",  # signed amount
     re.MULTILINE,
 )
 
@@ -337,7 +337,10 @@ def _parse_fubon_text_transaction(
         merchant, inst_cur, inst_tot = _extract_installment(raw_merchant)
 
         # 退款商戶（退款/退費/退貨/沖銷…）保留為負數明細，利於對帳。
-        if is_refund_merchant(merchant):
+        is_return_row = merchant.endswith("(退貨)")
+        if amount < 0 and not is_refund_merchant(merchant) and not is_return_row:
+            return None
+        if is_refund_merchant(merchant) or is_return_row:
             amount = -abs(amount)
 
         return TransactionItem(
