@@ -65,6 +65,23 @@ def _parse_synthetic_text(parser, text: str):
     return parser.parse(make_statement_pages(make_mock_page(text)))
 
 
+def _reporter_text_with_notice_threshold(
+    summary_row: str, summary_total_line: str
+) -> str:
+    text = ESUN_2026_OCT_REPORTER_TEXT.replace(
+        "TWD 0 12,345 12,345 1,234", summary_row
+    ).replace("本期應繳總金額： TWD 12,345", summary_total_line)
+    text = text.replace(
+        "※2026/10/17起，紙本帳單當期臺幣應繳總金額為「無需繳款」或「1,234元（含）以下」，將以「郵簡專函」寄送。",
+        "",
+    )
+    notice = (
+        "※紙本帳單當期臺幣應繳總金額為「無需繳款」或應繳總金額999元以下者，"
+        "將以「郵簡專函」方式寄送帳單。\n"
+    )
+    return text.replace("2026/12/07 7.88%\n", "2026/12/07 7.88%\n" + notice)
+
+
 # -- _identify tests --
 
 
@@ -376,6 +393,88 @@ class TestParse:
         assert result.billing_month == "2026-10"
         assert result.due_date == date(2026, 12, 7)
         assert result.total_amount == 12345
+
+    def test_notice_threshold_does_not_replace_positive_summary_total(self):
+        text = _reporter_text_with_notice_threshold("TWD 0 1,500 1,500 100", "")
+
+        result = _parse_synthetic_text(_make_parser(), text)
+
+        assert result.total_amount == 1500
+
+    def test_negative_summary_total_precedes_notice_and_uses_zero_balance_path(self):
+        from ccas.parser.banks.esun_v1 import _ESUN_TOTAL_AMOUNT_EXTRACTORS
+        from ccas.parser.bill_summary import SummarySource, first_value
+
+        text = _reporter_text_with_notice_threshold(
+            "TWD 0 -63 -63 0", "本期應繳總金額： TWD -63"
+        )
+        source = SummarySource(text, text, text)
+
+        assert first_value(_ESUN_TOTAL_AMOUNT_EXTRACTORS, source) == -63
+        table_only_text = text.replace("本期應繳總金額： TWD -63", "")
+        table_only_source = SummarySource(
+            table_only_text, table_only_text, table_only_text
+        )
+        assert first_value(_ESUN_TOTAL_AMOUNT_EXTRACTORS, table_only_source) == -63
+        with pytest.raises(ParseError, match="zero-balance historical bill"):
+            _parse_synthetic_text(_make_parser(), text)
+
+    def test_notice_threshold_without_summary_total_uses_zero_balance_error(self):
+        from ccas.parser.banks.esun_v1 import _ESUN_TOTAL_AMOUNT_EXTRACTORS
+        from ccas.parser.bill_summary import SummarySource, first_value
+
+        notice = (
+            "※紙本帳單當期臺幣應繳總金額為「無需繳款」或應繳總金額999元以下者，"
+            "將以「郵簡專函」方式寄送帳單。"
+        )
+        text = "\n".join(
+            [
+                "玉山 信用卡帳單",
+                "這是您 2026年10月 信用卡帳單",
+                "2026/12/07 7.88%",
+                notice,
+            ]
+        )
+        source = SummarySource(text, text, text)
+
+        assert first_value(_ESUN_TOTAL_AMOUNT_EXTRACTORS, source) is None
+        with pytest.raises(ParseError, match="zero-balance historical bill"):
+            _parse_synthetic_text(_make_parser(), text)
+
+    def test_legacy_labeled_total_format_still_parses(self):
+        text = "\n".join(
+            [
+                "玉山 信用卡帳單",
+                "這是您 2026年10月 信用卡帳單",
+                "繳費截止日：2026/12/07",
+                "本期應繳總額：NT$ 12,345",
+            ]
+        )
+
+        result = _parse_synthetic_text(_make_parser(), text)
+
+        assert result.total_amount == 12345
+
+    def test_legacy_fallback_does_not_accept_unanchored_negative_amount(self):
+        from ccas.parser.banks.esun_v1 import _RE_TOTAL_AMOUNT
+
+        assert _RE_TOTAL_AMOUNT.search("應繳金額-500") is None
+
+    def test_real_labeled_summary_accepts_unicode_minus(self):
+        from ccas.parser.banks.esun_v1 import _ESUN_TOTAL_AMOUNT_EXTRACTORS
+        from ccas.parser.bill_summary import SummarySource, first_value
+
+        source = SummarySource("本期應繳總金額： TWD −63")
+
+        assert first_value(_ESUN_TOTAL_AMOUNT_EXTRACTORS, source) == -63
+
+        table_text = (
+            "繳款幣別 上期未繳餘額 本期新增款項 本期應繳總金額 本期最低應繳金額\n"
+            "TWD 0 −63 −63 0"
+        )
+        table_source = SummarySource(table_text)
+
+        assert first_value(_ESUN_TOTAL_AMOUNT_EXTRACTORS, table_source) == -63
 
     @pytest.mark.parametrize(
         ("summary_row", "expected_total"),
