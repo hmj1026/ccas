@@ -325,6 +325,41 @@ class TestRealTextEdges:
     def _pages(self, text: str) -> list[StatementPage]:
         return cast(list[StatementPage], [make_mock_page(text)])
 
+    @pytest.mark.parametrize(
+        ("line", "expected_amount", "expected_merchant"),
+        [
+            (
+                "12/12 01/14 3305 6- 2 期 : 樂購蝦皮股＊ｇｓｅｖ 01009007 1,625 6,500",
+                1625,
+                "6- 2 期 : 樂購蝦皮股＊ｇｓｅｖ 01009007",
+            ),
+            (
+                "12/17 01/21 3305 6- 2 期 : 樂購蝦皮股＊ｇｓｅｖ 01009007 483 1,932",
+                483,
+                "6- 2 期 : 樂購蝦皮股＊ｇｓｅｖ 01009007",
+            ),
+            (
+                "06/14 08/20 3305 3- 3 期 : ＰＣＨＯＭＥ１ 01008015 430",
+                430,
+                "3- 3 期 : ＰＣＨＯＭＥ１ 01008015",
+            ),
+            (
+                "04/01 10/09 3305 6- 6 期 : １１４牌照稅 660890870064 1,871",
+                1871,
+                "6- 6 期 : １１４牌照稅 660890870064",
+            ),
+        ],
+    )
+    def test_installment_rows_use_current_amount_and_preserve_merchant_code(
+        self, line: str, expected_amount: int, expected_merchant: str
+    ):
+        parser = _make_parser()
+        txns = parse_fixture_transactions(parser, self._pages(line), 2026, 12)
+
+        assert len(txns) == 1
+        assert txns[0].amount == expected_amount
+        assert txns[0].merchant == expected_merchant
+
     def test_trans_date_none_skipped(self):
         # group(1) "1/2" fails the strict 2-digit MM/DD regex → trans_date None.
         parser = _make_parser()

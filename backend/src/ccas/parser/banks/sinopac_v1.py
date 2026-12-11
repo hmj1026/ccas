@@ -93,6 +93,9 @@ _RE_SINOPAC_REAL_TXN = re.compile(
     r"(?:\s+\d{1,2}/\d{1,2}\s+[A-Z]{3}[\d,]+\.\d+)?\s*$",
     re.MULTILINE,
 )
+_RE_SINOPAC_INSTALLMENT_PERIOD = re.compile(
+    r"(?P<total>\d{1,2})\s*-\s*(?P<current>\d{1,2})\s*期\s*[:：]"
+)
 
 _FOREIGN_CURRENCY_LABELS = frozenset(
     {
@@ -341,6 +344,19 @@ def _parse_real_text_transaction(
         card_last4 = match.group(3)
         merchant = match.group(4).strip()
         amount = int(match.group(5).replace(",", ""))
+
+        installment = _RE_SINOPAC_INSTALLMENT_PERIOD.search(merchant)
+        if installment is not None and int(installment.group("current")) < int(
+            installment.group("total")
+        ):
+            # On non-final installments the final two numeric columns are the
+            # current amount and the remaining installment balance. The general
+            # row regex treats the latter as amount and leaves the former in the
+            # merchant text; move only that trailing merchant token back to amount.
+            current_amount = re.search(r"\s+(-?[\d,]+)$", merchant)
+            if current_amount is not None:
+                merchant = merchant[: current_amount.start()].rstrip()
+                amount = int(current_amount.group(1).replace(",", ""))
 
         if trans_date is None:
             return None
