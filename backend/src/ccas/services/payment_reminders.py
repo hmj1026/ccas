@@ -25,6 +25,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from ccas.messaging import render_due_reminder
 from ccas.parser.result import ForeignCurrencyBalance
 from ccas.storage.models import Bill, ReminderBanner, ReminderChannel, ReminderSetting
 
@@ -110,6 +111,56 @@ class DuePlan:
     disabled_bill_ids: list[int]
 
 
+async def load_bill_for_reminder(session: AsyncSession, bill_id: int) -> Bill | None:
+    stmt = (
+        select(Bill)
+        .options(selectinload(Bill.foreign_balances))
+        .where(Bill.id == bill_id)
+    )
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
+def build_due_reminder(
+    bill: Bill,
+    days_before: int,
+    *,
+    setting: EffectiveSetting | None = None,
+) -> DueReminder:
+    if setting is None:
+        setting = effective_setting(None)
+    foreign_balances = tuple(
+        ForeignCurrencyBalance(
+            currency=fb.currency,
+            total_amount=fb.total_amount,
+            min_payment=fb.min_payment,
+        )
+        for fb in bill.foreign_balances
+    )
+    return DueReminder(
+        bill_id=bill.id,
+        bank_code=bill.bank_code,
+        total_amount=bill.total_amount,
+        due_date=bill.due_date,
+        days_before=days_before,
+        setting=setting,
+        foreign_balances=foreign_balances,
+    )
+
+
+def render_reminder_message(
+    reminder: DueReminder, bank_name: str, *, is_test: bool = False
+) -> str:
+    message = render_due_reminder(
+        bank_name,
+        reminder.total_amount,
+        reminder.due_date,
+        reminder.bill_id,
+        reminder.days_before,
+        foreign_balances=reminder.foreign_balances,
+    )
+    return f"[測試] {message}" if is_test else message
+
+
 async def plan_due_reminders(session: AsyncSession, today: date) -> DuePlan:
     """依各帳單有效設定，列出今日到期的提醒事件。
 
@@ -148,26 +199,7 @@ async def plan_due_reminders(session: AsyncSession, today: date) -> DuePlan:
         if not setting.active:
             disabled.append(bill.id)
             continue
-        foreign_balances = tuple(
-            ForeignCurrencyBalance(
-                currency=fb.currency,
-                total_amount=fb.total_amount,
-                min_payment=fb.min_payment,
-            )
-            for fb in bill.foreign_balances
-        )
-        reminders.extend(
-            DueReminder(
-                bill_id=bill.id,
-                bank_code=bill.bank_code,
-                total_amount=bill.total_amount,
-                due_date=bill.due_date,
-                days_before=d,
-                setting=setting,
-                foreign_balances=foreign_balances,
-            )
-            for d in hits
-        )
+        reminders.extend(build_due_reminder(bill, d, setting=setting) for d in hits)
     return DuePlan(reminders, disabled)
 
 
