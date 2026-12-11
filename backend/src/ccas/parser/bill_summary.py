@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date
@@ -11,6 +12,8 @@ from ccas.parser.base import ParseError
 from ccas.parser.dates import ROC_OFFSET
 from ccas.parser.pages import StatementPage
 from ccas.parser.result import StatementBalance
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -50,6 +53,24 @@ type BillingMonthExtractor = Callable[[SummarySource], str | None]
 type DueDateExtractor = Callable[[SummarySource], date | DueDateValue | None]
 type AmountExtractor = Callable[[SummarySource], int | None]
 type SummaryHook = Callable[[SummarySource], None]
+
+
+def select_consistent_statement_row(
+    rows: Sequence[tuple[int, ...]], bank_code: str, billing_month: str
+) -> tuple[int, ...] | None:
+    """Select repeated statement rows only when all parsed amounts agree."""
+    if not rows:
+        return None
+    first = rows[0]
+    if any(row != first for row in rows[1:]):
+        logger.warning(
+            "%s %s 摘要列出現 %d 筆，數值不一致",
+            bank_code,
+            billing_month,
+            len(rows),
+        )
+        return None
+    return first
 
 
 @dataclass(frozen=True)

@@ -20,6 +20,7 @@ from ccas.parser.bill_summary import (
     extract_bill_summary,
     roc_billing_month,
     roc_date,
+    select_consistent_statement_row,
     western_billing_month,
     western_date,
 )
@@ -243,18 +244,25 @@ def _extract_closing_date(text: str) -> date | None:
 def _extract_statement_balance(
     text: str, billing_month: str
 ) -> StatementBalance | None:
-    matches = (
-        _RE_STATEMENT_PREVIOUS.search(text),
-        _RE_STATEMENT_PAID.search(text),
-        _RE_STATEMENT_NEW.search(text),
-        _RE_STATEMENT_TOTAL.search(text),
+    patterns = (
+        _RE_STATEMENT_PREVIOUS,
+        _RE_STATEMENT_PAID,
+        _RE_STATEMENT_NEW,
+        _RE_STATEMENT_TOTAL,
     )
-    if any(match is None for match in matches):
-        logger.warning("TAISHIN %s 找不到摘要列", billing_month)
-        return None
-    previous, paid, new, _total = (
-        parse_amount_cell(match.group(1)) for match in matches if match is not None
-    )
+    values = []
+    for pattern in patterns:
+        rows = tuple(
+            (parse_amount_cell(match.group(1)),) for match in pattern.finditer(text)
+        )
+        if not rows:
+            logger.warning("TAISHIN %s 找不到摘要列", billing_month)
+            return None
+        value = select_consistent_statement_row(rows, "TAISHIN", billing_month)
+        if value is None:
+            return None
+        values.append(value[0])
+    previous, paid, new, _total = values
     return StatementBalance(
         carried_balance=previous - paid,
         new_charges=new,

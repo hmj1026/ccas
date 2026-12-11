@@ -23,6 +23,7 @@ from ccas.parser.bill_summary import (
     extract_bill_summary,
     first_value,
     roc_date,
+    select_consistent_statement_row,
     western_date,
 )
 from ccas.parser.dates import (
@@ -79,7 +80,7 @@ _RE_STATEMENT_PREVIOUS = re.compile(
 )
 _RE_STATEMENT_PAYMENT = re.compile(
     rf"^[ \t]*上期付款金額已收到[^\r\n]*?"
-    rf"(?P<amount>[+\-−－]?{_STATEMENT_AMOUNT})[ \t]*$",
+    rf"(?<![\d/])(?P<amount>[+\-−－]?{_STATEMENT_AMOUNT})[ \t]*$",
     re.MULTILINE,
 )
 
@@ -222,15 +223,28 @@ def _ubot_billing_month(source: SummarySource) -> str | None:
 def _extract_statement_balance(
     text: str, billing_month: str
 ) -> StatementBalance | None:
-    previous_match = _RE_STATEMENT_PREVIOUS.search(text)
-    if previous_match is None:
+    previous_rows = tuple(
+        (parse_amount_cell(match.group("amount")),)
+        for match in _RE_STATEMENT_PREVIOUS.finditer(text)
+    )
+    if not previous_rows:
         logger.warning("UBOT %s 找不到摘要列", billing_month)
         return None
-    previous = parse_amount_cell(previous_match.group("amount"))
-    received = sum(
-        abs(parse_amount_cell(match.group("amount")))
-        for match in _RE_STATEMENT_PAYMENT.finditer(text)
+    previous_values = select_consistent_statement_row(
+        previous_rows, "UBOT", billing_month
     )
+    if previous_values is None:
+        return None
+    previous = previous_values[0]
+    received = 0
+    for line in text.splitlines():
+        if "上期付款金額已收到" not in line:
+            continue
+        match = _RE_STATEMENT_PAYMENT.fullmatch(line)
+        if match is None:
+            logger.warning("UBOT %s 上期付款金額已收到列無法解析金額", billing_month)
+            return None
+        received += abs(parse_amount_cell(match.group("amount")))
     return StatementBalance(
         carried_balance=previous - received,
         new_charges=None,

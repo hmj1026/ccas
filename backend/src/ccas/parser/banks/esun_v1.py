@@ -21,6 +21,7 @@ from ccas.parser.bill_summary import (
     first_value,
     roc_billing_month,
     roc_date,
+    select_consistent_statement_row,
     western_billing_month,
     western_date,
 )
@@ -166,13 +167,17 @@ def _extract_min_payment(text: str) -> int | None:
 def _extract_statement_balance(
     text: str, billing_month: str
 ) -> StatementBalance | None:
-    match = _RE_STATEMENT_BALANCE.search(text)
-    if match is None:
+    rows = tuple(
+        tuple(parse_amount_cell(value) for value in match.groups())
+        for match in _RE_STATEMENT_BALANCE.finditer(text)
+    )
+    if not rows:
         logger.warning("ESUN %s 找不到摘要列", billing_month)
         return None
-    carried, new, _total, _minimum = (
-        parse_amount_cell(value) for value in match.groups()
-    )
+    values = select_consistent_statement_row(rows, "ESUN", billing_month)
+    if values is None:
+        return None
+    carried, new, _total, _minimum = values
     return StatementBalance(carried_balance=carried, new_charges=new)
 
 

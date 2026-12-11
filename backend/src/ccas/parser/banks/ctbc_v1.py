@@ -24,6 +24,7 @@ from ccas.parser.bill_summary import (
     SummaryLayout,
     SummarySource,
     extract_bill_summary,
+    select_consistent_statement_row,
 )
 from ccas.parser.dates import (
     ROC_OFFSET,
@@ -150,15 +151,17 @@ def _extract_closing_date(
 def _extract_statement_balance(
     text: str, billing_month: str
 ) -> StatementBalance | None:
-    match = _RE_STATEMENT_BALANCE.search(text)
-    if match is None:
+    rows = tuple(
+        tuple(parse_amount_cell(value) for value in match.groups())
+        for match in _RE_STATEMENT_BALANCE.finditer(text)
+    )
+    if not rows:
         logger.warning("CTBC %s 找不到摘要列", billing_month)
         return None
-    previous = parse_amount_cell(match.group("previous"))
-    new = parse_amount_cell(match.group("new"))
-    interest = parse_amount_cell(match.group("interest"))
-    paid = parse_amount_cell(match.group("paid"))
-    refund_adjustment = parse_amount_cell(match.group("refund"))
+    values = select_consistent_statement_row(rows, "CTBC", billing_month)
+    if values is None:
+        return None
+    previous, new, interest, paid, refund_adjustment, _total = values
     return StatementBalance(
         carried_balance=previous - paid,
         new_charges=new - refund_adjustment,

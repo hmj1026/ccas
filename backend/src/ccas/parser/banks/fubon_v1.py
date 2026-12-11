@@ -20,6 +20,7 @@ from ccas.parser.bill_summary import (
     extract_bill_summary,
     roc_billing_month,
     roc_date,
+    select_consistent_statement_row,
     western_billing_month,
     western_date,
 )
@@ -207,14 +208,17 @@ def _fubon_tabular_billing_month(source: SummarySource) -> str | None:
 def _extract_statement_balance(
     text: str, billing_month: str
 ) -> StatementBalance | None:
-    match = _RE_STATEMENT_BALANCE.search(text)
-    if match is None:
+    rows = tuple(
+        tuple(parse_amount_cell(value) for value in match.groups())
+        for match in _RE_STATEMENT_BALANCE.finditer(text)
+    )
+    if not rows:
         logger.warning("FUBON %s 找不到摘要列", billing_month)
         return None
-    previous = parse_amount_cell(match.group("previous"))
-    paid = parse_amount_cell(match.group("paid"))
-    adjustment = parse_amount_cell(match.group("adjustment"))
-    new = parse_amount_cell(match.group("new"))
+    values = select_consistent_statement_row(rows, "FUBON", billing_month)
+    if values is None:
+        return None
+    previous, paid, adjustment, new, _total, _minimum, _revolving = values
     return StatementBalance(
         carried_balance=previous - paid,
         new_charges=new - adjustment,

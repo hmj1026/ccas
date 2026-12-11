@@ -66,6 +66,48 @@ _COMMON = {
     ),
 }
 
+_DUPLICATE_SUMMARY_ROWS = {
+    "TAISHIN": (
+        "上期應繳總額 1,000\n-已繳退款總額 1,200\n"
+        "+本期新增款項 500\n=本期累計應繳金額 300\n",
+        "上期應繳總額 1,000\n-已繳退款總額 1,200\n"
+        "+本期新增款項 501\n=本期累計應繳金額 301\n",
+        StatementBalance(-200, 500, 0, 1200),
+    ),
+    "CATHAY": (
+        "新臺幣TWD 100 20 70 1 2 0 153\n",
+        "新臺幣TWD 100 20 71 1 2 0 154\n",
+        StatementBalance(80, 70, 3, 20),
+    ),
+    "SINOPAC": (
+        "臺幣 100 20 73 1 2 153 40\n",
+        "臺幣 100 20 74 1 2 154 40\n",
+        StatementBalance(80, 73, 3, 20),
+    ),
+    "CTBC": (
+        "115/03/10 100 72 2 20 1 +153\n",
+        "115/03/10 100 73 2 20 1 +154\n",
+        StatementBalance(80, 71, 2, None),
+    ),
+    "FUBON": (
+        "前期應繳總額 - 繳(退)金額 調整 本期新增 本期應繳總額 最低應繳 循環本金\n"
+        "100 20 1 74 153 40 0\n",
+        "前期應繳總額 - 繳(退)金額 調整 本期新增 本期應繳總額 最低應繳 循環本金\n"
+        "100 20 1 75 154 40 0\n",
+        StatementBalance(80, 73, 0, None),
+    ),
+    "ESUN": (
+        "TWD 80 73 153 40\n",
+        "TWD 80 74 154 40\n",
+        StatementBalance(80, 73, 0, None),
+    ),
+    "UBOT": (
+        "上期金額 100\n",
+        "上期金額 101\n",
+        StatementBalance(100, None),
+    ),
+}
+
 
 @pytest.mark.parametrize(
     ("bank", "summary_row", "expected"),
@@ -143,6 +185,53 @@ def test_ubot_extracts_zero_one_or_multiple_received_payment_lines(
     result = _parse_text(parser_type(), text)
 
     assert result.statement_balance == StatementBalance(expected_carried, None)
+
+
+def test_ubot_payment_line_date_can_precede_received_amount() -> None:
+    parser_type, common_text = _COMMON["UBOT"]
+    text = common_text.replace("NT$ 60", "NT$ 80")
+    text += "上期金額 100\n上期付款金額已收到 113/05/10 -20\n"
+
+    result = _parse_text(parser_type(), text)
+
+    assert result.statement_balance == StatementBalance(80, None)
+
+
+def test_ubot_received_payment_without_amount_invalidates_statement_balance(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    parser_type, common_text = _COMMON["UBOT"]
+    text = common_text.replace("NT$ 60", "NT$ 100")
+    text += "上期金額 100\n上期付款金額已收到 113/05/10\n"
+
+    result = _parse_text(parser_type(), text)
+
+    assert result.statement_balance is None
+    assert "UBOT 2026-03" in caplog.text
+    assert "無法解析" in caplog.text
+
+
+@pytest.mark.parametrize("bank", tuple(_COMMON))
+def test_different_duplicate_bank_summary_rows_are_rejected(
+    bank: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    parser_type, common_text = _COMMON[bank]
+    first, second, _expected = _DUPLICATE_SUMMARY_ROWS[bank]
+
+    result = _parse_text(parser_type(), common_text + first + second)
+
+    assert result.statement_balance is None
+    assert f"{bank} 2026-03 摘要列出現 2 筆" in caplog.text
+
+
+@pytest.mark.parametrize("bank", tuple(_COMMON))
+def test_identical_duplicate_bank_summary_rows_keep_balance(bank: str) -> None:
+    parser_type, common_text = _COMMON[bank]
+    first, _different, expected = _DUPLICATE_SUMMARY_ROWS[bank]
+
+    result = _parse_text(parser_type(), common_text + first + first)
+
+    assert result.statement_balance == expected
 
 
 def test_fubon_summary_supports_negative_adjustment_and_new_charges() -> None:
