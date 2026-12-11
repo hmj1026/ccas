@@ -104,6 +104,55 @@ class DiffTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("no snapshot files", err.getvalue())
 
+    def test_empty_object_appearing_is_a_difference(self):
+        self.write(self.base, "a.json", {"summary": {}})
+        self.write(self.new, "a.json", {})
+
+        code, out = self.run_diff()
+
+        self.assertEqual(code, 1)
+        self.assertIn("summary {} -> (absent)", out)
+
+    def test_list_losing_an_empty_object_is_a_difference(self):
+        self.write(self.base, "a.json", {"rows": [{"a": 1}, {}]})
+        self.write(self.new, "a.json", {"rows": [{"a": 1}]})
+
+        code, _ = self.run_diff()
+
+        self.assertEqual(code, 1)
+
+    def test_boolean_and_number_are_different_values(self):
+        self.write(self.base, "a.json", {"needs_review": False})
+        self.write(self.new, "a.json", {"needs_review": 0})
+
+        code, out = self.run_diff()
+
+        self.assertEqual(code, 1)
+        self.assertIn("needs_review false -> 0", out)
+
+    def test_long_values_with_a_shared_prefix_stay_separate(self):
+        prefix = ["x" * 200]
+        for name, tail in (("a.json", "one"), ("b.json", "two")):
+            self.write(self.base, name, {"reasons": prefix})
+            self.write(self.new, name, {"reasons": [*prefix, tail]})
+
+        code, out = self.run_diff()
+
+        self.assertEqual(code, 1)
+        self.assertEqual(sum("DEMO reasons" in line for line in out.splitlines()), 2)
+
+    def test_unreadable_snapshot_is_an_error_not_a_difference(self):
+        self.write(self.base, "a.json", record())
+        self.write(self.new, "a.json", record())
+        (self.new / "DEMO" / "a.json").write_text('{"bank": ', encoding="utf-8")
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code, _ = self.run_diff()
+
+        self.assertEqual(code, 2)
+        self.assertIn("DEMO/a.json", err.getvalue())
+
 
 class RunTests(unittest.TestCase):
     def test_staging_without_pdfs_is_an_error(self):
@@ -121,18 +170,75 @@ class RunTests(unittest.TestCase):
 
     def test_output_inside_the_repository_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
-            staging = Path(tmp) / "staging"
-            (staging / "DEMO").mkdir(parents=True)
-            (staging / "DEMO" / "a.pdf").write_bytes(b"")
+            staging = self.staging(tmp)
+            value = module()
+            value.ROOT = (Path(tmp) / "repo").resolve()
+            out = value.ROOT / "snap"
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
-                code = module().main(
-                    ["run", "--staging", str(staging), "--out", str(ROOT / "snap")]
-                )
+                code = value.run(staging, out, 1)
 
-        self.assertEqual(code, 2)
-        self.assertIn("outside the repository", err.getvalue())
-        self.assertFalse((ROOT / "snap").exists())
+            self.assertEqual(code, 2)
+            self.assertIn("outside the repository", err.getvalue())
+            self.assertFalse(out.exists())
+
+    def test_output_directory_with_earlier_files_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            staging = self.staging(tmp)
+            out = Path(tmp) / "out"
+            out.mkdir()
+            (out / "stale.json").write_text("{}", encoding="utf-8")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = module().run(staging, out, 1, snapshot=parsed)
+
+            self.assertEqual(code, 2)
+            self.assertIn("not empty", err.getvalue())
+
+    def test_run_writes_one_file_per_pdf_and_a_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            staging = self.staging(tmp)
+            out = Path(tmp) / "out"
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = module().run(staging, out, 1, snapshot=parsed)
+
+            self.assertEqual(code, 0)
+            written = json.loads((out / "DEMO" / "a.json").read_text("utf-8"))
+            self.assertEqual(written["candidates"][0]["result"], {"total_amount": 1})
+            summary = json.loads((out / "_summary.json").read_text("utf-8"))
+            self.assertEqual(summary, {"DEMO": {"failed": 0, "parsed": 1, "pdfs": 1}})
+
+    def test_bank_whose_every_pdf_failed_is_an_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            staging = self.staging(tmp)
+            out = Path(tmp) / "out"
+            err = io.StringIO()
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(err),
+            ):
+                code = module().run(staging, out, 1, snapshot=failed)
+
+            self.assertEqual(code, 2)
+            self.assertIn("DEMO: all 1 PDFs failed", err.getvalue())
+            self.assertTrue((out / "DEMO" / "a.json").exists())
+
+    @staticmethod
+    def staging(tmp):
+        staging = Path(tmp) / "staging"
+        (staging / "DEMO").mkdir(parents=True)
+        (staging / "DEMO" / "a.pdf").write_bytes(b"")
+        return staging
+
+
+def parsed(job):
+    bank, pdf = job
+    return bank, Path(pdf).stem, {"candidates": [{"result": {"total_amount": 1}}]}
+
+
+def failed(job):
+    bank, pdf = job
+    return bank, Path(pdf).stem, {"candidates": [{"parse": {"error": "boom"}}]}
 
 
 if __name__ == "__main__":

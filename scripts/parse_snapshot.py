@@ -15,7 +15,9 @@ Usage, from the checkout whose parsers should run:
 
 `run` writes OUT/<BANK>/<pdf-stem>.json for every PDF under STAGING/<BANK>/ and
 OUT/_summary.json. `diff` prints one line per distinct (bank, field, old, new)
-change with the number of files it occurs in, and exits 1 when anything differs.
+change with the number of files it occurs in. It exits 0 when the snapshots are
+equal and 1 when anything differs. Both commands exit 2 when they cannot give an
+answer: unusable paths, an unreadable snapshot, or a bank whose every PDF failed.
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ import dataclasses
 import json
 import sys
 import traceback
+from collections.abc import Callable, Iterable
 from concurrent.futures import ProcessPoolExecutor
 from datetime import date, datetime
 from decimal import Decimal
@@ -36,6 +39,9 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 SUMMARY_NAME = "_summary.json"
 VALUE_WIDTH = 120
+ABSENT = "(absent)"
+
+Snapshot = tuple[str, str, dict[str, Any]]
 
 
 def _default(obj: object) -> object:
@@ -60,7 +66,7 @@ def _error(exc: BaseException) -> dict[str, str]:
     return {"error_type": type(exc).__name__, "error": str(exc)}
 
 
-def _snapshot_one(job: tuple[str, str]) -> tuple[str, str, dict[str, Any]]:
+def _snapshot_one(job: tuple[str, str]) -> Snapshot:
     """Parse one PDF with every registered parser of its bank.
 
     A parser failure is part of the snapshot: it is recorded under the candidate
@@ -115,13 +121,28 @@ def _write_json(target: Path, value: object) -> None:
     )
 
 
-def run(staging: Path, out: Path, jobs: int) -> int:
+def run(
+    staging: Path,
+    out: Path,
+    jobs: int,
+    snapshot: Callable[[tuple[str, str]], Snapshot] = _snapshot_one,
+) -> int:
     if out.resolve().is_relative_to(ROOT):
         print(
             f"refusing --out {out}: snapshots hold statement contents and must be "
             "written outside the repository",
             file=sys.stderr,
         )
+        return 2
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        print(
+            f"refusing --out {out}: it is not empty, and files from an earlier run "
+            "would be compared as part of this one",
+            file=sys.stderr,
+        )
+        return 2
+    if jobs < 1:
+        print(f"--jobs must be at least 1, got {jobs}", file=sys.stderr)
         return 2
     if not staging.is_dir():
         print(f"staging directory not found: {staging}", file=sys.stderr)
@@ -136,17 +157,31 @@ def run(staging: Path, out: Path, jobs: int) -> int:
         return 2
 
     summary: dict[str, dict[str, int]] = {}
-    with ProcessPoolExecutor(max_workers=jobs) as pool:
-        for bank, stem, record in pool.map(_snapshot_one, work, chunksize=4):
+
+    def collect(results: Iterable[Snapshot]) -> None:
+        for bank, stem, record in results:
             _write_json(out / bank / f"{stem}.json", record)
             bucket = summary.setdefault(bank, {"pdfs": 0, "parsed": 0, "failed": 0})
             bucket["pdfs"] += 1
             parsed = any("result" in entry for entry in record["candidates"])
             bucket["parsed" if parsed else "failed"] += 1
 
+    if jobs == 1:
+        collect(map(snapshot, work))
+    else:
+        with ProcessPoolExecutor(max_workers=jobs) as pool:
+            collect(pool.map(snapshot, work, chunksize=4))
+
     _write_json(out / SUMMARY_NAME, summary)
     print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
-    return 0
+    # A bank that parses nothing usually means a broken environment. Two such
+    # snapshots would compare as equal, so this must not look like success.
+    broken = [bank for bank, n in sorted(summary.items()) if n["failed"] == n["pdfs"]]
+    for bank in broken:
+        print(
+            f"{bank}: all {summary[bank]['pdfs']} PDFs failed to parse", file=sys.stderr
+        )
+    return 2 if broken else 0
 
 
 def _without_keys(value: Any, ignored: frozenset[str]) -> Any:
@@ -161,10 +196,16 @@ def _without_keys(value: Any, ignored: frozenset[str]) -> Any:
     return value
 
 
-def _flatten(value: Any, prefix: str = "") -> dict[str, Any]:
-    """Map each leaf to its path; a list of scalars counts as one leaf."""
-    if isinstance(value, dict):
-        flat: dict[str, Any] = {}
+def _flatten(value: Any, prefix: str = "") -> dict[str, str]:
+    """Map each leaf's path to its JSON text.
+
+    A list of scalars and an empty object each count as one leaf. Values are
+    kept as JSON text so that `false` and `0`, or `1` and `1.0`, stay distinct.
+    Paths join keys with "."; a key that itself contains "." or "[" could collide
+    with a nested path, which parser field names never do.
+    """
+    if isinstance(value, dict) and value:
+        flat: dict[str, str] = {}
         for key, item in value.items():
             flat.update(_flatten(item, f"{prefix}.{key}" if prefix else key))
         return flat
@@ -176,7 +217,7 @@ def _flatten(value: Any, prefix: str = "") -> dict[str, Any]:
         for index, item in enumerate(value):
             flat.update(_flatten(item, f"{prefix}[{index}]"))
         return flat
-    return {prefix: value}
+    return {prefix: json.dumps(value, ensure_ascii=False, sort_keys=True)}
 
 
 def _snapshot_files(root: Path) -> dict[str, Path]:
@@ -187,12 +228,11 @@ def _snapshot_files(root: Path) -> dict[str, Path]:
     }
 
 
-def _load(path: Path, ignored: frozenset[str]) -> dict[str, Any]:
+def _load(path: Path, ignored: frozenset[str]) -> dict[str, str]:
     return _flatten(_without_keys(json.loads(path.read_text("utf-8")), ignored))
 
 
-def _shown(value: Any) -> str:
-    text = json.dumps(value, ensure_ascii=False)
+def _shown(text: str) -> str:
     return text if len(text) <= VALUE_WIDTH else text[: VALUE_WIDTH - 1] + "…"
 
 
@@ -211,21 +251,19 @@ def diff(base: Path, new: Path, ignored: frozenset[str]) -> int:
     example: dict[tuple[str, str, str, str], str] = {}
     differing = 0
     for name in common:
-        old = _load(base_files[name], ignored)
-        cur = _load(new_files[name], ignored)
-        missing = object()
+        try:
+            old = _load(base_files[name], ignored)
+            cur = _load(new_files[name], ignored)
+        except ValueError as exc:
+            print(f"cannot read snapshot {name}: {exc}", file=sys.stderr)
+            return 2
         changed = False
         for field in sorted(old.keys() | cur.keys()):
-            before, after = old.get(field, missing), cur.get(field, missing)
+            before, after = old.get(field, ABSENT), cur.get(field, ABSENT)
             if before == after:
                 continue
             changed = True
-            key = (
-                name.split("/", 1)[0],
-                field,
-                "(absent)" if before is missing else _shown(before),
-                "(absent)" if after is missing else _shown(after),
-            )
+            key = (name.split("/", 1)[0], field, before, after)
             changes[key] += 1
             example.setdefault(key, name)
         differing += changed
@@ -236,7 +274,10 @@ def diff(base: Path, new: Path, ignored: frozenset[str]) -> int:
         print(f"only in new: {name}")
     for key, count in sorted(changes.items()):
         bank, field, before, after = key
-        print(f"{count} {bank} {field} {before} -> {after} | e.g. {example[key]}")
+        print(
+            f"{count} {bank} {field} {_shown(before)} -> {_shown(after)}"
+            f" | e.g. {example[key]}"
+        )
     print(f"{differing} of {len(common)} files differ")
     return 1 if differing or only_base or only_new else 0
 
@@ -262,7 +303,7 @@ def main(argv: list[str] | None = None) -> int:
         "--ignore-key",
         action="append",
         default=[],
-        help="drop this key at any depth before comparing; repeatable",
+        help="drop this key and everything under it, at any depth; repeatable",
     )
 
     args = parser.parse_args(argv)
