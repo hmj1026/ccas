@@ -17,12 +17,6 @@ from ccas.parser.refund_utils import (
 _PARSER_DIR = Path(__file__).parents[3] / "src/ccas/parser"
 _BANKS_DIR = _PARSER_DIR / "banks"
 
-# These summary extractors remain bank-owned until the separate BillSummary change.
-_BILLSUMMARY_DUPLICATE_ALLOWLIST = {
-    "_extract_summary",
-    "_extract_billing_month",
-    "_extract_due_date",
-}
 _FORBIDDEN_FUNCTIONS = {
     "_parse_date",
     "_parse_mmdd",
@@ -88,8 +82,6 @@ def _duplicate_function_bodies() -> list[str]:
 
     duplicates = []
     for function_name, bodies in definitions.items():
-        if function_name in _BILLSUMMARY_DUPLICATE_ALLOWLIST:
-            continue
         for locations in bodies.values():
             if len(locations) > 1:
                 duplicates.append(f"{function_name}: {', '.join(locations)}")

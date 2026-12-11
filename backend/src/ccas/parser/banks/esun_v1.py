@@ -9,9 +9,21 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import date
 
 from ccas.parser.base import BankParser, ParseError
+from ccas.parser.bill_summary import (
+    SummaryLayout,
+    SummarySource,
+    amount,
+    extract_bill_summary,
+    first_value,
+    roc_billing_month,
+    roc_date,
+    western_billing_month,
+    western_date,
+)
 from ccas.parser.dates import ROC_OFFSET, parse_mmdd_loose
 from ccas.parser.pages import StatementPage, StatementPages
 from ccas.parser.refund_utils import (
@@ -139,6 +151,50 @@ def _extract_min_payment(text: str) -> int | None:
     return parse_optional_amount(match.group(1)) if match else None
 
 
+def _esun_real_due_date(source: SummarySource) -> date | None:
+    match = _RE_ESUN_REAL_DUE_DATE.search(source.full_text)
+    if match is None:
+        return None
+    year = int(match.group(1))
+    if year < 200:
+        year += _ROC_OFFSET
+    return date(year, int(match.group(2)), int(match.group(3)))
+
+
+_ESUN_TOTAL_AMOUNT_EXTRACTORS = (
+    amount(_RE_TOTAL_AMOUNT_REAL),
+    amount(_RE_TOTAL_AMOUNT_REAL_TABLE),
+    amount(_RE_TOTAL_AMOUNT),
+)
+
+
+def _esun_zero_balance_precheck(source: SummarySource) -> None:
+    if "無需繳款" not in source.full_text:
+        return
+    total_amount = first_value(_ESUN_TOTAL_AMOUNT_EXTRACTORS, source)
+    if total_amount is None or total_amount <= 0:
+        raise ParseError(
+            "zero-balance historical bill",
+            reason="ESUN 無消費帳單無 due_date 與金額，略過",
+        )
+
+
+_SUMMARY_LAYOUT = SummaryLayout(
+    billing_month_extractors=(
+        roc_billing_month(_RE_ESUN_REAL_BILLING, guard=True),
+        western_billing_month(_RE_BILLING_MONTH),
+        roc_billing_month(_RE_ROC_BILLING_MONTH),
+    ),
+    due_date_extractors=(
+        western_date(_RE_DUE_DATE),
+        roc_date(_RE_ROC_DUE_DATE),
+        _esun_real_due_date,
+    ),
+    total_amount_extractors=_ESUN_TOTAL_AMOUNT_EXTRACTORS,
+    before_extract=_esun_zero_balance_precheck,
+)
+
+
 class EsunV1Parser(BankParser):
     """玉山銀行信用卡帳單 v1 parser。"""
 
@@ -162,12 +218,14 @@ class EsunV1Parser(BankParser):
 
     def parse(self, pages: StatementPages) -> ParseResult:
         """Parse E.SUN statement PDF into structured result."""
-        summary_text = "\n".join(page.text() for page in pages)
-        billing_month, total_amount, due_date = self._extract_summary(
-            pages, full_text=summary_text
+        source = SummarySource.from_pages(pages)
+        summary = extract_bill_summary(source, _SUMMARY_LAYOUT)
+        summary = replace(
+            summary,
+            min_payment=_extract_min_payment(source.full_text),
         )
-        billing_year = int(billing_month.split("-")[0])
-        billing_month_num = int(billing_month.split("-")[1])
+        billing_year = int(summary.billing_month.split("-")[0])
+        billing_month_num = int(summary.billing_month.split("-")[1])
         transactions = extract_transactions_table(
             pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
         )
@@ -178,112 +236,16 @@ class EsunV1Parser(BankParser):
 
         return ParseResult(
             bank_code=self.bank_code,
-            billing_month=billing_month,
-            total_amount=total_amount,
-            due_date=due_date,
+            billing_month=summary.billing_month,
+            total_amount=summary.total_amount,
+            due_date=summary.due_date,
             transactions=tuple(transactions),
-            min_payment=_extract_min_payment(summary_text),
+            min_payment=summary.min_payment,
         )
 
     def _identify(self, text: str) -> bool:
         """Check if first-page text contains E.SUN statement markers."""
         return all(kw in text for kw in _ESUN_KEYWORDS)
-
-    def _extract_summary(
-        self, pages: Sequence[StatementPage], *, full_text: str | None = None
-    ) -> tuple[str, int, date]:
-        """Extract billing_month, total_amount, due_date from page text.
-
-        Raises:
-            ParseError: If any mandatory summary field is missing.
-        """
-        if full_text is None:
-            full_text = "\n".join(page.text() or "" for page in pages)
-
-        has_zero_balance_marker = "無需繳款" in full_text
-        total_amount = (
-            self._extract_total_amount(full_text) if has_zero_balance_marker else None
-        )
-
-        # "無需繳款" also appears in a standing delivery footnote. Treat it as
-        # a zero-balance marker only when no positive total can be extracted.
-        if has_zero_balance_marker and (total_amount is None or total_amount <= 0):
-            raise ParseError(
-                "zero-balance historical bill",
-                reason="ESUN 無消費帳單無 due_date 與金額，略過",
-            )
-
-        billing_month = self._extract_billing_month(full_text)
-        if billing_month is None:
-            raise ParseError("帳單摘要缺失", reason="找不到帳單月份")
-
-        due_date = self._extract_due_date(full_text)
-        if due_date is None:
-            raise ParseError("帳單摘要缺失", reason="找不到繳費截止日")
-
-        if total_amount is None:
-            total_amount = self._extract_total_amount(full_text)
-        if total_amount is None:
-            raise ParseError("帳單摘要缺失", reason="找不到應繳總額")
-
-        return billing_month, total_amount, due_date
-
-    def _extract_billing_month(self, text: str) -> str | None:
-        """Extract billing month from text."""
-        # Prefer real-format ROC year pattern anchored on "信用卡帳單".
-        match = _RE_ESUN_REAL_BILLING.search(text)
-        if match:
-            roc_year = int(match.group(1))
-            if roc_year < 200:
-                ad_year = roc_year + _ROC_OFFSET
-                return f"{ad_year}-{int(match.group(2)):02d}"
-        match = _RE_BILLING_MONTH.search(text)
-        if match:
-            return f"{match.group(1)}-{int(match.group(2)):02d}"
-        match = _RE_ROC_BILLING_MONTH.search(text)
-        if match:
-            roc_year = int(match.group(1))
-            month = int(match.group(2))
-            ad_year = roc_year + _ROC_OFFSET
-            return f"{ad_year}-{month:02d}"
-        return None
-
-    def _extract_due_date(self, text: str) -> date | None:
-        """Extract due date from text."""
-        match = _RE_DUE_DATE.search(text)
-        if match:
-            return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
-        match = _RE_ROC_DUE_DATE.search(text)
-        if match:
-            roc_year = int(match.group(1))
-            if roc_year < 200:
-                return date(
-                    roc_year + _ROC_OFFSET,
-                    int(match.group(2)),
-                    int(match.group(3)),
-                )
-        # Real ESUN page-0 format: "115/04/07 7.88%" with no label; anchor on
-        # the percent-rate to avoid matching unrelated dates.
-        match = _RE_ESUN_REAL_DUE_DATE.search(text)
-        if match:
-            year = int(match.group(1))
-            if year < 200:
-                year += _ROC_OFFSET
-            return date(year, int(match.group(2)), int(match.group(3)))
-        return None
-
-    def _extract_total_amount(self, text: str) -> int | None:
-        """Extract total payable amount from text."""
-        match = _RE_TOTAL_AMOUNT_REAL.search(text)
-        if match:
-            return int(match.group(1).replace(",", ""))
-        match = _RE_TOTAL_AMOUNT_REAL_TABLE.search(text)
-        if match:
-            return int(match.group(1).replace(",", ""))
-        match = _RE_TOTAL_AMOUNT.search(text)
-        if not match:
-            return None
-        return int(match.group(1).replace(",", ""))
 
 
 # -- Table extraction helpers --

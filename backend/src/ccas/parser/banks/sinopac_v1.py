@@ -9,10 +9,20 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import date
 from functools import partial
 
 from ccas.parser.base import BankParser, ParseError
+from ccas.parser.bill_summary import (
+    SummaryLayout,
+    SummarySource,
+    extract_bill_summary,
+    roc_billing_month,
+    roc_date,
+    western_billing_month,
+    western_date,
+)
 from ccas.parser.dates import (
     ROC_OFFSET,
     parse_labelled_closing_date,
@@ -154,6 +164,48 @@ def _extract_closing_date(text: str) -> date | None:
     return parse_labelled_closing_date(text, "結帳日")
 
 
+def _sinopac_total_amount(source: SummarySource) -> int | None:
+    text = source.full_text
+    row_match = _RE_SUMMARY_ROW.search(text)
+    if row_match is not None:
+        line_start = text.rfind("\n", 0, row_match.start()) + 1
+        line_end = text.find("\n", row_match.end())
+        matched_line = (
+            text[line_start:] if line_end == -1 else text[line_start:line_end]
+        )
+        numeric_columns = re.findall(r"[\d,]+", matched_line)
+        if len(numeric_columns) == 7:
+            return int(row_match.group(6).replace(",", ""))
+        logger.warning(
+            "SINOPAC 摘要列欄位數異常（預期 7、實得 %d），改用 keyword 取金額。",
+            len(numeric_columns),
+        )
+    match = _RE_TOTAL_AMOUNT.search(text)
+    return int(match.group(1).replace(",", "")) if match else None
+
+
+def _sinopac_zero_balance_precheck(source: SummarySource) -> None:
+    if _ZERO_BALANCE_MARKER in source.full_text:
+        raise ParseError(
+            "zero-balance historical bill",
+            reason="SINOPAC 無消費帳單無 due_date 與金額，略過",
+        )
+
+
+_SUMMARY_LAYOUT = SummaryLayout(
+    billing_month_extractors=(
+        western_billing_month(_RE_BILLING_MONTH),
+        roc_billing_month(_RE_ROC_BILLING_MONTH),
+    ),
+    due_date_extractors=(
+        western_date(_RE_DUE_DATE),
+        roc_date(_RE_ROC_DUE_DATE),
+    ),
+    total_amount_extractors=(_sinopac_total_amount,),
+    before_extract=_sinopac_zero_balance_precheck,
+)
+
+
 class SinopacV1Parser(BankParser):
     """永豐銀行信用卡帳單 v1 parser。"""
 
@@ -172,12 +224,15 @@ class SinopacV1Parser(BankParser):
 
     def parse(self, pages: StatementPages) -> ParseResult:
         """Parse SinoPac statement PDF into structured result."""
-        summary_text = "\n".join(page.text() for page in pages)
-        billing_month, total_amount, due_date = self._extract_summary(
-            pages, full_text=summary_text
+        source = SummarySource.from_pages(pages)
+        summary = extract_bill_summary(source, _SUMMARY_LAYOUT)
+        summary = replace(
+            summary,
+            min_payment=_extract_min_payment(source.full_text),
+            closing_date=_extract_closing_date(source.full_text),
         )
-        billing_year = int(billing_month.split("-")[0])
-        billing_month_num = int(billing_month.split("-")[1])
+        billing_year = int(summary.billing_month.split("-")[0])
+        billing_month_num = int(summary.billing_month.split("-")[1])
         transactions = extract_transactions_table(
             pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
         )
@@ -188,117 +243,17 @@ class SinopacV1Parser(BankParser):
 
         return ParseResult(
             bank_code=self.bank_code,
-            billing_month=billing_month,
-            total_amount=total_amount,
-            due_date=due_date,
+            billing_month=summary.billing_month,
+            total_amount=summary.total_amount,
+            due_date=summary.due_date,
             transactions=tuple(transactions),
-            min_payment=_extract_min_payment(summary_text),
-            closing_date=_extract_closing_date(summary_text),
+            min_payment=summary.min_payment,
+            closing_date=summary.closing_date,
         )
 
     def _identify(self, text: str) -> bool:
         """Check if first-page text contains SinoPac statement markers."""
         return all(kw in text for kw in _SINOPAC_KEYWORDS)
-
-    def _extract_summary(
-        self, pages: Sequence[StatementPage], *, full_text: str | None = None
-    ) -> tuple[str, int, date]:
-        """Extract billing_month, total_amount, due_date from page text.
-
-        Raises:
-            ParseError: If any mandatory summary field is missing, or with
-                reason ``"zero-balance historical bill"`` when the statement
-                is an old no-activity bill that intentionally omits due date
-                and amount.
-        """
-        if full_text is None:
-            full_text = "\n".join(page.text() or "" for page in pages)
-
-        if _ZERO_BALANCE_MARKER in full_text:
-            raise ParseError(
-                "zero-balance historical bill",
-                reason="SINOPAC 無消費帳單無 due_date 與金額，略過",
-            )
-
-        billing_month = self._extract_billing_month(full_text)
-        if billing_month is None:
-            raise ParseError("帳單摘要缺失", reason="找不到帳單月份")
-
-        due_date = self._extract_due_date(full_text)
-        if due_date is None:
-            raise ParseError("帳單摘要缺失", reason="找不到繳費截止日")
-
-        total_amount = self._extract_total_amount(full_text)
-        if total_amount is None:
-            raise ParseError("帳單摘要缺失", reason="找不到應繳總額")
-
-        return billing_month, total_amount, due_date
-
-    def _extract_billing_month(self, text: str) -> str | None:
-        """Extract billing month from text."""
-        # Try Western year first
-        match = _RE_BILLING_MONTH.search(text)
-        if match:
-            return f"{match.group(1)}-{int(match.group(2)):02d}"
-        # Try ROC year
-        match = _RE_ROC_BILLING_MONTH.search(text)
-        if match:
-            roc_year = int(match.group(1))
-            month = int(match.group(2))
-            ad_year = roc_year + _ROC_OFFSET
-            return f"{ad_year}-{month:02d}"
-        return None
-
-    def _extract_due_date(self, text: str) -> date | None:
-        """Extract due date from text."""
-        # Try Western date first
-        match = _RE_DUE_DATE.search(text)
-        if match:
-            return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
-        # Try ROC date
-        match = _RE_ROC_DUE_DATE.search(text)
-        if match:
-            roc_year = int(match.group(1))
-            if roc_year < 200:
-                return date(
-                    roc_year + _ROC_OFFSET,
-                    int(match.group(2)),
-                    int(match.group(3)),
-                )
-        return None
-
-    def _extract_total_amount(self, text: str) -> int | None:
-        """Extract total payable amount from text.
-
-        Real SINOPAC bills list amounts in a summary row beginning with
-        ``臺幣`` followed by seven numbers (上期/已繳/新增/循環/違約/本期應繳/最低);
-        the 6th (index 5) is 本期應繳總金額. Older synthetic fixtures use the
-        keyword style ``本期應繳總額：NT$ 12,345`` which we keep as fallback.
-        """
-        row_match = _RE_SUMMARY_ROW.search(text)
-        if row_match:
-            # Guard against bill-version column drift: the positional group(6)
-            # only points at 本期應繳總金額 when the row has exactly 7 numeric
-            # columns. If a future layout inserts/removes a column, the matched
-            # 臺幣 line carries a different number of figures — trust the keyword
-            # path instead of returning a silently wrong amount.
-            line_start = text.rfind("\n", 0, row_match.start()) + 1
-            line_end = text.find("\n", row_match.end())
-            matched_line = (
-                text[line_start:] if line_end == -1 else text[line_start:line_end]
-            )
-            numeric_cols = re.findall(r"[\d,]+", matched_line)
-            if len(numeric_cols) == 7:
-                return int(row_match.group(6).replace(",", ""))
-            logger.warning(
-                "SINOPAC 摘要列欄位數異常（預期 7、實得 %d），改用 keyword 取金額。",
-                len(numeric_cols),
-            )
-
-        keyword_match = _RE_TOTAL_AMOUNT.search(text)
-        if keyword_match:
-            return int(keyword_match.group(1).replace(",", ""))
-        return None
 
 
 # -- Table extraction helpers --
