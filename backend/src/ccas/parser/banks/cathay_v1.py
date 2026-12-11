@@ -9,9 +9,20 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import date
 
-from ccas.parser.base import BankParser, ParseError
+from ccas.parser.base import BankParser
+from ccas.parser.bill_summary import (
+    SummaryLayout,
+    SummarySource,
+    amount,
+    extract_bill_summary,
+    roc_billing_month,
+    roc_date,
+    western_billing_month,
+    western_date,
+)
 from ccas.parser.dates import (
     ROC_OFFSET,
     parse_full_date_token,
@@ -331,6 +342,37 @@ _ROW_LAYOUT = RowLayout(
 )
 
 
+def _cathay_grid_billing_month(source: SummarySource) -> str | None:
+    match = _RE_ROC_CLOSING_DUE_PAIR.search(source.full_text)
+    if match is None:
+        return None
+    roc_year = int(match.group(1))
+    if roc_year >= 200:
+        return None
+    return f"{roc_year + _ROC_OFFSET}-{int(match.group(2)):02d}"
+
+
+_SUMMARY_LAYOUT = SummaryLayout(
+    billing_month_extractors=(
+        western_billing_month(_RE_BILLING_MONTH),
+        roc_billing_month(_RE_ROC_BILLING_MONTH_REAL),
+        roc_billing_month(_RE_ROC_BILLING_MONTH_HEADER),
+        _cathay_grid_billing_month,
+        roc_billing_month(_RE_ROC_BILLING_MONTH),
+    ),
+    due_date_extractors=(
+        western_date(_RE_DUE_DATE),
+        roc_date(_RE_ROC_DUE_DATE),
+        roc_date(_RE_ROC_DUE_DATE_PAREN),
+        roc_date(_RE_ROC_DUE_DATE_DEBIT),
+    ),
+    total_amount_extractors=(
+        amount(_RE_TOTAL_AMOUNT_REAL),
+        amount(_RE_TOTAL_AMOUNT),
+    ),
+)
+
+
 class CathayV1Parser(BankParser):
     """國泰世華銀行信用卡帳單 v1 parser。"""
 
@@ -365,14 +407,19 @@ class CathayV1Parser(BankParser):
 
     def parse(self, pages: StatementPages) -> ParseResult:
         """Parse Cathay United Bank statement PDF into structured result."""
-        page_texts = [page.text() for page in pages]
-        summary_text = "\n".join(page_texts)
-        page1_text = page_texts[0] if page_texts else ""
-        billing_month, total_amount, due_date = self._extract_summary(
-            pages, full_text=summary_text
+        source = SummarySource.from_pages(pages)
+        summary = extract_bill_summary(source, _SUMMARY_LAYOUT)
+        summary = replace(
+            summary,
+            min_payment=_extract_min_payment(source.full_text),
+            closing_date=_extract_closing_date(
+                source.full_text,
+                page1_text=source.first_page_text,
+                due_date=summary.due_date,
+            ),
         )
-        billing_year = int(billing_month.split("-")[0])
-        billing_month_num = int(billing_month.split("-")[1])
+        billing_year = int(summary.billing_month.split("-")[0])
+        billing_month_num = int(summary.billing_month.split("-")[1])
         transactions = extract_transactions_table(
             pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
         )
@@ -383,14 +430,12 @@ class CathayV1Parser(BankParser):
 
         return ParseResult(
             bank_code=self.bank_code,
-            billing_month=billing_month,
-            total_amount=total_amount,
-            due_date=due_date,
+            billing_month=summary.billing_month,
+            total_amount=summary.total_amount,
+            due_date=summary.due_date,
             transactions=tuple(transactions),
-            min_payment=_extract_min_payment(summary_text),
-            closing_date=_extract_closing_date(
-                summary_text, page1_text=page1_text, due_date=due_date
-            ),
+            min_payment=summary.min_payment,
+            closing_date=summary.closing_date,
         )
 
     def _identify(self, text: str) -> bool:
@@ -398,102 +443,6 @@ class CathayV1Parser(BankParser):
         return all(kw in text for kw in _CATHAY_KEYWORDS_PRIMARY) or all(
             kw in text for kw in _CATHAY_KEYWORDS_FALLBACK
         )
-
-    def _extract_summary(
-        self, pages: Sequence[StatementPage], *, full_text: str | None = None
-    ) -> tuple[str, int, date]:
-        """Extract billing_month, total_amount, due_date from page text.
-
-        Raises:
-            ParseError: If any mandatory summary field is missing.
-        """
-        if full_text is None:
-            full_text = "\n".join(page.text() or "" for page in pages)
-
-        billing_month = self._extract_billing_month(full_text)
-        if billing_month is None:
-            raise ParseError("帳單摘要缺失", reason="找不到帳單月份")
-
-        due_date = self._extract_due_date(full_text)
-        if due_date is None:
-            raise ParseError("帳單摘要缺失", reason="找不到繳費截止日")
-
-        total_amount = self._extract_total_amount(full_text)
-        if total_amount is None:
-            raise ParseError("帳單摘要缺失", reason="找不到應繳總額")
-
-        return billing_month, total_amount, due_date
-
-    def _extract_billing_month(self, text: str) -> str | None:
-        """Extract billing month from text."""
-        # Try Western year first
-        match = _RE_BILLING_MONTH.search(text)
-        if match:
-            return f"{match.group(1)}-{int(match.group(2)):02d}"
-        # 真實 PDF 錨點（精確度優先於泛用 ROC regex）
-        match = _RE_ROC_BILLING_MONTH_REAL.search(text)
-        if match is None:
-            match = _RE_ROC_BILLING_MONTH_HEADER.search(text)
-        if match:
-            roc_year = int(match.group(1))
-            month = int(match.group(2))
-            ad_year = roc_year + _ROC_OFFSET
-            return f"{ad_year}-{month:02d}"
-        # Grid 佈局：結帳日與繳款截止日並排，第一組即結帳日
-        pair_match = _RE_ROC_CLOSING_DUE_PAIR.search(text)
-        if pair_match:
-            roc_year = int(pair_match.group(1))
-            month = int(pair_match.group(2))
-            if roc_year < 200:
-                ad_year = roc_year + _ROC_OFFSET
-                return f"{ad_year}-{month:02d}"
-        # 最後 fallback 至泛用 ROC `YYY年MM月` 格式
-        match = _RE_ROC_BILLING_MONTH.search(text)
-        if match:
-            roc_year = int(match.group(1))
-            month = int(match.group(2))
-            ad_year = roc_year + _ROC_OFFSET
-            return f"{ad_year}-{month:02d}"
-        return None
-
-    def _extract_due_date(self, text: str) -> date | None:
-        """Extract due date from text."""
-        # Try Western date first
-        match = _RE_DUE_DATE.search(text)
-        if match:
-            return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
-        # Try ROC date with labelled formats in priority order
-        for pattern in (
-            _RE_ROC_DUE_DATE,
-            _RE_ROC_DUE_DATE_PAREN,
-            _RE_ROC_DUE_DATE_DEBIT,
-        ):
-            match = pattern.search(text)
-            if match is None:
-                continue
-            roc_year = int(match.group(1))
-            if roc_year < 200:
-                return date(
-                    roc_year + _ROC_OFFSET,
-                    int(match.group(2)),
-                    int(match.group(3)),
-                )
-        return None
-
-    def _extract_total_amount(self, text: str) -> int | None:
-        """Extract total payable amount from text.
-
-        Prefers the precise ``本期應繳總額`` marker so we never capture the
-        nearby ``本期最低應繳金額`` (minimum payment) when it happens to appear
-        first in the page text.
-        """
-        match = _RE_TOTAL_AMOUNT_REAL.search(text)
-        if match:
-            return int(match.group(1).replace(",", ""))
-        match = _RE_TOTAL_AMOUNT.search(text)
-        if not match:
-            return None
-        return int(match.group(1).replace(",", ""))
 
 
 # -- Table extraction helpers --

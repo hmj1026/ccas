@@ -12,12 +12,19 @@ import logging
 import math
 import re
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import date, timedelta
 
 from PIL import Image
 
 from ccas.parser.banks.ctbc.ocr_postprocess import normalize_ocr_merchant
-from ccas.parser.base import BankParser, ParseError
+from ccas.parser.base import BankParser
+from ccas.parser.bill_summary import (
+    DueDateValue,
+    SummaryLayout,
+    SummarySource,
+    extract_bill_summary,
+)
 from ccas.parser.dates import (
     ROC_OFFSET,
     parse_labelled_closing_date,
@@ -259,15 +266,28 @@ class CtbcV1Parser(BankParser):
     def parse(self, pages: StatementPages) -> ParseResult:
         """Parse CTBC statement PDF into structured result."""
         summary_text = "\n".join(page.text() for page in pages)
-        billing_month, total_amount, due_date, due_date_estimated = (
-            self._extract_summary(pages, full_text=summary_text)
-        )
-        billing_year = int(billing_month.split("-")[0])
-        billing_month_num = int(billing_month.split("-")[1])
         first_page_text = pages[0].text()
         last_page_text = pages[-1].text()
+        source = SummarySource(summary_text, first_page_text, last_page_text)
+        if _is_garbled(source.full_text):
+            logger.info("偵測到亂碼字型，改用 OCR 全頁解析")
+            source = SummarySource(
+                full_text="\n".join(_ocr_page_full(page) for page in pages),
+                first_page_text=_ocr_page_full(pages[0]) if pages else "",
+                last_page_text=_ocr_page_full(pages[-1]) if pages else "",
+            )
+        summary = extract_bill_summary(source, _SUMMARY_LAYOUT)
+        billing_year = int(summary.billing_month.split("-")[0])
+        billing_month_num = int(summary.billing_month.split("-")[1])
         min_payment = _extract_min_payment(
-            first_page_text, last_page_text, total_amount
+            first_page_text, last_page_text, summary.total_amount
+        )
+        summary = replace(
+            summary,
+            min_payment=min_payment,
+            closing_date=_extract_closing_date(
+                summary_text, summary.total_amount, billing_year
+            ),
         )
         transactions = self._extract_transactions(
             pages, billing_year, billing_month_num
@@ -285,15 +305,13 @@ class CtbcV1Parser(BankParser):
             )
         return ParseResult(
             bank_code=self.bank_code,
-            billing_month=billing_month,
-            total_amount=total_amount,
-            due_date=due_date,
+            billing_month=summary.billing_month,
+            total_amount=summary.total_amount,
+            due_date=summary.due_date,
             transactions=tuple(transactions),
-            due_date_estimated=due_date_estimated,
-            min_payment=min_payment,
-            closing_date=_extract_closing_date(
-                summary_text, total_amount, billing_year
-            ),
+            due_date_estimated=summary.due_date_estimated,
+            min_payment=summary.min_payment,
+            closing_date=summary.closing_date,
         )
 
     def quality_checks(self, result: ParseResult) -> tuple[QualityFinding, ...]:
@@ -324,68 +342,6 @@ class CtbcV1Parser(BankParser):
         has_keywords = all(kw in text for kw in _CTBC_KEYWORDS)
         has_roc_header = _RE_BILLING_LINE_ROC.search(text) is not None
         return has_keywords or has_roc_header
-
-    def _extract_summary(
-        self, pages: Sequence[StatementPage], *, full_text: str | None = None
-    ) -> tuple[str, int, date, bool]:
-        """Extract billing_month, total_amount, due_date, due_date_estimated.
-
-        Tries ROC format first (real PDFs), then labeled format (test PDFs).
-        ``due_date_estimated`` is ``True`` only when the due date had to be
-        estimated via the page-1 day-28 fallback (CTBC 2-page bills lacking a
-        precise cutoff); every other extraction path yields ``False``.
-
-        Raises:
-            ParseError: If any mandatory summary field is missing.
-        """
-        if full_text is None:
-            full_text = "\n".join(page.text() or "" for page in pages)
-        first_page_text = pages[0].text()
-        last_page_text = pages[-1].text()
-
-        # Fallback: if font encoding is garbled, re-extract all pages via OCR
-        if _is_garbled(full_text):
-            logger.info("偵測到亂碼字型，改用 OCR 全頁解析")
-            full_text = "\n".join(_ocr_page_full(p) for p in pages)
-            first_page_text = _ocr_page_full(pages[0]) if pages else ""
-            last_page_text = _ocr_page_full(pages[-1]) if pages else ""
-
-        billing_month = _extract_billing_month_roc(first_page_text)
-        if billing_month is None:
-            billing_month = _extract_billing_month_labeled(full_text)
-        if billing_month is None:
-            billing_month = _extract_billing_month_ocr_legacy(full_text)
-        if billing_month is None:
-            raise ParseError("帳單摘要缺失", reason="找不到帳單月份")
-
-        due_date_estimated = False
-        due_date = _extract_due_date_labeled(full_text)
-        if due_date is None:
-            due_date = _extract_due_date_ocr_legacy(full_text)
-        if due_date is None:
-            # _extract_due_date_roc is only reliable when the last page is a
-            # payment slip (identified by the presence of a $AMOUNT marker).
-            # For 2-page bills the last page is a transaction page — skip it.
-            if _extract_total_amount_dollar(last_page_text) is not None:
-                due_date = _extract_due_date_roc(last_page_text, billing_month)
-        if due_date is None:
-            page1_due = _extract_due_date_page1(first_page_text)
-            if page1_due is not None:
-                due_date, due_date_estimated = page1_due
-        if due_date is None:
-            raise ParseError("帳單摘要缺失", reason="找不到繳費截止日")
-
-        total_amount = _extract_total_amount_labeled(full_text)
-        if total_amount is None:
-            total_amount = _extract_total_amount_ocr_legacy(full_text)
-        if total_amount is None:
-            total_amount = _extract_total_amount_dollar(last_page_text)
-        if total_amount is None:
-            total_amount = _extract_total_amount_page1(first_page_text)
-        if total_amount is None:
-            raise ParseError("帳單摘要缺失", reason="找不到應繳總額")
-
-        return billing_month, total_amount, due_date, due_date_estimated
 
     def _extract_transactions(
         self,
@@ -601,6 +557,47 @@ def _extract_total_amount_ocr_legacy(text: str) -> int | None:
     if not match:
         return None
     return int(match.group(1).replace(",", ""))
+
+
+def _ctbc_billing_month(source: SummarySource) -> str | None:
+    return (
+        _extract_billing_month_roc(source.first_page_text)
+        or _extract_billing_month_labeled(source.full_text)
+        or _extract_billing_month_ocr_legacy(source.full_text)
+    )
+
+
+def _ctbc_due_date_payment_slip(source: SummarySource) -> date | None:
+    if _extract_total_amount_dollar(source.last_page_text) is None:
+        return None
+    billing_month = _ctbc_billing_month(source)
+    if billing_month is None:
+        return None
+    return _extract_due_date_roc(source.last_page_text, billing_month)
+
+
+def _ctbc_due_date_page1(source: SummarySource) -> DueDateValue | None:
+    result = _extract_due_date_page1(source.first_page_text)
+    if result is None:
+        return None
+    return DueDateValue(value=result[0], estimated=result[1])
+
+
+_SUMMARY_LAYOUT = SummaryLayout(
+    billing_month_extractors=(_ctbc_billing_month,),
+    due_date_extractors=(
+        lambda source: _extract_due_date_labeled(source.full_text),
+        lambda source: _extract_due_date_ocr_legacy(source.full_text),
+        _ctbc_due_date_payment_slip,
+        _ctbc_due_date_page1,
+    ),
+    total_amount_extractors=(
+        lambda source: _extract_total_amount_labeled(source.full_text),
+        lambda source: _extract_total_amount_ocr_legacy(source.full_text),
+        lambda source: _extract_total_amount_dollar(source.last_page_text),
+        lambda source: _extract_total_amount_page1(source.first_page_text),
+    ),
+)
 
 
 # Merchant image detection thresholds (CTBC PDF layout-specific).

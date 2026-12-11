@@ -9,9 +9,20 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import date
 
-from ccas.parser.base import BankParser, ParseError
+from ccas.parser.base import BankParser
+from ccas.parser.bill_summary import (
+    SummaryLayout,
+    SummarySource,
+    amount,
+    extract_bill_summary,
+    roc_billing_month,
+    roc_date,
+    western_billing_month,
+    western_date,
+)
 from ccas.parser.dates import (
     ROC_OFFSET,
     parse_labelled_closing_date,
@@ -171,6 +182,44 @@ def _extract_installment(
     return cleaned, int(match.group(1)), int(match.group(2))
 
 
+def _fubon_tabular_billing_month(source: SummarySource) -> str | None:
+    match = _RE_FUBON_BILLING_MONTH.search(source.full_text)
+    if match is None:
+        return None
+    month = int(match.group(2))
+    if not 1 <= month <= 12:
+        return None
+    return f"{int(match.group(1)) + _ROC_OFFSET}-{month:02d}"
+
+
+def _fubon_tabular_due_date(source: SummarySource) -> date | None:
+    match = _RE_FUBON_DUE_DATE.search(source.full_text)
+    if match is None:
+        return None
+    year = int(match.group(4))
+    if year >= 200:
+        return None
+    return date(year + _ROC_OFFSET, int(match.group(5)), int(match.group(6)))
+
+
+_SUMMARY_LAYOUT = SummaryLayout(
+    billing_month_extractors=(
+        _fubon_tabular_billing_month,
+        western_billing_month(_RE_BILLING_MONTH),
+        roc_billing_month(_RE_ROC_BILLING_MONTH),
+    ),
+    due_date_extractors=(
+        western_date(_RE_DUE_DATE),
+        roc_date(_RE_ROC_DUE_DATE),
+        _fubon_tabular_due_date,
+    ),
+    total_amount_extractors=(
+        amount(_RE_TOTAL_AMOUNT_REAL),
+        amount(_RE_TOTAL_AMOUNT),
+    ),
+)
+
+
 class FubonV1Parser(BankParser):
     """台北富邦銀行信用卡帳單 v1 parser。"""
 
@@ -195,12 +244,15 @@ class FubonV1Parser(BankParser):
 
     def parse(self, pages: StatementPages) -> ParseResult:
         """Parse Taipei Fubon Bank statement PDF into structured result."""
-        summary_text = "\n".join(page.text() for page in pages)
-        billing_month, total_amount, due_date = self._extract_summary(
-            pages, full_text=summary_text
+        source = SummarySource.from_pages(pages)
+        summary = extract_bill_summary(source, _SUMMARY_LAYOUT)
+        summary = replace(
+            summary,
+            closing_date=_extract_closing_date(source.full_text),
+            min_payment=_extract_min_payment(source.full_text, summary.total_amount),
         )
-        billing_year = int(billing_month.split("-")[0])
-        billing_month_num = int(billing_month.split("-")[1])
+        billing_year = int(summary.billing_month.split("-")[0])
+        billing_month_num = int(summary.billing_month.split("-")[1])
         transactions = extract_transactions_table(
             pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
         )
@@ -211,106 +263,17 @@ class FubonV1Parser(BankParser):
 
         return ParseResult(
             bank_code=self.bank_code,
-            billing_month=billing_month,
-            total_amount=total_amount,
-            due_date=due_date,
+            billing_month=summary.billing_month,
+            total_amount=summary.total_amount,
+            due_date=summary.due_date,
             transactions=tuple(transactions),
-            closing_date=_extract_closing_date(summary_text),
-            min_payment=_extract_min_payment(summary_text, total_amount),
+            closing_date=summary.closing_date,
+            min_payment=summary.min_payment,
         )
 
     def _identify(self, text: str) -> bool:
         """Check if first-page text contains Taipei Fubon Bank statement markers."""
         return all(kw in text for kw in _FUBON_KEYWORDS)
-
-    def _extract_summary(
-        self, pages: Sequence[StatementPage], *, full_text: str | None = None
-    ) -> tuple[str, int, date]:
-        """Extract billing_month, total_amount, due_date from page text.
-
-        Raises:
-            ParseError: If any mandatory summary field is missing.
-        """
-        if full_text is None:
-            full_text = "\n".join(page.text() or "" for page in pages)
-
-        billing_month = self._extract_billing_month(full_text)
-        if billing_month is None:
-            raise ParseError("帳單摘要缺失", reason="找不到帳單月份")
-
-        due_date = self._extract_due_date(full_text)
-        if due_date is None:
-            raise ParseError("帳單摘要缺失", reason="找不到繳費截止日")
-
-        total_amount = self._extract_total_amount(full_text)
-        if total_amount is None:
-            raise ParseError("帳單摘要缺失", reason="找不到應繳總額")
-
-        return billing_month, total_amount, due_date
-
-    def _extract_billing_month(self, text: str) -> str | None:
-        """Extract billing month from text."""
-        # The FUBON tabular header is authoritative when present.
-        match = _RE_FUBON_BILLING_MONTH.search(text)
-        if match:
-            month = int(match.group(2))
-            if 1 <= month <= 12:
-                roc_year = int(match.group(1))
-                return f"{roc_year + _ROC_OFFSET}-{month:02d}"
-        # Fall back to generic Western year-month text.
-        match = _RE_BILLING_MONTH.search(text)
-        if match:
-            return f"{match.group(1)}-{int(match.group(2)):02d}"
-        # Try generic ROC year
-        match = _RE_ROC_BILLING_MONTH.search(text)
-        if match:
-            roc_year = int(match.group(1))
-            month = int(match.group(2))
-            ad_year = roc_year + _ROC_OFFSET
-            return f"{ad_year}-{month:02d}"
-        return None
-
-    def _extract_due_date(self, text: str) -> date | None:
-        """Extract due date from text."""
-        # Try Western date first
-        match = _RE_DUE_DATE.search(text)
-        if match:
-            return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
-        # Try ROC date with label
-        match = _RE_ROC_DUE_DATE.search(text)
-        if match:
-            roc_year = int(match.group(1))
-            if roc_year < 200:
-                return date(
-                    roc_year + _ROC_OFFSET,
-                    int(match.group(2)),
-                    int(match.group(3)),
-                )
-        # Try FUBON tabular: 帳單結帳日 + 繳款截止日 on header, dates on data row
-        match = _RE_FUBON_DUE_DATE.search(text)
-        if match:
-            roc_year = int(match.group(4))
-            if roc_year < 200:
-                return date(
-                    roc_year + _ROC_OFFSET,
-                    int(match.group(5)),
-                    int(match.group(6)),
-                )
-        return None
-
-    def _extract_total_amount(self, text: str) -> int | None:
-        """Extract total payable amount from text.
-
-        Prefers the 本期-prefixed label so a 前期應繳總額 line earlier in the
-        document cannot be matched first; falls back to the generic label for
-        layouts that omit the 本期 prefix.
-        """
-        match = _RE_TOTAL_AMOUNT_REAL.search(text)
-        if match is None:
-            match = _RE_TOTAL_AMOUNT.search(text)
-        if not match:
-            return None
-        return int(match.group(1).replace(",", ""))
 
 
 # -- Table extraction helpers --

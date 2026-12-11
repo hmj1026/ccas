@@ -10,10 +10,17 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import date
 from functools import partial
 
 from ccas.parser.base import BankParser, ParseError
+from ccas.parser.bill_summary import (
+    SummaryLayout,
+    SummarySource,
+    amount,
+    extract_bill_summary,
+)
 from ccas.parser.dates import (
     ROC_OFFSET,
     parse_mmdd_loose,
@@ -138,6 +145,86 @@ _ROW_LAYOUT = RowLayout(
 )
 
 
+def _ubot_due_date(source: SummarySource) -> date | None:
+    text = source.full_text
+    match = _RE_UBOT_DUE_REAL.search(text)
+    if match:
+        return date(
+            to_ad_year(int(match.group(1))),
+            int(match.group(2)),
+            int(match.group(3)),
+        )
+    match = _RE_DUE_DATE.search(text)
+    if match:
+        return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    match = _RE_ROC_DUE_DATE.search(text)
+    if match:
+        roc_year = int(match.group(1))
+        if roc_year < 200:
+            return date(
+                roc_year + _ROC_OFFSET,
+                int(match.group(2)),
+                int(match.group(3)),
+            )
+    return None
+
+
+def _ubot_billing_month(source: SummarySource) -> str | None:
+    text = source.full_text
+    month_match = _RE_UBOT_MONTH_REAL.search(text)
+    close_match = _RE_UBOT_CLOSE_DATE.search(text)
+    if month_match and close_match:
+        month = int(month_match.group(1))
+        year = to_ad_year(int(close_match.group(1)))
+        return f"{year}-{month:02d}"
+
+    match = _RE_BILLING_MONTH.search(text)
+    if match:
+        return f"{match.group(1)}-{int(match.group(2)):02d}"
+    match = _RE_ROC_BILLING_MONTH.search(text)
+    if match:
+        year = int(match.group(1)) + _ROC_OFFSET
+        return f"{year}-{int(match.group(2)):02d}"
+
+    if close_match:
+        year = to_ad_year(int(close_match.group(1)))
+        month = int(close_match.group(2))
+        logger.warning(
+            "UBOT 帳單缺月份 marker，退化以利率列推導帳單月份：%d-%02d",
+            year,
+            month,
+        )
+        return f"{year}-{month:02d}"
+
+    if month_match:
+        due_date = _ubot_due_date(source)
+        if due_date is not None:
+            month = int(month_match.group(1))
+            billing_year = due_date.year - int(month > due_date.month)
+            return f"{billing_year}-{month:02d}"
+    return None
+
+
+def _ubot_zero_balance_precheck(source: SummarySource) -> None:
+    if "無需繳款" in source.full_text:
+        raise ParseError(
+            "zero-balance historical bill",
+            reason="UBOT 無需繳款零結帳單，略過",
+        )
+
+
+_SUMMARY_LAYOUT = SummaryLayout(
+    billing_month_extractors=(_ubot_billing_month,),
+    due_date_extractors=(_ubot_due_date,),
+    total_amount_extractors=(
+        amount(_RE_UBOT_TOTAL_REAL, amount_group="total"),
+        amount(_RE_TOTAL_AMOUNT_EXACT),
+        amount(_RE_TOTAL_AMOUNT),
+    ),
+    before_extract=_ubot_zero_balance_precheck,
+)
+
+
 class UbotV1Parser(BankParser):
     """Union Bank of Taiwan credit card statement v1 parser."""
 
@@ -162,25 +249,26 @@ class UbotV1Parser(BankParser):
 
     def parse(self, pages: StatementPages) -> ParseResult:
         """Parse UBOT statement PDF into structured result."""
-        full_text = "\n".join(page.text() for page in pages)
-        billing_month, total_amount, due_date = self._extract_summary(
-            pages, full_text=full_text
+        source = SummarySource.from_pages(pages)
+        summary = extract_bill_summary(source, _SUMMARY_LAYOUT)
+        summary = replace(
+            summary,
+            min_payment=self._extract_min_payment(source.full_text),
+            closing_date=self._extract_closing_date(source.full_text),
         )
-        min_payment = self._extract_min_payment(full_text)
-        closing_date = self._extract_closing_date(full_text)
-        billing_year = int(billing_month.split("-")[0])
-        billing_month_num = int(billing_month.split("-")[1])
+        billing_year = int(summary.billing_month.split("-")[0])
+        billing_month_num = int(summary.billing_month.split("-")[1])
         transactions = self._extract_transactions(
             pages, billing_year, billing_month_num
         )
 
         return ParseResult(
             bank_code=self.bank_code,
-            billing_month=billing_month,
-            total_amount=total_amount,
-            min_payment=min_payment,
-            due_date=due_date,
-            closing_date=closing_date,
+            billing_month=summary.billing_month,
+            total_amount=summary.total_amount,
+            min_payment=summary.min_payment,
+            due_date=summary.due_date,
+            closing_date=summary.closing_date,
             transactions=tuple(transactions),
         )
 
@@ -194,95 +282,6 @@ class UbotV1Parser(BankParser):
             return True
         return all(kw in text for kw in _UBOT_KEYWORDS_REAL)
 
-    def _extract_summary(
-        self,
-        pages: Sequence[StatementPage],
-        *,
-        full_text: str | None = None,
-    ) -> tuple[str, int, date]:
-        """Extract billing_month, total_amount, due_date from page text.
-
-        Raises:
-            ParseError: If any mandatory summary field is missing.
-        """
-        if full_text is None:
-            full_text = "\n".join(page.text() or "" for page in pages)
-
-        # Zero-balance historical bills show "無需繳款" and have no due_date
-        # or amount; skip them as not-an-error (routed to parse_skipped by
-        # parser/job.py via the "zero-balance" reason tag).
-        if "無需繳款" in full_text:
-            raise ParseError(
-                "zero-balance historical bill",
-                reason="UBOT 無需繳款零結帳單，略過",
-            )
-
-        billing_month = self._extract_billing_month(full_text)
-        if billing_month is None:
-            raise ParseError("帳單摘要缺失", reason="找不到帳單月份")
-
-        due_date = self._extract_due_date(full_text)
-        if due_date is None:
-            raise ParseError("帳單摘要缺失", reason="找不到繳費截止日")
-
-        total_amount = self._extract_total_amount(full_text)
-        if total_amount is None:
-            raise ParseError("帳單摘要缺失", reason="找不到應繳總額")
-
-        return billing_month, total_amount, due_date
-
-    def _extract_billing_month(self, text: str) -> str | None:
-        """Extract billing month from text.
-
-        Real UBOT PDFs encode the month as ``為您XX月份`` with the year derived
-        from the ROC year in the interest-rate row (``115/01/27 2.1% 起``),
-        which is also the closing date. If that row is absent, use the due-date
-        year, adjusting for a December bill due in January. Legacy
-        ``YYYY年MM月份`` / ``ROC年MM月`` patterns remain supported.
-        """
-        month_match = _RE_UBOT_MONTH_REAL.search(text)
-        close_match = _RE_UBOT_CLOSE_DATE.search(text)
-        if month_match and close_match:
-            month = int(month_match.group(1))
-            roc_year = int(close_match.group(1))
-            ad_year = to_ad_year(roc_year)
-            return f"{ad_year}-{month:02d}"
-
-        match = _RE_BILLING_MONTH.search(text)
-        if match:
-            return f"{match.group(1)}-{int(match.group(2)):02d}"
-        match = _RE_ROC_BILLING_MONTH.search(text)
-        if match:
-            roc_year = int(match.group(1))
-            month = int(match.group(2))
-            ad_year = roc_year + _ROC_OFFSET
-            return f"{ad_year}-{month:02d}"
-
-        if close_match:
-            # Degraded path: every month marker is missing (layout drift) but
-            # the rate row is present. Derive the billing month from its ROC
-            # year and month rather than failing with "找不到帳單月份".
-            roc_year = int(close_match.group(1))
-            month = int(close_match.group(2))
-            ad_year = to_ad_year(roc_year)
-            logger.warning(
-                "UBOT 帳單缺月份 marker，退化以利率列推導帳單月份：%d-%02d",
-                ad_year,
-                month,
-            )
-            return f"{ad_year}-{month:02d}"
-
-        if month_match:
-            # Newer layouts expose only the month number in the header. When
-            # the rate row is missing, the auto-debit date still anchors the
-            # year (except for December bills due the following January).
-            due_date = self._extract_due_date(text)
-            if due_date is not None:
-                month = int(month_match.group(1))
-                billing_year = due_date.year - int(month > due_date.month)
-                return f"{billing_year}-{month:02d}"
-        return None
-
     def _extract_closing_date(self, text: str) -> date | None:
         """Extract the date immediately following the real UBOT due-date row."""
         match = _RE_UBOT_CLOSING_DATE_REAL.search(text)
@@ -293,51 +292,6 @@ class UbotV1Parser(BankParser):
         if not 50 <= roc_year < 200:
             return None
         return parse_slash_date(raw_date, billing_year=0)
-
-    def _extract_due_date(self, text: str) -> date | None:
-        """Extract due date from text.
-
-        Real UBOT PDFs use an unlabeled anchor ``ROC/MM/DD 已申請自動轉帳``.
-        Falls back to the legacy labelled ``繳[費款]截止日：`` patterns.
-        """
-        match = _RE_UBOT_DUE_REAL.search(text)
-        if match:
-            roc_year = int(match.group(1))
-            ad_year = to_ad_year(roc_year)
-            return date(ad_year, int(match.group(2)), int(match.group(3)))
-
-        match = _RE_DUE_DATE.search(text)
-        if match:
-            return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
-        match = _RE_ROC_DUE_DATE.search(text)
-        if match:
-            roc_year = int(match.group(1))
-            if roc_year < 200:
-                return date(
-                    roc_year + _ROC_OFFSET,
-                    int(match.group(2)),
-                    int(match.group(3)),
-                )
-        return None
-
-    def _extract_total_amount(self, text: str) -> int | None:
-        """Extract total payable amount from text.
-
-        Prefers the real-PDF ``優惠注意事項`` anchor row (first column is the
-        current total), falling back to the legacy labelled pattern.
-        """
-        match = _RE_UBOT_TOTAL_REAL.search(text)
-        if match:
-            return int(match.group("total").replace(",", ""))
-
-        match = _RE_TOTAL_AMOUNT_EXACT.search(text)
-        if match:
-            return int(match.group(1).replace(",", ""))
-
-        match = _RE_TOTAL_AMOUNT.search(text)
-        if not match:
-            return None
-        return int(match.group(1).replace(",", ""))
 
     def _extract_min_payment(self, text: str) -> int | None:
         """Extract UBOT's unlabelled minimum payment from the page-1 header row."""
