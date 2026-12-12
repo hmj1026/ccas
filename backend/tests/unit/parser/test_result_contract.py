@@ -239,6 +239,7 @@ def test_cathay_nonzero_total_without_transactions_requires_review() -> None:
     assert result.needs_review is True
     assert result.review_reasons == ("CATHAY 帳單總額非零但未擷取到交易明細",)
     assert not is_parse_result_acceptable(result)
+    assert not isinstance(result.review_reasons[0], AdvisoryReason)
 
 
 def test_rules_without_summary_and_empty_nonzero_result_requires_review() -> None:

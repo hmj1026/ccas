@@ -1028,6 +1028,8 @@ async def test_bill_candidate_bank_finding_is_score_neutral(method: str) -> None
     assert saved.review_reasons == (finding.reason,)
 
 
+# Patches internals because acceptability is idempotent: deciding once vs twice
+# has no observable outcome difference, so only the call count can pin it.
 async def test_llm_bill_candidate_is_decided_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1089,6 +1091,34 @@ async def test_statement_read_failure_logs_traceback(
     if isinstance(error, MasterKeyMismatchError):
         assert "bank_code=CTBC" in record.message
         assert "pdf=bill.pdf" in record.message
+
+
+async def test_rejected_ocr_candidate_text_is_llm_source_text() -> None:
+    class RecordingLlm(FakeLlmReference):
+        source_texts: list[str] = []
+
+        async def parse(self, *, bank_code, source_text, candidate):
+            self.source_texts.append(source_text)
+            return await super().parse(
+                bank_code=bank_code, source_text=source_text, candidate=candidate
+            )
+
+    low = replace(_make_parse_result(), parse_confidence=0.83, needs_review=True)
+    registry = _ParserRegistry()
+    registry.register(FakeCannotParseParser("CTBC", "v1"))
+    calls: list[str] = []
+    llm = RecordingLlm(_make_parse_result(), calls)
+    intake, _, _ = _make_intake(
+        registry=registry,
+        ocr_fallback=FakeOcrFallback(low, calls),
+        llm_reference=llm,
+        llm_enabled=True,
+    )
+
+    await intake.process_one(AsyncMock(), _make_attachment(), ParseSummary(), None)
+
+    assert calls == ["ocr", "llm"]
+    assert llm.source_texts == ["ocr text"]
 
 
 @pytest.mark.parametrize("method", ["ocr", "llm"])
