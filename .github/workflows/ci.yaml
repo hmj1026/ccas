@@ -224,7 +224,7 @@ jobs:
         run: ./scripts/sync-docker-image-assets.sh --check
 
       - name: CI tooling regression
-        run: python3 -m unittest discover -s tests/scripts -p 'test_*.py'
+        run: python3 tests/scripts/run_python_tests.py standalone
 
       # Every tests/scripts/test_*.sh without the backend marker. A new test
       # file is picked up here without editing this workflow.

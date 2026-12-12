@@ -79,7 +79,7 @@ fi
 
 echo "=== Documentation & Workflow Tool Checks ==="
 python3 "$REPO_ROOT/scripts/check_docs.py" --root "$REPO_ROOT"
-python3 -m unittest discover -s "$REPO_ROOT/tests/scripts" -p 'test_*.py'
+python3 "$REPO_ROOT/tests/scripts/run_python_tests.py" standalone
 
 echo "=== SSOT Sync Checks ==="
 "$REPO_ROOT/scripts/check-env-sync.sh"
