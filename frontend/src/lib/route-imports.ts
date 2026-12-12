@@ -16,6 +16,8 @@ export const importSettings = () => import('@/pages/settings')
 export const importSettingsReminders = () => import('@/pages/settings-reminders')
 export const importSettingsBudgets = () => import('@/pages/settings-budgets')
 export const importSettingsRules = () => import('@/pages/settings-rules')
+export const importSettingsMerchantCorrections = () =>
+  import('@/pages/settings-merchant-corrections')
 export const importSetupLayout = () => import('@/pages/setup/layout')
 export const importSetupGmail = () => import('@/pages/setup/gmail')
 export const importSetupGmailCallback = () => import('@/pages/setup/gmail-callback')
