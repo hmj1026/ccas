@@ -248,3 +248,4 @@ PipelineRun (no FK，獨立紀錄)
 | a9c4e7f2b1d8 | Add bill_foreign_balances（雙幣卡外幣應繳餘額，ADR-0004） |
 | b8e5d2c41f07 | Make bills.due_date nullable（無需繳款的帳單，batch 重建；downgrade 回填帳單月份最後一天） |
 | c4f7a2e9d1b3 | Add merchant_corrections 與 nullable transactions.parsed_merchant（原生 ADD COLUMN，不重建 transactions；downgrade 先把 merchant 改回 parsed_merchant） |
+| d6e8f0a2b4c6 | 恢復 transactions、budgets updated_at triggers 與 budget_alerts 降冪索引，不重建資料表 |
