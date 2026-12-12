@@ -22,6 +22,7 @@ from ccas.parser.bill_summary import (
     SummaryLayout,
     SummarySource,
     amount,
+    billing_period,
     first_value,
     parse_statement,
     roc_date,
@@ -48,6 +49,11 @@ from ccas.parser.transaction_rows import (
     extract_legacy_text_transactions,
     extract_transactions_table,
     parse_integer_amount,
+)
+from ccas.parser.zero_balance import (
+    ZeroBalanceEvidence,
+    enforce_zero_balance_outcome,
+    raise_if_zero_balance_statement,
 )
 
 if TYPE_CHECKING:
@@ -253,12 +259,18 @@ def _extract_statement_balance(
     )
 
 
-def _ubot_zero_balance_precheck(source: SummarySource) -> None:
-    if "無需繳款" in source.full_text:
-        raise ParseError(
-            "zero-balance historical bill",
-            reason="UBOT 無需繳款零結帳單，略過",
-        )
+_UBOT_ZERO_BALANCE_SKIP_REASON = "UBOT 無需繳款零結帳單，略過"
+
+
+def _ubot_zero_balance_amounts(
+    source: SummarySource,
+) -> tuple[tuple[str, int], ...] | None:
+    if _RE_UBOT_TOTAL_REAL.search(source.full_text) is None:
+        return None
+    total_amount = first_value(_SUMMARY_LAYOUT.total_amount_extractors, source)
+    if total_amount is None:
+        return None
+    return (("TWD", total_amount),)
 
 
 def _extract_closing_date(text: str) -> date | None:
@@ -308,7 +320,6 @@ _SUMMARY_LAYOUT = SummaryLayout(
         amount(_RE_TOTAL_AMOUNT_EXACT),
         amount(_RE_TOTAL_AMOUNT),
     ),
-    before_extract=_ubot_zero_balance_precheck,
 )
 
 
@@ -336,14 +347,44 @@ class UbotV1Parser(BankParser):
 
     def parse(self, pages: StatementPages) -> ParseResult:
         source = SummarySource.from_pages(pages)
-        return parse_statement(
-            self.bank_code,
-            source,
-            _SUMMARY_LAYOUT,
-            lambda year, month, closing: (
-                self._extract_transactions(pages, year, month),
-                0,
-            ),
+        try:
+            result = parse_statement(
+                self.bank_code,
+                source,
+                _SUMMARY_LAYOUT,
+                lambda year, month, closing: (
+                    self._extract_transactions(pages, year, month),
+                    0,
+                ),
+            )
+        except ParseError as exc:
+            if "找不到繳費截止日" not in exc.message:
+                raise
+            billing_month = first_value(
+                _SUMMARY_LAYOUT.billing_month_extractors, source
+            )
+            total_amount = first_value(_SUMMARY_LAYOUT.total_amount_extractors, source)
+            if billing_month is None or total_amount is None:
+                raise
+            year, month = billing_period(billing_month)
+            transactions = self._extract_transactions(pages, year, month)
+            amounts = _ubot_zero_balance_amounts(source)
+            if amounts is not None:
+                raise_if_zero_balance_statement(
+                    ZeroBalanceEvidence(
+                        currency_amounts_due=amounts,
+                        transaction_count=len(transactions),
+                    ),
+                    skip_reason=_UBOT_ZERO_BALANCE_SKIP_REASON,
+                )
+            raise
+        amounts = _ubot_zero_balance_amounts(source)
+        if amounts is None:
+            return result
+        return enforce_zero_balance_outcome(
+            result,
+            skip_reason=_UBOT_ZERO_BALANCE_SKIP_REASON,
+            currency_amounts_due=amounts,
         )
 
     def _identify(self, text: str) -> bool:

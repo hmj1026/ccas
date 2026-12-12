@@ -19,6 +19,8 @@ from ccas.parser.bill_summary import (
     SummaryLayout,
     SummarySource,
     TableStatementParser,
+    billing_period,
+    first_value,
     roc_billing_month,
     roc_date,
     select_consistent_statement_row,
@@ -43,7 +45,13 @@ from ccas.parser.transaction_rows import (
     RowLayout,
     TableRowColumns,
     extract_legacy_text_transactions,
+    extract_transactions_table,
     parse_integer_amount,
+)
+from ccas.parser.zero_balance import (
+    ZeroBalanceEvidence,
+    enforce_zero_balance_outcome,
+    raise_if_zero_balance_statement,
 )
 
 logger = logging.getLogger(__name__)
@@ -81,8 +89,19 @@ _RE_SINOPAC_MIN_PAYMENT = re.compile(
     r"本期最低應繳金額[^\n]*\r?\n[ \t]*臺幣[ \t]+"
     r"([+-]?[\d,]+(?:[ \t]+[+-]?[\d,]+)*)"
 )
-# Zero-balance historical bills carry this marker and have no due date / amount.
-_ZERO_BALANCE_MARKER = "無需繳款"
+_SINOPAC_ZERO_BALANCE_SKIP_REASON = "SINOPAC 無消費帳單無 due_date 與金額，略過"
+
+
+def _sinopac_zero_balance_amounts(
+    source: SummarySource,
+) -> tuple[tuple[str, int], ...] | None:
+    if _RE_SUMMARY_ROW.search(source.full_text) is None:
+        return None
+    total_amount = _sinopac_total_amount(source)
+    if total_amount is None:
+        return None
+    return (("TWD", total_amount),)
+
 
 # -- ROC date support --
 
@@ -222,14 +241,6 @@ def _sinopac_total_amount(source: SummarySource) -> int | None:
     return int(match.group(1).replace(",", "")) if match else None
 
 
-def _sinopac_zero_balance_precheck(source: SummarySource) -> None:
-    if _ZERO_BALANCE_MARKER in source.full_text:
-        raise ParseError(
-            "zero-balance historical bill",
-            reason="SINOPAC 無消費帳單無 due_date 與金額，略過",
-        )
-
-
 _SUMMARY_LAYOUT = SummaryLayout(
     statement_balance=lambda ctx: _extract_statement_balance(
         ctx.statement.full_text, ctx.billing_month
@@ -245,7 +256,6 @@ _SUMMARY_LAYOUT = SummaryLayout(
         roc_date(_RE_ROC_DUE_DATE),
     ),
     total_amount_extractors=(_sinopac_total_amount,),
-    before_extract=_sinopac_zero_balance_precheck,
 )
 
 
@@ -271,6 +281,43 @@ class SinopacV1Parser(TableStatementParser):
     text_fallback = staticmethod(
         lambda pages, year, month: _extract_transactions_text(pages, year, month)
     )
+
+    def parse(self, pages: StatementPages):
+        source = SummarySource.from_pages(pages)
+        try:
+            result = super().parse(pages)
+        except ParseError as exc:
+            if "找不到繳費截止日" not in exc.message:
+                raise
+            billing_month = first_value(
+                self.summary_layout.billing_month_extractors, source
+            )
+            total_amount = _sinopac_total_amount(source)
+            if billing_month is None or total_amount is None:
+                raise
+            year, month = billing_period(billing_month)
+            rows = extract_transactions_table(
+                pages, year, month, self.row_layout, self.transaction_logger
+            )
+            transactions = rows or self.text_fallback(pages, year, month)
+            amounts = _sinopac_zero_balance_amounts(source)
+            if amounts is not None:
+                raise_if_zero_balance_statement(
+                    ZeroBalanceEvidence(
+                        currency_amounts_due=amounts,
+                        transaction_count=len(transactions),
+                    ),
+                    skip_reason=_SINOPAC_ZERO_BALANCE_SKIP_REASON,
+                )
+            raise
+        amounts = _sinopac_zero_balance_amounts(source)
+        if amounts is None:
+            return result
+        return enforce_zero_balance_outcome(
+            result,
+            skip_reason=_SINOPAC_ZERO_BALANCE_SKIP_REASON,
+            currency_amounts_due=amounts,
+        )
 
     def _identify(self, text: str) -> bool:
         """Check if first-page text contains SinoPac statement markers."""

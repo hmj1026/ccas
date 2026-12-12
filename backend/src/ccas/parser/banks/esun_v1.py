@@ -51,6 +51,10 @@ from ccas.parser.transaction_rows import (
     extract_legacy_text_transactions,
     extract_transactions_table,
 )
+from ccas.parser.zero_balance import (
+    ZeroBalanceEvidence,
+    raise_if_zero_balance_statement,
+)
 
 if TYPE_CHECKING:
     from ccas.parser.result import ParseResult
@@ -274,25 +278,39 @@ def parse_esun_summary_currency_rows(text: str) -> tuple[EsunSummaryCurrencyRow,
     return tuple(consistent)
 
 
-def _raise_if_zero_balance(
-    total_amount: int | None,
-    summary_rows: Sequence[EsunSummaryCurrencyRow],
+_ESUN_ZERO_BALANCE_SKIP_REASON = "ESUN 本期無消費且各幣別應繳皆為 0，略過"
+
+
+def _esun_zero_balance_evidence(
+    full_text: str,
     transactions: Sequence[TransactionItem],
     foreign_txn_count: int,
+) -> ZeroBalanceEvidence | None:
+    rows = parse_esun_summary_currency_rows(full_text)
+    if not rows:
+        return None
+    return ZeroBalanceEvidence(
+        currency_amounts_due=tuple((row.currency, int(row.total_due)) for row in rows),
+        transaction_count=len(transactions),
+        skipped_foreign_consumer_count=foreign_txn_count,
+    )
+
+
+def _enforce_esun_zero_balance(
     *,
-    cause: Exception | None = None,
+    total_amount: int | None,
+    full_text: str,
+    transactions: Sequence[TransactionItem],
+    foreign_txn_count: int,
 ) -> None:
-    if (
-        total_amount == 0
-        and bool(summary_rows)
-        and all(row.total_due == 0 for row in summary_rows)
-        and not transactions
-        and foreign_txn_count == 0
-    ):
-        raise ParseError(
-            "zero-balance historical bill",
-            reason="ESUN 本期無消費且各幣別應繳皆為 0，略過",
-        ) from cause
+    if total_amount != 0:
+        return
+    evidence = _esun_zero_balance_evidence(full_text, transactions, foreign_txn_count)
+    if evidence is None:
+        return
+    raise_if_zero_balance_statement(
+        evidence, skip_reason=_ESUN_ZERO_BALANCE_SKIP_REASON
+    )
 
 
 def _count_foreign_txn_lines(pages: Sequence[StatementPage]) -> int:
@@ -389,16 +407,17 @@ class EsunV1Parser(BankParser):
         extracted: tuple[list[TransactionItem], int] | None = None
 
         def check_zero_balance(ctx: SummaryContext) -> None:
-            nonlocal extracted
             if ctx.total_amount != 0:
                 return
+            nonlocal extracted
             extracted = _extract_all_transactions(
                 pages, *billing_period(ctx.billing_month)
             )
-            _raise_if_zero_balance(
-                ctx.total_amount,
-                parse_esun_summary_currency_rows(ctx.statement.full_text),
-                *extracted,
+            _enforce_esun_zero_balance(
+                total_amount=ctx.total_amount,
+                full_text=ctx.statement.full_text,
+                transactions=extracted[0],
+                foreign_txn_count=extracted[1],
             )
 
         try:
@@ -424,12 +443,11 @@ class EsunV1Parser(BankParser):
             transactions, foreign_txn_count = _extract_all_transactions(
                 pages, billing_year, billing_month_num
             )
-            _raise_if_zero_balance(
-                total_amount,
-                parse_esun_summary_currency_rows(source.full_text),
-                transactions,
-                foreign_txn_count,
-                cause=exc,
+            _enforce_esun_zero_balance(
+                total_amount=total_amount,
+                full_text=source.full_text,
+                transactions=transactions,
+                foreign_txn_count=foreign_txn_count,
             )
             raise
 

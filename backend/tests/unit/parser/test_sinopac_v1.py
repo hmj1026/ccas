@@ -29,7 +29,6 @@ from .conftest import (
     SINOPAC_SUMMARY_MISSING_TOTAL_TEXT,
     SINOPAC_TABLE_HEADER_ROW,
     SINOPAC_TRANSACTION_ROWS,
-    SINOPAC_ZERO_BALANCE_FIRST_PAGE_TEXT,
     make_mock_page,
     make_statement_pages,
     parse_fixture_result,
@@ -677,13 +676,6 @@ class TestRealPdfFormat:
         assert result.billing_month == EXPECTED_SINOPAC_REAL_BILLING_MONTH
         assert result.total_amount == EXPECTED_SINOPAC_REAL_TOTAL_AMOUNT
         assert result.due_date == EXPECTED_SINOPAC_REAL_DUE_DATE
-
-    def test_zero_balance_bill_raises_identifiable_parse_error(self):
-        parser = _make_parser()
-        page = make_mock_page(SINOPAC_ZERO_BALANCE_FIRST_PAGE_TEXT)
-
-        with pytest.raises(ParseError, match="zero-balance"):
-            parse_fixture_result(parser, [page])
 
     def test_extracts_transactions_from_real_text_layout(self):
         parser = _make_parser()

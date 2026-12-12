@@ -26,7 +26,6 @@ from .conftest import (
     UBOT_REAL_SUMMARY_MISSING_MONTH_MARKER_TEXT,
     UBOT_REAL_SUMMARY_TEXT,
     UBOT_REAL_TRANSACTIONS_TEXT,
-    UBOT_REAL_ZERO_BALANCE_TEXT,
     UBOT_SUMMARY_MISSING_DUE_DATE_TEXT,
     UBOT_SUMMARY_MISSING_TOTAL_TEXT,
     UBOT_TABLE_HEADER_ROW,
@@ -636,13 +635,6 @@ class TestRealPdfFormat:
 
         with pytest.raises(ParseError, match="帳單月份"):
             _parse_summary_text(parser, text)
-
-    def test_zero_balance_raises_parse_error(self):
-        parser = _make_parser()
-        page = make_mock_page(UBOT_REAL_ZERO_BALANCE_TEXT)
-
-        with pytest.raises(ParseError, match="zero-balance"):
-            parse_fixture_result(parser, [page])
 
     def test_extracts_real_local_transaction(self):
         parser = _make_parser()

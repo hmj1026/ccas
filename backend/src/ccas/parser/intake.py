@@ -22,10 +22,12 @@ from ccas.ingestor.staging import resolve_staged_path
 from ccas.parser import staging
 from ccas.parser.base import BankParser, InMemoryPdf, PdfInput
 from ccas.parser.candidate_gate import (
+    Accepted,
     LlmReferencePort,
     OcrFallbackPort,
     OcrFallbackResult,
     Rejected,
+    ZeroBalance,
     parse_rules,
     select_candidate,
 )
@@ -243,14 +245,7 @@ class ParserIntake:
                 error_type="ParseTimeout",
             )
 
-        # Zero-balance historical bills (e.g. SINOPAC 2021 無消費帳單) raise a
-        # ParseError tagged with "zero-balance" — preserve the existing skip
-        # semantics and do not send a non-bill to OCR/LLM.
-        if (
-            isinstance(rules, Rejected)
-            and rules.candidate is None
-            and "zero-balance" in rules.reason
-        ):
+        if isinstance(rules, ZeroBalance):
             error_detail = rules.reason
             summary.skipped_count += 1
             logger.info(
@@ -285,6 +280,7 @@ class ParserIntake:
                 detail=verdict.reason,
                 error_type="AllParsersFailed",
             )
+        assert isinstance(verdict, Accepted)
         parse_result = verdict.candidate
         outcome = await self.persistence.write_statement(
             session,
