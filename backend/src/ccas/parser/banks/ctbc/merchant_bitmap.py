@@ -127,18 +127,20 @@ def has_trailing_latin_run(text: str) -> bool:
     return _TRAILING_LATIN.search(text) is not None
 
 
-def _ink_column_groups(bitmap: Image.Image, x0: int, x1: int) -> int:
+def _ink_column_groups(
+    bitmap: Image.Image, x0: int, x1: int, *, inner_gap: int = _BLOB_MAX_INNER_GAP
+) -> int:
     """Count ink blobs between columns x0 and x1 (inclusive) by column projection.
 
-    Groups separated by a single blank column are merged: the bitmap font
-    leaves 1 px gaps inside some letters, never between two letters.
+    Groups separated by at most ``inner_gap`` blank columns are merged: the
+    bitmap font leaves 1 px gaps inside some letters.
     """
     columns = _ink_rows_by_column(bitmap)
     groups: list[list[int]] = []
     for x in range(max(0, x0), min(len(columns), x1 + 1)):
         if not columns[x]:
             continue
-        if groups and x - groups[-1][1] <= _BLOB_MAX_INNER_GAP + 1:
+        if groups and x - groups[-1][1] <= inner_gap + 1:
             groups[-1][1] = x
         else:
             groups.append([x, x])
@@ -180,6 +182,10 @@ def trim_extra_trailing_latin(
     after_glyph = _ink_column_groups(image, boundary, len(columns) - 1)
     if under_boxes != expected or after_glyph != expected:
         return text
+    # A 1 px gap may be inside one letter or between two; when merging gaps
+    # changed the count, the bitmap does not say which, so keep the text.
+    if _ink_column_groups(image, boundary, len(columns) - 1, inner_gap=0) != expected:
+        return text
     return text[: match.start(1)] + match.group(1).rstrip()[:-1].rstrip()
 
 
@@ -197,11 +203,10 @@ def resolve_dashes(text: str, bitmap: Image.Image) -> DashResolution:
         return DashResolution(text, ambiguous=False)
     tokens = [index for index, char in enumerate(text) if char in _BAR_TOKENS]
     kinds = [_bar_kind(bar) for bar in find_isolated_bars(bitmap)]
-    known = [kind for kind in kinds if kind is not None]
-    if len(known) != len(tokens):
+    if None in kinds or len(kinds) != len(tokens):
         return DashResolution(text, ambiguous=True)
     chars = list(text)
-    for index, kind in zip(tokens, known, strict=True):
+    for index, kind in zip(tokens, kinds, strict=True):
         if text[index] != _YI:
             if kind == _YI:
                 return DashResolution(text, ambiguous=True)

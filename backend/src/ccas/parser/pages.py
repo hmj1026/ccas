@@ -11,7 +11,14 @@ from re import Pattern
 from typing import TYPE_CHECKING, Any, Protocol, overload
 
 import pdfplumber
-from pdfminer.pdftypes import resolve1
+from pdfminer.pdftypes import (
+    LITERALS_ASCII85_DECODE,
+    LITERALS_ASCIIHEX_DECODE,
+    LITERALS_FLATE_DECODE,
+    LITERALS_LZW_DECODE,
+    LITERALS_RUNLENGTH_DECODE,
+    resolve1,
+)
 from pdfminer.psparser import PSLiteral
 from pdfplumber.page import Page
 from PIL import Image, ImageOps
@@ -20,6 +27,15 @@ if TYPE_CHECKING:
     from ccas.parser.base import PdfInput
 
 logger = logging.getLogger(__name__)
+
+# Stream filters whose decoded output is the mask's raw bit rows.
+_RAW_BIT_FILTERS = frozenset(
+    LITERALS_FLATE_DECODE
+    + LITERALS_LZW_DECODE
+    + LITERALS_ASCII85_DECODE
+    + LITERALS_ASCIIHEX_DECODE
+    + LITERALS_RUNLENGTH_DECODE
+)
 
 
 class RenderedPage(Protocol):
@@ -150,6 +166,17 @@ def image_mask_bitmap(image: Mapping[str, Any]) -> Image.Image | None:
         height = int(attrs.get("Height", attrs.get("H", 0)))
         decode = attrs.get("Decode", attrs.get("D"))
         ink_bit = 1 if decode is not None and list(resolve1(decode))[:1] == [1] else 0
+        unsupported = [
+            name for name, _ in stream.get_filters() if name not in _RAW_BIT_FILTERS
+        ]
+        if unsupported:
+            # pdfminer passes JBIG2/JPX/DCT data through undecoded; read as raw
+            # bits it would be a garbage bitmap that OCRs to plausible text.
+            logger.warning(
+                "embedded image mask filter unsupported: filters=%s",
+                [getattr(name, "name", str(name)) for name in unsupported],
+            )
+            return None
         data = stream.get_data()
         row_bytes = (width + 7) // 8
         if width <= 0 or height <= 0 or len(data) < row_bytes * height:

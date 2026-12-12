@@ -270,6 +270,11 @@ class TestDashGeometry:
 
         assert resolve_dashes("甲一乙", bitmap) == DashResolution("甲一乙", True)
 
+    def test_bar_of_neither_length_beside_a_dash_leaves_the_text_ambiguous(self):
+        bitmap = _glyph_row("glyph", "long", "glyph", "dash", "glyph")
+
+        assert resolve_dashes("甲乙一丙", bitmap) == DashResolution("甲乙一丙", True)
+
     def test_numeral_between_ascii_is_left_to_the_hyphen_rule(self):
         bitmap = _glyph_row("glyph", "dash", "glyph")
 
@@ -333,6 +338,21 @@ class TestTrailingLatinLetter:
         boxes[-1] = OcrBox("C", 36, image.width - 1)  # overlaps the second blob
 
         assert trim_extra_trailing_latin("甲ABC", boxes, image) == "甲AB"
+
+    def test_letters_one_pixel_apart_are_not_taken_for_one_letter(self):
+        image = Image.new("L", (60, 36), 255)
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((2, 5, 21, 24), fill=0)
+        for x in (26, 38, 47):  # the last two blobs are 1 px apart
+            draw.rectangle((x, 10, x + 7, 24), fill=0)
+        boxes = [
+            OcrBox("甲", 2, 22),
+            OcrBox("A", 26, 34),
+            OcrBox("B", 38, 46),
+            OcrBox("C", 47, 55),
+        ]
+
+        assert trim_extra_trailing_latin("甲ABC", boxes, image) == "甲ABC"
 
     def test_letters_matching_the_blobs_are_kept(self):
         image = _latin_row(3)

@@ -32,13 +32,19 @@ def _packed_rows(ink_bit: int) -> bytes:
     return bytes(data)
 
 
-def _pdf_with_image(tmp_path: Path, image_dict: dict[str, object], data: bytes) -> Path:
+def _pdf_with_image(
+    tmp_path: Path,
+    image_dict: dict[str, object],
+    data: bytes,
+    *,
+    stream_filter: pikepdf.Name = pikepdf.Name.FlateDecode,
+) -> Path:
     pdf = pikepdf.new()
     stream = pikepdf.Stream(pdf, zlib.compress(data))
     for key, value in {"/Type": pikepdf.Name.XObject, **image_dict}.items():
         stream[key] = value
     stream["/Subtype"] = pikepdf.Name.Image
-    stream["/Filter"] = pikepdf.Name.FlateDecode
+    stream["/Filter"] = stream_filter
     content = pikepdf.Stream(pdf, b"q 60 0 0 30 100 700 cm /Im0 Do Q")
     page = pikepdf.Dictionary(
         Type=pikepdf.Name.Page,
@@ -100,6 +106,27 @@ def test_image_mask_bitmap_ignores_images_that_are_not_masks(tmp_path: Path) -> 
             "/BitsPerComponent": 8,
         },
         gray,
+    )
+
+    with open_statement_pages(path) as pages:
+        (image,) = pages[0].images
+        assert image_mask_bitmap(image) is None
+
+
+@pytest.mark.parametrize(
+    "stream_filter",
+    [pikepdf.Name.JBIG2Decode, pikepdf.Name.JPXDecode, pikepdf.Name.CCITTFaxDecode],
+    ids=["jbig2", "jpx", "ccitt"],
+)
+def test_image_mask_bitmap_with_a_filter_that_does_not_yield_raw_bits_is_none(
+    tmp_path: Path, stream_filter: pikepdf.Name
+) -> None:
+    # The stream is long enough to pass for bit rows if it were read undecoded.
+    path = _pdf_with_image(
+        tmp_path,
+        {"/Width": 6, "/Height": 3, "/ImageMask": True, "/BitsPerComponent": 1},
+        _packed_rows(0),
+        stream_filter=stream_filter,
     )
 
     with open_statement_pages(path) as pages:
