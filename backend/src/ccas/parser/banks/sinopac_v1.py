@@ -176,13 +176,21 @@ _FOREIGN_CURRENCY_LABELS = frozenset(
 _FOREIGN_SECTION_END_MARKER = "您的正卡，本期應繳金額合計"
 _TWD_SECTION_LABEL = "臺幣"
 _RE_DATED_ROW_PREFIX = re.compile(r"^\d{1,2}/\d{1,2}\s+\d{1,2}/\d{1,2}\b")
-_SINOPAC_UNMATCHED_ROW_POLICY = UnmatchedRowPolicy(
-    date_led=_RE_DATED_ROW_PREFIX,
-    ignorable_line=lambda line: (
+_RE_SINOPAC_INSTALLMENT_ROW = re.compile(r"第\d{1,2}/\d{1,2}期")
+
+
+def _sinopac_ignorable_unmatched_line(line: str) -> bool:
+    return (
         line in _FOREIGN_CURRENCY_LABELS
         or line == _TWD_SECTION_LABEL
         or _FOREIGN_SECTION_END_MARKER in line
-    ),
+        or _RE_SINOPAC_INSTALLMENT_ROW.search(line) is not None
+    )
+
+
+_SINOPAC_UNMATCHED_ROW_POLICY = UnmatchedRowPolicy(
+    date_led=_RE_DATED_ROW_PREFIX,
+    ignorable_line=_sinopac_ignorable_unmatched_line,
 )
 
 # Text line-based transactions:

@@ -367,8 +367,26 @@ def _cathay_prepare_transaction_text(_page_index: int, raw: str) -> str:
     return _RE_SHORT_DATE_SPLIT_FOREIGN_FEE_LINE.sub(_replace_split_foreign_fee, text)
 
 
+_RE_CATHAY_DATE_AMOUNT_ONLY = re.compile(r"^\d{1,2}/\d{1,2}\s+[+\-−－]?[\d,.\(\)]+$")
+_RE_CATHAY_DATE_PAIR_ONLY = re.compile(r"^\d{1,2}/\d{1,2}\s+\d{1,2}/\d{1,2}$")
+_RE_CATHAY_FOREIGN_TWD_TRAILER = re.compile(r"\s[A-Z]{2}\s+TWD\s+")
+_CATHAY_UNMATCHED_SUMMARY_MARKERS = ("繳款", "小計", "合計", "上期")
+
+
+def _cathay_ignorable_unmatched_line(line: str) -> bool:
+    stripped = line.strip()
+    return (
+        _RE_CATHAY_DATE_AMOUNT_ONLY.match(stripped) is not None
+        or _RE_CATHAY_DATE_PAIR_ONLY.match(stripped) is not None
+        or "國外交易手續費" in stripped
+        or _RE_CATHAY_FOREIGN_TWD_TRAILER.search(stripped) is not None
+        or any(marker in stripped for marker in _CATHAY_UNMATCHED_SUMMARY_MARKERS)
+    )
+
+
 _CATHAY_UNMATCHED_ROW_POLICY = UnmatchedRowPolicy(
     date_led=_RE_TRANSACTION_ROW_START,
+    ignorable_line=_cathay_ignorable_unmatched_line,
 )
 
 

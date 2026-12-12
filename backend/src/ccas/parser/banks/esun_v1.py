@@ -160,7 +160,7 @@ _RE_ESUN_FOREIGN_TXN_LINE = re.compile(
     r"\s+-?[\d,]+(?:\.\d+)?(?:\s+[A-Z])?\s*$",
     re.MULTILINE,
 )
-_RE_ESUN_DATE_LED_LINE = re.compile(r"^\d{1,2}/\d{1,2}(?:\s+\d{1,2}/\d{1,2})?\b")
+_RE_ESUN_DATE_LED_LINE = re.compile(r"^\d{1,2}/\d{1,2}(?:\s+\d{1,2}/\d{1,2}\b|\s+\S)")
 _ESUN_TXN_SECTION_START_MARKERS = ("消費明細", "帳單明細", "消費日")
 _ESUN_TXN_SECTION_END_MARKERS = (
     "本期消費",
