@@ -12,6 +12,7 @@ from ccas.parser.bill_summary import StatementBalance
 from ccas.parser.candidate_gate import Accepted, Rejected, evaluate_candidate
 from ccas.parser.result import (
     PARSE_CONFIDENCE_THRESHOLD,
+    AdvisoryReason,
     ForeignCurrencyBalance,
     ParseMethod,
     ParseResult,
@@ -95,7 +96,7 @@ def test_rules_finalization_marks_missing_statement_balance_non_blocking() -> No
     assert result.parse_confidence == 1.0
     assert result.needs_review is True
     assert result.review_reasons == ("讀不到帳單摘要，未執行摘要勾稽",)
-    assert result.non_blocking_review_reasons == result.review_reasons
+    assert isinstance(result.review_reasons[0], AdvisoryReason)
     assert is_parse_result_acceptable(result) is True
 
 
@@ -237,7 +238,7 @@ def test_cathay_nonzero_total_without_transactions_requires_review() -> None:
 
     assert result.needs_review is True
     assert result.review_reasons == ("CATHAY 帳單總額非零但未擷取到交易明細",)
-    assert result.non_blocking_review_reasons == ()
+    assert not is_parse_result_acceptable(result)
 
 
 def test_rules_without_summary_and_empty_nonzero_result_requires_review() -> None:
@@ -504,7 +505,7 @@ def test_rules_without_summary_have_blocking_or_non_blocking_reasons_by_rows() -
     assert with_rows.needs_review is True
     assert with_rows.parse_confidence == 1.0
     assert with_rows.review_reasons == ("讀不到帳單摘要，未執行摘要勾稽",)
-    assert with_rows.non_blocking_review_reasons == with_rows.review_reasons
+    assert isinstance(with_rows.review_reasons[0], AdvisoryReason)
     assert is_parse_result_acceptable(with_rows) is True
     assert empty_zero.needs_review is False
     assert empty_zero.review_reasons == ()
@@ -638,22 +639,18 @@ def test_blocking_finding_survives_identical_advisory_message(
 
 
 @pytest.mark.parametrize("method", ["rules", "ocr", "llm"])
-def test_bill_bank_findings_precede_confidence(
-    method: ParseMethod, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from unittest.mock import Mock
-
-    from ccas.parser import result
-
-    assess = Mock(wraps=result.assess_parse_result)
-    monkeypatch.setattr(result, "assess_parse_result", assess)
+def test_bill_bank_findings_precede_confidence(method: ParseMethod) -> None:
     raw = _result(statement_balance=StatementBalance(0, 100))
     finding = QualityFinding("銀行檢查", blocking=False)
-    verdict = evaluate_candidate(raw, method, lambda _: (finding,))
-    assert isinstance(verdict, Accepted)
-    assess.assert_called_once()
-    assert assess.call_args.args[0].review_reasons == (finding.reason,)
-    assert verdict.candidate.parse_confidence == 1.0
+    accepted = evaluate_candidate(raw, method, lambda _: (finding,))
+    assert isinstance(accepted, Accepted)
+    assert accepted.candidate.parse_confidence == 1.0
+
+    invalid = _result(billing_month="2026-13")
+    rejected = evaluate_candidate(invalid, method, lambda _: (finding,))
+    assert isinstance(rejected, Rejected)
+    assert rejected.candidate is not None
+    assert rejected.candidate.review_reasons[0] == finding.reason
 
 
 def test_matching_review_text_cannot_authorize_a_bill() -> None:
@@ -662,6 +659,10 @@ def test_matching_review_text_cannot_authorize_a_bill() -> None:
         transactions=(),
         needs_review=True,
         review_reasons=("同文",),
-        non_blocking_review_reasons=("同文",),
     )
     assert not is_parse_result_acceptable(raw)
+
+
+def test_plain_reason_matching_missing_statement_balance_is_blocking() -> None:
+    raw = _result(needs_review=True, review_reasons=("讀不到帳單摘要，未執行摘要勾稽",))
+    assert isinstance(evaluate_candidate(raw, "rules"), Rejected)

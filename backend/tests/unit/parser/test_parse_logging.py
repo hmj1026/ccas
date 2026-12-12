@@ -3,7 +3,6 @@ from datetime import date
 
 from ccas.parser.base import BankParser, ParseError
 from ccas.parser.candidate_gate import Accepted, Rejected, evaluate_rules
-from ccas.parser.intake import bank_checks
 from ccas.parser.pages import StatementPages
 from ccas.parser.result import ParseResult
 
@@ -41,7 +40,7 @@ class TestRulesLogging:
         parser = _FakeParser()
         with caplog.at_level(logging.INFO, logger="ccas.parser.candidate_gate"):
             verdict = evaluate_rules(
-                StatementPages((), "test.pdf"), [parser], bank_checks
+                StatementPages((), "test.pdf"), [parser], pdf_filename="test.pdf"
             )
 
         assert isinstance(verdict, Accepted)
@@ -53,7 +52,7 @@ class TestRulesLogging:
         )
         with caplog.at_level(logging.ERROR, logger="ccas.parser.candidate_gate"):
             verdict = evaluate_rules(
-                StatementPages((), "bill.pdf"), [parser], bank_checks
+                StatementPages((), "bill.pdf"), [parser], pdf_filename="bill.pdf"
             )
 
         assert isinstance(verdict, Rejected)
@@ -68,7 +67,7 @@ class TestRulesLogging:
         parser = _FakeParser(parse_error=RuntimeError("crash"))
         with caplog.at_level(logging.ERROR, logger="ccas.parser.candidate_gate"):
             verdict = evaluate_rules(
-                StatementPages((), "crash.pdf"), [parser], bank_checks
+                StatementPages((), "crash.pdf"), [parser], pdf_filename="crash.pdf"
             )
 
         assert isinstance(verdict, Rejected)
@@ -85,7 +84,7 @@ class TestRulesLogging:
         ]
         with caplog.at_level(logging.WARNING, logger="ccas.parser.candidate_gate"):
             verdict = evaluate_rules(
-                StatementPages((), "unknown.pdf"), parsers, bank_checks
+                StatementPages((), "unknown.pdf"), parsers, pdf_filename="unknown.pdf"
             )
 
         assert isinstance(verdict, Rejected)
@@ -98,7 +97,9 @@ class TestRulesLogging:
     def test_can_parse_false_logs_debug(self, caplog):
         parser = _FakeParser(can_parse_result=False)
         with caplog.at_level(logging.DEBUG, logger="ccas.parser.candidate_gate"):
-            evaluate_rules(StatementPages((), "skip.pdf"), [parser], bank_checks)
+            evaluate_rules(
+                StatementPages((), "skip.pdf"), [parser], pdf_filename="skip.pdf"
+            )
 
         debug_records = [r for r in caplog.records if r.levelno == logging.DEBUG]
         assert any("can_parse=False" in r.message for r in debug_records)

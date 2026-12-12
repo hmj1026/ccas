@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass, replace
 from typing import Protocol
 
 from ccas.parser.base import BankParser, ParseError, PdfInput
+from ccas.parser.llm_reference import LlmResponse
 from ccas.parser.pages import StatementPages
 from ccas.parser.result import (
     PARSE_CONFIDENCE_THRESHOLD,
@@ -48,7 +50,7 @@ class LlmReferencePort(Protocol):
         bank_code: str,
         source_text: str,
         candidate: ParseResult | None,
-    ) -> ParseResult | None: ...
+    ) -> LlmResponse | ParseResult | None: ...
 
 
 @dataclass(frozen=True)
@@ -63,10 +65,16 @@ class Rejected:
 
 
 def evaluate_candidate(
-    raw: ParseResult,
+    raw: ParseResult | LlmResponse,
     method: ParseMethod,
     checks: BankChecks | None = None,
+    *,
+    pdf_filename: str = "unknown",
 ) -> Accepted | Rejected:
+    response = None
+    if isinstance(raw, LlmResponse):
+        response = raw
+        raw = response.candidate
     candidate = replace(raw, parse_method=method)
     if checks is not None:
         candidate = apply_quality_findings(candidate, checks(candidate))
@@ -79,16 +87,34 @@ def evaluate_candidate(
         and result.parse_confidence == 1.0
     ):
         result = replace(result, parse_confidence=0.95)
-    if not is_parse_result_acceptable(result) or (
-        method == "llm"
-        and (raw.parse_confidence < PARSE_CONFIDENCE_THRESHOLD or raw.needs_review)
-    ):
+    model_rejected = method == "llm" and (
+        raw.parse_confidence < PARSE_CONFIDENCE_THRESHOLD or raw.needs_review
+    )
+    if not is_parse_result_acceptable(result) or model_rejected:
+        context: dict[str, object] = {
+            "pdf": pdf_filename,
+            "bank_code": result.bank_code,
+            "reason_count": len(result.review_reasons),
+        }
+        if response is not None:
+            context.update(
+                event="bill_parse_llm_reference_gate_rejected"
+                if model_rejected
+                else "bill_parse_llm_reference_cross_check_rejected",
+                bill_identifier=response.bill_identifier,
+                audit_timestamp=response.audit_timestamp,
+            )
+            if model_rejected:
+                context["reason_count"] = response.reason_count
         logger.warning(
-            "候選未通過解析 gate: bank_code=%s method=%s confidence=%.2f reasons=%d",
+            "候選未通過解析 gate: bank_code=%s pdf=%s method=%s "
+            "confidence=%.2f reasons=%d",
             result.bank_code,
+            pdf_filename,
             method,
             result.parse_confidence,
-            len(result.review_reasons),
+            context["reason_count"],
+            extra=context,
         )
         return Rejected(
             "; ".join(result.review_reasons) or "候選未通過解析 gate", result
@@ -96,28 +122,44 @@ def evaluate_candidate(
     return Accepted(result)
 
 
-def rules_failure(
-    candidates: Sequence[BankParser], pdf_filename: str, errors: Sequence[str]
-) -> Rejected:
-    logger.warning(
-        "所有 parser 均無法匹配: pdf=%s, 嘗試過=%s",
-        pdf_filename,
-        ", ".join(f"{p.bank_code}/{p.version}" for p in candidates),
-        extra={
-            "pdf_filename": pdf_filename,
-            "attempted_parsers": [f"{p.bank_code}/{p.version}" for p in candidates],
-        },
-    )
-    return Rejected("; ".join(errors))
+def parse_rules(
+    candidates: Sequence[BankParser],
+    pdf: PdfInput,
+    *,
+    open_pages: Callable[[PdfInput], AbstractContextManager[StatementPages]],
+    pdf_filename: str | None = None,
+) -> Accepted | Rejected:
+    pdf_filename = pdf_filename or pdf.name
+    stack = ExitStack()
+    try:
+        pages = stack.enter_context(open_pages(pdf))
+    except Exception:
+        for parser in candidates:
+            logger.debug(
+                "無法開啟 PDF: %s parser=%s/%s",
+                pdf_filename,
+                parser.bank_code,
+                parser.version,
+                exc_info=True,
+            )
+        return evaluate_rules(None, candidates, pdf_filename=pdf_filename)
+    try:
+        return evaluate_rules(pages, candidates, pdf_filename=pdf_filename)
+    finally:
+        try:
+            stack.close()
+        except Exception:
+            # A close failure must not replace the candidate result already read.
+            logger.debug("無法關閉 PDF 頁面: pdf=%s", pdf_filename, exc_info=True)
 
 
 def evaluate_rules(
-    pages: StatementPages,
+    pages: StatementPages | None,
     candidates: Sequence[BankParser],
-    checks_for: Callable[[BankParser], BankChecks],
+    *,
+    pdf_filename: str,
 ) -> Accepted | Rejected:
     errors: list[str] = []
-    pdf_filename = pages.source_name
     for parser in candidates:
         try:
             logger.debug(
@@ -126,7 +168,7 @@ def evaluate_rules(
                 parser.version,
                 pdf_filename,
             )
-            if not parser.can_parse(pages):
+            if pages is None or not parser.can_parse(pages):
                 logger.debug(
                     "parser %s/%s can_parse=False: %s",
                     parser.bank_code,
@@ -136,7 +178,10 @@ def evaluate_rules(
                 errors.append(f"{parser.bank_code}/{parser.version}: can_parse=False")
                 continue
             verdict = evaluate_candidate(
-                parser.parse(pages), "rules", checks_for(parser)
+                parser.parse(pages),
+                "rules",
+                parser.quality_checks,
+                pdf_filename=pdf_filename,
             )
             logger.info(
                 "parser 匹配成功: parser=%s/%s, bank_code=%s, pdf=%s",
@@ -178,49 +223,88 @@ def evaluate_rules(
                 },
             )
             errors.append(f"{parser.bank_code}/{parser.version}: 非預期錯誤 {exc}")
-    return rules_failure(candidates, pdf_filename, errors)
+    logger.warning(
+        "所有 parser 均無法匹配: pdf=%s, 嘗試過=%s",
+        pdf_filename,
+        ", ".join(f"{p.bank_code}/{p.version}" for p in candidates),
+        extra={
+            "pdf_filename": pdf_filename,
+            "attempted_parsers": [f"{p.bank_code}/{p.version}" for p in candidates],
+        },
+    )
+    return Rejected("; ".join(errors))
 
 
 async def select_candidate(
     rules: Accepted | Rejected,
     *,
     pdf: PdfInput,
+    pdf_filename: str,
     bank_code: str,
     candidates: Sequence[BankParser],
     ocr: OcrFallbackPort,
-    checks: BankChecks | None,
     llm: LlmReferencePort | None,
     llm_enabled: Callable[[], bool],
 ) -> Accepted | Rejected:
     if isinstance(rules, Accepted):
         return rules
 
+    checks = candidates[0].quality_checks if candidates else None
     try:
         fallback = await ocr.parse(pdf, candidates)
-        if fallback.result is not None:
-            verdict = evaluate_candidate(fallback.result, "ocr", checks)
-            if isinstance(verdict, Accepted):
-                return verdict
     except Exception as exc:
-        logger.warning("OCR fallback 發生例外: bank_code=%s", bank_code, exc_info=True)
+        logger.warning(
+            "OCR fallback 發生例外: bank_code=%s pdf=%s error_type=%s",
+            bank_code,
+            pdf_filename,
+            type(exc).__name__,
+            exc_info=True,
+            extra={
+                "bank_code": bank_code,
+                "pdf": pdf_filename,
+                "error_type": type(exc).__name__,
+            },
+        )
         fallback = OcrFallbackResult(None, error=f"OCR fallback 失敗: {exc}")
+    if fallback.result is not None:
+        verdict = evaluate_candidate(
+            fallback.result, "ocr", checks, pdf_filename=pdf_filename
+        )
+        if isinstance(verdict, Accepted):
+            return verdict
 
     enabled = llm_enabled()
     if enabled and llm is None:
-        logger.error("LLM reference 已啟用但 adapter 不存在: bank_code=%s", bank_code)
+        logger.error(
+            "LLM reference 已啟用但 adapter 不存在: bank_code=%s pdf=%s",
+            bank_code,
+            pdf_filename,
+        )
     if enabled and llm is not None:
         try:
-            raw = await llm.parse(
+            response = await llm.parse(
                 bank_code=bank_code,
                 source_text=fallback.text,
                 candidate=fallback.result or rules.candidate,
             )
-            if raw is not None:
-                verdict = evaluate_candidate(raw, "llm", checks)
-                if isinstance(verdict, Accepted):
-                    return verdict
-        except Exception:
-            logger.warning("LLM reference 失敗: bank_code=%s", bank_code, exc_info=True)
+        except Exception as exc:
+            logger.warning(
+                "LLM reference 失敗: bank_code=%s pdf=%s error_type=%s",
+                bank_code,
+                pdf_filename,
+                type(exc).__name__,
+                exc_info=True,
+            )
+            response = None
+        if response is not None:
+            verdict = evaluate_candidate(
+                response,
+                "llm",
+                checks,
+                pdf_filename=pdf_filename,
+            )
+            if isinstance(verdict, Accepted):
+                return verdict
 
     details = (
         rules.reason if rules.candidate is None else "",

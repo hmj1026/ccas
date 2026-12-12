@@ -13,6 +13,7 @@ import pytest
 from ccas.parser.base import ParseError
 from ccas.parser.pages import StatementPage
 from ccas.parser.result import (
+    AdvisoryReason,
     ForeignCurrencyBalance,
     QualityFinding,
     apply_quality_findings,
@@ -914,7 +915,8 @@ class TestIssue239ZeroBalanceAndMultiCurrency:
         assert len(findings) == 1
         assert findings[0] == QualityFinding(findings[0].reason, blocking=False)
         assert finalized.needs_review is True
-        assert finalized.non_blocking_review_reasons == (findings[0].reason,)
+        assert finalized.review_reasons == (findings[0].reason,)
+        assert isinstance(finalized.review_reasons[0], AdvisoryReason)
         assert is_parse_result_acceptable(finalized) is True
 
     def test_twd_zero_with_netting_transactions_is_persisted_not_skipped(self):

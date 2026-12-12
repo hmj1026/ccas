@@ -67,6 +67,14 @@ def _strip_json_fence(text: str) -> str:
     return value
 
 
+@dataclass(frozen=True)
+class LlmResponse:
+    candidate: ParseResult
+    bill_identifier: str
+    audit_timestamp: str
+    reason_count: int
+
+
 @dataclass
 class BillLlmReference:
     """Anthropic-backed optional reference adapter."""
@@ -80,7 +88,7 @@ class BillLlmReference:
         bank_code: str,
         source_text: str,
         candidate: ParseResult | None,
-    ) -> ParseResult | None:
+    ) -> LlmResponse | None:
         identifier = _audit_identifier(bank_code, candidate)
         audit_timestamp = datetime.now(UTC).isoformat()
         self._audit(identifier, audit_timestamp)
@@ -141,7 +149,7 @@ class BillLlmReference:
             )
             return None
 
-        return ParseResult(
+        parsed = ParseResult(
             parse_confidence=validated.parse_confidence,
             needs_review=validated.needs_review,
             bank_code=validated.bank_code,
@@ -163,6 +171,10 @@ class BillLlmReference:
                 for item in validated.transactions
             ),
             due_date_estimated=validated.due_date_estimated,
+        )
+
+        return LlmResponse(
+            parsed, identifier, audit_timestamp, len(validated.review_reasons)
         )
 
     def _audit(self, identifier: str, timestamp: str) -> None:

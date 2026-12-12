@@ -19,7 +19,7 @@ from ccas.parser.banks.ctbc_v1 import (
 from ccas.parser.base import ParseError
 from ccas.parser.pages import StatementPage
 from ccas.parser.refund_utils import is_refund_merchant
-from ccas.parser.result import ParseResult, QualityFinding
+from ccas.parser.result import AdvisoryReason, ParseResult, QualityFinding
 
 from .conftest import (
     CTBC_FIRST_PAGE_TEXT,
@@ -395,7 +395,7 @@ class TestUnreadableMerchant:
         assert {item.merchant for item in result.transactions} == {"商家名稱無法辨識"}
         assert result.needs_review is False
         assert result.review_reasons == ()
-        assert result.non_blocking_review_reasons == ()
+        assert not any(isinstance(r, AdvisoryReason) for r in result.review_reasons)
         _assert_unreadable_quality_finding(result, 5)
         assert [
             record.getMessage()
@@ -441,7 +441,7 @@ class TestUnreadableMerchant:
         assert result.transactions[0].merchant == "A"
         assert result.needs_review is False
         assert result.review_reasons == ()
-        assert result.non_blocking_review_reasons == ()
+        assert not any(isinstance(r, AdvisoryReason) for r in result.review_reasons)
         _assert_unreadable_quality_finding(result, 0)
 
     def test_ocr_recovers_missing_descriptions_and_crops_between_row_words(self):

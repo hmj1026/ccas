@@ -115,7 +115,6 @@ class ParseResult:
         parse_confidence: 0.0～1.0 的可重現解析信心分數。
         needs_review: 是否需要人工審查。
         review_reasons: 觸發人工審查的可讀原因。
-        non_blocking_review_reasons: 可持續顯示給人工審查、但不需另一解析候選的原因。
         statement_balance: 僅供解析品質檢查使用，不存入 Bill 或外部 schema。
     """
 
@@ -131,7 +130,6 @@ class ParseResult:
     review_reasons: tuple[str, ...] = ()
     min_payment: int | None = None
     closing_date: date | None = None
-    non_blocking_review_reasons: tuple[str, ...] = ()
     statement_balance: StatementBalance | None = None
     foreign_balances: tuple[ForeignCurrencyBalance, ...] = ()
     skipped_foreign_txn_count: int = 0
@@ -172,19 +170,10 @@ def apply_quality_findings(
         return result
 
     review_reasons = _review_reasons(result.review_reasons, findings)
-    non_blocking_reasons = tuple(
-        dict.fromkeys(
-            (
-                *result.non_blocking_review_reasons,
-                *(finding.reason for finding in findings if not finding.blocking),
-            )
-        )
-    )
     return replace(
         result,
         needs_review=True,
         review_reasons=review_reasons,
-        non_blocking_review_reasons=non_blocking_reasons,
     )
 
 
@@ -366,15 +355,11 @@ def finalize_parse_result(
     """Attach deterministic metadata to a rules/OCR/LLM candidate."""
     candidate = replace(result, parse_method=method)
     assessment = assess_parse_result(candidate)
-    non_blocking_reasons = (
-        r for r in assessment.review_reasons if isinstance(r, AdvisoryReason)
-    )
     return replace(
         candidate,
         parse_confidence=assessment.parse_confidence,
         needs_review=assessment.needs_review,
         review_reasons=assessment.review_reasons,
-        non_blocking_review_reasons=tuple(dict.fromkeys(non_blocking_reasons)),
     )
 
 

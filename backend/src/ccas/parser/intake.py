@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable, Sequence
-from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -23,16 +22,13 @@ from ccas.ingestor.staging import resolve_staged_path
 from ccas.parser import staging
 from ccas.parser.base import BankParser, InMemoryPdf, PdfInput
 from ccas.parser.candidate_gate import (
-    Accepted,
-    BankChecks,
     LlmReferencePort,
     OcrFallbackPort,
+    OcrFallbackResult,
     Rejected,
-    evaluate_rules,
-    rules_failure,
+    parse_rules,
     select_candidate,
 )
-from ccas.parser.candidate_gate import OcrFallbackResult as OcrFallbackResult
 from ccas.parser.ocr import extract_text_from_pdf
 from ccas.parser.pages import open_statement_pages
 from ccas.parser.registry import ParserNotFoundError, registry
@@ -64,7 +60,6 @@ class ParseSummary:
     errors: list[str] = field(default_factory=list)
 
 
-@dataclass
 class _DefaultOcrFallback:
     async def parse(
         self, pdf_path: PdfInput, candidates: Sequence[BankParser]
@@ -82,50 +77,6 @@ class _DefaultOcrFallback:
             return OcrFallbackResult(generic_result, text=text)
 
         return OcrFallbackResult(None, text=text, error="OCR 文字無法形成帳單候選")
-
-
-def bank_checks(
-    parser: BankParser,
-) -> BankChecks:
-    return lambda candidate: parser.quality_checks(candidate)
-
-
-def parse_rules(
-    candidates: Sequence[BankParser], pdf_path: Path, pdf_bytes: bytes | None = None
-) -> Accepted | Rejected:
-    errors: list[str] = []
-    pdf_filename = pdf_path.name
-
-    pdf_input = pdf_path if pdf_bytes is None else InMemoryPdf(pdf_bytes, pdf_filename)
-    stack = ExitStack()
-    try:
-        pages = stack.enter_context(open_statement_pages(pdf_input))
-    except Exception as exc:
-        exc_info = (type(exc), exc, exc.__traceback__)
-        for parser in candidates:
-            logger.debug(
-                "嘗試 parser %s/%s: %s",
-                parser.bank_code,
-                parser.version,
-                pdf_filename,
-            )
-            logger.debug("無法開啟 PDF: %s", pdf_input, exc_info=exc_info)
-            logger.debug(
-                "parser %s/%s can_parse=False: %s",
-                parser.bank_code,
-                parser.version,
-                pdf_filename,
-            )
-            errors.append(f"{parser.bank_code}/{parser.version}: can_parse=False")
-        return rules_failure(candidates, pdf_filename, errors)
-    try:
-        return evaluate_rules(pages, candidates, bank_checks)
-    finally:
-        try:
-            stack.close()
-        except Exception:
-            # A close failure must not replace the candidate result already read.
-            logger.debug("無法關閉 PDF 頁面: pdf=%s", pdf_filename, exc_info=True)
 
 
 class RegistryPort(Protocol):
@@ -213,13 +164,22 @@ class ParserIntake:
         pdf_filename = attachment.original_filename or "unknown"
 
         async def fail(
-            message: str, *, detail: str | None = None, error_type: str | None = None
+            message: str,
+            *,
+            detail: str | None = None,
+            error_type: str | None = None,
+            cause: Exception | None = None,
         ) -> None:
             summary.failed_count += 1
             summary.errors.append(message)
             logger.error(
-                message,
+                f"staged PDF master.key 不匹配: bank_code={bank_code} "
+                f"pdf={pdf_filename}"
+                if isinstance(cause, MasterKeyMismatchError)
+                else message,
+                exc_info=cause,
                 extra={
+                    "pdf": pdf_filename,
                     "bank_code": bank_code,
                     "pdf_filename": pdf_filename,
                     "error_type": error_type,
@@ -258,15 +218,22 @@ class ParserIntake:
                 self.master_key_manager_provider(),
             )
         except MasterKeyMismatchError as exc:
-            return await fail(str(exc))
+            return await fail(str(exc), cause=exc)
         except Exception as exc:
             return await fail(
-                f"讀取 staged PDF 失敗：bank_code={bank_code}, path={raw_path}: {exc}"
+                f"讀取 staged PDF 失敗：bank_code={bank_code}, path={raw_path}: {exc}",
+                cause=exc,
             )
 
         try:
             rules = await asyncio.wait_for(
-                asyncio.to_thread(parse_rules, candidates, staged_path, pdf_bytes),
+                asyncio.to_thread(
+                    parse_rules,
+                    candidates,
+                    InMemoryPdf(pdf_bytes, staged_path.name),
+                    open_pages=open_statement_pages,
+                    pdf_filename=pdf_filename,
+                ),
                 timeout=self.timeout_provider(),
             )
         except TimeoutError:
@@ -304,10 +271,10 @@ class ParserIntake:
         verdict = await select_candidate(
             rules,
             pdf=InMemoryPdf(pdf_bytes, staged_path.name),
+            pdf_filename=pdf_filename,
             bank_code=bank_code,
             candidates=candidates,
             ocr=self.ocr_fallback,
-            checks=bank_checks(candidates[0]) if candidates else None,
             llm=self.llm_reference,
             llm_enabled=self.llm_enabled_provider,
         )

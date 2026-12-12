@@ -24,11 +24,12 @@ from fpdf import FPDF
 
 import ccas.parser.intake as intake_module
 from ccas.parser.base import BankParser, ParseError, PdfInput
-from ccas.parser.candidate_gate import Accepted
-from ccas.parser.intake import OcrFallbackResult, ParserIntake, ParseSummary
+from ccas.parser.candidate_gate import Accepted, OcrFallbackResult, parse_rules
+from ccas.parser.intake import ParserIntake, ParseSummary
 from ccas.parser.pages import StatementPages
 from ccas.parser.registry import _ParserRegistry
 from ccas.parser.result import (
+    AdvisoryReason,
     ParseResult,
     QualityFinding,
     StatementBalance,
@@ -37,7 +38,7 @@ from ccas.parser.result import (
 )
 from ccas.storage.models import StagedAttachmentStatus
 from ccas.storage.paths import resolve_staged_path
-from ccas.storage.secrets import MasterKeyManager
+from ccas.storage.secrets import MasterKeyManager, MasterKeyMismatchError
 
 from .conftest import make_mock_page, make_statement_pages
 
@@ -154,9 +155,7 @@ def _make_parse_result(
     )
 
 
-def test_parse_rules_opens_once_and_shares_statement_pages(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_parse_rules_opens_once_and_shares_statement_pages() -> None:
     pages = make_statement_pages(make_mock_page("shared page"), source_name="bill.pdf")
     result = _make_parse_result()
     opened_inputs: list[PdfInput] = []
@@ -181,10 +180,10 @@ def test_parse_rules_opens_once_and_shares_statement_pages(
             seen_pages.append(pages)
             return result
 
-    monkeypatch.setattr(intake_module, "open_statement_pages", open_pages)
-    verdict = intake_module.parse_rules(
+    verdict = parse_rules(
         [RecordingParser("ESUN", False), RecordingParser("CTBC", True)],
         Path("/tmp/bill.pdf"),
+        open_pages=open_pages,
     )
 
     assert isinstance(verdict, Accepted)
@@ -610,7 +609,7 @@ class TestProcessOneParseOutcomes:
         assert saved.parse_confidence == 1.0
         assert saved.needs_review is True
         assert saved.review_reasons == ("讀不到帳單摘要，未執行摘要勾稽",)
-        assert saved.non_blocking_review_reasons == saved.review_reasons
+        assert all(isinstance(r, AdvisoryReason) for r in saved.review_reasons)
 
     async def test_rules_transaction_after_due_date_reaches_ocr(self) -> None:
         raw_result = _make_parse_result()
@@ -657,7 +656,7 @@ class TestProcessOneParseOutcomes:
         assert persist.writes[-1].result.parse_method == "rules"
         assert persist.writes[-1].result.parse_confidence == 1.0
         assert persist.writes[-1].result.review_reasons == (reason,)
-        assert persist.writes[-1].result.non_blocking_review_reasons == (reason,)
+        assert isinstance(persist.writes[-1].result.review_reasons[0], AdvisoryReason)
 
     async def test_invalid_billing_month_rules_result_reaches_ocr(self) -> None:
         invalid = replace(_make_parse_result(), billing_month="2026-13")
@@ -682,7 +681,7 @@ class TestProcessOneParseOutcomes:
         assert calls == ["ocr"]
         assert persist.writes[-1].result.parse_method == "ocr"
         assert persist.writes[-1].result.review_reasons == (reason,)
-        assert persist.writes[-1].result.non_blocking_review_reasons == (reason,)
+        assert isinstance(persist.writes[-1].result.review_reasons[0], AdvisoryReason)
 
     async def test_low_confidence_ocr_reaches_llm_only_when_enabled(self) -> None:
         low = _make_parse_result()
@@ -718,7 +717,7 @@ class TestProcessOneParseOutcomes:
         assert calls == ["ocr", "llm"]
         assert persist.writes[-1].result.parse_method == "llm"
         assert persist.writes[-1].result.review_reasons == (reason,)
-        assert persist.writes[-1].result.non_blocking_review_reasons == (reason,)
+        assert isinstance(persist.writes[-1].result.review_reasons[0], AdvisoryReason)
 
     async def test_llm_off_stops_after_low_confidence_ocr(self) -> None:
         low = _make_parse_result()
@@ -1065,3 +1064,158 @@ async def test_llm_bill_candidate_is_decided_once(
     await intake.process_one(AsyncMock(), _make_attachment(), ParseSummary(), None)
     assert persist.writes[-1].result.parse_method == "llm"
     assert [c.args[0].parse_method for c in decide.call_args_list] == ["rules", "llm"]
+
+
+@pytest.mark.parametrize(
+    "error", [MasterKeyMismatchError("wrong key"), OSError("read failed")]
+)
+async def test_statement_read_failure_logs_traceback(
+    error: Exception, caplog: pytest.LogCaptureFixture
+) -> None:
+    registry = _ParserRegistry()
+    registry.register(FakeParser("CTBC", "v1", _make_parse_result()))
+    intake, _, _ = _make_intake(registry=registry)
+    intake.statement_pdf_reader = MagicMock(side_effect=error)
+    await intake.process_one(
+        AsyncMock(),
+        _make_attachment(staged_path="CTBC/staged.pdf"),
+        ParseSummary(),
+        None,
+    )
+    record = next(r for r in caplog.records if r.levelno == logging.ERROR)
+    assert record.exc_info and record.exc_info[1] is error
+    assert vars(record)["bank_code"] == "CTBC"
+    assert vars(record)["pdf"] == "bill.pdf"
+    if isinstance(error, MasterKeyMismatchError):
+        assert "bank_code=CTBC" in record.message
+        assert "pdf=bill.pdf" in record.message
+
+
+@pytest.mark.parametrize("method", ["ocr", "llm"])
+async def test_fallback_bank_check_error_propagates(method: str) -> None:
+    class BrokenChecks(FakeCannotParseParser):
+        def quality_checks(self, result: ParseResult) -> tuple[QualityFinding, ...]:
+            raise RuntimeError(f"broken {result.parse_method} check")
+
+    registry = _ParserRegistry()
+    registry.register(BrokenChecks("CTBC", "v1"))
+    calls: list[str] = []
+    intake, _, _ = _make_intake(
+        registry=registry,
+        ocr_fallback=FakeOcrFallback(
+            _make_parse_result() if method == "ocr" else None, calls
+        ),
+        llm_reference=FakeLlmReference(_make_parse_result(), calls),
+        llm_enabled=True,
+    )
+    with pytest.raises(RuntimeError, match=f"broken {method} check"):
+        await intake.process_one(
+            AsyncMock(),
+            _make_attachment(staged_path="CTBC/staged.pdf"),
+            ParseSummary(),
+            None,
+        )
+    assert calls == (["ocr"] if method == "ocr" else ["ocr", "llm"])
+
+
+async def test_rejected_matching_rules_with_zero_balance_text_reaches_ocr() -> None:
+    registry = _ParserRegistry()
+    raw = replace(
+        _make_parse_result(), review_reasons=("zero-balance",), needs_review=True
+    )
+    registry.register(FakeParser("CTBC", "v1", raw))
+    calls: list[str] = []
+    intake, _, persist = _make_intake(
+        registry=registry, ocr_fallback=FakeOcrFallback(_make_parse_result(), calls)
+    )
+    summary = ParseSummary()
+    await intake.process_one(
+        AsyncMock(), _make_attachment(staged_path="CTBC/staged.pdf"), summary, None
+    )
+    assert calls == ["ocr"]
+    assert summary.skipped_count == 0
+    assert persist.writes[0].result.parse_method == "ocr"
+
+
+async def test_ocr_exception_logs_pdf_and_error_type(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    registry = _ParserRegistry()
+    registry.register(FakeCannotParseParser("CTBC", "v1"))
+    ocr = AsyncMock()
+    ocr.parse.side_effect = RuntimeError("OCR unavailable")
+    intake, _, _ = _make_intake(registry=registry, ocr_fallback=ocr)
+    await intake.process_one(
+        AsyncMock(),
+        _make_attachment(staged_path="CTBC/staged.pdf"),
+        ParseSummary(),
+        None,
+    )
+    record = next(r for r in caplog.records if "OCR fallback 發生例外" in r.message)
+    assert getattr(record, "pdf", None) == "bill.pdf"
+    assert vars(record)["error_type"] == "RuntimeError"
+
+
+@pytest.mark.parametrize("low_score", [True, False])
+async def test_llm_rejection_preserves_request_audit(
+    low_score: bool, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ccas.parser.llm_reference import BillLlmReference
+    from ccas.parser.result_schema import BillParseResultSchema, TransactionItemSchema
+
+    registry = _ParserRegistry()
+    registry.register(
+        FakeParser("CTBC", "v1", replace(_make_parse_result(), total_amount=1))
+    )
+    adapter = BillLlmReference(lambda: "test", lambda: 1.0)
+    response = BillParseResultSchema(
+        bank_code="CTBC",
+        billing_month="2026-03",
+        total_amount=100,
+        due_date=date(2026, 4, 15),
+        transactions=[
+            TransactionItemSchema(
+                trans_date=date(2026, 3, 1),
+                merchant="A",
+                amount=100 if low_score else 99,
+            )
+        ],
+        parse_confidence=0.8 if low_score else 1.0,
+        review_reasons=["one", "two"] if low_score else [],
+    )
+    monkeypatch.setattr(
+        adapter, "_request", AsyncMock(return_value=response.model_dump_json())
+    )
+    intake, _, _ = _make_intake(
+        registry=registry,
+        ocr_fallback=FakeOcrFallback(None, []),
+        llm_reference=adapter,
+        llm_enabled=True,
+    )
+    with caplog.at_level(logging.INFO):
+        await intake.process_one(
+            AsyncMock(),
+            _make_attachment(staged_path="CTBC/staged.pdf"),
+            ParseSummary(),
+            None,
+        )
+    request = next(
+        r for r in caplog.records if r.message == "bill_parse_llm_reference_requested"
+    )
+    event = (
+        "bill_parse_llm_reference_gate_rejected"
+        if low_score
+        else "bill_parse_llm_reference_cross_check_rejected"
+    )
+    records = [r for r in caplog.records if getattr(r, "event", None) == event]
+    assert len(records) == 1
+    rejection = records[0]
+    assert vars(rejection)["bill_identifier"] == vars(request)["bill_identifier"]
+    assert vars(rejection)["audit_timestamp"] == vars(request)["audit_timestamp"]
+    assert vars(rejection)["reason_count"] == (2 if low_score else 1)
+    assert vars(rejection)["pdf"] == "bill.pdf"
+    assert all(
+        vars(r)["pdf"] == "bill.pdf"
+        for r in caplog.records
+        if "候選未通過解析 gate" in r.message
+    )

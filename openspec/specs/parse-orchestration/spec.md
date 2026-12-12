@@ -61,7 +61,7 @@ TBD - created by archiving change parser-engine. Update Purpose after archive.
 
 #### Scenario: 規則結果僅帶非阻擋審查原因時不進入 OCR
 
-- **WHEN** 規則 parser 產生 `parse_confidence >= 0.85` 的結果，`needs_review=True`，且 `review_reasons[]` 與非空的 `non_blocking_review_reasons` 集合相同
+- **WHEN** 規則 parser 產生 `parse_confidence >= 0.85` 的結果，`needs_review=True`，且 `review_reasons[]` 非空且每項原因的型別皆為 `AdvisoryReason`
 - **THEN** 系統 SHALL 將規則結果作為最終結果、不嘗試 OCR 或 LLM，並保留 Bill 的 `needs_review=True` 與 `review_reasons[]`
 
 #### Scenario: 非阻擋審查原因與阻擋原因並存時進入 OCR
