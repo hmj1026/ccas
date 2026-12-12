@@ -49,6 +49,7 @@ from ccas.parser.unmatched_transaction_rows import (
     count_unmatched_transaction_lines,
     iter_statement_page_lines,
 )
+from ccas.shared.payment_rows import TransactionKind, classify_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -380,12 +381,16 @@ def _parse_fubon_text_transaction(
         # 退款商戶（退款/退費/退貨/沖銷…）保留為負數明細，利於對帳。
         is_return_row = merchant.endswith("(退貨)")
         if amount < 0 and not is_refund_merchant(merchant) and not is_return_row:
-            logger.warning(
-                "略過未標示退款的負數列（頁次 %d，行次 %d）",
-                page_index,
-                line_index,
-            )
-            return None
+            if (
+                classify_transaction("FUBON", merchant, amount)
+                is not TransactionKind.PAYMENT
+            ):
+                logger.warning(
+                    "略過未標示退款的負數列（頁次 %d，行次 %d）",
+                    page_index,
+                    line_index,
+                )
+                return None
         if is_refund_merchant(merchant) or is_return_row:
             amount = -abs(amount)
 

@@ -16,6 +16,7 @@ PAYMENT_ROWS = (
     ("TAISHIN", "Richart數位銀行繳款"),
     ("TAISHIN", "CASH PAYMENT TSB-DD"),
     ("SINOPAC", "永豐自扣已入帳，謝謝！"),
+    ("FUBON", "自動扣繳"),
 )
 
 TAISHIN_NEGATIVE_SPENDING_ROWS = (

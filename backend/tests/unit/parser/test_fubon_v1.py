@@ -11,6 +11,7 @@ import pytest
 
 from ccas.parser.base import ParseError
 from ccas.parser.pages import StatementPage
+from ccas.shared.payment_rows import TransactionKind, classify_transaction
 
 from .conftest import (
     EXPECTED_FUBON_REAL_BILLING_MONTH,
@@ -452,12 +453,15 @@ class TestExtractTransactions:
             parser, cast(list[StatementPage], [page]), 2026, 3
         )
 
-        assert len(txns) == 7
-        assert txns[0].trans_date == date(2026, 3, 8)
-        assert txns[0].merchant == "好市多台中店"
-        assert txns[0].posting_date == date(2026, 3, 9)
-        assert txns[0].amount == 3098
-        assert txns[0].card_last4 == "5273"
+        assert len(txns) == 8
+        assert txns[0].merchant == "自動扣繳"
+        assert txns[0].amount == -3793
+        assert txns[0].card_last4 is None
+        assert txns[1].trans_date == date(2026, 3, 8)
+        assert txns[1].merchant == "好市多台中店"
+        assert txns[1].posting_date == date(2026, 3, 9)
+        assert txns[1].amount == 3098
+        assert txns[1].card_last4 == "5273"
 
     def test_fubon_real_format_non_padded_dates(self):
         """Non-zero-padded ROC dates like 115/3/8 should be parsed."""
@@ -570,22 +574,65 @@ class TestExtractTransactions:
         assert txns[0].installment_current == 12
         assert txns[0].installment_total == 24
 
-    def test_fubon_real_format_skips_and_logs_payment_lines(self, caplog):
-        """Negative amounts (payments) should be skipped."""
+    def test_fubon_payment_row_parse_yields_transaction_with_payment_kind(self):
         parser = _make_parser()
-        text = "115/03/25 自動扣繳 115/03/26 -3,793\n"
-        page = make_mock_page(text)
+        page1 = make_mock_page(FUBON_REAL_PAGE1_TEXT)
+        page2 = make_mock_page(FUBON_REAL_PAGE2_TEXT)
 
-        txns = parse_fixture_transactions(
-            parser, cast(list[StatementPage], [page]), 2026, 3
+        result = parse_fixture_result(parser, cast(list[StatementPage], [page1, page2]))
+        payments = [
+            txn
+            for txn in result.transactions
+            if classify_transaction(result.bank_code, txn.merchant, txn.amount)
+            is TransactionKind.PAYMENT
+        ]
+        assert len(payments) == 1
+        assert payments[0].merchant == "自動扣繳"
+        assert payments[0].amount == -3793
+        assert result.unmatched_row_count == 0
+
+    def test_fubon_unrecognized_negative_row_stays_unmatched(self, caplog):
+        parser = _make_parser()
+        text = (
+            "MASTER鈦金正卡末４碼5273\n"
+            "115/03/08 好市多台中店 115/03/09 TWD 100\n"
+            "115/03/25 紅利折抵 115/03/26 -100\n"
+        )
+        page = make_mock_page(FUBON_FIRST_PAGE_TEXT + text)
+        result = parse_fixture_result(parser, cast(list[StatementPage], [page]))
+
+        assert len(result.transactions) == 1
+        assert result.unmatched_row_count == 1
+        assert "未標示退款的負數列" in caplog.text
+        assert "紅利折抵" not in caplog.text
+        assert "-100" not in caplog.text
+
+    def test_fubon_real_layout_spending_sum_unchanged_when_payment_row_kept(self):
+        parser = _make_parser()
+        page1 = make_mock_page(FUBON_REAL_PAGE1_TEXT)
+        page2 = make_mock_page(FUBON_REAL_PAGE2_TEXT)
+        pages_with_payment = cast(list[StatementPage], [page1, page2])
+
+        without_payment_text = FUBON_REAL_PAGE1_TEXT.replace(
+            "115/03/25 自動扣繳 115/03/26 -3,793\n", ""
+        )
+        pages_without_payment = cast(
+            list[StatementPage],
+            [make_mock_page(without_payment_text), page2],
         )
 
-        assert len(txns) == 0
-        assert "頁次 1" in caplog.text
-        assert "行次 1" in caplog.text
-        assert "未標示退款的負數列" in caplog.text
-        assert "自動扣繳" not in caplog.text
-        assert "3,793" not in caplog.text
+        def spending_total(result_pages: list[StatementPage]) -> int:
+            result = parse_fixture_result(parser, result_pages)
+            return sum(
+                item.amount
+                for item in result.transactions
+                if classify_transaction(result.bank_code, item.merchant, item.amount)
+                is TransactionKind.SPENDING
+            )
+
+        assert spending_total(pages_with_payment) == spending_total(
+            pages_without_payment
+        )
 
     @pytest.mark.parametrize(
         ("text", "expected_amount"),

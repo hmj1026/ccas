@@ -5,6 +5,7 @@ from dataclasses import replace
 
 from ccas.parser.banks.cathay_v1 import CathayV1Parser
 from ccas.parser.banks.esun_v1 import EsunV1Parser
+from ccas.parser.banks.fubon_v1 import FubonV1Parser
 from ccas.parser.banks.sinopac_v1 import SinopacV1Parser
 from ccas.parser.banks.taishin_v1 import TaishinV1Parser
 from ccas.parser.base import BankParser
@@ -17,6 +18,8 @@ from .conftest import (
     ESUN_REAL_PAGE0_TEXT,
     ESUN_REAL_PAGE1_TEXT,
     ESUN_REAL_PAGE2_TEXT,
+    FUBON_REAL_PAGE1_TEXT,
+    FUBON_REAL_PAGE2_TEXT,
     SINOPAC_REAL_FIRST_PAGE_TEXT,
     SINOPAC_REAL_TXN_PAGE_TEXT,
     TAISHIN_REAL_SUMMARY_TEXT,
@@ -182,5 +185,28 @@ def test_sinopac_fixture_payment_row_is_stored_and_excluded_from_sum() -> None:
             1,
             "悠遊卡自動加值─台北捷 500",
             "悠遊卡自動加值─台北捷 501",
+        ),
+    )
+
+
+def test_fubon_real_layout_payment_row_is_stored_and_excluded_from_sum() -> None:
+    page_texts = (FUBON_REAL_PAGE1_TEXT, FUBON_REAL_PAGE2_TEXT)
+
+    def update_total(pages: tuple[str, ...], amount: int) -> tuple[str, ...]:
+        return _replace_page_once(
+            pages,
+            0,
+            "本期應繳總額 11,274元",
+            f"本期應繳總額 {amount:,}元",
+        )
+
+    _assert_payment_row_fixture_contract(
+        parser=FubonV1Parser(),
+        page_texts=page_texts,
+        update_total=update_total,
+        changed_purchase=(
+            0,
+            "115/03/08 好市多台中店 115/03/09 TWD 3,098",
+            "115/03/08 好市多台中店 115/03/09 TWD 3,099",
         ),
     )
