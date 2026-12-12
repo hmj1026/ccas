@@ -364,9 +364,24 @@ def _cathay_short_date_row_match(line: str) -> re.Match[str] | None:
 
 def _cathay_prepare_transaction_text(_page_index: int, raw: str) -> str:
     text = _crop_transaction_section(raw)
-    return _RE_SHORT_DATE_SPLIT_FOREIGN_FEE_LINE.sub(_replace_split_foreign_fee, text)
+    text = _RE_SHORT_DATE_SPLIT_FOREIGN_FEE_LINE.sub(_replace_split_foreign_fee, text)
+    return _RE_CATHAY_SPLIT_FEE_NOTICE.sub(
+        r"\g<dates> \g<card>年費優惠 0 \g<last4>", text
+    )
 
 
+_RE_CATHAY_HEADER_DATES = re.compile(r"^\d{3}/\d{2}/\d{2}\s+\d{3}/\d{2}/\d{2}$")
+_CATHAY_FEE_CARD = r"(?:(?:CUBE|KOKOicash)[ \t]+卡|好市多御璽卡)"
+_CATHAY_FEE_DATES = r"\d{2}/\d{2}[ \t]+\d{2}/\d{2}"
+_RE_CATHAY_FEE_NOTICE = re.compile(
+    rf"^{_CATHAY_FEE_DATES}\s+{_CATHAY_FEE_CARD}年費優惠\s+0\s+\d{{4}}$"
+)
+_RE_CATHAY_SPLIT_FEE_NOTICE = re.compile(
+    rf"^[ \t]*(?P<card>{_CATHAY_FEE_CARD})年費優[ \t]*\n"
+    rf"[ \t]*(?P<dates>{_CATHAY_FEE_DATES})[ \t]+0[ \t]+(?P<last4>\d{{4}})[ \t]*\n"
+    r"[ \t]*惠[ \t]*$",
+    re.MULTILINE,
+)
 _RE_CATHAY_FOREIGN_TWD_ROW = re.compile(
     r"^\d{1,2}/\d{1,2}\s+\d{1,2}/\d{1,2}\s+[A-Z]{2}\s+TWD\s+"
 )
@@ -378,7 +393,9 @@ _RE_CATHAY_PAYMENT_SUMMARY_ROW = re.compile(
 def _cathay_ignorable_unmatched_line(line: str) -> bool:
     stripped = line.strip()
     return (
-        _RE_CATHAY_FOREIGN_TWD_ROW.match(stripped) is not None
+        _RE_CATHAY_HEADER_DATES.fullmatch(stripped) is not None
+        or _RE_CATHAY_FEE_NOTICE.fullmatch(stripped) is not None
+        or _RE_CATHAY_FOREIGN_TWD_ROW.match(stripped) is not None
         or _RE_CATHAY_PAYMENT_SUMMARY_ROW.match(stripped) is not None
     )
 

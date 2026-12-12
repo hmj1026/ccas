@@ -411,12 +411,7 @@ def _extract_transactions_text(
         foreign_skipped = 0
 
     line_splitter = str.splitlines
-    last_page_index = -1
     for line_ctx in iter_statement_page_lines(pages, line_splitter=line_splitter):
-        if line_ctx.page_index != last_page_index:
-            if last_page_index >= 0:
-                _flush_foreign_warning()
-            last_page_index = line_ctx.page_index
         page_index = line_ctx.page_index
         line_index = line_ctx.line_index
         line = line_ctx.text

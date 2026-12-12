@@ -1148,3 +1148,37 @@ class TestExtractClosingDate:
         )
 
         assert result == date(2023, 3, 15)
+
+
+@pytest.mark.parametrize(
+    "notice",
+    [
+        "115/03/01 115/03/02",
+        "03/01 03/02 CUBE 卡年費優惠 0 1234",
+        "03/01 03/02 KOKOicash 卡年費優惠 0 1234",
+        "03/01 03/02 好市多御璽卡年費優惠 0 1234",
+        "CUBE 卡年費優\n03/01 03/02 0 1234\n惠",
+    ],
+    ids=["date-pair", "cube", "koko", "costco", "split"],
+)
+def test_cathay_notice_leaves_unmatched_transactions_visible(notice: str) -> None:
+    def parse(extra: str):
+        return _make_parser().parse(
+            make_statement_pages(
+                make_mock_page(CATHAY_FIRST_PAGE_TEXT),
+                make_mock_page(
+                    f"頁首\n{notice}\n03/03 03/04 SHOP 100 1234 TW TWD\n{extra}"
+                ),
+            )
+        )
+
+    assert parse("").unmatched_row_count == 0
+    for bad in (
+        "115/03/01 115/03/02 UNKNOWN",
+        "03/01 03/02 CUBE 卡年費優惠 100 1234",
+        "03/01 03/02 UNKNOWN 卡年費優惠 0 1234",
+        "CUBE 卡年費優\n03/01 03/02 100 1234\n惠",
+        "OTHER\n03/01 03/02 0 1234\n惠",
+        "CUBE 卡年費優\n03/01 03/02 0 1234\nOTHER",
+    ):
+        assert parse(bad).unmatched_row_count == 1

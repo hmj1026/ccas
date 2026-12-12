@@ -647,18 +647,23 @@ class TestForeignTrailersAndSections:
         assert currency_label in msg
         assert "1" in msg
 
-    def test_foreign_section_ends_at_page_break(self):
-        parser = _make_parser()
-        page1 = make_mock_page("本期應繳金額摘要\n美元\n")
-        page2 = make_mock_page(
-            "03/10 03/17 3305 AMAZON CO JP 745 03/12 JPY3,716.000\n"
-            "03/10 03/17 3305 AMAZON CO JP 國外交易服務費 11\n"
+    @pytest.mark.parametrize("end", ["您的正卡，本期應繳金額合計 1.00", "臺幣"])
+    @pytest.mark.parametrize("bad", ["", "03/10 03/17 UNKNOWN"])
+    def test_foreign_section_across_pages(self, end: str, bad: str) -> None:
+        pages = make_statement_pages(
+            make_mock_page(SINOPAC_FIRST_PAGE_TEXT + "美元\n"),
+            make_mock_page(
+                "03/01 03/02 1234 國外交易服務費 -1.00\n"
+                f"{end}\n"
+                "03/10 03/17 3305 AMAZON CO JP 745 03/12 JPY3,716.000\n"
+                "03/10 03/17 3305 AMAZON CO JP 國外交易服務費 11\n"
+                f"{bad}\n"
+            ),
         )
-        pages = cast(list[StatementPage], [page1, page2])
-        txns = parse_fixture_transactions(parser, pages, 2026, 3)
-
-        assert len(txns) == 2
-        assert [t.amount for t in txns] == [745, 11]
+        result = _make_parser().parse(pages)
+        assert [t.amount for t in result.transactions] == [745, 11]
+        assert result.skipped_foreign_txn_count == 1
+        assert result.unmatched_row_count == int(bool(bad))
 
 
 # internal seam
