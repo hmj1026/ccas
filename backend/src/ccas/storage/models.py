@@ -10,6 +10,7 @@
 - bank_secrets: PDF 解密密碼密文儲存（oauth-onboarding-ui §2.2）
 - gmail_oauth_state: Gmail OAuth Web flow PKCE state（oauth-onboarding-ui §2.3）
 - pipeline_runs: pipeline 執行歷史與即時進度 SSOT（pipeline-operations-center §1）
+- merchant_corrections: 商家名稱更正（ADR-0006）
 """
 
 from datetime import UTC, date, datetime
@@ -187,6 +188,10 @@ class Transaction(Base):
     trans_date: Mapped[date] = mapped_column(Date, nullable=False)
     posting_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     merchant: Mapped[str] = mapped_column(Text, nullable=False)
+    # 解析商家文字：只有 merchant 由商家名稱更正改寫時才保存（ADR-0006）；
+    # NULL 表示 merchant 就是解析商家文字。比對更正一律用
+    # COALESCE(parsed_merchant, merchant)，所以更正不會接續。
+    parsed_merchant: Mapped[str | None] = mapped_column(Text, nullable=True)
     amount: Mapped[int] = mapped_column(Integer, nullable=False)
     kind: Mapped[str] = mapped_column(
         String(24),
@@ -691,6 +696,42 @@ class UserClassificationRule(Base):
     enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True, server_default=text("1")
     )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=_utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=_utcnow,
+        onupdate=_utcnow,
+        nullable=False,
+        server_default=text("CURRENT_TIMESTAMP"),
+    )
+
+
+class MerchantCorrection(Base):
+    """商家名稱更正（ADR-0006）：某銀行的某段解析商家文字應改為哪個商家名稱。
+
+    ``parsed_text`` 是 parser 讀出的文字原樣，比對為完全相等。解析寫入交易時
+    與建立、修改、刪除更正時都依它改寫 ``Transaction.merchant``。
+    """
+
+    __tablename__ = "merchant_corrections"
+    __table_args__ = (
+        UniqueConstraint(
+            "bank_code",
+            "parsed_text",
+            name="uq_merchant_corrections_bank_parsed_text",
+        ),
+        CheckConstraint(
+            "parsed_text <> corrected_text",
+            name="ck_merchant_corrections_changes_text",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    bank_code: Mapped[str] = mapped_column(Text, nullable=False)
+    parsed_text: Mapped[str] = mapped_column(Text, nullable=False)
+    corrected_text: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=_utcnow, nullable=False
     )
