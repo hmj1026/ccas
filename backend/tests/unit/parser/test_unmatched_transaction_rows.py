@@ -10,7 +10,7 @@ from typing import cast
 import pytest
 
 from ccas.parser.bill_summary import ExtractedTransactionRows
-from ccas.parser.candidate_gate import Accepted, evaluate_candidate
+from ccas.parser.candidate_gate import Accepted, Rejected, evaluate_candidate
 from ccas.parser.pages import StatementPage
 from ccas.parser.result import (
     ParseResult,
@@ -33,12 +33,16 @@ _REAL_LAYOUT_EXTRACTORS = {
     "taishin_v1.py": "_extract_transactions_real",
     "ubot_v1.py": "_extract_transactions_real",
 }
-_SHARED_DETECTION_NAMES = frozenset(
+_SHARED_LINE_API = "iter_statement_page_lines"
+_SHARED_COUNT_API = "count_unmatched_transaction_lines"
+_CONSUMED_API = "ConsumedStatementLines"
+_LINE_ITERATED_EXTRACTORS = frozenset(
     {
-        "iter_statement_page_lines",
-        "iter_statement_lines",
-        "ConsumedStatementLines",
-        "count_unmatched_transaction_lines",
+        "cathay_v1.py",
+        "fubon_v1.py",
+        "sinopac_v1.py",
+        "taishin_v1.py",
+        "ubot_v1.py",
     }
 )
 
@@ -178,7 +182,7 @@ def _load_extractor_cases() -> dict[str, tuple[_Extractor, str]]:
         "TAISHIN": (taishin_extract, "114/03/01 114/03/02 UNPARSEABLE ROW"),
         "SINOPAC": (sinopac_extract, "12/01 12/02 UNPARSEABLE ROW"),
         "FUBON": (fubon_extract, "114/03/01 UNPARSEABLE 114/03/02 TWD"),
-        "CATHAY": (cathay_extract, "03/01 03/02 UNPARSEABLE ROW"),
+        "CATHAY": (cathay_extract, "03/01 03/02 UNPARSEABLE ROW WITHOUT AMOUNT"),
         "CTBC": (ctbc_extract, "115/03/01 115/03/02 UNPARSEABLE ROW"),
         "ESUN": (esun_extract, "03/01 03/02 UNPARSEABLE ROW"),
     }
@@ -221,48 +225,54 @@ def _function_source(path: Path, name: str) -> str:
     raise AssertionError(f"{path.name} missing {name}")
 
 
-def _for_iterates_statement_lines(loop: ast.For) -> bool:
-    for node in ast.walk(loop.iter):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            if node.func.attr in {"split", "splitlines"}:
-                return True
-        if isinstance(node, ast.Name) and node.id == "lines":
-            return True
-    return False
+def _call_name(node: ast.Call) -> str | None:
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return None
 
 
-def _loop_builds_transactions(loop: ast.For) -> bool:
-    for node in ast.walk(loop):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            if node.func.id in {
-                "TransactionItem",
-                "_parse_ubot_real_transaction",
-                "_parse_taishin_real_transaction",
-                "_parse_real_text_transaction",
-                "_parse_fubon_text_transaction",
-                "_parse_short_date_text_transaction",
-                "_parse_roc_transaction",
-            }:
-                return True
-    return False
-
-
-def _split_line_iteration_without_shared_detection(source: str) -> bool:
+def _function_calls_api(source: str, api_name: str) -> bool:
     module = ast.parse(source)
     for node in ast.walk(module):
-        if not isinstance(node, ast.For):
-            continue
-        if not _for_iterates_statement_lines(node):
-            continue
-        if _loop_builds_transactions(node) and not any(
-            name in source for name in _SHARED_DETECTION_NAMES
-        ):
+        if isinstance(node, ast.Call) and _call_name(node) == api_name:
             return True
     return False
 
 
-def _function_uses_shared_line_iteration(source: str) -> bool:
-    return not _split_line_iteration_without_shared_detection(source)
+def _function_builds_transactions_from_finditer(source: str) -> bool:
+    module = ast.parse(source)
+    builds_transaction = False
+    uses_finditer = False
+    for node in ast.walk(module):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr == "finditer":
+                uses_finditer = True
+        if isinstance(node, ast.Call) and _call_name(node) in {
+            "TransactionItem",
+            "_parse_ubot_real_transaction",
+            "_parse_taishin_real_transaction",
+            "_parse_real_text_transaction",
+            "_parse_fubon_text_transaction",
+            "_parse_short_date_text_transaction",
+            "_parse_roc_transaction",
+            "_parse_esun_real_transaction",
+            "_parse_esun_single_date_transaction",
+        }:
+            builds_transaction = True
+    return uses_finditer and builds_transaction
+
+
+def _extractor_satisfies_unmatched_contract(filename: str, source: str) -> bool:
+    if not _function_calls_api(source, _SHARED_COUNT_API):
+        return False
+    if _CONSUMED_API not in source:
+        return False
+    if filename in _LINE_ITERATED_EXTRACTORS:
+        return _function_calls_api(source, _SHARED_LINE_API)
+    return True
 
 
 @pytest.mark.parametrize(
@@ -274,19 +284,49 @@ def test_real_layout_extractors_use_shared_unmatched_detection(
     function_name: str,
 ) -> None:
     source = _function_source(_BANKS_DIR / filename, function_name)
-    assert _function_uses_shared_line_iteration(source), (
-        f"{filename}:{function_name} must iterate via shared statement-line helpers"
+    assert _extractor_satisfies_unmatched_contract(filename, source), (
+        f"{filename}:{function_name} must call shared unmatched counting APIs"
     )
 
 
-def test_structure_check_catches_deliberate_violation() -> None:
+def test_structure_check_catches_finditer_without_shared_count() -> None:
     bad = """
 def _extract_custom(pages):
+    consumed = ConsumedStatementLines()
     for page in pages:
-        for line in (page.text() or "").split("\\n"):
-            _parse_ubot_real_transaction(line)
+        for match in _RE_TXN.finditer(page.text() or ""):
+            _parse_roc_transaction(match)
 """
-    assert _split_line_iteration_without_shared_detection(bad)
+    assert not _extractor_satisfies_unmatched_contract("ctbc_v1.py", bad)
+    assert _function_builds_transactions_from_finditer(bad)
+
+
+def test_ubot_parse_indented_card_header_attaches_card_last4() -> None:
+    from ccas.parser.banks.ubot_v1 import UbotV1Parser
+    from ccas.parser.pages import StatementPages
+
+    parser = UbotV1Parser()
+    text = (
+        "為您03月份之信用卡\n"
+        "繳費截止日：2026/04/18\n"
+        "本期應繳總額：NT$ 100\n"
+        "  聯邦Ｍ悠遊鈦商卡 －正卡 8000\n"
+        "12/30 12/26 SHOP A 100\n"
+    )
+    pages = cast(list[StatementPage], [make_mock_page(text)])
+    result = parser.parse(StatementPages(pages, "fixture.pdf"))
+    by_merchant = {txn.merchant: txn.card_last4 for txn in result.transactions}
+    assert by_merchant.get("SHOP A") == "8000"
+
+
+def test_esun_transaction_section_bounds_finds_in_page_date_led() -> None:
+    from ccas.parser.banks.esun_v1 import _esun_transaction_section_bounds
+
+    text = "頁首資訊\n消費明細\n雜項\n12/01 12/02 SHOP 100\n本期消費\n"
+    start, end = _esun_transaction_section_bounds(text)
+    section = text[start:end]
+    assert "12/01 12/02 SHOP 100" in section
+    assert "頁首資訊" not in section
 
 
 def test_ubot_parse_resets_card_last4_per_page() -> None:
@@ -306,6 +346,10 @@ def test_ubot_parse_resets_card_last4_per_page() -> None:
     assert by_merchant["SHOP B"] is None
 
 
+def _has_unmatched_advisory(reasons: tuple[str, ...]) -> bool:
+    return any("日期開頭的明細列" in reason for reason in reasons)
+
+
 def test_evaluate_candidate_applies_unmatched_finding_only_without_balance_pass() -> (
     None
 ):
@@ -313,6 +357,61 @@ def test_evaluate_candidate_applies_unmatched_finding_only_without_balance_pass(
     accepted = evaluate_candidate(balanced, "rules")
     assert isinstance(accepted, Accepted)
     assert accepted.candidate.unmatched_row_count == 5
-    assert not any(
-        "日期開頭的明細列" in reason for reason in accepted.candidate.review_reasons
-    )
+    assert not _has_unmatched_advisory(accepted.candidate.review_reasons)
+
+
+@pytest.mark.parametrize(
+    ("result", "expects_unmatched_advisory"),
+    [
+        (_balanced_result(unmatched_row_count=4), False),
+        (
+            ParseResult(
+                bank_code="FUBON",
+                billing_month="2026-03",
+                total_amount=100,
+                due_date=date(2026, 4, 15),
+                transactions=(
+                    TransactionItem(
+                        trans_date=date(2026, 3, 10),
+                        merchant="全聯",
+                        amount=100,
+                    ),
+                ),
+                unmatched_row_count=2,
+            ),
+            True,
+        ),
+        (
+            ParseResult(
+                bank_code="CATHAY",
+                billing_month="2026-03",
+                total_amount=100,
+                due_date=date(2026, 4, 15),
+                statement_balance=StatementBalance(carried_balance=0, new_charges=100),
+                transactions=(
+                    TransactionItem(
+                        trans_date=date(2026, 3, 10),
+                        merchant="全聯",
+                        amount=50,
+                    ),
+                ),
+                unmatched_row_count=1,
+            ),
+            True,
+        ),
+        (_balanced_result(unmatched_row_count=None), False),
+    ],
+    ids=["balance-confirmed", "balance-not-run", "balance-failed", "not-measured"],
+)
+def test_evaluate_candidate_unmatched_advisory_cases(
+    result: ParseResult,
+    expects_unmatched_advisory: bool,
+) -> None:
+    verdict = evaluate_candidate(result, "rules")
+    if isinstance(verdict, Accepted):
+        reasons = verdict.candidate.review_reasons
+    else:
+        assert isinstance(verdict, Rejected)
+        assert verdict.candidate is not None
+        reasons = verdict.candidate.review_reasons
+    assert _has_unmatched_advisory(reasons) == expects_unmatched_advisory

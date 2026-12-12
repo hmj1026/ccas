@@ -367,20 +367,21 @@ def _cathay_prepare_transaction_text(_page_index: int, raw: str) -> str:
     return _RE_SHORT_DATE_SPLIT_FOREIGN_FEE_LINE.sub(_replace_split_foreign_fee, text)
 
 
-_RE_CATHAY_DATE_AMOUNT_ONLY = re.compile(r"^\d{1,2}/\d{1,2}\s+[+\-−－]?[\d,.\(\)]+$")
-_RE_CATHAY_DATE_PAIR_ONLY = re.compile(r"^\d{1,2}/\d{1,2}\s+\d{1,2}/\d{1,2}$")
-_RE_CATHAY_FOREIGN_TWD_TRAILER = re.compile(r"\s[A-Z]{2}\s+TWD\s+")
-_CATHAY_UNMATCHED_SUMMARY_MARKERS = ("繳款", "小計", "合計", "上期")
+_RE_CATHAY_FOREIGN_FEE_LINE = re.compile(r"^國外交易手續費\b")
+_RE_CATHAY_FOREIGN_TWD_ROW = re.compile(
+    r"^\d{1,2}/\d{1,2}\s+\d{1,2}/\d{1,2}\s+[A-Z]{2}\s+TWD\s+"
+)
+_RE_CATHAY_PAYMENT_SUMMARY_ROW = re.compile(
+    r"^\d{1,2}/\d{1,2}\s+\d{1,2}/\d{1,2}\s+.*(?:繳款小計|正卡本期消費|上期帳單)"
+)
 
 
 def _cathay_ignorable_unmatched_line(line: str) -> bool:
     stripped = line.strip()
     return (
-        _RE_CATHAY_DATE_AMOUNT_ONLY.match(stripped) is not None
-        or _RE_CATHAY_DATE_PAIR_ONLY.match(stripped) is not None
-        or "國外交易手續費" in stripped
-        or _RE_CATHAY_FOREIGN_TWD_TRAILER.search(stripped) is not None
-        or any(marker in stripped for marker in _CATHAY_UNMATCHED_SUMMARY_MARKERS)
+        _RE_CATHAY_FOREIGN_FEE_LINE.match(stripped) is not None
+        or _RE_CATHAY_FOREIGN_TWD_ROW.match(stripped) is not None
+        or _RE_CATHAY_PAYMENT_SUMMARY_ROW.match(stripped) is not None
     )
 
 
@@ -588,8 +589,11 @@ def _extract_transactions_text(
     """
     items: list[TransactionItem] = []
     consumed = ConsumedStatementLines()
+    line_splitter = str.splitlines
     for line_ctx in iter_statement_page_lines(
-        pages, page_text_transform=_cathay_prepare_transaction_text
+        pages,
+        page_text_transform=_cathay_prepare_transaction_text,
+        line_splitter=line_splitter,
     ):
         line = line_ctx.text
         page_index = line_ctx.page_index + 1
@@ -603,17 +607,18 @@ def _extract_transactions_text(
                     line_index,
                 )
             continue
-        consumed.consume(line_ctx.page_index, line_ctx.line_index)
         item = _parse_short_date_text_transaction(
             match, billing_year, billing_month_num
         )
         if item is not None:
+            consumed.consume(line_ctx.page_index, line_ctx.line_index)
             items.append(item)
     unmatched = count_unmatched_transaction_lines(
         pages,
         _CATHAY_UNMATCHED_ROW_POLICY,
         consumed,
         page_text_transform=_cathay_prepare_transaction_text,
+        line_splitter=line_splitter,
     )
     if items:
         return ExtractedTransactionRows.from_rows(items, unmatched_row_count=unmatched)

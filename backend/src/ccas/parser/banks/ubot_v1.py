@@ -55,6 +55,7 @@ from ccas.parser.unmatched_transaction_rows import (
     ConsumedStatementLines,
     UnmatchedRowPolicy,
     count_unmatched_transaction_lines,
+    iter_statement_page_lines,
 )
 from ccas.parser.zero_balance import (
     ZeroBalanceEvidence,
@@ -142,10 +143,7 @@ _RE_UBOT_TXN_REAL = re.compile(
 _RE_UBOT_DATED_ROW_PREFIX = re.compile(
     r"^(?:\+\s*)?\d{1,2}/\d{1,2}\s+\d{1,2}/\d{1,2}\b"
 )
-_UBOT_UNMATCHED_ROW_POLICY = UnmatchedRowPolicy(
-    date_led=_RE_UBOT_DATED_ROW_PREFIX,
-    ignorable_line=lambda line: _RE_UBOT_CARD_HEADER.match(line) is not None,
-)
+_UBOT_UNMATCHED_ROW_POLICY = UnmatchedRowPolicy(date_led=_RE_UBOT_DATED_ROW_PREFIX)
 
 # -- Transaction patterns --
 
@@ -464,29 +462,29 @@ def _extract_transactions_real(
     """
     items: list[TransactionItem] = []
     consumed = ConsumedStatementLines()
-    for page_index, page in enumerate(pages):
-        text = page.text() or ""
-        current_card: str | None = None
-        for line_index, raw_line in enumerate(text.split("\n")):
-            line = raw_line.rstrip()
-            if not line:
-                continue
+    current_card: str | None = None
+    last_page_index = -1
+    for line_ctx in iter_statement_page_lines(pages):
+        if line_ctx.page_index != last_page_index:
+            current_card = None
+            last_page_index = line_ctx.page_index
+        line = line_ctx.text.rstrip()
 
-            card_match = _RE_UBOT_CARD_HEADER.match(line)
-            if card_match:
-                current_card = card_match.group(1)
-                continue
+        card_match = _RE_UBOT_CARD_HEADER.search(line)
+        if card_match:
+            current_card = card_match.group(1)
+            continue
 
-            match = _RE_UBOT_TXN_REAL.match(line)
-            if match is None:
-                continue
-            consumed.consume(page_index, line_index)
+        match = _RE_UBOT_TXN_REAL.match(line)
+        if match is None:
+            continue
 
-            item = _parse_ubot_real_transaction(
-                match, billing_year, billing_month_num, current_card
-            )
-            if item is not None:
-                items.append(item)
+        item = _parse_ubot_real_transaction(
+            match, billing_year, billing_month_num, current_card
+        )
+        if item is not None:
+            consumed.consume(line_ctx.page_index, line_ctx.line_index)
+            items.append(item)
     unmatched = count_unmatched_transaction_lines(
         pages, _UBOT_UNMATCHED_ROW_POLICY, consumed
     )

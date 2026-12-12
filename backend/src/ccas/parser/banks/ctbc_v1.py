@@ -55,7 +55,6 @@ from ccas.parser.unmatched_transaction_rows import (
     ConsumedStatementLines,
     UnmatchedRowPolicy,
     count_unmatched_transaction_lines,
-    iter_statement_page_lines,
 )
 
 if TYPE_CHECKING:
@@ -931,11 +930,21 @@ def _extract_transactions_roc(
                     len(transaction_positions),
                 )
 
+        for line_number, line in enumerate(text.splitlines(), start=1):
+            if (
+                _RE_TWO_ROC_DATES_LINE.match(line)
+                and _RE_TRANSACTION_LINE_ROC.search(line) is None
+            ):
+                logger.warning(
+                    "CTBC ROC two-date line did not match transaction pattern: "
+                    "page=%d line=%d",
+                    page_number,
+                    line_number,
+                )
         page_words: list[dict[str, str | float]] | None = None
         page_image: Image.Image | None = None
         unmatched_rows = 0
         for index, match in enumerate(matches):
-            consumed.consume_text_span(page_index, text, *match.span())
             transaction_position = (
                 transaction_positions[index]
                 if index < len(transaction_positions)
@@ -1015,6 +1024,7 @@ def _extract_transactions_roc(
                         )
             item = _parse_roc_transaction(match, merchant=merchant)
             if item is not None:
+                consumed.consume_text_span(page_index, text, *match.span())
                 items.append(item)
         unused_images = len(merchant_images) - len(used_indices)
         if merchant_images and (unmatched_rows or unused_images):
@@ -1028,17 +1038,6 @@ def _extract_transactions_roc(
     unmatched = count_unmatched_transaction_lines(
         pages, _CTBC_UNMATCHED_ROW_POLICY, consumed
     )
-    for line_ctx in iter_statement_page_lines(pages):
-        stripped = line_ctx.stripped
-        if consumed.is_consumed(line_ctx.page_index, line_ctx.line_index):
-            continue
-        if _RE_TWO_ROC_DATES_LINE.match(stripped):
-            logger.warning(
-                "CTBC ROC two-date line did not match transaction pattern: "
-                "page=%d line=%d",
-                line_ctx.page_index + 1,
-                line_ctx.line_index + 1,
-            )
     return items, unmatched
 
 

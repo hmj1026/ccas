@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from re import Pattern
@@ -38,20 +37,6 @@ def iter_statement_page_lines(
         for line_index, text in enumerate(split(raw)):
             if text.strip():
                 yield StatementLine(page_index, line_index, text)
-
-
-def iter_statement_lines(
-    pages: Sequence[StatementPage],
-    *,
-    page_text_transform: Callable[[int, str], str] | None = None,
-    line_splitter: Callable[[str], list[str]] | None = None,
-) -> Iterator[StatementLine]:
-    """Backward-compatible alias for :func:`iter_statement_page_lines`."""
-    return iter_statement_page_lines(
-        pages,
-        page_text_transform=page_text_transform,
-        line_splitter=line_splitter,
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,33 +99,3 @@ def count_unmatched_transaction_lines(
         if policy.date_led.match(stripped):
             count += 1
     return count
-
-
-def unmatched_line_shapes(
-    pages: Sequence[StatementPage],
-    policy: UnmatchedRowPolicy,
-    consumed: ConsumedStatementLines,
-    *,
-    page_text_transform: Callable[[int, str], str] | None = None,
-    line_splitter: Callable[[str], list[str]] | None = None,
-    line_in_section: Callable[[StatementLine], bool] | None = None,
-    categorize: Callable[[str], str] | None = None,
-) -> Counter[str]:
-    """Shape buckets for lines that would count as unmatched (counts only)."""
-    classify = categorize or (lambda line: "date-led, unclassified")
-    shapes: Counter[str] = Counter()
-    for line_ctx in iter_statement_page_lines(
-        pages,
-        page_text_transform=page_text_transform,
-        line_splitter=line_splitter,
-    ):
-        stripped = line_ctx.stripped
-        if line_in_section is not None and not line_in_section(line_ctx):
-            continue
-        if consumed.is_consumed(line_ctx.page_index, line_ctx.line_index):
-            continue
-        if policy.ignorable_line(stripped):
-            continue
-        if policy.date_led.match(stripped):
-            shapes[classify(stripped)] += 1
-    return shapes

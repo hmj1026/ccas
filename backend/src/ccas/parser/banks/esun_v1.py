@@ -160,7 +160,10 @@ _RE_ESUN_FOREIGN_TXN_LINE = re.compile(
     r"\s+-?[\d,]+(?:\.\d+)?(?:\s+[A-Z])?\s*$",
     re.MULTILINE,
 )
-_RE_ESUN_DATE_LED_LINE = re.compile(r"^\d{1,2}/\d{1,2}(?:\s+\d{1,2}/\d{1,2}\b|\s+\S)")
+_RE_ESUN_DATE_LED_LINE = re.compile(
+    r"^\d{1,2}/\d{1,2}(?:\s+\d{1,2}/\d{1,2}\b|\s+\S)",
+    re.MULTILINE,
+)
 _ESUN_TXN_SECTION_START_MARKERS = ("消費明細", "帳單明細", "消費日")
 _ESUN_TXN_SECTION_END_MARKERS = (
     "本期消費",
@@ -194,13 +197,13 @@ def _esun_transaction_section_bounds(text: str) -> tuple[int, int]:
     return start, end
 
 
-def _line_char_bounds(text: str, line_index: int) -> tuple[int, int]:
+def _page_line_char_bounds(text: str) -> list[tuple[int, int]]:
+    bounds: list[tuple[int, int]] = []
     offset = 0
-    for index, line in enumerate(text.split("\n")):
-        if index == line_index:
-            return offset, offset + len(line)
+    for line in text.split("\n"):
+        bounds.append((offset, offset + len(line)))
         offset += len(line) + 1
-    return len(text), len(text)
+    return bounds
 
 
 # Text line-based transactions:
@@ -530,12 +533,14 @@ def _extract_transactions_text(
     consumed = ConsumedStatementLines()
     page_texts = [page.text() or "" for page in pages]
     section_bounds = [_esun_transaction_section_bounds(text) for text in page_texts]
+    page_line_bounds = [_page_line_char_bounds(text) for text in page_texts]
 
     def _esun_line_in_section(line_ctx: StatementLine) -> bool:
         start, end = section_bounds[line_ctx.page_index]
-        line_start, line_end = _line_char_bounds(
-            page_texts[line_ctx.page_index], line_ctx.line_index
-        )
+        bounds = page_line_bounds[line_ctx.page_index]
+        if line_ctx.line_index >= len(bounds):
+            return False
+        line_start, line_end = bounds[line_ctx.line_index]
         return line_start >= start and line_end <= end
 
     for page_index, page in enumerate(pages):
@@ -543,8 +548,8 @@ def _extract_transactions_text(
         page_spans: list[tuple[int, int]] = []
         for match in _RE_ESUN_TXN_LINE.finditer(text):
             item = _parse_esun_real_transaction(match, billing_year, billing_month_num)
-            consumed.consume_text_span(page_index, text, *match.span())
             if item is not None:
+                consumed.consume_text_span(page_index, text, *match.span())
                 items.append(item)
                 page_spans.append(match.span())
         # Single-date rows (refunds, payments) — skip text already captured
@@ -555,14 +560,13 @@ def _extract_transactions_text(
             item = _parse_esun_single_date_transaction(
                 match, billing_year, billing_month_num
             )
-            consumed.consume_text_span(page_index, text, *match.span())
             if item is not None:
+                consumed.consume_text_span(page_index, text, *match.span())
                 items.append(item)
                 page_spans.append(match.span())
         for match in _RE_ESUN_FOREIGN_TXN_LINE.finditer(text):
             if any(s <= match.start() < e for s, e in page_spans):
                 continue
-            consumed.consume_text_span(page_index, text, *match.span())
             currency = match.group(1)
             skipped_foreign_counts[currency] = (
                 skipped_foreign_counts.get(currency, 0) + 1

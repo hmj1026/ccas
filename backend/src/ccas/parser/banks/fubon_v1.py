@@ -140,10 +140,7 @@ _RE_FUBON_TRANSACTION_LINE = re.compile(
 )
 _RE_FUBON_DATED_ROW_PREFIX = re.compile(r"^\d{2,3}/\d{1,2}/\d{1,2}\b")
 _RE_FUBON_CARD_HEADER_LINE = re.compile(r"^末[４4]碼(\d{4})")
-_FUBON_UNMATCHED_ROW_POLICY = UnmatchedRowPolicy(
-    date_led=_RE_FUBON_DATED_ROW_PREFIX,
-    ignorable_line=lambda line: _RE_FUBON_CARD_HEADER_LINE.match(line) is not None,
-)
+_FUBON_UNMATCHED_ROW_POLICY = UnmatchedRowPolicy(date_led=_RE_FUBON_DATED_ROW_PREFIX)
 
 _ROW_LAYOUT = RowLayout(
     header_requirements=(("交易日", "金額"),),
@@ -320,7 +317,8 @@ def _extract_transactions_text(
     items: list[TransactionItem] = []
     current_card: str | None = None
     consumed = ConsumedStatementLines()
-    for line_ctx in iter_statement_page_lines(pages):
+    line_splitter = str.splitlines
+    for line_ctx in iter_statement_page_lines(pages, line_splitter=line_splitter):
         line = line_ctx.text
         page_index = line_ctx.page_index + 1
         line_index = line_ctx.line_index + 1
@@ -331,7 +329,6 @@ def _extract_transactions_text(
             continue
         txn_match = _RE_FUBON_TRANSACTION_LINE.match(line.strip())
         if txn_match:
-            consumed.consume(line_ctx.page_index, line_ctx.line_index)
             item = _parse_fubon_text_transaction(
                 txn_match,
                 billing_year,
@@ -341,10 +338,14 @@ def _extract_transactions_text(
                 line_index=line_index,
             )
             if item is not None:
+                consumed.consume(line_ctx.page_index, line_ctx.line_index)
                 items.append(item)
 
     unmatched = count_unmatched_transaction_lines(
-        pages, _FUBON_UNMATCHED_ROW_POLICY, consumed
+        pages,
+        _FUBON_UNMATCHED_ROW_POLICY,
+        consumed,
+        line_splitter=line_splitter,
     )
     if items:
         return ExtractedTransactionRows.from_rows(items, unmatched_row_count=unmatched)
