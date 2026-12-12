@@ -18,8 +18,10 @@ from ccas.parser.banks.ctbc.merchant_bitmap import (
     DashResolution,
     find_isolated_bars,
     resolve_dashes,
+    trim_extra_trailing_latin,
 )
 from ccas.parser.banks.ctbc_v1 import CtbcV1Parser
+from ccas.parser.ocr import OcrBox
 from ccas.parser.result import ParseResult
 
 from .conftest import CTBC_ROC_FIRST_PAGE_TEXT, make_mock_page, make_statement_pages
@@ -302,3 +304,127 @@ class TestDashRuleInParse:
             result = _parse(page)
 
         assert result.transactions[0].merchant == "甲一乙"
+
+
+def _latin_row(letters: int) -> Image.Image:
+    """A 20 px glyph block followed by ``letters`` 8 px blobs, 4 px apart."""
+    image = Image.new("L", (24 + 12 * letters + 2, 36), 255)
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((2, 5, 21, 24), fill=0)
+    for index in range(letters):
+        x = 26 + 12 * index
+        draw.rectangle((x, 10, x + 7, 24), fill=0)
+    return image
+
+
+def _latin_boxes(text_letters: str, *, offset: int = 0) -> list[OcrBox]:
+    """Boxes for one glyph and the given letters, one 8 px box per blob slot."""
+    boxes = [OcrBox("甲", 2 + offset, 22 + offset)]
+    for index, char in enumerate(text_letters):
+        x = 26 + 12 * index + offset
+        boxes.append(OcrBox(char, x, x + 8))
+    return boxes
+
+
+class TestTrailingLatinLetter:
+    def test_one_letter_more_than_the_blobs_drops_the_last_letter(self):
+        image = _latin_row(2)
+        boxes = _latin_boxes("ABC")
+        boxes[-1] = OcrBox("C", 36, image.width - 1)  # overlaps the second blob
+
+        assert trim_extra_trailing_latin("甲ABC", boxes, image) == "甲AB"
+
+    def test_letters_matching_the_blobs_are_kept(self):
+        image = _latin_row(3)
+
+        assert trim_extra_trailing_latin("甲ABC", _latin_boxes("ABC"), image) == "甲ABC"
+
+    def test_a_space_before_the_dropped_letter_goes_with_it(self):
+        image = _latin_row(2)
+        boxes = _latin_boxes("AB") + [OcrBox("C", 38, image.width - 1)]
+
+        assert trim_extra_trailing_latin("甲AB C", boxes, image) == "甲AB"
+
+    def test_two_letters_more_than_the_blobs_is_left_alone(self):
+        image = _latin_row(1)
+        boxes = _latin_boxes("A") + [OcrBox("B", 26, 34), OcrBox("C", 28, 34)]
+
+        assert trim_extra_trailing_latin("甲ABC", boxes, image) == "甲ABC"
+
+    def test_boxes_that_disagree_with_the_text_are_left_alone(self):
+        image = _latin_row(2)
+
+        assert trim_extra_trailing_latin("甲ABC", _latin_boxes("AB"), image) == "甲ABC"
+
+    def test_text_without_a_trailing_latin_run_after_other_script_is_untouched(self):
+        image = _latin_row(2)
+
+        assert trim_extra_trailing_latin("ABC", _latin_boxes("ABC"), image) == "ABC"
+        assert trim_extra_trailing_latin("甲乙", _latin_boxes(""), image) == "甲乙"
+
+    def test_misplaced_letter_box_does_not_hide_a_printed_letter(self):
+        # Tesseract stacked the first two letter boxes on the second blob, so
+        # the boxes cover two blobs; the ink after the glyph still shows three.
+        image = _latin_row(3)
+        boxes = [
+            OcrBox("甲", 2, 22),
+            OcrBox("A", 38, 39),
+            OcrBox("B", 38, 46),
+            OcrBox("C", 50, 58),
+        ]
+
+        assert trim_extra_trailing_latin("甲ABC", boxes, image) == "甲ABC"
+
+    def test_glyph_box_ending_inside_ink_is_left_alone(self):
+        image = _latin_row(2)
+        boxes = [OcrBox("甲", 2, 28)] + _latin_boxes("ABC")[1:]
+        boxes[-1] = OcrBox("C", 36, image.width - 1)
+
+        assert trim_extra_trailing_latin("甲ABC", boxes, image) == "甲ABC"
+
+    def test_no_boxes_is_left_alone(self):
+        assert trim_extra_trailing_latin("甲ABC", [], _latin_row(2)) == "甲ABC"
+
+
+class TestTrailingLatinInParse:
+    def test_bitmap_reading_loses_a_letter_the_bitmap_does_not_have(self):
+        bitmap = _latin_row(2)
+        page = _page_with_bitmaps(bitmap)
+        # Boxes are in the coordinates of the bordered image tesseract read.
+        boxes = _latin_boxes("AB", offset=10) + [OcrBox("C", 46, bitmap.width + 9)]
+
+        with (
+            _fake_ocr(lambda image: "甲ABC"),
+            patch(
+                "ccas.parser.banks.ctbc_v1.extract_boxes_from_image",
+                return_value=boxes,
+            ) as box_reader,
+        ):
+            result = _parse(page)
+
+        assert result.transactions[0].merchant == "甲AB"
+        (call,) = box_reader.call_args_list
+        assert call.args[0].size == (bitmap.width + 20, bitmap.height + 20)
+
+    def test_render_reading_is_not_checked(self):
+        page = _page_with_bitmaps(None)
+
+        with (
+            _fake_ocr(lambda image: "甲ABC"),
+            patch("ccas.parser.banks.ctbc_v1.extract_boxes_from_image") as box_reader,
+        ):
+            result = _parse(page)
+
+        assert result.transactions[0].merchant == "甲ABC"
+        box_reader.assert_not_called()
+
+    def test_reading_without_a_trailing_latin_run_reads_no_boxes(self):
+        page = _page_with_bitmaps(_latin_row(2))
+
+        with (
+            _fake_ocr(lambda image: "甲乙"),
+            patch("ccas.parser.banks.ctbc_v1.extract_boxes_from_image") as box_reader,
+        ):
+            _parse(page)
+
+        box_reader.assert_not_called()

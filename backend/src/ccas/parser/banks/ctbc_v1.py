@@ -17,7 +17,11 @@ from typing import TYPE_CHECKING, Any
 
 from PIL import Image, ImageOps
 
-from ccas.parser.banks.ctbc.merchant_bitmap import resolve_dashes
+from ccas.parser.banks.ctbc.merchant_bitmap import (
+    has_trailing_latin_run,
+    resolve_dashes,
+    trim_extra_trailing_latin,
+)
 from ccas.parser.banks.ctbc.ocr_postprocess import normalize_ocr_merchant
 from ccas.parser.base import BankParser
 from ccas.parser.bill_summary import (
@@ -33,7 +37,11 @@ from ccas.parser.dates import (
     parse_labelled_closing_date,
     parse_slash_date,
 )
-from ccas.parser.ocr import extract_text_from_image, is_ocr_available
+from ccas.parser.ocr import (
+    extract_boxes_from_image,
+    extract_text_from_image,
+    is_ocr_available,
+)
 from ccas.parser.pages import StatementPage, StatementPages, image_mask_bitmap
 from ccas.parser.refund_utils import (
     is_refund_merchant,
@@ -705,9 +713,12 @@ def _read_merchant_image(
     text = readings.get(key)
     if text is None:
         padded = ImageOps.expand(bitmap, border=_BITMAP_OCR_BORDER_PX, fill=255)
-        text = extract_text_from_image(padded) or extract_text_from_image(bitmap)
-        if text:
-            text = _correct_from_bitmap(text, bitmap, image)
+        text = ""
+        for read_image in (padded, bitmap):
+            text = extract_text_from_image(read_image)
+            if text:
+                text = _correct_from_bitmap(text, bitmap, read_image, image)
+                break
         readings[key] = text
     if text:
         return text
@@ -722,8 +733,17 @@ def _read_merchant_image(
     return _ocr_merchant_image(page, image)
 
 
-def _correct_from_bitmap(text: str, bitmap: Image.Image, image: dict[str, Any]) -> str:
-    """Apply the corrections that the bitmap itself decides."""
+def _correct_from_bitmap(
+    text: str,
+    bitmap: Image.Image,
+    read_image: Image.Image,
+    image: dict[str, Any],
+) -> str:
+    """Apply the corrections that the bitmap itself decides.
+
+    ``read_image`` is the image the text was read from (bordered or not), so
+    tesseract's character boxes line up with its pixels.
+    """
     dashes = resolve_dashes(text, bitmap)
     if dashes.ambiguous:
         logger.debug(
@@ -731,7 +751,11 @@ def _correct_from_bitmap(text: str, bitmap: Image.Image, image: dict[str, Any]) 
             float(image["x0"]),
             float(image["top"]),
         )
-    return dashes.text
+    text = dashes.text
+    if has_trailing_latin_run(text):
+        boxes = extract_boxes_from_image(read_image)
+        text = trim_extra_trailing_latin(text, boxes, read_image)
+    return text
 
 
 def _ocr_merchant_image(

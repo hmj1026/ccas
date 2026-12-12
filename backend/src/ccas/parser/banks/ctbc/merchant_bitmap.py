@@ -10,9 +10,12 @@ text unchanged whenever the bitmap does not settle the question.
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from PIL import Image
+
+from ccas.parser.ocr import OcrBox
 
 _INK_THRESHOLD = 128
 
@@ -35,6 +38,12 @@ _FULLWIDTH_DASH = "－"
 # Characters tesseract emits for a horizontal bar; each must map to one bar.
 _BAR_TOKENS = frozenset({_YI, "-", _FULLWIDTH_DASH})
 _ASCII_ALNUM = re.compile(r"[A-Za-z0-9]")
+
+# A run of Latin letters (spaces allowed inside) ending the text, after a
+# character of another script.
+_TRAILING_LATIN = re.compile(r"(?<=[^A-Za-z ])([A-Za-z][A-Za-z ]*)\s*$")
+_LATIN_LETTER = re.compile(r"[A-Za-z]")
+_BLOB_MAX_INNER_GAP = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +120,67 @@ def _between_ascii(text: str, index: int) -> bool:
         and _ASCII_ALNUM.match(text[index - 1]) is not None
         and _ASCII_ALNUM.match(text[index + 1]) is not None
     )
+
+
+def has_trailing_latin_run(text: str) -> bool:
+    """True when ``text`` ends in Latin letters that follow another script."""
+    return _TRAILING_LATIN.search(text) is not None
+
+
+def _ink_column_groups(bitmap: Image.Image, x0: int, x1: int) -> int:
+    """Count ink blobs between columns x0 and x1 (inclusive) by column projection.
+
+    Groups separated by a single blank column are merged: the bitmap font
+    leaves 1 px gaps inside some letters, never between two letters.
+    """
+    columns = _ink_rows_by_column(bitmap)
+    groups: list[list[int]] = []
+    for x in range(max(0, x0), min(len(columns), x1 + 1)):
+        if not columns[x]:
+            continue
+        if groups and x - groups[-1][1] <= _BLOB_MAX_INNER_GAP + 1:
+            groups[-1][1] = x
+        else:
+            groups.append([x, x])
+    return len(groups)
+
+
+def trim_extra_trailing_latin(
+    text: str, boxes: Sequence[OcrBox], image: Image.Image
+) -> str:
+    """Drop one trailing Latin letter that the bitmap does not contain.
+
+    Tesseract sometimes emits one more trailing Latin letter than is printed.
+    ``boxes`` are tesseract's character boxes for ``image``, the image the
+    text was read from. The last letter is dropped only when the text's
+    trailing letters match the trailing letter boxes one for one and the ink
+    under those boxes forms exactly one blob fewer; in every other case the
+    text is returned unchanged.
+    """
+    match = _TRAILING_LATIN.search(text)
+    if match is None:
+        return text
+    letters = [char for char in match.group(1) if char != " "]
+    split = len(boxes)
+    while split > 0 and _LATIN_LETTER.fullmatch(boxes[split - 1].char) is not None:
+        split -= 1
+    trailing = boxes[split:]
+    if split == 0 or [box.char for box in trailing] != letters:
+        return text
+    expected = len(trailing) - 1
+    under_boxes = _ink_column_groups(
+        image, min(box.x0 for box in trailing), max(box.x1 for box in trailing)
+    )
+    # Tesseract can stack two letter boxes on one blob, so also count every
+    # blob right of the preceding glyph, provided its box ends on blank paper.
+    boundary = boxes[split - 1].x1 + 1
+    columns = _ink_rows_by_column(image)
+    if boundary >= len(columns) or columns[boundary]:
+        return text
+    after_glyph = _ink_column_groups(image, boundary, len(columns) - 1)
+    if under_boxes != expected or after_glyph != expected:
+        return text
+    return text[: match.start(1)] + match.group(1).rstrip()[:-1].rstrip()
 
 
 def resolve_dashes(text: str, bitmap: Image.Image) -> DashResolution:
