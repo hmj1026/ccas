@@ -14,7 +14,7 @@
 cd ~/ccas    # 你 docker-compose.yml 所在的目錄
 
 # 1) 修改 .env 的版本
-sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.17.0/' .env
+sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.18.0/' .env
 
 # 2) 拉新 image 並重啟
 docker compose -f docker-compose.yml pull
@@ -79,7 +79,7 @@ if uv run --directory backend --no-sync supervisorctl \
 fi
 
 git fetch --tags
-git checkout v0.17.0    # 改成目標 tag
+git checkout v0.18.0    # 改成目標 tag
 
 cd backend
 uv sync --frozen --extra supervisor
@@ -112,7 +112,7 @@ cd ..
 [`non-docker-agent-host.md`](non-docker-agent-host.md) 與
 [`non-docker-host-services.md`](non-docker-host-services.md)。
 `host-services.sh` 不會跑 alembic；有 schema 變更時先在 `backend/` 執行
-`uv run alembic upgrade head`。v0.17.0 含資料庫 schema 變更（`transactions.kind` 與 `bill_foreign_balances` 表）；v0.15.0 含資料庫 schema 變更（`bills` 表新增可空的 `min_payment` 與 `closing_date`）；v0.16.0、v0.15.3、v0.15.2、v0.15.1 與 v0.14.1 無 schema 變更。自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表；v0.15.0 新增帳單繳款摘要欄位）。
+`uv run alembic upgrade head`。v0.18.0 含資料庫 schema 變更（`bills.due_date` 可空、`merchant_corrections` 表、`transactions.parsed_merchant` 與補回的 `updated_at` trigger）；v0.17.0 含資料庫 schema 變更（`transactions.kind` 與 `bill_foreign_balances` 表）；v0.15.0 含資料庫 schema 變更（`bills` 表新增可空的 `min_payment` 與 `closing_date`）；v0.16.0、v0.15.3、v0.15.2、v0.15.1 與 v0.14.1 無 schema 變更。自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表；v0.15.0 新增帳單繳款摘要欄位）。
 
 升級後**不必**重跑 seed 命令，但重跑無害：已初始化的資料庫升級時沿用既有資料；只有
 全新資料庫（migration 後資料表為空）必須執行一次 `./scripts/host-services.sh bootstrap`。
@@ -134,6 +134,37 @@ CCAS 採 [SemVer](https://semver.org/)：
 | Major（`v0.x.x` → `v1.0.0`） | 可能 breaking change；release notes 會明示 | 升級前**閱讀 release notes**、備份 |
 
 每次 release 的詳細 changelog 見 [GitHub Releases](https://github.com/<owner>/ccas/releases)。
+
+---
+
+## v0.18.0（Minor）— 2026-12-12 — 商家名稱更正、無需繳款帳單、中信商家名稱與 force 重解析保留手動編輯
+
+**適用對象**：v0.17.0 升級至 v0.18.0。**含資料庫 schema 變更**；Docker 會在 backend 啟動時跑 alembic，非 Docker 須在 `backend/` 執行 `uv run alembic upgrade head`。升級前請**備份** `${CCAS_DATA_LOCATION}`（含 `master.key`）。建議所有 v0.17.0 部署升級。
+
+**升級後建議**：既有中信帳單需 force 重解析才會取得新的商家名稱讀法（#274）。本版起 force 重解析會保留交易的手動編輯（#279），可放心執行。
+
+**資料庫（#273、#275、#277）**：
+- `bills.due_date` 改為可空，供銀行標示「無需繳款」的帳單使用。
+- 新增 `merchant_corrections` 表與 `transactions.parsed_merchant` 欄位。
+- 補回先前重建資料表時遺失的 `transactions`／`budgets` `updated_at` trigger 與 `budget_alerts` 索引排序。
+
+**商家名稱更正（#275）**：
+- 設定頁新增「商家名稱更正」：把某銀行的一段解析商家文字指定為正確的商家名稱，既有交易立即更新，之後每次解析（含 force 重解析）自動套用；分類判定、商家排行與 Agent 讀到的都是更正後的名稱。
+
+**無需繳款帳單（#273）**：
+- 銀行標示無需繳款的帳單不再解析失敗：沒有到期日，建立時即為已繳，不進未繳清單也不發繳款提醒。
+
+**Parser（#255–#258、#267、#268、#270、#274）**：
+- 中信：商家名稱改讀帳單內嵌的點陣圖文字，修正殘字與誤認。
+- 富邦：保留「自動扣繳」繳款列。永豐：以金額欄標題保護 TWD 交易，略過的外幣列列為待審原因。
+- 帳單摘要抽取、候選品質判定與零餘額帳單改為共用路徑；未對應的交易列會計數並列為待審原因；單一 parser 失敗不再中止後續 parser。
+
+**force 重解析（#279）**：
+- 交易的手動分類覆寫、備註、標籤與商家別名在 force 重解析後寫回同一筆交易（以交易日與金額對應）；對不到的編輯不保留並記錄警告。
+- 已標為已繳的帳單在應繳總額與到期日都沒變時維持已繳。
+
+**工具與測試（#266、#269、#271、#272）**：
+- `scripts/parse_snapshot.py` 改經 rules 候選判定；pre-push 在工具變更時執行 shell 測試；測試不得因缺環境而略過。
 
 ---
 
