@@ -61,6 +61,14 @@ TBD - created by archiving change ctbc-parser-v1. Update Purpose after archive.
 - **WHEN** 加白邊與未加邊的點陣圖讀法皆為空
 - **THEN** 該列 SHALL 改用頁面渲染裁切的 OCR 結果，與未讀點陣圖時相同
 
+#### Scenario: 依點陣圖橫槓長度區分全形破折號與「一」
+- **WHEN** 點陣圖讀法含「一」，且點陣圖中孤立橫槓的數量與文字中橫槓類字元（`一`、`-`、`－`）數量相同
+- **THEN** 依序對應後，畫成短槓的「一」SHALL 改為 `－`（U+FF0D），畫成長槓者 SHALL 保留；前後皆為 ASCII 英數字的「一」SHALL 留給 hyphen 正規化
+
+#### Scenario: 橫槓幾何無法判定時保留原文
+- **WHEN** 橫槓黏到鄰近字形、長度不屬於任一已知字形，或數量與文字不符，或該列文字來自頁面渲染
+- **THEN** 商戶名稱 SHALL 不因橫槓規則改變
+
 #### Scenario: 成功提取交易明細
 - **WHEN** 解析一份含有 N 筆交易的 CTBC 帳單
 - **THEN** `ParseResult.transactions` SHALL 包含 N 筆 `TransactionItem`，每筆包含：

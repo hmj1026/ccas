@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 from PIL import Image, ImageOps
 
+from ccas.parser.banks.ctbc.merchant_bitmap import resolve_dashes
 from ccas.parser.banks.ctbc.ocr_postprocess import normalize_ocr_merchant
 from ccas.parser.base import BankParser
 from ccas.parser.bill_summary import (
@@ -705,6 +706,8 @@ def _read_merchant_image(
     if text is None:
         padded = ImageOps.expand(bitmap, border=_BITMAP_OCR_BORDER_PX, fill=255)
         text = extract_text_from_image(padded) or extract_text_from_image(bitmap)
+        if text:
+            text = _correct_from_bitmap(text, bitmap, image)
         readings[key] = text
     if text:
         return text
@@ -717,6 +720,18 @@ def _read_merchant_image(
         float(image["top"]),
     )
     return _ocr_merchant_image(page, image)
+
+
+def _correct_from_bitmap(text: str, bitmap: Image.Image, image: dict[str, Any]) -> str:
+    """Apply the corrections that the bitmap itself decides."""
+    dashes = resolve_dashes(text, bitmap)
+    if dashes.ambiguous:
+        logger.debug(
+            "CTBC merchant dash left unresolved: x=%.0f y=%.0f",
+            float(image["x0"]),
+            float(image["top"]),
+        )
+    return dashes.text
 
 
 def _ocr_merchant_image(

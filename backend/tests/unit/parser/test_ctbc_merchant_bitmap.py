@@ -14,6 +14,11 @@ from unittest.mock import MagicMock, patch
 
 from PIL import Image, ImageChops, ImageDraw
 
+from ccas.parser.banks.ctbc.merchant_bitmap import (
+    DashResolution,
+    find_isolated_bars,
+    resolve_dashes,
+)
 from ccas.parser.banks.ctbc_v1 import CtbcV1Parser
 from ccas.parser.result import ParseResult
 
@@ -202,3 +207,98 @@ class TestEmbeddedBitmapRecognition:
 
         assert result.transactions[0].merchant == _PLACEHOLDER
         ocr.assert_not_called()
+
+
+# Bar geometry of the CTBC bitmap font at its native size, as measured on the
+# local statements: the full-width dash is 24 x 3 px, the numeral 一 30 x 2 px.
+_PARTS = {
+    "glyph": (20, 5, 20),  # width, top row, height: stands in for any glyph
+    "dash": (24, 14, 3),
+    "yi": (30, 14, 2),
+    "long": (34, 14, 2),  # a bar of neither length
+}
+
+
+def _glyph_row(*parts: str, gap: int = 6) -> Image.Image:
+    """Lay out parts left to right; "+" before a part glues it to the previous one."""
+    image = Image.new("L", (400, 36), 255)
+    draw = ImageDraw.Draw(image)
+    x = 2
+    for part in parts:
+        glued = part.startswith("+")
+        name = part.lstrip("+")
+        width, top, height = _PARTS[name]
+        if not glued and x > 2:
+            x += gap
+        draw.rectangle((x, top, x + width - 1, top + height - 1), fill=0)
+        x += width
+    return image.crop((0, 0, x + 2, 36))
+
+
+class TestDashGeometry:
+    def test_short_bar_between_glyphs_is_a_full_width_dash(self):
+        bitmap = _glyph_row("glyph", "dash", "glyph")
+
+        resolution = resolve_dashes("甲一乙", bitmap)
+
+        assert resolution == DashResolution("甲－乙", ambiguous=False)
+
+    def test_long_bar_stays_the_numeral_one(self):
+        bitmap = _glyph_row("glyph", "yi", "glyph")
+
+        assert resolve_dashes("甲一乙", bitmap) == DashResolution("甲一乙", False)
+
+    def test_each_bar_decides_its_own_token_in_order(self):
+        bitmap = _glyph_row("glyph", "yi", "glyph", "dash", "glyph")
+
+        assert resolve_dashes("統一店一號", bitmap).text == "統一店－號"
+
+    def test_bar_touching_a_glyph_leaves_the_text_ambiguous(self):
+        bitmap = _glyph_row("glyph", "+dash", "glyph")
+
+        assert resolve_dashes("甲一乙", bitmap) == DashResolution("甲一乙", True)
+
+    def test_token_and_bar_counts_that_differ_are_ambiguous(self):
+        bitmap = _glyph_row("glyph", "dash", "glyph", "dash", "glyph")
+
+        assert resolve_dashes("甲一乙丙", bitmap) == DashResolution("甲一乙丙", True)
+
+    def test_bar_of_neither_length_is_not_counted(self):
+        bitmap = _glyph_row("glyph", "long", "glyph")
+
+        assert resolve_dashes("甲一乙", bitmap) == DashResolution("甲一乙", True)
+
+    def test_numeral_between_ascii_is_left_to_the_hyphen_rule(self):
+        bitmap = _glyph_row("glyph", "dash", "glyph")
+
+        assert resolve_dashes("A一B", bitmap) == DashResolution("A一B", False)
+
+    def test_text_without_the_numeral_is_untouched(self):
+        bitmap = _glyph_row("glyph", "dash", "glyph")
+
+        assert resolve_dashes("甲乙", bitmap) == DashResolution("甲乙", False)
+
+    def test_bars_are_found_with_length_and_thickness(self):
+        bitmap = _glyph_row("glyph", "dash", "glyph", "yi")
+
+        bars = find_isolated_bars(bitmap)
+
+        assert [(bar.length, bar.thickness) for bar in bars] == [(24, 3), (30, 2)]
+
+
+class TestDashRuleInParse:
+    def test_bitmap_reading_gets_the_dash_its_bar_shows(self):
+        page = _page_with_bitmaps(_glyph_row("glyph", "dash", "glyph"))
+
+        with _fake_ocr(lambda image: "甲一乙"):
+            result = _parse(page)
+
+        assert result.transactions[0].merchant == "甲－乙"
+
+    def test_render_reading_without_a_bitmap_is_unchanged(self):
+        page = _page_with_bitmaps(None)
+
+        with _fake_ocr(lambda image: "甲一乙"):
+            result = _parse(page)
+
+        assert result.transactions[0].merchant == "甲一乙"
