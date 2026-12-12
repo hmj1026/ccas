@@ -37,6 +37,17 @@ TBD - created by archiving change foundation-setup. Update Purpose after archive
 - **WHEN** 建立一筆具有有效 `bill_id` 的 `Transaction`
 - **THEN** `created_at` 會自動設定為 timezone-aware UTC datetime
 
+#### ADDED Scenario: 套用商家名稱更正的交易保留解析商家文字
+- **WHEN** 一筆 `Transaction` 的 `merchant` 由商家名稱更正改寫（見 `merchant-corrections`）
+- **THEN** nullable 欄位 `parsed_merchant` SHALL 保存解析商家文字；未套用更正的交易 `parsed_merchant` SHALL 為 NULL
+
+### Requirement: 商家名稱更正資料表模型
+系統 SHALL 定義 SQLAlchemy ORM model `MerchantCorrection`（資料表 `merchant_corrections`），欄位包含：`id`（INTEGER, PK）、`bank_code`（TEXT, not null，與 `bills.bank_code` 相同的純文字，不建外鍵）、`parsed_text`（TEXT, not null）、`corrected_text`（TEXT, not null）、`created_at`、`updated_at`；唯一約束 `uq_merchant_corrections_bank_parsed_text(bank_code, parsed_text)` 與 CHECK `parsed_text <> corrected_text`。
+
+#### Scenario: 同銀行同解析商家文字只能有一筆更正
+- **WHEN** 已存在 `bank_code="CTBC"`、`parsed_text="X"` 的更正，又插入另一筆相同 `bank_code` 與 `parsed_text`
+- **THEN** 資料庫會拋出 `IntegrityError`
+
 ### Requirement: 分類對應資料表模型
 系統 SHALL 定義一個 SQLAlchemy ORM model `Category`，欄位包含：`id`（INTEGER, PK, autoincrement）、`keyword`（TEXT, not null, unique）、`category`（TEXT, not null）。
 

@@ -9,15 +9,16 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Sequence
-from dataclasses import replace
 from datetime import date
 
-from ccas.parser.base import BankParser
 from ccas.parser.bill_summary import (
+    RE_BILLING_MONTH,
+    RE_ROC_BILLING_MONTH,
+    ExtractedTransactionRows,
     SummaryLayout,
     SummarySource,
+    TableStatementParser,
     amount,
-    extract_bill_summary,
     roc_billing_month,
     roc_date,
     select_consistent_statement_row,
@@ -36,13 +37,19 @@ from ccas.parser.refund_utils import (
     parse_optional_amount,
 )
 from ccas.parser.registry import registry
-from ccas.parser.result import ParseResult, StatementBalance, TransactionItem
+from ccas.parser.result import StatementBalance, TransactionItem
 from ccas.parser.transaction_rows import (
     RowLayout,
     TableRowColumns,
     extract_legacy_text_transactions,
-    extract_transactions_table,
 )
+from ccas.parser.unmatched_transaction_rows import (
+    ConsumedStatementLines,
+    UnmatchedRowPolicy,
+    count_unmatched_transaction_lines,
+    iter_statement_page_lines,
+)
+from ccas.shared.payment_rows import TransactionKind, classify_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -52,8 +59,6 @@ _FUBON_KEYWORDS = ("台北富邦", "信用卡")
 
 # -- Summary extraction patterns --
 
-# 帳單月份：2026年03月 or 帳單月份：2026/03
-_RE_BILLING_MONTH = re.compile(r"(\d{4})\s*[年/]\s*(\d{1,2})\s*月?\s*(?:份|月)")
 # 繳費截止日：2026/04/15 or 繳款截止日：2026-04-15 or 繳款期限 2026/04/15
 _RE_DUE_DATE = re.compile(
     r"(?:繳[費款]截止日|繳款期限)[：:]?\s*(\d{4})[/-](\d{1,2})[/-](\d{1,2})"
@@ -76,7 +81,6 @@ _ROC_OFFSET = ROC_OFFSET
 _RE_ROC_DUE_DATE = re.compile(
     r"(?:繳[費款]截止日|繳款期限)[：:]?\s*(\d{2,3})[/-](\d{1,2})[/-](\d{1,2})"
 )
-_RE_ROC_BILLING_MONTH = re.compile(r"(\d{2,3})\s*年\s*(\d{1,2})\s*月")
 
 # Tabular header format (real FUBON PDFs):
 # 帳單年月 ... 繳款截止日 ...
@@ -135,6 +139,8 @@ _RE_FUBON_TRANSACTION_LINE = re.compile(
     r"([+-]?[\d,]+)\s*$",  # signed amount
     re.MULTILINE,
 )
+_RE_FUBON_DATED_ROW_PREFIX = re.compile(r"^\d{2,3}/\d{1,2}/\d{1,2}\b")
+_FUBON_UNMATCHED_ROW_POLICY = UnmatchedRowPolicy(date_led=_RE_FUBON_DATED_ROW_PREFIX)
 
 _ROW_LAYOUT = RowLayout(
     header_requirements=(("交易日", "金額"),),
@@ -226,10 +232,17 @@ def _extract_statement_balance(
 
 
 _SUMMARY_LAYOUT = SummaryLayout(
+    statement_balance=lambda ctx: _extract_statement_balance(
+        ctx.statement.full_text, ctx.billing_month
+    ),
+    min_payment=lambda ctx: _extract_min_payment(
+        ctx.statement.full_text, ctx.total_amount
+    ),
+    closing_date=lambda ctx: _extract_closing_date(ctx.statement.full_text),
     billing_month_extractors=(
         _fubon_tabular_billing_month,
-        western_billing_month(_RE_BILLING_MONTH),
-        roc_billing_month(_RE_ROC_BILLING_MONTH),
+        western_billing_month(RE_BILLING_MONTH),
+        roc_billing_month(RE_ROC_BILLING_MONTH),
     ),
     due_date_extractors=(
         western_date(_RE_DUE_DATE),
@@ -248,7 +261,7 @@ _SUMMARY_LAYOUT = SummaryLayout(
 )
 
 
-class FubonV1Parser(BankParser):
+class FubonV1Parser(TableStatementParser):
     """台北富邦銀行信用卡帳單 v1 parser。"""
 
     bank_code = "FUBON"
@@ -270,38 +283,12 @@ class FubonV1Parser(BankParser):
             logger.debug("無法讀取帳單頁面: %s", pages.source_name, exc_info=True)
             return False
 
-    def parse(self, pages: StatementPages) -> ParseResult:
-        """Parse Taipei Fubon Bank statement PDF into structured result."""
-        source = SummarySource.from_pages(pages)
-        summary = extract_bill_summary(source, _SUMMARY_LAYOUT)
-        summary = replace(
-            summary,
-            closing_date=_extract_closing_date(source.full_text),
-            min_payment=_extract_min_payment(source.full_text, summary.total_amount),
-            statement_balance=_extract_statement_balance(
-                source.full_text, summary.billing_month
-            ),
-        )
-        billing_year = int(summary.billing_month.split("-")[0])
-        billing_month_num = int(summary.billing_month.split("-")[1])
-        transactions = extract_transactions_table(
-            pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
-        )
-        if not transactions:
-            transactions = _extract_transactions_text(
-                pages, billing_year, billing_month_num
-            )
-
-        return ParseResult(
-            bank_code=self.bank_code,
-            billing_month=summary.billing_month,
-            total_amount=summary.total_amount,
-            due_date=summary.due_date,
-            transactions=tuple(transactions),
-            closing_date=summary.closing_date,
-            min_payment=summary.min_payment,
-            statement_balance=summary.statement_balance,
-        )
+    summary_layout = _SUMMARY_LAYOUT
+    row_layout = _ROW_LAYOUT
+    transaction_logger = logger
+    text_fallback = staticmethod(
+        lambda pages, year, month: _extract_transactions_text(pages, year, month)
+    )
 
     def _identify(self, text: str) -> bool:
         """Check if first-page text contains Taipei Fubon Bank statement markers."""
@@ -318,7 +305,7 @@ def _extract_transactions_text(
     pages: Sequence[StatementPage],
     billing_year: int,
     billing_month_num: int = 0,
-) -> list[TransactionItem]:
+) -> ExtractedTransactionRows:
     """Extract transactions from text lines.
 
     Tries FUBON format (date merchant date [TWD] amount) first,
@@ -329,30 +316,44 @@ def _extract_transactions_text(
     """
     items: list[TransactionItem] = []
     current_card: str | None = None
-    for page_index, page in enumerate(pages, start=1):
-        text = page.text() or ""
-        for line_index, line in enumerate(text.splitlines(), start=1):
-            card_match = _RE_CARD_HEADER.search(line)
-            if card_match:
-                current_card = card_match.group(1)
-                continue
-            txn_match = _RE_FUBON_TRANSACTION_LINE.match(line.strip())
-            if txn_match:
-                item = _parse_fubon_text_transaction(
-                    txn_match,
-                    billing_year,
-                    billing_month_num,
-                    card_last4=current_card,
-                    page_index=page_index,
-                    line_index=line_index,
-                )
-                if item is not None:
-                    items.append(item)
+    consumed = ConsumedStatementLines()
+    line_splitter = str.splitlines
+    for line_ctx in iter_statement_page_lines(pages, line_splitter=line_splitter):
+        line = line_ctx.text
+        page_index = line_ctx.page_index + 1
+        line_index = line_ctx.line_index + 1
 
+        card_match = _RE_CARD_HEADER.search(line)
+        if card_match:
+            current_card = card_match.group(1)
+            continue
+        txn_match = _RE_FUBON_TRANSACTION_LINE.match(line.strip())
+        if txn_match:
+            item = _parse_fubon_text_transaction(
+                txn_match,
+                billing_year,
+                billing_month_num,
+                card_last4=current_card,
+                page_index=page_index,
+                line_index=line_index,
+            )
+            if item is not None:
+                consumed.consume(line_ctx.page_index, line_ctx.line_index)
+                items.append(item)
+
+    unmatched = count_unmatched_transaction_lines(
+        pages,
+        _FUBON_UNMATCHED_ROW_POLICY,
+        consumed,
+        line_splitter=line_splitter,
+    )
     if items:
-        return items
-    return extract_legacy_text_transactions(
-        pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
+        return ExtractedTransactionRows.from_rows(items, unmatched_row_count=unmatched)
+    return ExtractedTransactionRows.from_rows(
+        extract_legacy_text_transactions(
+            pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
+        ),
+        unmatched_row_count=None,
     )
 
 
@@ -380,12 +381,16 @@ def _parse_fubon_text_transaction(
         # 退款商戶（退款/退費/退貨/沖銷…）保留為負數明細，利於對帳。
         is_return_row = merchant.endswith("(退貨)")
         if amount < 0 and not is_refund_merchant(merchant) and not is_return_row:
-            logger.warning(
-                "略過未標示退款的負數列（頁次 %d，行次 %d）",
-                page_index,
-                line_index,
-            )
-            return None
+            if (
+                classify_transaction("FUBON", merchant, amount)
+                is not TransactionKind.PAYMENT
+            ):
+                logger.warning(
+                    "略過未標示退款的負數列（頁次 %d，行次 %d）",
+                    page_index,
+                    line_index,
+                )
+                return None
         if is_refund_merchant(merchant) or is_return_row:
             amount = -abs(amount)
 

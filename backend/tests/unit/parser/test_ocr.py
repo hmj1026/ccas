@@ -10,6 +10,7 @@ import pytest
 from PIL import Image
 
 from ccas.parser import ocr
+from ccas.parser.candidate_gate import Accepted, Rejected, evaluate_candidate
 from ccas.parser.pages import StatementPages
 
 pytestmark = pytest.mark.real_ocr_probe
@@ -51,6 +52,44 @@ class TestIsOcrAvailable:
         assert ocr.is_ocr_available() is True
         # shutil.which called only once due to functools.cache
         mock_which.assert_called_once()
+
+
+class TestExtractBoxesFromImage:
+    @patch("ccas.parser.ocr.is_ocr_available", return_value=True)
+    def test_returns_characters_with_left_and_right_edges(self, mock_avail):
+        img = Image.new("L", (100, 40))
+        boxes = "甲 10 5 30 35 0\nA 34 5 44 30 0\nB 46 5 56 30 0\n"
+        with patch("pytesseract.image_to_boxes", return_value=boxes) as mock_boxes:
+            result = ocr.extract_boxes_from_image(img)
+
+        assert result == [
+            ocr.OcrBox("甲", 10, 30),
+            ocr.OcrBox("A", 34, 44),
+            ocr.OcrBox("B", 46, 56),
+        ]
+        mock_boxes.assert_called_once_with(img, lang="chi_tra", config="--psm 7")
+
+    @patch("ccas.parser.ocr.is_ocr_available", return_value=False)
+    def test_returns_nothing_when_unavailable(self, mock_avail):
+        with patch("pytesseract.image_to_boxes") as mock_boxes:
+            assert ocr.extract_boxes_from_image(Image.new("L", (10, 10))) == []
+        mock_boxes.assert_not_called()
+
+    @patch("ccas.parser.ocr.is_ocr_available", return_value=True)
+    def test_failure_is_logged_and_returns_nothing(self, mock_avail, caplog):
+        with patch("pytesseract.image_to_boxes", side_effect=RuntimeError("crash")):
+            with caplog.at_level("WARNING", logger="ccas.parser.ocr"):
+                result = ocr.extract_boxes_from_image(Image.new("L", (10, 10)))
+
+        assert result == []
+        assert any("OCR 字框辨識失敗" in r.message for r in caplog.records)
+
+    @patch("ccas.parser.ocr.is_ocr_available", return_value=True)
+    def test_malformed_lines_are_skipped(self, mock_avail):
+        with patch("pytesseract.image_to_boxes", return_value="A 1 2\nB 4 0 9 9 0\n"):
+            result = ocr.extract_boxes_from_image(Image.new("L", (10, 10)))
+
+        assert result == [ocr.OcrBox("B", 4, 9)]
 
 
 class TestExtractTextFromImage:
@@ -158,6 +197,9 @@ def test_parse_ocr_text_extracts_summary_with_non_rules_confidence() -> None:
     )
 
     assert result is not None
+    verdict = evaluate_candidate(result, "ocr")
+    assert isinstance(verdict, Accepted)
+    result = verdict.candidate
     assert result.parse_method == "ocr"
     assert result.parse_confidence == 0.95
     assert result.needs_review is False
@@ -166,6 +208,10 @@ def test_parse_ocr_text_extracts_summary_with_non_rules_confidence() -> None:
 def test_parse_ocr_text_returns_low_confidence_for_missing_summary_field() -> None:
     result = ocr.parse_ocr_text("帳單月份：2026年03月\n本期應繳總額：NT$ 1,000", "CTBC")
 
+    assert result is not None
+    verdict = evaluate_candidate(result, "ocr")
+    assert isinstance(verdict, Rejected)
+    result = verdict.candidate
     assert result is not None
     assert result.parse_confidence < 0.85
     assert result.needs_review is True

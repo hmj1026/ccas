@@ -55,6 +55,19 @@ export function formatDate(iso: string): string {
   return Number.isNaN(date.getTime()) ? iso : DAY_FORMATTER.format(date)
 }
 
+/** 銀行註明無需繳款、沒有繳費截止日的帳單，在到期日位置顯示的文字。 */
+export const NO_PAYMENT_DUE_LABEL = '無需繳款'
+
+/**
+ * 格式化帳單繳費截止日；沒有截止日（無需繳款）時顯示 {@link NO_PAYMENT_DUE_LABEL}。
+ *
+ * @param iso - 後端回傳的日期字串，或無截止日時的 `null`
+ * @returns 本地化後的日期字串或「無需繳款」
+ */
+export function formatDueDate(iso: string | null): string {
+  return iso === null ? NO_PAYMENT_DUE_LABEL : formatDate(iso)
+}
+
 /**
  * 將數字金額格式化為帶幣別前綴的字串。
  * TWD 顯示 `$`，其他幣別顯示幣別代碼。

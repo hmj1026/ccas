@@ -144,7 +144,8 @@ export interface BillItem {
   readonly bank_name: string | null
   readonly billing_month: string
   readonly total_amount: number
-  readonly due_date: string
+  /** `null`：銀行註明無需繳款的帳單，沒有繳費截止日且恆為已繳。 */
+  readonly due_date: string | null
   readonly is_paid: boolean
   readonly pdf_url: string | null
   readonly created_at: string
@@ -471,6 +472,43 @@ export interface ClassificationRuleTestRequest {
 
 export interface ClassificationRuleTestResponse {
   readonly matches: boolean
+}
+
+// -- Merchant corrections（商家名稱更正，ADR-0006）--
+
+/** 一段解析商家文字、它的交易筆數與目前的更正。 */
+export interface MerchantTextItem {
+  readonly bank_code: string
+  readonly parsed_text: string
+  readonly transaction_count: number
+  readonly corrected_text: string | null
+  readonly correction_id: number | null
+}
+
+export interface MerchantCorrectionItem {
+  readonly id: number
+  readonly bank_code: string
+  readonly parsed_text: string
+  readonly corrected_text: string
+  readonly transaction_count: number
+  readonly created_at: string
+  readonly updated_at: string
+}
+
+export interface MerchantCorrectionCreateRequest {
+  readonly bank_code: string
+  readonly parsed_text: string
+  readonly corrected_text: string
+}
+
+export interface MerchantCorrectionUpdateRequest {
+  readonly corrected_text: string
+}
+
+export interface MerchantCorrectionApplyResult {
+  readonly correction: MerchantCorrectionItem
+  readonly updated_count: number
+  readonly manual_category_kept_count: number
 }
 
 // -- Setup / Onboarding (oauth-onboarding-ui §8–§11) --

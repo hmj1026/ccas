@@ -58,7 +58,7 @@ class BillRead(BaseModel):
     total_amount: int
     min_payment: int | None = None
     closing_date: date | None = None
-    due_date: date
+    due_date: date | None
     is_paid: bool
     created_at: datetime
     has_pdf: bool

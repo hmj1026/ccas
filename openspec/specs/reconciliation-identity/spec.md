@@ -5,7 +5,7 @@ TBD - created by archiving change add-agent-mcp-interface. Update Purpose after 
 ## Requirements
 ### Requirement: Bill 識別鍵為序列化時衍生字串
 
-系統 SHALL 在 MCP／CLI 回應中，為每筆 Bill 提供一個由 canonical-encoded `bank_code`、`billing_month`、以及該帳單底下全部非空 `Transaction.card_last4`（去重、排序後以 `,` 連接）組成的識別字串。若至少有一個末四碼，格式 SHALL 為 `{bank_code}:{billing_month}:{last4s}`；若全部交易皆無末四碼，格式 SHALL 為 `{bank_code}:{billing_month}:due-{due_date.isoformat()}`。此識別鍵 SHALL 不落地為資料庫欄位或唯一約束。
+系統 SHALL 在 MCP／CLI 回應中，為每筆 Bill 提供一個由 canonical-encoded `bank_code`、`billing_month`、以及該帳單底下全部非空 `Transaction.card_last4`（去重、排序後以 `,` 連接）組成的識別字串。若至少有一個末四碼，格式 SHALL 為 `{bank_code}:{billing_month}:{last4s}`；若全部交易皆無末四碼，格式 SHALL 為 `{bank_code}:{billing_month}:due-{due_date.isoformat()}`；若帳單也沒有 `due_date`（銀行註明無需繳款），格式 SHALL 為 `{bank_code}:{billing_month}:no-due`。此識別鍵 SHALL 不落地為資料庫欄位或唯一約束。
 
 #### Scenario: 單卡帳單
 
@@ -22,6 +22,11 @@ TBD - created by archiving change add-agent-mcp-interface. Update Purpose after 
 - **WHEN** 某筆 Bill 底下所有 Transaction 的 `card_last4` 皆為 `null`（例如手動建立的帳單）
 - **THEN** 該 Bill 的識別鍵 SHALL 以 `due_date` 作 fallback，格式為 `{bank_code}:{billing_month}:due-{due_date.isoformat()}`
 
+#### Scenario: 無卡資訊且沒有截止日的帳單
+
+- **WHEN** 某筆 Bill 底下所有 Transaction 的 `card_last4` 皆為 `null`，且 Bill 沒有 `due_date`（銀行註明無需繳款）
+- **THEN** 該 Bill 的識別鍵 SHALL 為 `{bank_code}:{billing_month}:no-due`
+
 ### Requirement: Transaction 識別鍵為序列化時衍生字串
 
 系統 SHALL 為每筆 Transaction 提供由 canonical-encoded 現況欄位 `bill_id`、`trans_date`、`amount`、`merchant` 組成的識別字串；欄位值中的分隔字元 SHALL 依本文件的 percent-encoding 規則逸出。當同一 Bill 內出現完全相同的四元組時，系統 SHALL 依資料庫 `id` 排序後附加序號後綴以保持唯一。
@@ -35,6 +40,11 @@ TBD - created by archiving change add-agent-mcp-interface. Update Purpose after 
 
 - **WHEN** 同一 Bill 內有兩筆 Transaction 的 `trans_date`、`amount`、`merchant` 完全相同
 - **THEN** 系統 SHALL 依 `id` 排序後為第二筆起的識別鍵附加 `#2`、`#3` 等序號後綴
+
+#### Scenario: 商家名稱更正改變識別鍵
+
+- **WHEN** 使用者建立、修改或刪除一筆商家名稱更正（見 `merchant-corrections`），使受影響交易的 `merchant` 改變
+- **THEN** 這些交易的識別鍵 SHALL 依新的 `merchant` 組成；系統 SHALL NOT 以 `parsed_merchant` 維持舊識別鍵，Agent 下次對帳看到的差異交由人工判斷
 
 ### Requirement: CCAS 與 Notion 為獨立資料庫，不自動同步
 

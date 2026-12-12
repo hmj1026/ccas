@@ -9,15 +9,18 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Sequence
-from dataclasses import replace
 from datetime import date
 from functools import partial
+from typing import TYPE_CHECKING
 
-from ccas.parser.base import BankParser, ParseError
 from ccas.parser.bill_summary import (
+    RE_BILLING_MONTH,
+    RE_ROC_BILLING_MONTH,
+    ExtractedTransactionRows,
     SummaryLayout,
     SummarySource,
-    extract_bill_summary,
+    TableStatementParser,
+    parse_statement,
     roc_billing_month,
     roc_date,
     select_consistent_statement_row,
@@ -37,7 +40,8 @@ from ccas.parser.refund_utils import (
     parse_optional_amount,
 )
 from ccas.parser.registry import registry
-from ccas.parser.result import ParseResult, StatementBalance, TransactionItem
+from ccas.parser.result import StatementBalance, TransactionItem
+from ccas.parser.skipped_foreign_quality import SkippedForeignTxnQualityMixin
 from ccas.parser.transaction_rows import (
     RowLayout,
     TableRowColumns,
@@ -45,6 +49,19 @@ from ccas.parser.transaction_rows import (
     extract_transactions_table,
     parse_integer_amount,
 )
+from ccas.parser.unmatched_transaction_rows import (
+    ConsumedStatementLines,
+    UnmatchedRowPolicy,
+    count_unmatched_transaction_lines,
+    iter_statement_page_lines,
+)
+from ccas.parser.zero_balance import (
+    ZeroBalanceEvidence,
+    raise_if_zero_balance_statement,
+)
+
+if TYPE_CHECKING:
+    from ccas.parser.result import ParseResult
 
 logger = logging.getLogger(__name__)
 
@@ -54,8 +71,6 @@ _SINOPAC_KEYWORDS = ("永豐銀行", "信用卡")
 
 # -- Summary extraction patterns --
 
-# 帳單月份：2026年03月 or 帳單月份：2026/03
-_RE_BILLING_MONTH = re.compile(r"(\d{4})\s*[年/]\s*(\d{1,2})\s*月?\s*(?:份|月)")
 # 繳費截止日：2026/04/15 or 繳款截止日 2026-04-15 (colon optional — real
 # SINOPAC PDFs omit it, e.g. "您的繳款截止日2026/03/27").
 _RE_DUE_DATE = re.compile(r"繳[費款]截止日[：:]?\s*(\d{4})[/-](\d{1,2})[/-](\d{1,2})")
@@ -83,8 +98,40 @@ _RE_SINOPAC_MIN_PAYMENT = re.compile(
     r"本期最低應繳金額[^\n]*\r?\n[ \t]*臺幣[ \t]+"
     r"([+-]?[\d,]+(?:[ \t]+[+-]?[\d,]+)*)"
 )
-# Zero-balance historical bills carry this marker and have no due date / amount.
-_ZERO_BALANCE_MARKER = "無需繳款"
+_SINOPAC_ZERO_BALANCE_MARKER = "無需繳款"
+_SINOPAC_ZERO_BALANCE_SKIP_REASON = "SINOPAC 無消費帳單無 due_date 與金額，略過"
+
+
+def _sinopac_zero_balance_evidence(
+    source: SummarySource,
+    transactions: Sequence[TransactionItem],
+    skipped_foreign: int,
+) -> ZeroBalanceEvidence | None:
+    if _SINOPAC_ZERO_BALANCE_MARKER not in source.full_text:
+        return None
+    total_amount = _sinopac_total_amount(source)
+    if total_amount is None:
+        return None
+    return ZeroBalanceEvidence(
+        currency_amounts_due=(("TWD", total_amount),),
+        transaction_count=len(transactions),
+        skipped_foreign_consumer_count=skipped_foreign,
+        all_currency_amounts_due_established=False,
+        zero_balance_marker_present=True,
+    )
+
+
+def _sinopac_raise_if_zero_balance(
+    source: SummarySource,
+    transactions: Sequence[TransactionItem],
+    skipped_foreign: int,
+) -> None:
+    evidence = _sinopac_zero_balance_evidence(source, transactions, skipped_foreign)
+    if evidence is not None:
+        raise_if_zero_balance_statement(
+            evidence, skip_reason=_SINOPAC_ZERO_BALANCE_SKIP_REASON
+        )
+
 
 # -- ROC date support --
 
@@ -92,7 +139,6 @@ _ROC_OFFSET = ROC_OFFSET
 _RE_ROC_DUE_DATE = re.compile(
     r"繳[費款]截止日[：:]\s*(\d{2,3})[/-](\d{1,2})[/-](\d{1,2})"
 )
-_RE_ROC_BILLING_MONTH = re.compile(r"(\d{2,3})\s*年\s*(\d{1,2})\s*月")
 
 # -- Transaction patterns --
 
@@ -132,7 +178,17 @@ _FOREIGN_CURRENCY_LABELS = frozenset(
 )
 _FOREIGN_SECTION_END_MARKER = "您的正卡，本期應繳金額合計"
 _TWD_SECTION_LABEL = "臺幣"
+_AMOUNT_CURRENCIES = "|".join(sorted(_FOREIGN_CURRENCY_LABELS | {_TWD_SECTION_LABEL}))
+_RE_AMOUNT_HEADER = re.compile(
+    r"^消費日\s+(?:入帳起息日\s+卡號末四碼\s+)?帳單說明\s+"
+    rf"(?P<currency>{_AMOUNT_CURRENCIES})金額(?:\s|$)"
+)
 _RE_DATED_ROW_PREFIX = re.compile(r"^\d{1,2}/\d{1,2}\s+\d{1,2}/\d{1,2}\b")
+
+
+_SINOPAC_UNMATCHED_ROW_POLICY = UnmatchedRowPolicy(
+    date_led=_RE_DATED_ROW_PREFIX,
+)
 
 # Text line-based transactions:
 # YYYY/MM/DD  YYYY/MM/DD  MERCHANT  AMOUNT  (or similar)
@@ -225,29 +281,26 @@ def _sinopac_total_amount(source: SummarySource) -> int | None:
     return int(match.group(1).replace(",", "")) if match else None
 
 
-def _sinopac_zero_balance_precheck(source: SummarySource) -> None:
-    if _ZERO_BALANCE_MARKER in source.full_text:
-        raise ParseError(
-            "zero-balance historical bill",
-            reason="SINOPAC 無消費帳單無 due_date 與金額，略過",
-        )
-
-
 _SUMMARY_LAYOUT = SummaryLayout(
+    statement_balance=lambda ctx: _extract_statement_balance(
+        ctx.statement.full_text, ctx.billing_month
+    ),
+    min_payment=lambda ctx: _extract_min_payment(ctx.statement.full_text),
+    closing_date=lambda ctx: _extract_closing_date(ctx.statement.full_text),
     billing_month_extractors=(
-        western_billing_month(_RE_BILLING_MONTH),
-        roc_billing_month(_RE_ROC_BILLING_MONTH),
+        western_billing_month(RE_BILLING_MONTH),
+        roc_billing_month(RE_ROC_BILLING_MONTH),
     ),
     due_date_extractors=(
         western_date(_RE_DUE_DATE),
         roc_date(_RE_ROC_DUE_DATE),
     ),
     total_amount_extractors=(_sinopac_total_amount,),
-    before_extract=_sinopac_zero_balance_precheck,
+    no_payment_due=lambda source: _SINOPAC_ZERO_BALANCE_MARKER in source.full_text,
 )
 
 
-class SinopacV1Parser(BankParser):
+class SinopacV1Parser(SkippedForeignTxnQualityMixin, TableStatementParser):
     """永豐銀行信用卡帳單 v1 parser。"""
 
     bank_code = "SINOPAC"
@@ -263,37 +316,39 @@ class SinopacV1Parser(BankParser):
             logger.debug("無法讀取帳單頁面: %s", pages.source_name, exc_info=True)
             return False
 
-    def parse(self, pages: StatementPages) -> ParseResult:
-        """Parse SinoPac statement PDF into structured result."""
-        source = SummarySource.from_pages(pages)
-        summary = extract_bill_summary(source, _SUMMARY_LAYOUT)
-        summary = replace(
-            summary,
-            min_payment=_extract_min_payment(source.full_text),
-            closing_date=_extract_closing_date(source.full_text),
-            statement_balance=_extract_statement_balance(
-                source.full_text, summary.billing_month
-            ),
-        )
-        billing_year = int(summary.billing_month.split("-")[0])
-        billing_month_num = int(summary.billing_month.split("-")[1])
-        transactions = extract_transactions_table(
-            pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
-        )
-        if not transactions:
-            transactions = _extract_transactions_text(
-                pages, billing_year, billing_month_num
-            )
+    summary_layout = _SUMMARY_LAYOUT
+    row_layout = _ROW_LAYOUT
+    transaction_logger = logger
+    text_fallback = staticmethod(
+        lambda pages, year, month: _extract_transactions_text(pages, year, month)
+    )
 
-        return ParseResult(
-            bank_code=self.bank_code,
-            billing_month=summary.billing_month,
-            total_amount=summary.total_amount,
-            due_date=summary.due_date,
-            transactions=tuple(transactions),
-            min_payment=summary.min_payment,
-            closing_date=summary.closing_date,
-            statement_balance=summary.statement_balance,
+    def _extract_sinopac_transactions(
+        self, pages: StatementPages, year: int, month: int
+    ) -> ExtractedTransactionRows:
+        rows = extract_transactions_table(
+            pages, year, month, self.row_layout, self.transaction_logger
+        )
+        if rows:
+            return ExtractedTransactionRows.from_rows(rows)
+        return _extract_transactions_text(pages, year, month)
+
+    def parse(self, pages: StatementPages) -> ParseResult:
+        source = SummarySource.from_pages(pages)
+
+        def extract_transactions(
+            year: int, month: int, _closing: date | None
+        ) -> ExtractedTransactionRows:
+            extracted = self._extract_sinopac_transactions(pages, year, month)
+            # Runs before the shared flow decides on a missing due date, so a
+            # 無需繳款 statement with no transactions is skipped, not failed.
+            _sinopac_raise_if_zero_balance(
+                source, extracted.rows, extracted.skipped_foreign_txn_count
+            )
+            return extracted
+
+        return parse_statement(
+            self.bank_code, source, self.summary_layout, extract_transactions
         )
 
     def _identify(self, text: str) -> bool:
@@ -311,7 +366,7 @@ def _extract_transactions_text(
     pages: Sequence[StatementPage],
     billing_year: int,
     billing_month_num: int = 0,
-) -> list[TransactionItem]:
+) -> ExtractedTransactionRows:
     """Extract transactions from text lines.
 
     Tries the real-PDF MM/DD format first (covers all production SINOPAC
@@ -323,14 +378,17 @@ def _extract_transactions_text(
     # outside the page loop, otherwise a multi-page bill that matched an earlier
     # tier on page 1 would silently skip later pages' rows.
     items: list[TransactionItem] = []
+    skipped_foreign_total = 0
 
     # Tier 1: real-PDF MM/DD format (covers all production SINOPAC bills).
     foreign_currency: str | None = None
     foreign_skipped = 0
+    consumed = ConsumedStatementLines()
 
     def _flush_foreign_warning() -> None:
-        nonlocal foreign_currency, foreign_skipped
+        nonlocal foreign_currency, foreign_skipped, skipped_foreign_total
         if foreign_currency is not None and foreign_skipped > 0:
+            skipped_foreign_total += foreign_skipped
             logger.warning(
                 "略過永豐外幣帳單區塊 (%s): 共 %d 筆交易",
                 foreign_currency,
@@ -339,38 +397,54 @@ def _extract_transactions_text(
         foreign_currency = None
         foreign_skipped = 0
 
-    for page in pages:
-        text = page.text() or ""
-        for line in text.splitlines():
-            stripped = line.strip()
-            if stripped in _FOREIGN_CURRENCY_LABELS:
+    line_splitter = str.splitlines
+    for line_ctx in iter_statement_page_lines(pages, line_splitter=line_splitter):
+        page_index = line_ctx.page_index
+        line_index = line_ctx.line_index
+        line = line_ctx.text
+        stripped = line_ctx.stripped
+        header = _RE_AMOUNT_HEADER.match(stripped)
+        label = header["currency"] if header else stripped
+        if label in _FOREIGN_CURRENCY_LABELS:
+            if label != foreign_currency:
                 _flush_foreign_warning()
-                foreign_currency = stripped
-                continue
-            if (
-                stripped == _TWD_SECTION_LABEL
-                or _FOREIGN_SECTION_END_MARKER in stripped
-            ):
-                _flush_foreign_warning()
-                continue
-            if foreign_currency is not None:
-                if _RE_DATED_ROW_PREFIX.match(stripped):
-                    foreign_skipped += 1
-                continue
+                foreign_currency = label
+            continue
+        if label == _TWD_SECTION_LABEL or _FOREIGN_SECTION_END_MARKER in stripped:
+            _flush_foreign_warning()
+            continue
+        if foreign_currency is not None:
+            if _RE_DATED_ROW_PREFIX.match(stripped):
+                foreign_skipped += 1
+                consumed.consume(page_index, line_index)
+            continue
 
-            match = _RE_SINOPAC_REAL_TXN.match(line)
-            if match is not None:
-                item = _parse_real_text_transaction(
-                    match, billing_year, billing_month_num
-                )
-                if item is not None:
-                    items.append(item)
-        _flush_foreign_warning()
+        match = _RE_SINOPAC_REAL_TXN.match(line)
+        if match is not None:
+            item = _parse_real_text_transaction(match, billing_year, billing_month_num)
+            if item is not None:
+                consumed.consume(page_index, line_index)
+                items.append(item)
+    _flush_foreign_warning()
 
+    unmatched = count_unmatched_transaction_lines(
+        pages,
+        _SINOPAC_UNMATCHED_ROW_POLICY,
+        consumed,
+        line_splitter=line_splitter,
+    )
     if items:
-        return items
-    return extract_legacy_text_transactions(
-        pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
+        return ExtractedTransactionRows.from_rows(
+            items,
+            unmatched_row_count=unmatched,
+            skipped_foreign_txn_count=skipped_foreign_total,
+        )
+    return ExtractedTransactionRows.from_rows(
+        extract_legacy_text_transactions(
+            pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
+        ),
+        unmatched_row_count=None,
+        skipped_foreign_txn_count=skipped_foreign_total,
     )
 
 

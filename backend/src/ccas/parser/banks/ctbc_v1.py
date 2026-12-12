@@ -12,18 +12,24 @@ import logging
 import math
 import re
 from collections.abc import Sequence
-from dataclasses import replace
 from datetime import date, timedelta
+from typing import TYPE_CHECKING, Any
 
-from PIL import Image
+from PIL import Image, ImageOps
 
+from ccas.parser.banks.ctbc.merchant_bitmap import (
+    has_trailing_latin_run,
+    resolve_dashes,
+    trim_extra_trailing_latin,
+)
 from ccas.parser.banks.ctbc.ocr_postprocess import normalize_ocr_merchant
 from ccas.parser.base import BankParser
 from ccas.parser.bill_summary import (
     DueDateValue,
+    ExtractedTransactionRows,
     SummaryLayout,
     SummarySource,
-    extract_bill_summary,
+    parse_statement,
     select_consistent_statement_row,
 )
 from ccas.parser.dates import (
@@ -31,8 +37,12 @@ from ccas.parser.dates import (
     parse_labelled_closing_date,
     parse_slash_date,
 )
-from ccas.parser.ocr import extract_text_from_image, is_ocr_available
-from ccas.parser.pages import StatementPage, StatementPages
+from ccas.parser.ocr import (
+    extract_boxes_from_image,
+    extract_text_from_image,
+    is_ocr_available,
+)
+from ccas.parser.pages import StatementPage, StatementPages, image_mask_bitmap
 from ccas.parser.refund_utils import (
     is_refund_merchant,
     parse_amount_cell,
@@ -40,7 +50,6 @@ from ccas.parser.refund_utils import (
 )
 from ccas.parser.registry import registry
 from ccas.parser.result import (
-    ParseResult,
     QualityFinding,
     StatementBalance,
     TransactionItem,
@@ -51,6 +60,14 @@ from ccas.parser.transaction_rows import (
     TableRowColumns,
     extract_transactions_table,
 )
+from ccas.parser.unmatched_transaction_rows import (
+    ConsumedStatementLines,
+    UnmatchedRowPolicy,
+    count_unmatched_transaction_lines,
+)
+
+if TYPE_CHECKING:
+    from ccas.parser.result import ParseResult
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +128,10 @@ _RE_TRANSACTION_LINE_ROC = re.compile(
 _RE_TWO_ROC_DATES_LINE = re.compile(
     r"^[ \t]*\d{3}/\d{2}/\d{2}[ \t]+\d{3}/\d{2}/\d{2}(?=$|[ \t])"
 )
+_CTBC_UNMATCHED_ROW_POLICY = UnmatchedRowPolicy(
+    date_led=_RE_TWO_ROC_DATES_LINE,
+)
+
 
 # Garbled font detection: PDFs with embedded/non-unicode fonts produce (cid:N) tokens
 _RE_CID = re.compile(r"\(cid:\d+\)")
@@ -302,11 +323,11 @@ class CtbcV1Parser(BankParser):
             return False
 
     def parse(self, pages: StatementPages) -> ParseResult:
-        """Parse CTBC statement PDF into structured result."""
         summary_text = "\n".join(page.text() for page in pages)
         first_page_text = pages[0].text()
         last_page_text = pages[-1].text()
         source = SummarySource(summary_text, first_page_text, last_page_text)
+        pre_ocr = source
         if _is_garbled(source.full_text):
             logger.info("偵測到亂碼字型，改用 OCR 全頁解析")
             source = SummarySource(
@@ -314,47 +335,25 @@ class CtbcV1Parser(BankParser):
                 first_page_text=_ocr_page_full(pages[0]) if pages else "",
                 last_page_text=_ocr_page_full(pages[-1]) if pages else "",
             )
-        summary = extract_bill_summary(source, _SUMMARY_LAYOUT)
-        billing_year = int(summary.billing_month.split("-")[0])
-        billing_month_num = int(summary.billing_month.split("-")[1])
-        min_payment = _extract_min_payment(
-            first_page_text, last_page_text, summary.total_amount
+        result = parse_statement(
+            self.bank_code,
+            source,
+            _SUMMARY_LAYOUT,
+            lambda year, month, closing: self._extract_transactions(pages, year, month),
+            pre_ocr=pre_ocr,
         )
-        summary = replace(
-            summary,
-            min_payment=min_payment,
-            closing_date=_extract_closing_date(
-                summary_text, summary.total_amount, billing_year
-            ),
-            statement_balance=_extract_statement_balance(
-                source.full_text, summary.billing_month
-            ),
-        )
-        transactions = self._extract_transactions(
-            pages, billing_year, billing_month_num
-        )
-
         unreadable_merchant_count = sum(
-            item.merchant == UNREADABLE_MERCHANT_PLACEHOLDER for item in transactions
+            item.merchant == UNREADABLE_MERCHANT_PLACEHOLDER
+            for item in result.transactions
         )
         if unreadable_merchant_count:
             logger.warning(
                 "CTBC transactions have unreadable merchants: "
                 "unreadable_count=%d total_transaction_count=%d",
                 unreadable_merchant_count,
-                len(transactions),
+                len(result.transactions),
             )
-        return ParseResult(
-            bank_code=self.bank_code,
-            billing_month=summary.billing_month,
-            total_amount=summary.total_amount,
-            due_date=summary.due_date,
-            transactions=tuple(transactions),
-            due_date_estimated=summary.due_date_estimated,
-            min_payment=summary.min_payment,
-            closing_date=summary.closing_date,
-            statement_balance=summary.statement_balance,
-        )
+        return result
 
     def quality_checks(self, result: ParseResult) -> tuple[QualityFinding, ...]:
         unreadable_merchant_count = sum(
@@ -390,7 +389,7 @@ class CtbcV1Parser(BankParser):
         pages: Sequence[StatementPage],
         billing_year: int,
         billing_month_num: int = 0,
-    ) -> tuple[TransactionItem, ...]:
+    ) -> ExtractedTransactionRows:
         """Extract transaction items from all pages.
 
         Tries table extraction first (labeled format), then
@@ -406,10 +405,10 @@ class CtbcV1Parser(BankParser):
             pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
         )
         if items:
-            return tuple(items)
+            return ExtractedTransactionRows.from_rows(items)
 
-        items = _extract_transactions_roc(pages)
-        return tuple(items)
+        items, unmatched = _extract_transactions_roc(pages)
+        return ExtractedTransactionRows.from_rows(items, unmatched_row_count=unmatched)
 
 
 # -- Labeled format helpers (synthetic test PDFs) --
@@ -626,6 +625,15 @@ def _ctbc_due_date_page1(source: SummarySource) -> DueDateValue | None:
 
 
 _SUMMARY_LAYOUT = SummaryLayout(
+    statement_balance=lambda ctx: _extract_statement_balance(
+        ctx.statement.full_text, ctx.billing_month
+    ),
+    min_payment=lambda ctx: _extract_min_payment(
+        ctx.pre_ocr.first_page_text, ctx.pre_ocr.last_page_text, ctx.total_amount
+    ),
+    closing_date=lambda ctx: _extract_closing_date(
+        ctx.pre_ocr.full_text, ctx.total_amount, ctx.billing_year
+    ),
     billing_month_extractors=(_ctbc_billing_month,),
     due_date_extractors=(
         lambda source: _extract_due_date_labeled(source.full_text),
@@ -648,15 +656,23 @@ _SUMMARY_LAYOUT = SummaryLayout(
 _MERCHANT_IMG_X0_MIN = 120.0
 _MERCHANT_IMG_X0_MAX = 135.0
 _MERCHANT_IMG_MIN_WIDTH = 30.0
+# White margin added around the embedded bitmap before OCR. Tesseract drops
+# glyphs that touch the image edge; the bitmap is cropped tight to the ink.
+_BITMAP_OCR_BORDER_PX = 10
+
+# Per-statement cache of merchant readings keyed by bitmap size and pixels, so
+# rows printing the same description (byte-identical bitmaps) read the same.
+_BitmapReadings = dict[tuple[tuple[int, int], bytes], str]
 
 
 def _find_merchant_images(
     page: StatementPage,
-) -> list[dict[str, float]]:
+) -> list[dict[str, Any]]:
     """Find merchant name images in the transaction area.
 
     CTBC PDFs render merchant names as images at x ~ 125.
-    Returns image bounding boxes in stable top-to-bottom order for row matching.
+    Returns image bounding boxes in stable top-to-bottom order for row matching;
+    ``source`` keeps the page's image entry so its bitmap can be decoded.
     """
     return sorted(
         [
@@ -666,6 +682,7 @@ def _find_merchant_images(
                 "width": float(img["width"]),
                 "top": img["top"],
                 "bottom": img["bottom"],
+                "source": img,
             }
             for img in page.images
             if _MERCHANT_IMG_X0_MIN < float(img["x0"]) < _MERCHANT_IMG_X0_MAX
@@ -675,11 +692,77 @@ def _find_merchant_images(
     )
 
 
+def _read_merchant_image(
+    page: StatementPage,
+    image: dict[str, Any],
+    readings: _BitmapReadings,
+) -> str:
+    """Read a merchant image, preferring its embedded bitmap.
+
+    The page render resamples the bitmap at a different sub-pixel offset on
+    every row, so one printed description OCRs as several texts. The bitmap
+    itself is identical for every row printing the same description, so it is
+    read once per statement: with a white border, then unpadded, and only if
+    both are empty from the page render as before. Without a decodable bitmap
+    the page render is the only reading.
+    """
+    bitmap = image_mask_bitmap(image.get("source") or {})
+    if bitmap is None or not is_ocr_available():
+        return _ocr_merchant_image(page, image)
+    key = (bitmap.size, bitmap.tobytes())
+    text = readings.get(key)
+    if text is None:
+        padded = ImageOps.expand(bitmap, border=_BITMAP_OCR_BORDER_PX, fill=255)
+        text = ""
+        for read_image in (padded, bitmap):
+            text = extract_text_from_image(read_image)
+            if text:
+                text = _correct_from_bitmap(text, bitmap, read_image, image)
+                break
+        readings[key] = text
+    if text:
+        return text
+    # An empty bitmap reading stays cached so the bitmap is not re-read, but
+    # each row then gets its own page-render reading, exactly as before: reusing
+    # one row's render for all rows would blank rows whose render is readable.
+    logger.info(
+        "CTBC merchant bitmap OCR empty, using page render: x=%.0f y=%.0f",
+        float(image["x0"]),
+        float(image["top"]),
+    )
+    return _ocr_merchant_image(page, image)
+
+
+def _correct_from_bitmap(
+    text: str,
+    bitmap: Image.Image,
+    read_image: Image.Image,
+    image: dict[str, Any],
+) -> str:
+    """Apply the corrections that the bitmap itself decides.
+
+    ``read_image`` is the image the text was read from (bordered or not), so
+    tesseract's character boxes line up with its pixels.
+    """
+    dashes = resolve_dashes(text, bitmap)
+    if dashes.ambiguous:
+        logger.debug(
+            "CTBC merchant dash left unresolved: x=%.0f y=%.0f",
+            float(image["x0"]),
+            float(image["top"]),
+        )
+    text = dashes.text
+    if has_trailing_latin_run(text):
+        boxes = extract_boxes_from_image(read_image)
+        text = trim_extra_trailing_latin(text, boxes, read_image)
+    return text
+
+
 def _ocr_merchant_image(
     page: StatementPage,
-    img_bbox: dict[str, float],
+    img_bbox: dict[str, Any],
 ) -> str:
-    """Crop a merchant image region and OCR it.
+    """Crop a merchant image region from a 300 dpi page render and OCR it.
 
     Returns the raw recognized text, or empty string on failure. Merchant-name
     normalization is applied once downstream in ``_parse_roc_transaction`` via
@@ -707,10 +790,11 @@ def _ocr_merchant_image(
 
 
 def _match_merchant_to_transaction(
-    merchant_images: list[dict[str, float]],
+    merchant_images: list[dict[str, Any]],
     page: StatementPage,
     transaction_position: dict[str, float] | None,
     used_indices: set[int],
+    readings: _BitmapReadings,
 ) -> str:
     """Assign an unused merchant image overlapping a transaction's y position."""
     if not merchant_images or transaction_position is None:
@@ -733,7 +817,7 @@ def _match_merchant_to_transaction(
     if candidates:
         _, image_index = min(candidates)
         used_indices.add(image_index)
-        return _ocr_merchant_image(page, merchant_images[image_index])
+        return _read_merchant_image(page, merchant_images[image_index], readings)
 
     return ""
 
@@ -869,7 +953,7 @@ def _ocr_description_cell(
 
 def _extract_transactions_roc(
     pages: Sequence[StatementPage],
-) -> list[TransactionItem]:
+) -> tuple[list[TransactionItem], int]:
     """Extract transactions from text lines in ROC date format.
 
     Pattern: 'YYY/MM/DD YYY/MM/DD [DESCRIPTION] AMOUNT [CARD4 [CURRENCY]]'.
@@ -877,9 +961,12 @@ def _extract_transactions_roc(
     tesseract is available and inline text is absent; otherwise falls back
     to inline text or a visible placeholder when none is available.
     """
+    consumed = ConsumedStatementLines()
     items: list[TransactionItem] = []
     cell_ocr_available = is_ocr_available()
+    bitmap_readings: _BitmapReadings = {}
     for page_number, page in enumerate(pages, start=1):
+        page_index = page_number - 1
         text = page.text() or ""
         merchant_images = _find_merchant_images(page)
         used_indices: set[int] = set()
@@ -957,7 +1044,11 @@ def _extract_transactions_roc(
             else:
                 used_count = len(used_indices)
                 merchant = _match_merchant_to_transaction(
-                    merchant_images, page, transaction_position, used_indices
+                    merchant_images,
+                    page,
+                    transaction_position,
+                    used_indices,
+                    bitmap_readings,
                 )
                 if merchant_images and len(used_indices) == used_count:
                     unmatched_rows += 1
@@ -970,6 +1061,7 @@ def _extract_transactions_roc(
                     page_number,
                     index + 1,
                 )
+                consumed.consume_text_span(page_index, text, *match.span())
                 continue
             # Cell-OCR text intentionally skips _is_non_transaction_merchant
             # (image-OCR text above does not): the row count must not change
@@ -1023,6 +1115,7 @@ def _extract_transactions_roc(
                         )
             item = _parse_roc_transaction(match, merchant=merchant)
             if item is not None:
+                consumed.consume_text_span(page_index, text, *match.span())
                 items.append(item)
         unused_images = len(merchant_images) - len(used_indices)
         if merchant_images and (unmatched_rows or unused_images):
@@ -1033,7 +1126,10 @@ def _extract_transactions_roc(
                 unmatched_rows,
                 unused_images,
             )
-    return items
+    unmatched = count_unmatched_transaction_lines(
+        pages, _CTBC_UNMATCHED_ROW_POLICY, consumed
+    )
+    return items, unmatched
 
 
 def _parse_roc_transaction(

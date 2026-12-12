@@ -18,6 +18,7 @@ import {
   importOverview,
   importSettings,
   importSettingsBudgets,
+  importSettingsMerchantCorrections,
   importSettingsReminders,
   importSettingsRules,
   importSetupAdmin,
@@ -41,6 +42,7 @@ const SettingsPage = lazy(importSettings)
 const SettingsRemindersPage = lazy(importSettingsReminders)
 const SettingsBudgetsPage = lazy(importSettingsBudgets)
 const SettingsRulesPage = lazy(importSettingsRules)
+const SettingsMerchantCorrectionsPage = lazy(importSettingsMerchantCorrections)
 const SetupLayout = lazy(importSetupLayout)
 const SetupGmailPage = lazy(importSetupGmail)
 const SetupGmailCallbackPage = lazy(importSetupGmailCallback)
@@ -89,6 +91,7 @@ function App() {
             <Route path="settings/reminders" element={<Suspense fallback={<LoadingState />}><SettingsRemindersPage /></Suspense>} />
             <Route path="settings/budgets" element={<Suspense fallback={<LoadingState />}><SettingsBudgetsPage /></Suspense>} />
             <Route path="settings/rules" element={<Suspense fallback={<LoadingState />}><SettingsRulesPage /></Suspense>} />
+            <Route path="settings/merchant-corrections" element={<Suspense fallback={<LoadingState />}><SettingsMerchantCorrectionsPage /></Suspense>} />
             <Route
               path="setup"
               element={<Suspense fallback={<LoadingState />}><SetupLayout /></Suspense>}

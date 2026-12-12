@@ -11,27 +11,30 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable, Sequence
-from contextlib import ExitStack
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, assert_never
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.config import get_settings
 from ccas.ingestor.staging import resolve_staged_path
 from ccas.parser import staging
-from ccas.parser.base import BankParser, InMemoryPdf, ParseError, PdfInput
+from ccas.parser.base import BankParser, InMemoryPdf, PdfInput
+from ccas.parser.candidate_gate import (
+    Accepted,
+    LlmReferencePort,
+    OcrFallbackPort,
+    OcrFallbackResult,
+    Rejected,
+    ZeroBalance,
+    parse_rules,
+    select_candidate,
+)
 from ccas.parser.ocr import extract_text_from_pdf
 from ccas.parser.pages import open_statement_pages
 from ccas.parser.registry import ParserNotFoundError, registry
-from ccas.parser.result import (
-    ParseResult,
-    StatementWriteOutcome,
-    apply_quality_findings,
-    finalize_parse_result,
-    is_parse_result_acceptable,
-)
+from ccas.parser.result import ParseResult, StatementWriteOutcome
 from ccas.shared.attachment_persistence import persist_attachment_batch
 from ccas.shared.pipeline_types import PipelineOptions
 from ccas.shared.progress import NoopProgressReporter, ProgressReporter
@@ -59,64 +62,13 @@ class ParseSummary:
     errors: list[str] = field(default_factory=list)
 
 
-@dataclass(frozen=True)
-class OcrFallbackResult:
-    """文字層 OCR fallback 的候選與原始文字。"""
-
-    result: ParseResult | None
-    text: str = ""
-    error: str = ""
-
-
-class OcrFallbackPort(Protocol):
-    """OCR fallback adapter。"""
-
-    async def parse(
-        self, pdf_path: PdfInput, candidates: Sequence[BankParser]
-    ) -> OcrFallbackResult: ...
-
-
-class LlmReferencePort(Protocol):
-    """Optional LLM reference adapter。"""
-
-    async def parse(
-        self,
-        *,
-        bank_code: str,
-        source_text: str,
-        candidate: ParseResult | None,
-    ) -> ParseResult | None: ...
-
-
-@dataclass
 class _DefaultOcrFallback:
-    """Production OCR adapter with optional parser text adapters."""
-
     async def parse(
         self, pdf_path: PdfInput, candidates: Sequence[BankParser]
     ) -> OcrFallbackResult:
         text = await asyncio.to_thread(extract_text_from_pdf, pdf_path)
         if not text:
             return OcrFallbackResult(None, error="OCR 未產出文字")
-
-        for parser in candidates:
-            parse_text = getattr(parser, "parse_text", None)
-            if not callable(parse_text):
-                continue
-            try:
-                result = await asyncio.to_thread(parse_text, text)
-            except Exception as exc:  # noqa: BLE001 -- try the next adapter
-                logger.warning(
-                    "OCR 文字解析失敗: parser=%s/%s error_type=%s",
-                    parser.bank_code,
-                    parser.version,
-                    type(exc).__name__,
-                )
-                continue
-            if isinstance(result, ParseResult):
-                return OcrFallbackResult(
-                    finalize_parse_result(result, method="ocr"), text=text
-                )
 
         from ccas.parser.ocr import parse_ocr_text
 
@@ -127,156 +79,6 @@ class _DefaultOcrFallback:
             return OcrFallbackResult(generic_result, text=text)
 
         return OcrFallbackResult(None, text=text, error="OCR 文字無法形成帳單候選")
-
-
-def _with_method(result: ParseResult, method: str) -> ParseResult:
-    """Keep an injected candidate's metadata while setting its route method."""
-    if result.parse_method == method:
-        return result
-    return replace(result, parse_method=method)  # type: ignore[arg-type]
-
-
-def _apply_bank_quality_checks(
-    parser: BankParser | None, result: ParseResult
-) -> ParseResult:
-    """Apply the selected parser's bank-specific checks when one is available."""
-    if parser is None:
-        return result
-    return apply_quality_findings(result, parser.quality_checks(result))
-
-
-def _try_parse(
-    candidates: Sequence[BankParser], pdf_path: Path, pdf_bytes: bytes | None = None
-) -> tuple[bool, ParseResult | None, str]:
-    """依序嘗試候選 parser，回傳第一個成功的結果。
-
-    Args:
-        candidates: 排序後的候選 parser 列表。
-        pdf_path: staged PDF 路徑，供診斷與保留來源名稱。
-        pdf_bytes: 已在記憶體內解密的 PDF bytes。
-
-    Returns:
-        (success, result, error_message) 三元組。
-    """
-
-    errors: list[str] = []
-    pdf_filename = pdf_path.name
-
-    def parser_input() -> PdfInput:
-        return pdf_path if pdf_bytes is None else InMemoryPdf(pdf_bytes, pdf_filename)
-
-    pdf_input = parser_input()
-    stack = ExitStack()
-    try:
-        pages = stack.enter_context(open_statement_pages(pdf_input))
-    except Exception as exc:
-        exc_info = (type(exc), exc, exc.__traceback__)
-        for parser in candidates:
-            logger.debug(
-                "嘗試 parser %s/%s: %s",
-                parser.bank_code,
-                parser.version,
-                pdf_filename,
-            )
-            logger.debug("無法開啟 PDF: %s", pdf_input, exc_info=exc_info)
-            logger.debug(
-                "parser %s/%s can_parse=False: %s",
-                parser.bank_code,
-                parser.version,
-                pdf_filename,
-            )
-            errors.append(f"{parser.bank_code}/{parser.version}: can_parse=False")
-    else:
-        matched_result: ParseResult | None = None
-        try:
-            for parser in candidates:
-                try:
-                    logger.debug(
-                        "嘗試 parser %s/%s: %s",
-                        parser.bank_code,
-                        parser.version,
-                        pdf_filename,
-                    )
-                    if not parser.can_parse(pages):
-                        logger.debug(
-                            "parser %s/%s can_parse=False: %s",
-                            parser.bank_code,
-                            parser.version,
-                            pdf_filename,
-                        )
-                        errors.append(
-                            f"{parser.bank_code}/{parser.version}: can_parse=False"
-                        )
-                        continue
-                    parsed_result = parser.parse(pages)
-                    checked_result = _apply_bank_quality_checks(parser, parsed_result)
-                    matched_result = finalize_parse_result(
-                        checked_result, method="rules"
-                    )
-                    logger.info(
-                        "parser 匹配成功: parser=%s/%s, bank_code=%s, pdf=%s",
-                        parser.bank_code,
-                        parser.version,
-                        parser.bank_code,
-                        pdf_filename,
-                    )
-                    break
-                except ParseError as exc:
-                    logger.error(
-                        "parse 失敗: parser=%s/%s, pdf=%s, error_type=ParseError, "
-                        "detail=%s",
-                        parser.bank_code,
-                        parser.version,
-                        pdf_filename,
-                        str(exc),
-                        extra={
-                            "pdf_filename": pdf_filename,
-                            "bank_code": parser.bank_code,
-                            "error_type": "ParseError",
-                            "error_detail": str(exc),
-                        },
-                    )
-                    errors.append(f"{parser.bank_code}/{parser.version}: {exc}")
-                except Exception as exc:
-                    logger.error(
-                        "parse 非預期錯誤: parser=%s/%s, pdf=%s, error_type=%s, "
-                        "detail=%s",
-                        parser.bank_code,
-                        parser.version,
-                        pdf_filename,
-                        type(exc).__name__,
-                        str(exc),
-                        exc_info=True,
-                        extra={
-                            "pdf_filename": pdf_filename,
-                            "bank_code": parser.bank_code,
-                            "error_type": type(exc).__name__,
-                            "error_detail": str(exc),
-                        },
-                    )
-                    errors.append(
-                        f"{parser.bank_code}/{parser.version}: 非預期錯誤 {exc}"
-                    )
-        finally:
-            try:
-                stack.close()
-            except Exception:
-                # A close failure must not replace the candidate result already read.
-                logger.debug("無法關閉 PDF 頁面: pdf=%s", pdf_filename, exc_info=True)
-
-        if matched_result is not None:
-            return True, matched_result, ""
-
-    logger.warning(
-        "所有 parser 均無法匹配: pdf=%s, 嘗試過=%s",
-        pdf_filename,
-        ", ".join(f"{p.bank_code}/{p.version}" for p in candidates),
-        extra={
-            "pdf_filename": pdf_filename,
-            "attempted_parsers": [f"{p.bank_code}/{p.version}" for p in candidates],
-        },
-    )
-    return False, None, "; ".join(errors)
 
 
 class RegistryPort(Protocol):
@@ -361,53 +163,51 @@ class ParserIntake:
         """
         bank_code = attachment.bank_code
         raw_path = attachment.staged_path
+        pdf_filename = attachment.original_filename or "unknown"
 
-        if raw_path is None:
-            error_msg = f"缺少 staged_path，無法解析：bank_code={bank_code}"
+        async def fail(
+            message: str,
+            *,
+            detail: str | None = None,
+            error_type: str | None = None,
+            cause: Exception | None = None,
+        ) -> None:
             summary.failed_count += 1
-            summary.errors.append(error_msg)
-            logger.error(error_msg)
+            summary.errors.append(message)
+            logger.error(
+                f"staged PDF master.key 不匹配: bank_code={bank_code} "
+                f"pdf={pdf_filename}"
+                if isinstance(cause, MasterKeyMismatchError)
+                else message,
+                exc_info=cause,
+                extra={
+                    "pdf": pdf_filename,
+                    "bank_code": bank_code,
+                    "pdf_filename": pdf_filename,
+                    "error_type": error_type,
+                    "error_detail": detail,
+                },
+            )
             await self.persistence.set_status(
                 session,
                 attachment,
                 status=StagedAttachmentStatus.PARSE_FAILED,
-                error_reason=error_msg,
+                error_reason=detail or message,
             )
-            return
 
+        if raw_path is None:
+            return await fail(f"缺少 staged_path，無法解析：bank_code={bank_code}")
         try:
             staged_path = resolve_staged_path(self.staging_root_provider(), raw_path)
         except ValueError:
-            error_msg = (
+            return await fail(
                 f"staged_path 逃逸 staging 根目錄："
                 f"bank_code={bank_code}, path={raw_path}"
             )
-            summary.failed_count += 1
-            summary.errors.append(error_msg)
-            logger.error(error_msg)
-            await self.persistence.set_status(
-                session,
-                attachment,
-                status=StagedAttachmentStatus.PARSE_FAILED,
-                error_reason=error_msg,
-            )
-            return
-
-        # 從 registry 取得候選 parser
         try:
             candidates = self.registry.resolve(bank_code, active_version)
         except ParserNotFoundError:
-            error_msg = f"找不到 parser：bank_code={bank_code}"
-            summary.failed_count += 1
-            summary.errors.append(error_msg)
-            logger.error(error_msg)
-            await self.persistence.set_status(
-                session,
-                attachment,
-                status=StagedAttachmentStatus.PARSE_FAILED,
-                error_reason=error_msg,
-            )
-            return
+            return await fail(f"找不到 parser：bank_code={bank_code}")
 
         # 在 thread 中執行同步 parse 邏輯，並以逾時隔離毒藥 PDF（單筆無限阻塞時，
         # event loop 不會被卡住）。注意：wait_for 逾時後背景 thread 仍會跑到
@@ -420,72 +220,33 @@ class ParserIntake:
                 self.master_key_manager_provider(),
             )
         except MasterKeyMismatchError as exc:
-            error_msg = str(exc)
-            summary.failed_count += 1
-            summary.errors.append(error_msg)
-            logger.error(
-                "staged PDF master.key 不匹配: bank_code=%s pdf=%s",
-                bank_code,
-                attachment.original_filename,
-                exc_info=True,
+            return await fail(str(exc), cause=exc)
+        except Exception as exc:
+            return await fail(
+                f"讀取 staged PDF 失敗：bank_code={bank_code}, path={raw_path}: {exc}",
+                cause=exc,
             )
-            await self.persistence.set_status(
-                session,
-                attachment,
-                status=StagedAttachmentStatus.PARSE_FAILED,
-                error_reason=error_msg,
-            )
-            return
-        except Exception as exc:  # noqa: BLE001 -- staged read failure is per item
-            error_msg = (
-                f"讀取 staged PDF 失敗：bank_code={bank_code}, path={raw_path}: {exc}"
-            )
-            summary.failed_count += 1
-            summary.errors.append(error_msg)
-            logger.error(error_msg, exc_info=True)
-            await self.persistence.set_status(
-                session,
-                attachment,
-                status=StagedAttachmentStatus.PARSE_FAILED,
-                error_reason=error_msg,
-            )
-            return
 
         try:
-            success, parse_result, error_detail = await asyncio.wait_for(
-                asyncio.to_thread(_try_parse, candidates, staged_path, pdf_bytes),
+            rules = await asyncio.wait_for(
+                asyncio.to_thread(
+                    parse_rules,
+                    candidates,
+                    InMemoryPdf(pdf_bytes, staged_path.name),
+                    open_pages=open_statement_pages,
+                    pdf_filename=pdf_filename,
+                ),
                 timeout=self.timeout_provider(),
             )
         except TimeoutError:
-            pdf_filename = attachment.original_filename or "unknown"
-            error_msg = (
+            return await fail(
                 f"PDF 解析逾時 (>{self.timeout_provider():.0f}s)，"
-                f"疑似毒藥 PDF: {bank_code}/{pdf_filename}"
+                f"疑似毒藥 PDF: {bank_code}/{pdf_filename}",
+                error_type="ParseTimeout",
             )
-            summary.failed_count += 1
-            summary.errors.append(error_msg)
-            logger.error(
-                error_msg,
-                extra={
-                    "pdf_filename": pdf_filename,
-                    "bank_code": bank_code,
-                    "error_type": "ParseTimeout",
-                },
-            )
-            await self.persistence.set_status(
-                session,
-                attachment,
-                status=StagedAttachmentStatus.PARSE_FAILED,
-                error_reason=error_msg,
-            )
-            return
 
-        pdf_filename = attachment.original_filename or "unknown"
-
-        # Zero-balance historical bills (e.g. SINOPAC 2021 無消費帳單) raise a
-        # ParseError tagged with "zero-balance" — preserve the existing skip
-        # semantics and do not send a non-bill to OCR/LLM.
-        if not success and "zero-balance" in (error_detail or ""):
+        if isinstance(rules, ZeroBalance):
+            error_detail = rules.reason
             summary.skipped_count += 1
             logger.info(
                 "略過零額歷史帳單: bank_code=%s pdf=%s detail=%s",
@@ -501,132 +262,44 @@ class ParserIntake:
             )
             return
 
-        # Rules results must pass the statement-balance and other quality checks
-        # before persistence; candidates that fail the gate continue through OCR.
-        selected_result = (
-            parse_result
-            if success
-            and parse_result is not None
-            and is_parse_result_acceptable(parse_result)
-            else None
+        assert self.ocr_fallback is not None
+        verdict = await select_candidate(
+            rules,
+            pdf=InMemoryPdf(pdf_bytes, staged_path.name),
+            pdf_filename=pdf_filename,
+            bank_code=bank_code,
+            candidates=candidates,
+            ocr=self.ocr_fallback,
+            llm=self.llm_reference,
+            llm_enabled=self.llm_enabled_provider,
         )
-        if success and parse_result is not None and selected_result is None:
-            logger.warning(
-                "規則解析未通過品質檢查，進入 OCR fallback: "
-                "bank_code=%s pdf=%s confidence=%.2f",
+        if isinstance(verdict, ZeroBalance):
+            error_detail = verdict.reason
+            summary.skipped_count += 1
+            logger.info(
+                "略過零額歷史帳單: bank_code=%s pdf=%s detail=%s",
                 bank_code,
                 pdf_filename,
-                parse_result.parse_confidence,
-            )
-
-        ocr_result = OcrFallbackResult(None, error="OCR 未執行")
-        if selected_result is None:
-            try:
-                assert self.ocr_fallback is not None
-                ocr_result = await self.ocr_fallback.parse(
-                    InMemoryPdf(pdf_bytes, staged_path.name), candidates
-                )
-            except Exception as exc:  # noqa: BLE001 -- one attachment must continue
-                ocr_result = OcrFallbackResult(None, error=f"OCR fallback 失敗: {exc}")
-                logger.warning(
-                    "OCR fallback 發生例外: bank_code=%s pdf=%s error_type=%s",
-                    bank_code,
-                    pdf_filename,
-                    type(exc).__name__,
-                    exc_info=True,
-                )
-
-            if ocr_result.result is not None:
-                ocr_candidate = _with_method(ocr_result.result, "ocr")
-                active_parser = candidates[0] if candidates else None
-                ocr_candidate = _apply_bank_quality_checks(active_parser, ocr_candidate)
-                if is_parse_result_acceptable(ocr_candidate):
-                    selected_result = ocr_candidate
-                else:
-                    logger.warning(
-                        "OCR 解析信心不足: bank_code=%s pdf=%s confidence=%.2f",
-                        bank_code,
-                        pdf_filename,
-                        ocr_candidate.parse_confidence,
-                    )
-
-        if selected_result is None and self.llm_enabled_provider():
-            if self.llm_reference is None:
-                logger.error(
-                    "LLM reference 已啟用但 adapter 不存在: bank_code=%s pdf=%s",
-                    bank_code,
-                    pdf_filename,
-                )
-            else:
-                try:
-                    llm_candidate = await self.llm_reference.parse(
-                        bank_code=bank_code,
-                        source_text=ocr_result.text,
-                        candidate=ocr_result.result or parse_result,
-                    )
-                except Exception as exc:  # noqa: BLE001 -- fallback is optional
-                    llm_candidate = None
-                    logger.warning(
-                        "LLM reference 失敗: bank_code=%s pdf=%s error_type=%s",
-                        bank_code,
-                        pdf_filename,
-                        type(exc).__name__,
-                        exc_info=True,
-                    )
-                if llm_candidate is not None:
-                    llm_candidate = _with_method(llm_candidate, "llm")
-                    active_parser = candidates[0] if candidates else None
-                    llm_candidate = _apply_bank_quality_checks(
-                        active_parser, llm_candidate
-                    )
-                    if is_parse_result_acceptable(llm_candidate):
-                        selected_result = llm_candidate
-                    else:
-                        logger.warning(
-                            "LLM reference 候選未通過 gate: "
-                            "bank_code=%s pdf=%s confidence=%.2f",
-                            bank_code,
-                            pdf_filename,
-                            llm_candidate.parse_confidence,
-                        )
-
-        if selected_result is None:
-            error_detail = "; ".join(
-                detail
-                for detail in (
-                    error_detail,
-                    ocr_result.error,
-                    "LLM reference 未啟用"
-                    if not self.llm_enabled_provider()
-                    else "所有候選未通過解析 gate",
-                )
-                if detail
-            )
-            error_msg = (
-                f"所有 parser 皆失敗，所有解析路徑皆失敗 "
-                f"({bank_code}/{pdf_filename}): {error_detail}"
-            )
-            summary.failed_count += 1
-            summary.errors.append(error_msg)
-            logger.error(
-                error_msg,
-                extra={
-                    "pdf_filename": pdf_filename,
-                    "bank_code": bank_code,
-                    "error_type": "AllParsersFailed",
-                    "error_detail": error_detail,
-                },
+                error_detail,
             )
             await self.persistence.set_status(
                 session,
                 attachment,
-                status=StagedAttachmentStatus.PARSE_FAILED,
+                status=StagedAttachmentStatus.PARSE_SKIPPED,
                 error_reason=error_detail,
             )
             return
-
-        parse_result = selected_result
-
+        if isinstance(verdict, Rejected):
+            return await fail(
+                f"所有 parser 皆失敗，所有解析路徑皆失敗 "
+                f"({bank_code}/{pdf_filename}): {verdict.reason}",
+                detail=verdict.reason,
+                error_type="AllParsersFailed",
+            )
+        if isinstance(verdict, Accepted):
+            parse_result = verdict.candidate
+        else:
+            assert_never(verdict)
         outcome = await self.persistence.write_statement(
             session,
             attachment,

@@ -56,25 +56,27 @@ def parse_fixture_result(
     )
 
 
-def parse_fixture_summary(
-    parser: BankParser, pages: Sequence[StatementPage]
-) -> tuple[str, int, date]:
-    """Read summary fields from the public parse result for summary-focused tests."""
-    result = parse_fixture_result(parser, pages)
-    return result.billing_month, result.total_amount, result.due_date
+def parse_fixture_text(parser: BankParser, text: str) -> ParseResult:
+    """Parse a single-page text fixture through the public parser entry point."""
+    return parse_fixture_result(parser, [make_mock_page(text)])
 
 
-def parse_ctbc_fixture_summary(
-    parser: BankParser, pages: Sequence[StatementPage]
-) -> tuple[str, int, date, bool]:
-    """Read CTBC's estimated-date flag from the public parse result."""
-    result = parse_fixture_result(parser, pages)
-    return (
-        result.billing_month,
-        result.total_amount,
-        result.due_date,
-        result.due_date_estimated,
-    )
+def make_esun_parser() -> BankParser:
+    from ccas.parser.banks.esun_v1 import EsunV1Parser
+
+    return EsunV1Parser()
+
+
+def make_sinopac_parser() -> BankParser:
+    from ccas.parser.banks.sinopac_v1 import SinopacV1Parser
+
+    return SinopacV1Parser()
+
+
+def make_ubot_parser() -> BankParser:
+    from ccas.parser.banks.ubot_v1 import UbotV1Parser
+
+    return UbotV1Parser()
 
 
 def parse_fixture_transactions(

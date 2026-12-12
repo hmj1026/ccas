@@ -33,8 +33,12 @@ ref_only_push() {
     [ "$seen" = 1 ]
 }
 
-backend_changes_pushed() {
-    local refs_file="$1" local_ref local_sha _remote_ref remote_sha base_ref base_commit commit seen=0
+# True when the pushed commits change any of the given paths, or when the
+# diff cannot be established (so the caller runs the fuller check).
+# Usage: changes_pushed <refs file> <path>...
+changes_pushed() {
+    local refs_file="$1"; shift
+    local local_ref local_sha _remote_ref remote_sha base_ref base_commit commit seen=0
     while read -r local_ref local_sha _remote_ref remote_sha; do
         [ -n "$local_ref" ] || continue
         seen=1
@@ -49,12 +53,12 @@ backend_changes_pushed() {
         fi
         commit="$(git rev-parse --verify --quiet "$local_sha^{commit}")" || return 0
 
-        if ! git -C "$REPO_ROOT" diff --quiet "$base_commit" "$commit" -- backend/; then
+        if ! git -C "$REPO_ROOT" diff --quiet "$base_commit" "$commit" -- "$@"; then
             return 0
         fi
     done < "$refs_file"
 
-    # Empty input or only deletions cannot establish a clean backend diff.
+    # Empty input or only deletions cannot establish a clean diff.
     [ "$seen" = 1 ] || return 0
     return 1
 }
@@ -79,7 +83,15 @@ fi
 
 echo "=== Documentation & Workflow Tool Checks ==="
 python3 "$REPO_ROOT/scripts/check_docs.py" --root "$REPO_ROOT"
-python3 -m unittest discover -s "$REPO_ROOT/tests/scripts" -p 'test_*.py'
+python3 "$REPO_ROOT/tests/scripts/run_python_tests.py" standalone
+# The shell tests exercise the hooks and CI tooling themselves; CI runs them
+# on every change, here they run only when a push can affect them.
+if changes_pushed "$PUSHED_REFS" scripts/ tests/scripts/ .github/; then
+    echo "-> shell script tests (tooling changes or diff unavailable)"
+    bash "$REPO_ROOT/tests/scripts/run_shell_tests.sh" standalone
+else
+    echo "-> shell script tests: skipped (no changes under scripts/, tests/scripts/, .github/)"
+fi
 
 echo "=== SSOT Sync Checks ==="
 "$REPO_ROOT/scripts/check-env-sync.sh"
@@ -106,7 +118,7 @@ if [ "$RUN_BACKEND" = "1" ]; then
     uv run ruff format --check .
     echo "-> pyright"
     uv run pyright
-    if backend_changes_pushed "$PUSHED_REFS"; then
+    if changes_pushed "$PUSHED_REFS" backend/; then
         echo "-> backend tests: CI suites (backend changes or diff unavailable)"
         "$REPO_ROOT/scripts/dev-test.sh" --ci
     else

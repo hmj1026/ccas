@@ -26,14 +26,13 @@ from .conftest import (
     UBOT_REAL_SUMMARY_MISSING_MONTH_MARKER_TEXT,
     UBOT_REAL_SUMMARY_TEXT,
     UBOT_REAL_TRANSACTIONS_TEXT,
-    UBOT_REAL_ZERO_BALANCE_TEXT,
     UBOT_SUMMARY_MISSING_DUE_DATE_TEXT,
     UBOT_SUMMARY_MISSING_TOTAL_TEXT,
     UBOT_TABLE_HEADER_ROW,
     UBOT_TRANSACTION_ROWS,
     make_mock_page,
     make_statement_pages,
-    parse_fixture_summary,
+    parse_fixture_result,
     parse_fixture_transactions,
 )
 
@@ -96,25 +95,25 @@ class TestExtractSummary:
         parser = _make_parser()
         page = make_mock_page(UBOT_FIRST_PAGE_TEXT)
 
-        billing_month, total_amount, due_date = parse_fixture_summary(parser, [page])
+        result = parse_fixture_result(parser, [page])
 
-        assert billing_month == EXPECTED_UBOT_BILLING_MONTH
-        assert total_amount == EXPECTED_UBOT_TOTAL_AMOUNT
-        assert due_date == EXPECTED_UBOT_DUE_DATE
+        assert result.billing_month == EXPECTED_UBOT_BILLING_MONTH
+        assert result.total_amount == EXPECTED_UBOT_TOTAL_AMOUNT
+        assert result.due_date == EXPECTED_UBOT_DUE_DATE
 
     def test_raises_on_missing_due_date(self):
         parser = _make_parser()
         page = make_mock_page(UBOT_SUMMARY_MISSING_DUE_DATE_TEXT)
 
         with pytest.raises(ParseError, match="繳費截止日"):
-            parse_fixture_summary(parser, [page])
+            parse_fixture_result(parser, [page])
 
     def test_raises_on_missing_total_amount(self):
         parser = _make_parser()
         page = make_mock_page(UBOT_SUMMARY_MISSING_TOTAL_TEXT)
 
         with pytest.raises(ParseError, match="應繳總額"):
-            parse_fixture_summary(parser, [page])
+            parse_fixture_result(parser, [page])
 
     def test_raises_on_missing_billing_month(self):
         parser = _make_parser()
@@ -122,7 +121,7 @@ class TestExtractSummary:
         page = make_mock_page(text)
 
         with pytest.raises(ParseError, match="帳單月份"):
-            parse_fixture_summary(parser, [page])
+            parse_fixture_result(parser, [page])
 
 
 # -- _extract_transactions tests --
@@ -330,9 +329,9 @@ class TestRocDateSupport:
         )
         page = make_mock_page(text)
 
-        billing_month, _, _ = parse_fixture_summary(parser, [page])
+        result = parse_fixture_result(parser, [page])
 
-        assert billing_month == "2026-03"
+        assert result.billing_month == "2026-03"
 
     def test_roc_due_date(self):
         parser = _make_parser()
@@ -344,9 +343,9 @@ class TestRocDateSupport:
         )
         page = make_mock_page(text)
 
-        _, _, due_date = parse_fixture_summary(parser, [page])
+        result = parse_fixture_result(parser, [page])
 
-        assert due_date == date(2026, 4, 18)
+        assert result.due_date == date(2026, 4, 18)
 
 
 # -- can_parse tests --
@@ -603,11 +602,11 @@ class TestRealPdfFormat:
         parser = _make_parser()
         page = make_mock_page(UBOT_REAL_SUMMARY_TEXT)
 
-        billing_month, total_amount, due_date = parse_fixture_summary(parser, [page])
+        result = parse_fixture_result(parser, [page])
 
-        assert billing_month == EXPECTED_UBOT_REAL_BILLING_MONTH
-        assert total_amount == EXPECTED_UBOT_REAL_TOTAL_AMOUNT
-        assert due_date == EXPECTED_UBOT_REAL_DUE_DATE
+        assert result.billing_month == EXPECTED_UBOT_REAL_BILLING_MONTH
+        assert result.total_amount == EXPECTED_UBOT_REAL_TOTAL_AMOUNT
+        assert result.due_date == EXPECTED_UBOT_REAL_DUE_DATE
 
     def test_degrades_to_rate_row_year_when_month_marker_missing(self, caplog):
         """缺少月份 marker 時，從利率列取得帳單月份年份。
@@ -620,14 +619,12 @@ class TestRealPdfFormat:
         page = make_mock_page(UBOT_REAL_SUMMARY_MISSING_MONTH_MARKER_TEXT)
 
         with caplog.at_level(logging.WARNING):
-            billing_month, total_amount, due_date = parse_fixture_summary(
-                parser, [page]
-            )
+            result = parse_fixture_result(parser, [page])
 
         # The rate row's 115/01/27 anchors ROC 115=2026, month=01.
-        assert billing_month == "2026-01"
-        assert total_amount == EXPECTED_UBOT_REAL_TOTAL_AMOUNT
-        assert due_date == EXPECTED_UBOT_REAL_DUE_DATE
+        assert result.billing_month == "2026-01"
+        assert result.total_amount == EXPECTED_UBOT_REAL_TOTAL_AMOUNT
+        assert result.due_date == EXPECTED_UBOT_REAL_DUE_DATE
         assert "marker" in caplog.text.lower() or "月份" in caplog.text
 
     def test_four_digit_rate_row_does_not_become_billing_month_anchor(self):
@@ -638,13 +635,6 @@ class TestRealPdfFormat:
 
         with pytest.raises(ParseError, match="帳單月份"):
             _parse_summary_text(parser, text)
-
-    def test_zero_balance_raises_parse_error(self):
-        parser = _make_parser()
-        page = make_mock_page(UBOT_REAL_ZERO_BALANCE_TEXT)
-
-        with pytest.raises(ParseError, match="zero-balance"):
-            parse_fixture_summary(parser, [page])
 
     def test_extracts_real_local_transaction(self):
         parser = _make_parser()

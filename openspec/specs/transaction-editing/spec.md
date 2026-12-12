@@ -78,6 +78,11 @@ Pipeline classify 階段針對每筆 transaction SHALL 檢查 `manual_category_o
 - **WHEN** 使用者於 t1 改 category 為 X、t2 重新跑 pipeline
 - **THEN** classify 階段 SHALL 看到該 transaction `manual_category_override = true` 而跳過、`category_id` 仍為 X、`updated_at` 不變
 
+#### Scenario: 商家名稱更正保留手動分類覆寫
+
+- **WHEN** 使用者建立、修改或刪除商家名稱更正（見 `merchant-corrections`），而受影響交易的 `manual_category_override = true`
+- **THEN** 系統 SHALL 更新該交易的商家名稱，但 SHALL 保留使用者設定的消費類別，`manual_category_override` 維持 true
+
 #### Scenario: stage_summary 內可見計數
 
 - **WHEN** 一次 pipeline run 中有 5 筆 manual override

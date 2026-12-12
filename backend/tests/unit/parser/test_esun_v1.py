@@ -13,6 +13,7 @@ import pytest
 from ccas.parser.base import ParseError
 from ccas.parser.pages import StatementPage
 from ccas.parser.result import (
+    AdvisoryReason,
     ForeignCurrencyBalance,
     QualityFinding,
     apply_quality_findings,
@@ -38,7 +39,7 @@ from .conftest import (
     EXPECTED_ESUN_TOTAL_AMOUNT,
     make_mock_page,
     make_statement_pages,
-    parse_fixture_summary,
+    parse_fixture_result,
     parse_fixture_transactions,
 )
 
@@ -130,25 +131,25 @@ class TestExtractSummary:
         parser = _make_parser()
         page = make_mock_page(ESUN_FIRST_PAGE_TEXT)
 
-        billing_month, total_amount, due_date = parse_fixture_summary(parser, [page])
+        result = parse_fixture_result(parser, [page])
 
-        assert billing_month == EXPECTED_ESUN_BILLING_MONTH
-        assert total_amount == EXPECTED_ESUN_TOTAL_AMOUNT
-        assert due_date == EXPECTED_ESUN_DUE_DATE
+        assert result.billing_month == EXPECTED_ESUN_BILLING_MONTH
+        assert result.total_amount == EXPECTED_ESUN_TOTAL_AMOUNT
+        assert result.due_date == EXPECTED_ESUN_DUE_DATE
 
     def test_raises_on_missing_due_date(self):
         parser = _make_parser()
         page = make_mock_page(ESUN_SUMMARY_MISSING_DUE_DATE_TEXT)
 
         with pytest.raises(ParseError, match="繳費截止日"):
-            parse_fixture_summary(parser, [page])
+            parse_fixture_result(parser, [page])
 
     def test_raises_on_missing_total_amount(self):
         parser = _make_parser()
         page = make_mock_page(ESUN_SUMMARY_MISSING_TOTAL_TEXT)
 
         with pytest.raises(ParseError, match="應繳總額"):
-            parse_fixture_summary(parser, [page])
+            parse_fixture_result(parser, [page])
 
     def test_raises_on_missing_billing_month(self):
         parser = _make_parser()
@@ -156,7 +157,7 @@ class TestExtractSummary:
         page = make_mock_page(text)
 
         with pytest.raises(ParseError, match="帳單月份"):
-            parse_fixture_summary(parser, [page])
+            parse_fixture_result(parser, [page])
 
 
 # -- _extract_transactions tests --
@@ -334,9 +335,9 @@ class TestRocDateSupport:
         )
         page = make_mock_page(text)
 
-        billing_month, _, _ = parse_fixture_summary(parser, [page])
+        result = parse_fixture_result(parser, [page])
 
-        assert billing_month == "2026-03"
+        assert result.billing_month == "2026-03"
 
     def test_roc_due_date(self):
         parser = _make_parser()
@@ -348,9 +349,9 @@ class TestRocDateSupport:
         )
         page = make_mock_page(text)
 
-        _, _, due_date = parse_fixture_summary(parser, [page])
+        result = parse_fixture_result(parser, [page])
 
-        assert due_date == date(2026, 4, 15)
+        assert result.due_date == date(2026, 4, 15)
 
 
 # -- can_parse tests --
@@ -529,7 +530,9 @@ class TestParse:
             ]
         )
 
-        with pytest.raises(ParseError, match="zero-balance historical bill"):
+        from ccas.parser.zero_balance import ZeroBalanceStatement
+
+        with pytest.raises(ZeroBalanceStatement, match="zero-balance historical bill"):
             _parse_synthetic_text(_make_parser(), text)
 
     def test_zero_total_without_due_date_and_without_transactions_raises_zero_balance(
@@ -546,7 +549,9 @@ class TestParse:
             ]
         )
 
-        with pytest.raises(ParseError, match="zero-balance historical bill"):
+        from ccas.parser.zero_balance import ZeroBalanceStatement
+
+        with pytest.raises(ZeroBalanceStatement, match="zero-balance historical bill"):
             _parse_synthetic_text(_make_parser(), text)
 
     def test_footnote_without_extractable_total_does_not_raise_zero_balance(
@@ -621,13 +626,13 @@ class TestRealPdfFormat:
         page1 = make_mock_page(ESUN_REAL_PAGE1_TEXT)
         page2 = make_mock_page(ESUN_REAL_PAGE2_TEXT)
 
-        billing_month, total_amount, due_date = parse_fixture_summary(
+        result = parse_fixture_result(
             parser, cast(list[StatementPage], [page0, page1, page2])
         )
 
-        assert billing_month == EXPECTED_ESUN_REAL_BILLING_MONTH
-        assert total_amount == EXPECTED_ESUN_REAL_TOTAL_AMOUNT
-        assert due_date == EXPECTED_ESUN_REAL_DUE_DATE
+        assert result.billing_month == EXPECTED_ESUN_REAL_BILLING_MONTH
+        assert result.total_amount == EXPECTED_ESUN_REAL_TOTAL_AMOUNT
+        assert result.due_date == EXPECTED_ESUN_REAL_DUE_DATE
 
     def test_extract_transactions_real_format(self):
         parser = _make_parser()
@@ -914,7 +919,8 @@ class TestIssue239ZeroBalanceAndMultiCurrency:
         assert len(findings) == 1
         assert findings[0] == QualityFinding(findings[0].reason, blocking=False)
         assert finalized.needs_review is True
-        assert finalized.non_blocking_review_reasons == (findings[0].reason,)
+        assert finalized.review_reasons == (findings[0].reason,)
+        assert isinstance(finalized.review_reasons[0], AdvisoryReason)
         assert is_parse_result_acceptable(finalized) is True
 
     def test_twd_zero_with_netting_transactions_is_persisted_not_skipped(self):
@@ -1053,3 +1059,23 @@ class TestIssue239ZeroBalanceAndMultiCurrency:
         assert parsed.skipped_foreign_txn_count == 1
         assert len(findings) == 1
         assert findings[0].blocking is False
+
+
+def test_zero_balance_precedes_statement_balance_integer_conversion() -> None:
+    import sys
+
+    oversized = "9" * (sys.get_int_max_str_digits() + 1)
+    text = "\n".join(
+        [
+            "玉山 信用卡帳單",
+            "這是您 2026年10月 信用卡帳單",
+            "2026/12/07 7.88%",
+            "繳款幣別 上期未繳餘額 本期新增款項 本期應繳總金額 本期最低應繳金額",
+            f"TWD {oversized} -{oversized} 0 0",
+            "本期應繳總金額： TWD 0",
+        ]
+    )
+    from ccas.parser.zero_balance import ZeroBalanceStatement
+
+    with pytest.raises(ZeroBalanceStatement, match="zero-balance historical bill"):
+        _parse_synthetic_text(_make_parser(), text)

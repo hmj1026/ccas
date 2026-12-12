@@ -108,11 +108,11 @@ CLI 直接在同一個 async process 中呼叫 orchestrator，輸出 JSON summar
 
 ## 4. Parser 與來源擴充點
 
-Parser 對外只需要 `BankParser.can_parse()` 與 `BankParser.parse()`，接收唯讀的 `StatementPages` 並回傳與 ORM 無關的 `ParseResult`。`parser/pages.py` 提供 `StatementPage` protocol、頁面序列 `StatementPages` 與 `open_statement_pages()` pdfplumber adapter；intake 每份 PDF 只開啟一次，並讓所有候選 parser 共用同一份 pages。`parser/pages.py` 是 `ccas` production package 中唯一可 import `pdfplumber` 的 module。`parser/banks/__init__.py` 會自動探索符合 `{bank}_v{N}.py` 的模組並註冊至 registry，目前有 7 個 v1 parser：CTBC、E.SUN、Taishin、UBOT、Cathay、SinoPac、Fubon。各 parser 只辨識欄位與日期格式；省略年份的交易日／入帳日依帳單月份補年（晚於帳單月份即屬前一年）、民國年轉換與曆日有效性集中在 `parser/dates.py`。
+Parser 對外只需要 `BankParser.can_parse()` 與 `BankParser.parse()`，接收唯讀的 `StatementPages` 並回傳與 ORM 無關的 `ParseResult`。`parser/pages.py` 提供 `StatementPage` protocol、頁面序列 `StatementPages`、`open_statement_pages()` pdfplumber adapter，以及把 `images` 內嵌 1-bit image mask 解成原尺寸點陣圖的 `image_mask_bitmap()`；intake 每份 PDF 只開啟一次，並讓所有候選 parser 共用同一份 pages。`parser/pages.py` 是 `ccas` production package 中唯一可 import `pdfplumber` 的 module。`parser/banks/__init__.py` 會自動探索符合 `{bank}_v{N}.py` 的模組並註冊至 registry，目前有 7 個 v1 parser：CTBC、E.SUN、Taishin、UBOT、Cathay、SinoPac、Fubon。各 parser 只辨識欄位與日期格式；省略年份的交易日／入帳日依帳單月份補年（晚於帳單月份即屬前一年）、民國年轉換與曆日有效性集中在 `parser/dates.py`。
 
 解析流程會先依 `bank_configs.active_parser_version` 排候選，再以 `can_parse()` 判斷格式，成功後才建立資料庫資料。每筆 PDF 的同步解析工作放入 thread，並受 `PDF_PARSE_TIMEOUT_SECONDS` 保護；逾時會標成 `parse_failed`，worker 可繼續下一筆。
 
-`assess_parse_result()` 評估規則、OCR 與 LLM 候選。Rules 路徑先套用銀行專屬品質檢查，再完成必要欄位、日期與卡號末四碼檢查；有摘要勾稽資料時，使用帳單摘要等式檢查摘要自洽、非繳款明細完整度及可辨識的繳款列，即使沒有交易也會執行。Rules 結果沒有摘要時，有交易會附非阻擋的待審原因且不降低信心；零筆交易但應繳總額非零會阻擋並進入 OCR fallback。OCR 與 LLM 結果沒有摘要時，仍只在有交易時檢查消費交易加總。每筆交易寫入時依帳單銀行、商家與金額判定 `Transaction.kind`；帳單繳款列與分期本金仍保留在 `Transaction`。
+`assess_parse_result()` 評估規則、OCR 與 LLM 候選。Rules 路徑先套用銀行專屬品質檢查，再完成必要欄位、日期與卡號末四碼檢查；有摘要勾稽資料時，使用帳單摘要等式檢查摘要自洽、非繳款明細完整度及可辨識的繳款列，即使沒有交易也會執行。Rules 結果沒有摘要時，有交易會附非阻擋的待審原因且不降低信心；零筆交易但應繳總額非零會阻擋並進入 OCR fallback。OCR 與 LLM 結果沒有摘要時，仍只在有交易時檢查消費交易加總。每筆交易寫入時依帳單銀行、商家與金額判定 `Transaction.kind`；帳單繳款列與分期本金仍保留在 `Transaction`。寫入前若該銀行有符合解析商家文字的商家名稱更正（`merchant_corrections`，完全相等比對，佔位文字「商家名稱無法辨識」除外），`merchant` 寫入更正後的名稱、`parsed_merchant` 保留解析商家文字，`kind` 依更正後的名稱判定；品質檢查與摘要勾稽仍使用解析商家文字（ADR-0006）。force 重解析會再次套用。force 重解析刪除並重建帳單與交易前，會先記下提醒設定、已繳狀態（應繳總額與到期日都沒變才沿用）與每筆交易的手動編輯（手動分類覆寫、備註、標籤、商家別名），重建後寫回；交易以交易日與金額對應，同日同金額的多筆先比對解析商家文字、其餘在兩邊筆數相同時依帳單順序對應，對不到的手動編輯不保留並記錄警告（`ccas.parser.manual_edits`）。
 
 Ingestor 同時支援兩種帳單來源：一般 Gmail MIME PDF attachment，以及從 Gmail HTML 內連結觸發的 web-fetch。web-fetch 目前實作 FUBON，透過 fetcher registry、銀行登入憑證、captcha OCR／可選 LLM fallback 取得 PDF；來源記錄在 `staged_attachments.source_type`。
 
@@ -142,6 +142,7 @@ PipelineRun                  （獨立執行歷史，不與 Bill 建 FK）
   `needs_review`、`review_reasons` 解析觀測欄位。未知摘要值為 NULL；只有強制重新解析
   會更新既有帳單，沒有自動回填。
 - `categories`：seed 與 user keyword 分類資料；`classification_rules` 是支援 keyword/exact/regex/priority 的進階使用者規則。
+- `merchant_corrections`：商家名稱更正，`(bank_code, parsed_text)` 唯一。`/api/merchant-corrections` 建立、修改或刪除更正時，`services/merchant_corrections.sync_transactions` 在同一個 commit 改寫比對 `COALESCE(parsed_merchant, merchant)` 的既有交易（更正不接續），重新判定 `kind` 與消費類別並保留手動分類覆寫；刪除時還原為解析商家文字。`merchant` 改變也會改變 Agent 的交易穩定識別鍵。
 - `bank_configs` / `bank_settings`：前者是 parser／Gmail 設定，後者是使用者啟用與顯示偏好，兩者並存。
 - `staged_attachments`：來源文件、相對 staging path、處理狀態與錯誤原因；Gmail 的穩定去重鍵是 `(gmail_message_id, gmail_part_id)`。
 - `bank_secrets` / `bank_login_credentials`：以 `master.key` 加密的 PDF 密碼與銀行登入憑證；缺少 DB row 時才走 env fallback。
