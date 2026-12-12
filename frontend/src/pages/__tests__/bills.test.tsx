@@ -347,4 +347,39 @@ describe('BillsPage', () => {
     expect(screen.queryByText(/外幣應繳/)).not.toBeInTheDocument()
     expect(screen.queryByText(/最低應繳/)).not.toBeInTheDocument()
   })
+
+  it('shows 無需繳款 for a bill without a due date and keeps it settled', async () => {
+    const user = userEvent.setup()
+    mockApiGet.mockImplementation((path: string) => {
+      if (path === '/api/analytics/years') return Promise.resolve(MOCK_YEARS)
+      if (path === '/api/settings/banks') return Promise.resolve(MOCK_BANKS)
+      if (path === '/api/staged-attachments') return Promise.resolve(MOCK_STAGED_EMPTY)
+      if (path === '/api/bills/1/transactions') return Promise.resolve(MOCK_TRANSACTIONS_RESPONSE)
+      return Promise.resolve({
+        ...MOCK_BILLS_RESPONSE,
+        data: [
+          {
+            ...MOCK_BILLS_RESPONSE.data[0],
+            total_amount: 0,
+            due_date: null,
+            is_paid: true,
+          },
+        ],
+      })
+    })
+
+    renderWithProviders(<BillsPage />)
+
+    await waitFor(() => expect(screen.getByText('中國信託')).toBeInTheDocument())
+    expect(screen.getByText(/到期日: 無需繳款/)).toBeInTheDocument()
+    const toggle = screen.getByLabelText('無需繳款的帳單維持已繳')
+    expect(toggle).toBeDisabled()
+
+    await user.click(screen.getByLabelText('展開 中國信託 帳單明細'))
+    await waitFor(() => expect(screen.getByText('Starbucks')).toBeInTheDocument())
+    const dueTerm = screen.getByText('繳費截止日')
+    expect(dueTerm.nextElementSibling).toHaveTextContent('無需繳款')
+    expect(document.body).not.toHaveTextContent(/Invalid Date|null/)
+    expect(mockApiPatch).not.toHaveBeenCalled()
+  })
 })

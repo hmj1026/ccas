@@ -144,7 +144,8 @@ export interface BillItem {
   readonly bank_name: string | null
   readonly billing_month: string
   readonly total_amount: number
-  readonly due_date: string
+  /** `null`：銀行註明無需繳款的帳單，沒有繳費截止日且恆為已繳。 */
+  readonly due_date: string | null
   readonly is_paid: boolean
   readonly pdf_url: string | null
   readonly created_at: string
