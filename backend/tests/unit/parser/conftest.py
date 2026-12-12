@@ -56,6 +56,29 @@ def parse_fixture_result(
     )
 
 
+def parse_fixture_text(parser: BankParser, text: str) -> ParseResult:
+    """Parse a single-page text fixture through the public parser entry point."""
+    return parse_fixture_result(parser, [make_mock_page(text)])
+
+
+def make_esun_parser() -> BankParser:
+    from ccas.parser.banks.esun_v1 import EsunV1Parser
+
+    return EsunV1Parser()
+
+
+def make_sinopac_parser() -> BankParser:
+    from ccas.parser.banks.sinopac_v1 import SinopacV1Parser
+
+    return SinopacV1Parser()
+
+
+def make_ubot_parser() -> BankParser:
+    from ccas.parser.banks.ubot_v1 import UbotV1Parser
+
+    return UbotV1Parser()
+
+
 def parse_fixture_transactions(
     parser: BankParser,
     pages: Sequence[StatementPage],

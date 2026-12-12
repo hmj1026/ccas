@@ -530,7 +530,9 @@ class TestParse:
             ]
         )
 
-        with pytest.raises(ParseError, match="zero-balance historical bill"):
+        from ccas.parser.zero_balance import ZeroBalanceStatement
+
+        with pytest.raises(ZeroBalanceStatement, match="zero-balance historical bill"):
             _parse_synthetic_text(_make_parser(), text)
 
     def test_zero_total_without_due_date_and_without_transactions_raises_zero_balance(
@@ -547,7 +549,9 @@ class TestParse:
             ]
         )
 
-        with pytest.raises(ParseError, match="zero-balance historical bill"):
+        from ccas.parser.zero_balance import ZeroBalanceStatement
+
+        with pytest.raises(ZeroBalanceStatement, match="zero-balance historical bill"):
             _parse_synthetic_text(_make_parser(), text)
 
     def test_footnote_without_extractable_total_does_not_raise_zero_balance(
@@ -1071,5 +1075,7 @@ def test_zero_balance_precedes_statement_balance_integer_conversion() -> None:
             "本期應繳總金額： TWD 0",
         ]
     )
-    with pytest.raises(ParseError, match="zero-balance historical bill"):
+    from ccas.parser.zero_balance import ZeroBalanceStatement
+
+    with pytest.raises(ZeroBalanceStatement, match="zero-balance historical bill"):
         _parse_synthetic_text(_make_parser(), text)

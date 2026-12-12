@@ -127,26 +127,6 @@ def test_first_value_returns_the_first_non_none_result() -> None:
     assert calls == ["empty", "found"]
 
 
-def test_precheck_runs_before_required_fields() -> None:
-    calls: list[str] = []
-
-    def precheck(source: SummarySource) -> None:
-        calls.append("precheck")
-
-    def month(source: SummarySource) -> str:
-        calls.append("month")
-        return "2026-03"
-
-    layout = SummaryLayout(
-        billing_month_extractors=(month,),
-        due_date_extractors=(lambda source: date(2026, 4, 15),),
-        total_amount_extractors=(lambda source: 1,),
-        before_extract=precheck,
-    )
-    extract_bill_summary(SummarySource(""), layout)
-    assert calls == ["precheck", "month"]
-
-
 @pytest.mark.parametrize(
     ("missing", "reason"),
     [

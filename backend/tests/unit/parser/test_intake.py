@@ -111,7 +111,7 @@ class FakeCannotParseParser(BankParser):
 
 
 class FakeZeroBalanceParser(BankParser):
-    """parse() 拋出 zero-balance ParseError 的假 parser。"""
+    """parse() 拋出零結帳單 outcome 的假 parser。"""
 
     def __init__(self, bank_code: str, version: str) -> None:
         self.bank_code = bank_code
@@ -121,7 +121,11 @@ class FakeZeroBalanceParser(BankParser):
         return True
 
     def parse(self, pages: StatementPages) -> ParseResult:
-        raise ParseError("zero-balance historical bill")
+        from ccas.parser.zero_balance import ZeroBalanceStatement
+
+        raise ZeroBalanceStatement(
+            "zero-balance historical bill", reason="測試零結帳單略過"
+        )
 
 
 class SlowParser(BankParser):

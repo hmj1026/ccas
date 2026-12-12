@@ -18,6 +18,7 @@ from ccas.parser.result import (
     finalize_parse_result,
     is_parse_result_acceptable,
 )
+from ccas.parser.zero_balance import ZeroBalanceStatement
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +63,13 @@ class Accepted:
 class Rejected:
     reason: str
     candidate: ParseResult | None = None
+
+
+@dataclass(frozen=True)
+class ZeroBalance:
+    """規則解析判定為零結帳單；intake 略過且不進 OCR/LLM。"""
+
+    reason: str
 
 
 def evaluate_candidate(
@@ -128,7 +136,7 @@ def parse_rules(
     *,
     open_pages: Callable[[PdfInput], AbstractContextManager[StatementPages]],
     pdf_filename: str | None = None,
-) -> Accepted | Rejected:
+) -> Accepted | Rejected | ZeroBalance:
     pdf_filename = pdf_filename or pdf.name
     stack = ExitStack()
     try:
@@ -158,8 +166,9 @@ def evaluate_rules(
     candidates: Sequence[BankParser],
     *,
     pdf_filename: str,
-) -> Accepted | Rejected:
+) -> Accepted | Rejected | ZeroBalance:
     errors: list[str] = []
+    zero_balance_errors: list[str] = []
     for parser in candidates:
         try:
             logger.debug(
@@ -191,6 +200,18 @@ def evaluate_rules(
                 pdf_filename,
             )
             return verdict
+        except ZeroBalanceStatement as exc:
+            logger.info(
+                "零結帳單判定: parser=%s/%s, pdf=%s, detail=%s",
+                parser.bank_code,
+                parser.version,
+                pdf_filename,
+                str(exc),
+            )
+            detail = f"{parser.bank_code}/{parser.version}: {exc}"
+            errors.append(detail)
+            zero_balance_errors.append(detail)
+            continue
         except ParseError as exc:
             logger.error(
                 "parse 失敗: parser=%s/%s, pdf=%s, error_type=ParseError, detail=%s",
@@ -232,11 +253,14 @@ def evaluate_rules(
             "attempted_parsers": [f"{p.bank_code}/{p.version}" for p in candidates],
         },
     )
-    return Rejected("; ".join(errors))
+    joined = "; ".join(errors)
+    if errors and len(zero_balance_errors) == len(errors):
+        return ZeroBalance(joined)
+    return Rejected(joined)
 
 
 async def select_candidate(
-    rules: Accepted | Rejected,
+    rules: Accepted | Rejected | ZeroBalance,
     *,
     pdf: PdfInput,
     pdf_filename: str,
@@ -245,8 +269,8 @@ async def select_candidate(
     ocr: OcrFallbackPort,
     llm: LlmReferencePort | None,
     llm_enabled: Callable[[], bool],
-) -> Accepted | Rejected:
-    if isinstance(rules, Accepted):
+) -> Accepted | Rejected | ZeroBalance:
+    if isinstance(rules, (Accepted, ZeroBalance)):
         return rules
 
     checks = candidates[0].quality_checks if candidates else None

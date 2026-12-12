@@ -13,7 +13,7 @@ import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, assert_never
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,10 +22,12 @@ from ccas.ingestor.staging import resolve_staged_path
 from ccas.parser import staging
 from ccas.parser.base import BankParser, InMemoryPdf, PdfInput
 from ccas.parser.candidate_gate import (
+    Accepted,
     LlmReferencePort,
     OcrFallbackPort,
     OcrFallbackResult,
     Rejected,
+    ZeroBalance,
     parse_rules,
     select_candidate,
 )
@@ -243,14 +245,7 @@ class ParserIntake:
                 error_type="ParseTimeout",
             )
 
-        # Zero-balance historical bills (e.g. SINOPAC 2021 無消費帳單) raise a
-        # ParseError tagged with "zero-balance" — preserve the existing skip
-        # semantics and do not send a non-bill to OCR/LLM.
-        if (
-            isinstance(rules, Rejected)
-            and rules.candidate is None
-            and "zero-balance" in rules.reason
-        ):
+        if isinstance(rules, ZeroBalance):
             error_detail = rules.reason
             summary.skipped_count += 1
             logger.info(
@@ -278,6 +273,22 @@ class ParserIntake:
             llm=self.llm_reference,
             llm_enabled=self.llm_enabled_provider,
         )
+        if isinstance(verdict, ZeroBalance):
+            error_detail = verdict.reason
+            summary.skipped_count += 1
+            logger.info(
+                "略過零額歷史帳單: bank_code=%s pdf=%s detail=%s",
+                bank_code,
+                pdf_filename,
+                error_detail,
+            )
+            await self.persistence.set_status(
+                session,
+                attachment,
+                status=StagedAttachmentStatus.PARSE_SKIPPED,
+                error_reason=error_detail,
+            )
+            return
         if isinstance(verdict, Rejected):
             return await fail(
                 f"所有 parser 皆失敗，所有解析路徑皆失敗 "
@@ -285,7 +296,10 @@ class ParserIntake:
                 detail=verdict.reason,
                 error_type="AllParsersFailed",
             )
-        parse_result = verdict.candidate
+        if isinstance(verdict, Accepted):
+            parse_result = verdict.candidate
+        else:
+            assert_never(verdict)
         outcome = await self.persistence.write_statement(
             session,
             attachment,
