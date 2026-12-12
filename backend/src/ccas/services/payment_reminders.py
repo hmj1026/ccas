@@ -96,10 +96,13 @@ class DueReminder:
 
 
 def _matches(bill: Bill, target: date) -> bool:
-    if bill.due_date == target:
+    due_date = bill.due_date
+    if due_date is None:
+        return False
+    if due_date == target:
         return True
     return bool(bill.due_date_estimated) and (
-        target <= bill.due_date <= target + timedelta(days=ESTIMATED_DUE_WIDEN_DAYS)
+        target <= due_date <= target + timedelta(days=ESTIMATED_DUE_WIDEN_DAYS)
     )
 
 
@@ -126,6 +129,8 @@ def build_due_reminder(
     *,
     setting: EffectiveSetting | None = None,
 ) -> DueReminder:
+    if bill.due_date is None:
+        raise ValueError(f"帳單 #{bill.id} 無需繳款，沒有付款提醒")
     if setting is None:
         setting = effective_setting(None)
     foreign_balances = tuple(

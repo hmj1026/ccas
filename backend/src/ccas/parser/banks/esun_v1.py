@@ -14,7 +14,7 @@ from datetime import date
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
-from ccas.parser.base import BankParser, ParseError
+from ccas.parser.base import BankParser, DueDateNotFoundError
 from ccas.parser.bill_summary import (
     RE_BILLING_MONTH,
     RE_ROC_BILLING_MONTH,
@@ -475,9 +475,9 @@ class EsunV1Parser(SkippedForeignTxnQualityMixin, BankParser):
                 ),
                 before_optional_fields=check_zero_balance,
             )
-        except ParseError as exc:
-            if "找不到繳費截止日" not in exc.message:
-                raise
+        except DueDateNotFoundError:
+            # ESUN prints no 無需繳款 notice, so a missing due date never makes
+            # a bill; it is only checked for a 零結帳單 before failing.
             billing_month = first_value(
                 _SUMMARY_LAYOUT.billing_month_extractors, source
             )

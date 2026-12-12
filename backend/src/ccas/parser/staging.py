@@ -185,6 +185,10 @@ async def create_bill_and_transactions(
         closing_date=parse_result.closing_date,
         due_date=parse_result.due_date,
         due_date_estimated=parse_result.due_date_estimated,
+        # A bill with no due date owes nothing: it is settled from creation, so
+        # it never enters an unpaid list or gets a payment reminder. Written on
+        # every create, so a forced re-parse (delete + create) keeps it settled.
+        is_paid=parse_result.due_date is None,
         file_path=file_path,
         parse_method=parse_result.parse_method,
         parse_confidence=parse_result.parse_confidence,

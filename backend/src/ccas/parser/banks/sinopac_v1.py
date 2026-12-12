@@ -11,8 +11,8 @@ import re
 from collections.abc import Sequence
 from datetime import date
 from functools import partial
+from typing import TYPE_CHECKING
 
-from ccas.parser.base import ParseError
 from ccas.parser.bill_summary import (
     RE_BILLING_MONTH,
     RE_ROC_BILLING_MONTH,
@@ -20,8 +20,6 @@ from ccas.parser.bill_summary import (
     SummaryLayout,
     SummarySource,
     TableStatementParser,
-    billing_period,
-    first_value,
     parse_statement,
     roc_billing_month,
     roc_date,
@@ -61,6 +59,9 @@ from ccas.parser.zero_balance import (
     ZeroBalanceEvidence,
     raise_if_zero_balance_statement,
 )
+
+if TYPE_CHECKING:
+    from ccas.parser.result import ParseResult
 
 logger = logging.getLogger(__name__)
 
@@ -295,6 +296,7 @@ _SUMMARY_LAYOUT = SummaryLayout(
         roc_date(_RE_ROC_DUE_DATE),
     ),
     total_amount_extractors=(_sinopac_total_amount,),
+    no_payment_due=lambda source: _SINOPAC_ZERO_BALANCE_MARKER in source.full_text,
 )
 
 
@@ -331,43 +333,23 @@ class SinopacV1Parser(SkippedForeignTxnQualityMixin, TableStatementParser):
             return ExtractedTransactionRows.from_rows(rows)
         return _extract_transactions_text(pages, year, month)
 
-    def parse(self, pages: StatementPages):
+    def parse(self, pages: StatementPages) -> ParseResult:
         source = SummarySource.from_pages(pages)
-        skipped_foreign_rows = 0
 
         def extract_transactions(
             year: int, month: int, _closing: date | None
         ) -> ExtractedTransactionRows:
-            nonlocal skipped_foreign_rows
             extracted = self._extract_sinopac_transactions(pages, year, month)
-            skipped_foreign_rows = extracted.skipped_foreign_txn_count
-            return extracted
-
-        try:
-            result = parse_statement(
-                self.bank_code,
-                source,
-                self.summary_layout,
-                extract_transactions,
-            )
-        except ParseError as exc:
-            if "找不到繳費截止日" not in exc.message:
-                raise
-            billing_month = first_value(
-                self.summary_layout.billing_month_extractors, source
-            )
-            if billing_month is None or _sinopac_total_amount(source) is None:
-                raise
-            year, month = billing_period(billing_month)
-            extracted = self._extract_sinopac_transactions(pages, year, month)
+            # Runs before the shared flow decides on a missing due date, so a
+            # 無需繳款 statement with no transactions is skipped, not failed.
             _sinopac_raise_if_zero_balance(
                 source, extracted.rows, extracted.skipped_foreign_txn_count
             )
-            raise
-        _sinopac_raise_if_zero_balance(
-            source, result.transactions, skipped_foreign_rows
+            return extracted
+
+        return parse_statement(
+            self.bank_code, source, self.summary_layout, extract_transactions
         )
-        return result
 
     def _identify(self, text: str) -> bool:
         """Check if first-page text contains SinoPac statement markers."""

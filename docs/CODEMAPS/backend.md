@@ -209,7 +209,8 @@ dictionary. CLI/MCP still serialize only `payload`, preserving existing money an
 payment-status update share one native-to-response mapping. Agent callers serialize only
 `payload`, retaining Money, card validation and reconciliation identity without exposing
 PDF paths or availability. Bill responses include `bank_code`, `bank_name`, `billing_month`,
-`total_amount`, nullable `min_payment`, nullable `closing_date`, `due_date`, `is_paid`,
+`total_amount`, nullable `min_payment`, nullable `closing_date`, nullable `due_date` (null only
+for a bill the bank marked 無需繳款, which is always paid), `is_paid`,
 `created_at`, `card_last4s` and `reconciliation_key`; unknown summary metadata is serialized
 as null. Payment updates do not acquire Agent-only validation after commit.
 

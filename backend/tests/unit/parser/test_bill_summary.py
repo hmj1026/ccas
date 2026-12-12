@@ -5,20 +5,23 @@ from datetime import date
 
 import pytest
 
-from ccas.parser.base import ParseError
+from ccas.parser.base import DueDateNotFoundError, ParseError
 from ccas.parser.bill_summary import (
     BillSummary,
     DueDateValue,
+    ExtractedTransactionRows,
     SummaryLayout,
     SummarySource,
     amount,
     extract_bill_summary,
     first_value,
+    parse_statement,
     roc_billing_month,
     roc_date,
     western_billing_month,
     western_date,
 )
+from ccas.parser.result import TransactionItem
 
 
 def test_extract_bill_summary_tries_extractors_in_order_and_uses_first_match() -> None:
@@ -245,3 +248,64 @@ def test_table_statement_parser_requires_layout_at_definition(missing: str) -> N
     }
     with pytest.raises(TypeError, match=missing):
         type("IncompleteParser", (TableStatementParser,), declarations)
+
+
+def _no_due_layout(*, total: int, notice: bool) -> SummaryLayout:
+    return SummaryLayout(
+        billing_month_extractors=(lambda source: "2026-03",),
+        due_date_extractors=(),
+        total_amount_extractors=(lambda source: total,),
+        no_payment_due=lambda source: notice,
+    )
+
+
+def test_missing_due_date_raises_the_typed_error() -> None:
+    with pytest.raises(DueDateNotFoundError, match="找不到繳費截止日"):
+        extract_bill_summary(SummarySource(""), _no_due_layout(total=0, notice=False))
+
+
+@pytest.mark.parametrize("total", [0, -50])
+def test_bank_notice_with_nothing_owed_yields_summary_without_due_date(
+    total: int,
+) -> None:
+    summary = extract_bill_summary(
+        SummarySource(""), _no_due_layout(total=total, notice=True)
+    )
+
+    assert summary.due_date is None
+    assert summary.no_payment_due is True
+    assert summary.total_amount == total
+
+
+def test_bank_notice_with_amount_owed_still_requires_due_date() -> None:
+    with pytest.raises(DueDateNotFoundError, match="找不到繳費截止日"):
+        extract_bill_summary(SummarySource(""), _no_due_layout(total=1, notice=True))
+
+
+def test_statement_without_due_date_needs_at_least_one_transaction() -> None:
+    def no_rows(
+        year: int, month: int, closing: date | None
+    ) -> ExtractedTransactionRows:
+        return ExtractedTransactionRows.from_rows(())
+
+    with pytest.raises(DueDateNotFoundError, match="找不到繳費截止日"):
+        parse_statement(
+            "TEST", SummarySource(""), _no_due_layout(total=0, notice=True), no_rows
+        )
+
+
+def test_statement_without_due_date_and_with_transaction_is_a_bill() -> None:
+    row = TransactionItem(trans_date=date(2026, 3, 2), merchant="測試商店", amount=80)
+
+    def one_row(
+        year: int, month: int, closing: date | None
+    ) -> ExtractedTransactionRows:
+        return ExtractedTransactionRows.from_rows((row,))
+
+    result = parse_statement(
+        "TEST", SummarySource(""), _no_due_layout(total=0, notice=True), one_row
+    )
+
+    assert result.due_date is None
+    assert result.no_payment_due is True
+    assert result.transactions == (row,)

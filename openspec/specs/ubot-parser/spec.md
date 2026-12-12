@@ -100,6 +100,10 @@ TBD - created by archiving change add-ubot-bank-support. Update Purpose after ar
 - **WHEN** PDF 中找不到必要的摘要欄位（月份、金額或到期日）
 - **THEN** SHALL 拋出 `ParseError`，包含缺失欄位的說明
 
+#### Scenario: 無需繳款且有交易的聯邦帳單沒有截止日
+- **WHEN** 聯邦帳單印有「無需繳款」、應繳總額為 0 或負數、讀不到繳費截止日，且解析出至少一筆消費交易
+- **THEN** `UbotV1Parser.parse()` SHALL 回傳 `due_date=None`、`no_payment_due=True` 的 `ParseResult`（見 `bank-parser-contract`）；沒有消費交易時仍依零結帳單規則略過或以 `找不到繳費截止日` 失敗
+
 ### Requirement: parse 提取交易明細
 
 `UbotV1Parser.parse()` SHALL 從聯邦銀行帳單 PDF 提取所有**消費**交易明細，並 MUST NOT 將現金回饋、紅利折抵、退款、沖銷等回補類行納入 `ParseResult.transactions`。回饋行的識別 SHALL 以「merchant 前綴或全字命中 cashback keyword」或「amount < 0」或「原始行首含 `(-)` / 全形 `－` 標記」任一條件成立為判準。

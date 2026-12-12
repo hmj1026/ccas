@@ -40,6 +40,7 @@ from ccas.services.schemas import (
     TransactionsPage,
 )
 from ccas.services.transactions import query_transactions
+from ccas.shared.due_date import format_due_date
 from ccas.shared.payment_rows import classify_transaction
 from ccas.storage.models import Bill, Transaction
 
@@ -124,7 +125,7 @@ def _render_bills_page_table(payload: BillsPage) -> str:
                     if has_foreign
                     else []
                 ),
-                str(b.due_date),
+                format_due_date(b.due_date),
                 "Yes" if b.is_paid else "No",
                 cards,
                 b.reconciliation_key,
@@ -151,7 +152,7 @@ def _render_bill_result_table(payload: BillResult) -> str:
             if b.foreign_balances
             else []
         ),
-        ["Due Date", str(b.due_date)],
+        ["Due Date", format_due_date(b.due_date)],
         ["Paid", "Yes" if b.is_paid else "No"],
         ["Cards", cards],
         ["Reconciliation Key", b.reconciliation_key],
@@ -225,7 +226,7 @@ def _render_payment_due_table(payload: PaymentDueResult) -> str:
                     if has_foreign
                     else []
                 ),
-                str(b.due_date),
+                format_due_date(b.due_date),
                 cards,
                 b.reconciliation_key,
             ]

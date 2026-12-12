@@ -718,3 +718,59 @@ class TestUpdateAttachmentStatus:
 
         assert attachment.status == StagedAttachmentStatus.PARSED
         assert attachment.error_reason is None
+
+
+def _no_payment_due_result() -> ParseResult:
+    return replace(
+        _make_parse_result(),
+        total_amount=0,
+        due_date=None,
+        due_date_estimated=False,
+        no_payment_due=True,
+    )
+
+
+class TestBillWithoutDueDate:
+    async def test_is_created_paid_with_its_transactions(self, db_session):
+        attachment = _make_attachment("decrypted")
+        db_session.add(attachment)
+        await db_session.flush()
+
+        outcome = await write_parsed_statement(
+            db_session,
+            attachment,
+            _no_payment_due_result(),
+            file_path=None,
+            force=False,
+        )
+
+        assert outcome is StatementWriteOutcome.CREATED
+        bill = (await db_session.execute(select(Bill))).scalar_one()
+        assert bill.due_date is None
+        assert bill.is_paid is True
+        assert await _bills_and_merchants(db_session) == (
+            1,
+            ["全聯福利中心", "AMAZON.COM"],
+        )
+
+    async def test_forced_reparse_leaves_it_settled(self, db_session):
+        first = _make_attachment("decrypted")
+        db_session.add(first)
+        await db_session.flush()
+        await write_parsed_statement(
+            db_session, first, _no_payment_due_result(), file_path="a.pdf", force=False
+        )
+
+        outcome = await write_parsed_statement(
+            db_session, first, _no_payment_due_result(), file_path="a.pdf", force=True
+        )
+
+        assert outcome is StatementWriteOutcome.REBUILT
+        bill = (await db_session.execute(select(Bill))).scalar_one()
+        assert bill.due_date is None
+        assert bill.is_paid is True
+
+    async def test_bill_with_due_date_is_still_created_unpaid(self, db_session):
+        bill = await create_bill_and_transactions(db_session, _make_parse_result())
+
+        assert bill.is_paid is False

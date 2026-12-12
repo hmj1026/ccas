@@ -1675,9 +1675,7 @@ class TestExtractSummaryZeroBalanceFallback:
 
         assert result.billing_month == "2024-01"
         assert result.total_amount == 0
-        assert result.due_date.day == 28
-        assert result.due_date.month == 1
-        assert result.due_date.year == 2024
+        assert result.due_date == date(2024, 1, 28)
         # Day-28 fallback path → due date is estimated.
         assert result.due_date_estimated is True
 

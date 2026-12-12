@@ -52,6 +52,12 @@ TBD - created by archiving change backend-api. Update Purpose after archive.
 - **WHEN** 呼叫方查詢到期彙總，未指定日期範圍
 - **THEN** 系統 SHALL 回傳所有 `is_paid=false` 的帳單，依 `due_date` 由近到遠排序
 
+#### Scenario: 無需繳款的帳單不在到期彙總中
+
+- **WHEN** 某張帳單因銀行註明無需繳款而沒有 `due_date`
+- **THEN** 該帳單建立時即為 `is_paid=true`，SHALL NOT 出現在到期彙總中；帳單列表 SHALL 以 `due_date: null` 呈現它
+- **AND** 以 `PATCH /api/bills/{id}` 將它標為未繳時，系統 SHALL 回傳 409 並維持已繳
+
 #### Scenario: 彙總結果可與 `reconciliation-identity` 對帳鍵對應
 
 - **WHEN** 呼叫方取得到期彙總結果
