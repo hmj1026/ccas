@@ -23,7 +23,7 @@ SQLite triggers 同步維護 `updated_at`（避開 ORM `onupdate=` 在 Core-styl
 | total_amount | int | TWD（整數元） |
 | min_payment | int? | Minimum payment；TWD 整數元，未擷取時為 NULL |
 | closing_date | date? | Closing date；未擷取時為 NULL |
-| due_date | date | |
+| due_date | date? | NULL 僅用於銀行註明「無需繳款」、應繳 <= 0 且有交易的帳單；此類帳單建立時即 `is_paid=1`（ADR-0005） |
 | due_date_estimated | bool | default 0；CTBC 部分帳單繳款期為估計值，不直接列於 PDF（v0.4.0+） |
 | is_paid | bool | |
 | is_notified | bool | default False, set after Telegram notify |
@@ -229,3 +229,5 @@ PipelineRun (no FK，獨立紀錄)
 | c7e2a9d4b6f1 | Add reminder_banners（付款提醒橫幅，UQ (bill_id, kind)） |
 | e91a72c4d608 | Add nullable bills.min_payment and bills.closing_date |
 | f21a8c4d9b73 | Add transactions.kind and backfill from bank-specific classification rules |
+| a9c4e7f2b1d8 | Add bill_foreign_balances（雙幣卡外幣應繳餘額，ADR-0004） |
+| b8e5d2c41f07 | Make bills.due_date nullable（無需繳款的帳單，batch 重建；downgrade 回填帳單月份最後一天） |

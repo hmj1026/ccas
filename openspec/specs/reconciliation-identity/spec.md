@@ -5,7 +5,7 @@ TBD - created by archiving change add-agent-mcp-interface. Update Purpose after 
 ## Requirements
 ### Requirement: Bill 識別鍵為序列化時衍生字串
 
-系統 SHALL 在 MCP／CLI 回應中，為每筆 Bill 提供一個由 canonical-encoded `bank_code`、`billing_month`、以及該帳單底下全部非空 `Transaction.card_last4`（去重、排序後以 `,` 連接）組成的識別字串。若至少有一個末四碼，格式 SHALL 為 `{bank_code}:{billing_month}:{last4s}`；若全部交易皆無末四碼，格式 SHALL 為 `{bank_code}:{billing_month}:due-{due_date.isoformat()}`。此識別鍵 SHALL 不落地為資料庫欄位或唯一約束。
+系統 SHALL 在 MCP／CLI 回應中，為每筆 Bill 提供一個由 canonical-encoded `bank_code`、`billing_month`、以及該帳單底下全部非空 `Transaction.card_last4`（去重、排序後以 `,` 連接）組成的識別字串。若至少有一個末四碼，格式 SHALL 為 `{bank_code}:{billing_month}:{last4s}`；若全部交易皆無末四碼，格式 SHALL 為 `{bank_code}:{billing_month}:due-{due_date.isoformat()}`；若帳單也沒有 `due_date`（銀行註明無需繳款），格式 SHALL 為 `{bank_code}:{billing_month}:no-due`。此識別鍵 SHALL 不落地為資料庫欄位或唯一約束。
 
 #### Scenario: 單卡帳單
 
@@ -21,6 +21,11 @@ TBD - created by archiving change add-agent-mcp-interface. Update Purpose after 
 
 - **WHEN** 某筆 Bill 底下所有 Transaction 的 `card_last4` 皆為 `null`（例如手動建立的帳單）
 - **THEN** 該 Bill 的識別鍵 SHALL 以 `due_date` 作 fallback，格式為 `{bank_code}:{billing_month}:due-{due_date.isoformat()}`
+
+#### Scenario: 無卡資訊且沒有截止日的帳單
+
+- **WHEN** 某筆 Bill 底下所有 Transaction 的 `card_last4` 皆為 `null`，且 Bill 沒有 `due_date`（銀行註明無需繳款）
+- **THEN** 該 Bill 的識別鍵 SHALL 為 `{bank_code}:{billing_month}:no-due`
 
 ### Requirement: Transaction 識別鍵為序列化時衍生字串
 
