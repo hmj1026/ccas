@@ -16,7 +16,7 @@ from sqlalchemy.orm import selectinload
 
 from ccas.parser.banks.esun_v1 import EsunV1Parser
 from ccas.parser.base import BankParser
-from ccas.parser.intake import OcrFallbackResult
+from ccas.parser.candidate_gate import OcrFallbackResult
 from ccas.parser.job import run_parse_job
 from ccas.parser.pages import StatementPages
 from ccas.parser.registry import _ParserRegistry

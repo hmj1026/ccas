@@ -87,6 +87,12 @@ class ForeignCurrencyBalance:
 
 
 @dataclass(frozen=True)
+class QualityFinding:
+    reason: str
+    blocking: bool
+
+
+@dataclass(frozen=True)
 class ParseResult:
     """Parser 解析結果。
 
@@ -109,7 +115,6 @@ class ParseResult:
         parse_confidence: 0.0～1.0 的可重現解析信心分數。
         needs_review: 是否需要人工審查。
         review_reasons: 觸發人工審查的可讀原因。
-        non_blocking_review_reasons: 可持續顯示給人工審查、但不需另一解析候選的原因。
         statement_balance: 僅供解析品質檢查使用，不存入 Bill 或外部 schema。
     """
 
@@ -125,18 +130,9 @@ class ParseResult:
     review_reasons: tuple[str, ...] = ()
     min_payment: int | None = None
     closing_date: date | None = None
-    non_blocking_review_reasons: tuple[str, ...] = ()
     statement_balance: StatementBalance | None = None
     foreign_balances: tuple[ForeignCurrencyBalance, ...] = ()
     skipped_foreign_txn_count: int = 0
-
-
-@dataclass(frozen=True)
-class QualityFinding:
-    """A bank-specific quality finding attached to a parse candidate."""
-
-    reason: str
-    blocking: bool
 
 
 @dataclass(frozen=True)
@@ -150,6 +146,22 @@ class ParseAssessment:
     review_reasons: tuple[str, ...]
 
 
+class AdvisoryReason(str):
+    """A review reason that permits persistence, serialized as its original text."""
+
+
+def _review_reasons(
+    existing: tuple[str, ...], findings: Sequence[QualityFinding]
+) -> tuple[str, ...]:
+    reasons = {reason: reason for reason in existing}
+    for finding in findings:
+        if finding.blocking:
+            reasons[finding.reason] = str(finding.reason)
+        else:
+            reasons.setdefault(finding.reason, AdvisoryReason(finding.reason))
+    return tuple(reasons.values())
+
+
 def apply_quality_findings(
     result: ParseResult, findings: Sequence[QualityFinding]
 ) -> ParseResult:
@@ -157,24 +169,11 @@ def apply_quality_findings(
     if not findings:
         return result
 
-    review_reasons = tuple(
-        dict.fromkeys(
-            (*result.review_reasons, *(finding.reason for finding in findings))
-        )
-    )
-    non_blocking_reasons = tuple(
-        dict.fromkeys(
-            (
-                *result.non_blocking_review_reasons,
-                *(finding.reason for finding in findings if not finding.blocking),
-            )
-        )
-    )
+    review_reasons = _review_reasons(result.review_reasons, findings)
     return replace(
         result,
         needs_review=True,
         review_reasons=review_reasons,
-        non_blocking_review_reasons=non_blocking_reasons,
     )
 
 
@@ -199,14 +198,14 @@ def _field_validity(result: ParseResult) -> tuple[bool, bool, bool, bool]:
 
 
 def _applicable_checks(
-    result: ParseResult, *, check_total_sum: bool = True
-) -> tuple[int, int, tuple[str, ...]]:
+    result: ParseResult,
+) -> tuple[int, int, tuple[QualityFinding, ...]]:
     """Return passed checks, total checks and human-readable failures."""
     passed = 0
     total = 0
-    reasons: list[str] = []
+    findings: list[QualityFinding] = []
 
-    if check_total_sum and result.statement_balance is not None:
+    if result.statement_balance is not None:
         balance = result.statement_balance
         payment_amount = sum(
             item.amount
@@ -254,16 +253,22 @@ def _applicable_checks(
                 )
         total += 1
         if failures:
-            reasons.extend(failures)
+            findings.extend(
+                QualityFinding(reason, blocking=True) for reason in failures
+            )
         else:
             passed += 1
-    elif check_total_sum and result.parse_method == "rules":
+    elif result.parse_method == "rules":
         if result.transactions:
-            reasons.append("讀不到帳單摘要，未執行摘要勾稽")
+            findings.append(
+                QualityFinding("讀不到帳單摘要，未執行摘要勾稽", blocking=False)
+            )
         elif result.total_amount != 0:
             total += 1
-            reasons.append("讀不到帳單摘要且沒有交易明細")
-    elif check_total_sum and result.transactions:
+            findings.append(
+                QualityFinding("讀不到帳單摘要且沒有交易明細", blocking=True)
+            )
+    elif result.transactions:
         spending_amount = sum(
             item.amount
             for item in result.transactions
@@ -276,14 +281,16 @@ def _applicable_checks(
         if spending_amount == result.total_amount:
             passed += 1
         else:
-            reasons.append("交易明細加總與帳單總額不一致")
+            findings.append(
+                QualityFinding("交易明細加總與帳單總額不一致", blocking=True)
+            )
 
     if result.transactions:
         total += 1
         if all(item.trans_date <= result.due_date for item in result.transactions):
             passed += 1
         else:
-            reasons.append("交易日期超過繳費截止日")
+            findings.append(QualityFinding("交易日期超過繳費截止日", blocking=True))
 
         card_values = [
             item.card_last4 for item in result.transactions if item.card_last4
@@ -293,14 +300,12 @@ def _applicable_checks(
             if all(_CARD_LAST4_RE.fullmatch(value) for value in card_values):
                 passed += 1
             else:
-                reasons.append("卡號末四碼格式不正確")
+                findings.append(QualityFinding("卡號末四碼格式不正確", blocking=True))
 
-    return passed, total, tuple(reasons)
+    return passed, total, tuple(findings)
 
 
-def assess_parse_result(
-    result: ParseResult, *, check_total_sum: bool = True
-) -> ParseAssessment:
+def assess_parse_result(result: ParseResult) -> ParseAssessment:
     """Calculate the fixed confidence gate for a parse candidate.
 
     The score is ``round_half_up(0.7 * field_score + 0.3 * check_score, 2)``.
@@ -309,9 +314,7 @@ def assess_parse_result(
     """
     fields = _field_validity(result)
     field_score = Decimal(sum(fields)) / Decimal(4)
-    passed_checks, total_checks, check_reasons = _applicable_checks(
-        result, check_total_sum=check_total_sum
-    )
+    passed_checks, total_checks, checks = _applicable_checks(result)
     check_score = (
         Decimal(passed_checks) / Decimal(total_checks) if total_checks else Decimal(1)
     )
@@ -319,25 +322,28 @@ def assess_parse_result(
         _CONFIDENCE_QUANTUM, rounding=ROUND_HALF_UP
     )
 
-    reasons = list(result.review_reasons)
-    reasons.extend(check_reasons)
+    findings = list(checks)
     field_names = ("bank_code", "billing_month", "total_amount", "due_date")
-    reasons.extend(
-        f"必要欄位 {name} 無效"
+    findings.extend(
+        QualityFinding(f"必要欄位 {name} 無效", blocking=True)
         for name, is_valid in zip(field_names, fields, strict=True)
         if not is_valid
     )
     if confidence < Decimal(str(PARSE_CONFIDENCE_THRESHOLD)):
-        reasons.append(
-            f"解析信心 {confidence:.2f} 低於門檻 {PARSE_CONFIDENCE_THRESHOLD:.2f}"
+        findings.append(
+            QualityFinding(
+                f"解析信心 {confidence:.2f} 低於門檻 {PARSE_CONFIDENCE_THRESHOLD:.2f}",
+                blocking=True,
+            )
         )
 
+    reasons = _review_reasons(result.review_reasons, findings)
     return ParseAssessment(
         field_score=float(field_score),
         check_score=float(check_score),
         parse_confidence=float(confidence),
         needs_review=bool(reasons) or result.needs_review,
-        review_reasons=tuple(dict.fromkeys(reasons)),
+        review_reasons=reasons,
     )
 
 
@@ -349,40 +355,19 @@ def finalize_parse_result(
     """Attach deterministic metadata to a rules/OCR/LLM candidate."""
     candidate = replace(result, parse_method=method)
     assessment = assess_parse_result(candidate)
-    non_blocking_reasons = list(candidate.non_blocking_review_reasons)
-    if (
-        method == "rules"
-        and candidate.statement_balance is None
-        and candidate.transactions
-    ):
-        non_blocking_reasons.append("讀不到帳單摘要，未執行摘要勾稽")
     return replace(
         candidate,
-        parse_method=method,
         parse_confidence=assessment.parse_confidence,
         needs_review=assessment.needs_review,
         review_reasons=assessment.review_reasons,
-        non_blocking_review_reasons=tuple(dict.fromkeys(non_blocking_reasons)),
     )
 
 
 def is_parse_result_acceptable(result: ParseResult) -> bool:
-    """Return whether a confident candidate may become bill data.
-
-    Parser-marked non-blocking review reasons remain visible after persistence,
-    while any other review reason continues to require another candidate.
-    """
-    review_reasons = set(result.review_reasons)
-    non_blocking_reasons = set(result.non_blocking_review_reasons)
-    review_is_persistable = (not result.needs_review and not review_reasons) or (
-        result.needs_review
-        and bool(non_blocking_reasons)
-        and review_reasons == non_blocking_reasons
-    )
     return (
-        0.0 <= result.parse_confidence <= 1.0
-        and result.parse_confidence >= PARSE_CONFIDENCE_THRESHOLD
-        and review_is_persistable
+        PARSE_CONFIDENCE_THRESHOLD <= result.parse_confidence <= 1.0
+        and (not result.needs_review or bool(result.review_reasons))
+        and all(isinstance(reason, AdvisoryReason) for reason in result.review_reasons)
     )
 
 
