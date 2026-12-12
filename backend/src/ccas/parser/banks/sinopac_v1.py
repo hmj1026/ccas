@@ -177,6 +177,11 @@ _FOREIGN_CURRENCY_LABELS = frozenset(
 )
 _FOREIGN_SECTION_END_MARKER = "您的正卡，本期應繳金額合計"
 _TWD_SECTION_LABEL = "臺幣"
+_AMOUNT_CURRENCIES = "|".join(sorted(_FOREIGN_CURRENCY_LABELS | {_TWD_SECTION_LABEL}))
+_RE_AMOUNT_HEADER = re.compile(
+    r"^消費日\s+(?:入帳起息日\s+卡號末四碼\s+)?帳單說明\s+"
+    rf"(?P<currency>{_AMOUNT_CURRENCIES})金額(?:\s|$)"
+)
 _RE_DATED_ROW_PREFIX = re.compile(r"^\d{1,2}/\d{1,2}\s+\d{1,2}/\d{1,2}\b")
 
 
@@ -411,21 +416,19 @@ def _extract_transactions_text(
         foreign_skipped = 0
 
     line_splitter = str.splitlines
-    last_page_index = -1
     for line_ctx in iter_statement_page_lines(pages, line_splitter=line_splitter):
-        if line_ctx.page_index != last_page_index:
-            if last_page_index >= 0:
-                _flush_foreign_warning()
-            last_page_index = line_ctx.page_index
         page_index = line_ctx.page_index
         line_index = line_ctx.line_index
         line = line_ctx.text
         stripped = line_ctx.stripped
-        if stripped in _FOREIGN_CURRENCY_LABELS:
-            _flush_foreign_warning()
-            foreign_currency = stripped
+        header = _RE_AMOUNT_HEADER.match(stripped)
+        label = header["currency"] if header else stripped
+        if label in _FOREIGN_CURRENCY_LABELS:
+            if label != foreign_currency:
+                _flush_foreign_warning()
+                foreign_currency = label
             continue
-        if stripped == _TWD_SECTION_LABEL or _FOREIGN_SECTION_END_MARKER in stripped:
+        if label == _TWD_SECTION_LABEL or _FOREIGN_SECTION_END_MARKER in stripped:
             _flush_foreign_warning()
             continue
         if foreign_currency is not None:
