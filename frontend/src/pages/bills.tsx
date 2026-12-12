@@ -8,7 +8,13 @@ import { ExternalLink, Check, Clock, ChevronLeft, ChevronRight, ChevronDown, Che
 import { useSearchParams } from 'react-router'
 import { apiGet, apiPatch } from '@/lib/api-client'
 import type { ApiResponse, BillItem, PaginatedResponse, TransactionItem } from '@/lib/types'
-import { cn, formatAmount, formatDate, formatForeignBalanceAmount } from '@/lib/utils'
+import {
+  cn,
+  formatAmount,
+  formatDate,
+  formatDueDate,
+  formatForeignBalanceAmount,
+} from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Collapsible, CollapsibleTrigger, CollapsiblePanel } from '@/components/ui/collapsible'
 import { LoadingState, ErrorState, EmptyState } from '@/components/shared/states'
@@ -168,6 +174,8 @@ const BillRow = memo(function BillRow({ bill, onTogglePaid, isPending }: BillRow
   const [isOpen, setIsOpen] = useState(false)
   const name = bill.bank_name ?? bill.bank_code
   const foreignBalances = bill.foreign_balances ?? []
+  // 無需繳款的帳單沒有截止日，恆為已繳；後端拒絕將它標為未繳。
+  const noPaymentDue = bill.due_date === null
 
   const { data: txData, isLoading: txLoading } = useQuery({
     queryKey: ['bill-transactions', bill.id],
@@ -183,7 +191,7 @@ const BillRow = memo(function BillRow({ bill, onTogglePaid, isPending }: BillRow
           <div className="space-y-1">
             <p className="font-medium">{name}</p>
             <p className="text-sm text-muted-foreground">
-              {formatDate(bill.billing_month)} / 到期日: {formatDate(bill.due_date)}
+              {formatDate(bill.billing_month)} / 到期日: {formatDueDate(bill.due_date)}
             </p>
             <div className="flex flex-wrap items-baseline gap-2">
               <p className="text-lg font-bold">{formatAmount(bill.total_amount)}</p>
@@ -231,9 +239,11 @@ const BillRow = memo(function BillRow({ bill, onTogglePaid, isPending }: BillRow
             <Button
               variant={bill.is_paid ? 'secondary' : 'outline'}
               size="sm"
-              disabled={isPending}
+              disabled={isPending || noPaymentDue}
               onClick={() => onTogglePaid(bill.id, !bill.is_paid)}
-              aria-label={bill.is_paid ? '標記為未繳' : '標記為已繳'}
+              aria-label={
+                noPaymentDue ? '無需繳款的帳單維持已繳' : bill.is_paid ? '標記為未繳' : '標記為已繳'
+              }
             >
               {bill.is_paid ? (
                 <>
@@ -256,7 +266,7 @@ const BillRow = memo(function BillRow({ bill, onTogglePaid, isPending }: BillRow
               <dt className="text-muted-foreground">帳單月份</dt>
               <dd className="font-medium">{formatDate(bill.billing_month)}</dd>
               <dt className="text-muted-foreground">繳費截止日</dt>
-              <dd className="font-medium">{formatDate(bill.due_date)}</dd>
+              <dd className="font-medium">{formatDueDate(bill.due_date)}</dd>
               <dt className="text-muted-foreground">應繳總額</dt>
               <dd className="font-bold">{formatAmount(bill.total_amount)}</dd>
               <dt className="text-muted-foreground">付款狀態</dt>

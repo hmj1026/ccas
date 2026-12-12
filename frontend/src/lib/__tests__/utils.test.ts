@@ -7,6 +7,7 @@ import {
   currencyFormatter,
   formatAmount,
   formatDate,
+  formatDueDate,
   formatForeignBalanceAmount,
 } from '@/lib/utils'
 
@@ -27,6 +28,16 @@ describe('cn', () => {
   it('keeps truthy conditional arguments', () => {
     const isVisible = true
     expect(cn('px-2', isVisible && 'py-1')).toBe('px-2 py-1')
+  })
+})
+
+describe('formatDueDate', () => {
+  it('shows 無需繳款 for a bill without a due date', () => {
+    expect(formatDueDate(null)).toBe('無需繳款')
+  })
+
+  it('formats a due date like formatDate', () => {
+    expect(formatDueDate('2026-03-15')).toBe(formatDate('2026-03-15'))
   })
 })
 

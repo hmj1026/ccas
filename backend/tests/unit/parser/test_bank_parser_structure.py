@@ -1,5 +1,3 @@
-"""Structural guards for bank parser transaction-row sharing."""
-
 from __future__ import annotations
 
 import ast
@@ -8,6 +6,7 @@ import tokenize
 from collections import defaultdict
 from pathlib import Path
 
+from ccas.parser.bill_summary import RE_BILLING_MONTH, RE_ROC_BILLING_MONTH
 from ccas.parser.refund_utils import (
     GENERAL_REFUND_KEYWORDS,
     SINOPAC_EXTRA_REFUND_KEYWORDS,
@@ -171,3 +170,68 @@ def test_bank_parsers_do_not_import_other_bank_v1_modules() -> None:
                     f"{path.name}:{node.lineno}: imports {imported_module}"
                 )
     assert not violations, "Cross-bank imports found:\n" + "\n".join(violations)
+
+
+def _bank_import_violations(source: str, name: str) -> list[int]:
+    tree = ast.parse(source)
+    modules = {"dataclasses", "copy"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules.update(
+                alias.asname
+                for alias in node.names
+                if alias.name in {"dataclasses", "copy"} and alias.asname
+            )
+
+    type_only = {
+        child
+        for guard in ast.walk(tree)
+        if isinstance(guard, ast.If)
+        and ast.unparse(guard.test) in {"TYPE_CHECKING", "typing.TYPE_CHECKING"}
+        for statement in guard.body
+        for child in ast.walk(statement)
+    }
+    violations = []
+    for node in ast.walk(tree):
+        if name == "ParseResult" and node in type_only:
+            continue
+        if isinstance(node, ast.ImportFrom):
+            if name == "replace" and node.module not in {"dataclasses", "copy"}:
+                continue
+            if any(alias.name == name for alias in node.names):
+                violations.append(node.lineno)
+        elif isinstance(node, ast.Attribute) and node.attr == name:
+            if name == "ParseResult" or ast.unparse(node.value) in modules:
+                violations.append(node.lineno)
+    return violations
+
+
+def _bank_import_locations(name: str) -> list[str]:
+    return [
+        f"{path.name}:{line}"
+        for path in sorted(_BANKS_DIR.rglob("*.py"))
+        for line in _bank_import_violations(path.read_text(), name)
+    ]
+
+
+def test_banks_do_not_import_replace() -> None:
+    assert not _bank_import_locations("replace")
+
+
+def test_banks_import_parse_result_only_for_type_checking() -> None:
+    assert not _bank_import_locations("ParseResult")
+
+
+def test_bank_date_replace_is_allowed() -> None:
+    assert not _bank_import_violations("some_date.replace(day=28)", "replace")
+
+
+def test_banks_do_not_redefine_billing_month_patterns() -> None:
+    patterns = {RE_BILLING_MONTH.pattern, RE_ROC_BILLING_MONTH.pattern}
+    violations = [
+        f"{path.name}:{node.lineno}"
+        for path in sorted(_BANKS_DIR.rglob("*.py"))
+        for node in ast.walk(ast.parse(path.read_text()))
+        if isinstance(node, ast.Constant) and node.value in patterns
+    ]
+    assert not violations

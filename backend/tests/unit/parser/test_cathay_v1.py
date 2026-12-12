@@ -15,6 +15,7 @@ from ccas.parser.banks.cathay_v1 import (
 )
 from ccas.parser.base import ParseError
 from ccas.parser.pages import StatementPage
+from ccas.parser.result import TransactionItem
 
 from .conftest import (
     CATHAY_FIRST_PAGE_TEXT,
@@ -46,7 +47,7 @@ from .conftest import (
     make_mock_page,
     make_statement_pages,
     parse_cathay_fixture_transactions,
-    parse_fixture_summary,
+    parse_fixture_result,
     parse_fixture_transactions,
 )
 
@@ -100,25 +101,25 @@ class TestExtractSummary:
         parser = _make_parser()
         page = make_mock_page(CATHAY_FIRST_PAGE_TEXT)
 
-        billing_month, total_amount, due_date = parse_fixture_summary(parser, [page])
+        result = parse_fixture_result(parser, [page])
 
-        assert billing_month == EXPECTED_CATHAY_BILLING_MONTH
-        assert total_amount == EXPECTED_CATHAY_TOTAL_AMOUNT
-        assert due_date == EXPECTED_CATHAY_DUE_DATE
+        assert result.billing_month == EXPECTED_CATHAY_BILLING_MONTH
+        assert result.total_amount == EXPECTED_CATHAY_TOTAL_AMOUNT
+        assert result.due_date == EXPECTED_CATHAY_DUE_DATE
 
     def test_raises_on_missing_due_date(self):
         parser = _make_parser()
         page = make_mock_page(CATHAY_SUMMARY_MISSING_DUE_DATE_TEXT)
 
         with pytest.raises(ParseError, match="繳費截止日"):
-            parse_fixture_summary(parser, [page])
+            parse_fixture_result(parser, [page])
 
     def test_raises_on_missing_total_amount(self):
         parser = _make_parser()
         page = make_mock_page(CATHAY_SUMMARY_MISSING_TOTAL_TEXT)
 
         with pytest.raises(ParseError, match="應繳總額"):
-            parse_fixture_summary(parser, [page])
+            parse_fixture_result(parser, [page])
 
     def test_raises_on_missing_billing_month(self):
         parser = _make_parser()
@@ -128,7 +129,7 @@ class TestExtractSummary:
         page = make_mock_page(text)
 
         with pytest.raises(ParseError, match="帳單月份"):
-            parse_fixture_summary(parser, [page])
+            parse_fixture_result(parser, [page])
 
     def test_extracts_roc_billing_month_and_due_date(self):
         parser = _make_parser()
@@ -140,11 +141,11 @@ class TestExtractSummary:
         )
         page = make_mock_page(text)
 
-        billing_month, total_amount, due_date = parse_fixture_summary(parser, [page])
+        result = parse_fixture_result(parser, [page])
 
-        assert billing_month == "2026-03"
-        assert total_amount == 9200
-        assert due_date == date(2026, 4, 12)
+        assert result.billing_month == "2026-03"
+        assert result.total_amount == 9200
+        assert result.due_date == date(2026, 4, 12)
 
 
 # -- _extract_transactions tests --
@@ -472,39 +473,33 @@ class TestRealPdfFormat:
 
     def test_extract_summary_old_format_108(self):
         parser = _make_parser()
-        month, total, due = parse_fixture_summary(
-            parser, self._mock_pages(CATHAY_REAL_OLD_TEXT)
-        )
-        assert month == EXPECTED_CATHAY_REAL_OLD_MONTH
-        assert total == EXPECTED_CATHAY_REAL_OLD_TOTAL
-        assert due == EXPECTED_CATHAY_REAL_OLD_DUE
+        result = parse_fixture_result(parser, self._mock_pages(CATHAY_REAL_OLD_TEXT))
+        assert result.billing_month == EXPECTED_CATHAY_REAL_OLD_MONTH
+        assert result.total_amount == EXPECTED_CATHAY_REAL_OLD_TOTAL
+        assert result.due_date == EXPECTED_CATHAY_REAL_OLD_DUE
 
     def test_extract_summary_grid_format_112(self):
         parser = _make_parser()
-        month, total, due = parse_fixture_summary(
-            parser, self._mock_pages(CATHAY_REAL_GRID_TEXT)
-        )
-        assert month == EXPECTED_CATHAY_REAL_GRID_MONTH
-        assert total == EXPECTED_CATHAY_REAL_GRID_TOTAL
-        assert due == EXPECTED_CATHAY_REAL_GRID_DUE
+        result = parse_fixture_result(parser, self._mock_pages(CATHAY_REAL_GRID_TEXT))
+        assert result.billing_month == EXPECTED_CATHAY_REAL_GRID_MONTH
+        assert result.total_amount == EXPECTED_CATHAY_REAL_GRID_TOTAL
+        assert result.due_date == EXPECTED_CATHAY_REAL_GRID_DUE
 
     def test_extract_summary_new_header_115(self):
         parser = _make_parser()
-        month, total, due = parse_fixture_summary(
-            parser, self._mock_pages(CATHAY_REAL_NEW_TEXT)
-        )
-        assert month == EXPECTED_CATHAY_REAL_NEW_MONTH
-        assert total == EXPECTED_CATHAY_REAL_NEW_TOTAL
-        assert due == EXPECTED_CATHAY_REAL_NEW_DUE
+        result = parse_fixture_result(parser, self._mock_pages(CATHAY_REAL_NEW_TEXT))
+        assert result.billing_month == EXPECTED_CATHAY_REAL_NEW_MONTH
+        assert result.total_amount == EXPECTED_CATHAY_REAL_NEW_TOTAL
+        assert result.due_date == EXPECTED_CATHAY_REAL_NEW_DUE
 
     def test_extract_summary_ancient_106(self):
         parser = _make_parser()
-        month, total, due = parse_fixture_summary(
+        result = parse_fixture_result(
             parser, self._mock_pages(CATHAY_REAL_ANCIENT_TEXT)
         )
-        assert month == EXPECTED_CATHAY_REAL_ANCIENT_MONTH
-        assert total == EXPECTED_CATHAY_REAL_ANCIENT_TOTAL
-        assert due == EXPECTED_CATHAY_REAL_ANCIENT_DUE
+        assert result.billing_month == EXPECTED_CATHAY_REAL_ANCIENT_MONTH
+        assert result.total_amount == EXPECTED_CATHAY_REAL_ANCIENT_TOTAL
+        assert result.due_date == EXPECTED_CATHAY_REAL_ANCIENT_DUE
 
 
 class TestExtractTransactionsTextMultiPage:
@@ -1154,3 +1149,42 @@ class TestExtractClosingDate:
         )
 
         assert result == date(2023, 3, 15)
+
+
+@pytest.mark.parametrize(
+    "notice",
+    [
+        "115/03/01 115/03/02",
+        "03/01 03/02 CUBE 卡年費優惠 0 1234",
+        "03/01 03/02 KOKOicash 卡年費優惠 0 1234",
+        "03/01 03/02 好市多御璽卡年費優惠 0 1234",
+        "CUBE 卡年費優\n03/01 03/02 0 1234\n惠",
+    ],
+    ids=["date-pair", "cube", "koko", "costco", "split"],
+)
+def test_cathay_notice_leaves_unmatched_transactions_visible(notice: str) -> None:
+    def parse(extra: str):
+        return _make_parser().parse(
+            make_statement_pages(
+                make_mock_page(CATHAY_FIRST_PAGE_TEXT),
+                make_mock_page(
+                    f"頁首\n{notice}\n03/03 03/04 SHOP 100 1234 TW TWD\n{extra}"
+                ),
+            )
+        )
+
+    result = parse("")
+    assert result.unmatched_row_count == 0
+    assert result.transactions == (
+        TransactionItem(date(2026, 3, 3), "SHOP", 100, posting_date=date(2026, 3, 4)),
+    )
+    for bad in (
+        "115/03/01 115/03/02 UNKNOWN",
+        "03/01 03/02 CUBE 卡年費優惠 100 1234",
+        "03/01 03/02 UNKNOWN 卡年費優惠 0 1234",
+        "03/01 03/02 非指定年費優惠 0 1234",
+        "CUBE 卡年費優\n03/01 03/02 100 1234\n惠",
+        "OTHER\n03/01 03/02 0 1234\n惠",
+        "CUBE 卡年費優\n03/01 03/02 0 1234\nOTHER",
+    ):
+        assert parse(bad).unmatched_row_count == 1

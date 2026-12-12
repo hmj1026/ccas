@@ -9,15 +9,16 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Sequence
-from dataclasses import replace
 from datetime import date
+from typing import TYPE_CHECKING
 
-from ccas.parser.base import BankParser
 from ccas.parser.bill_summary import (
+    RE_BILLING_MONTH,
+    RE_ROC_BILLING_MONTH,
+    ExtractedTransactionRows,
     SummaryLayout,
-    SummarySource,
+    TableStatementParser,
     amount,
-    extract_bill_summary,
     roc_billing_month,
     roc_date,
     select_consistent_statement_row,
@@ -38,7 +39,6 @@ from ccas.parser.refund_utils import (
 )
 from ccas.parser.registry import registry
 from ccas.parser.result import (
-    ParseResult,
     QualityFinding,
     StatementBalance,
     TransactionItem,
@@ -48,8 +48,16 @@ from ccas.parser.transaction_rows import (
     RowLayout,
     TableRowColumns,
     extract_legacy_text_transactions,
-    extract_transactions_table,
 )
+from ccas.parser.unmatched_transaction_rows import (
+    ConsumedStatementLines,
+    UnmatchedRowPolicy,
+    count_unmatched_transaction_lines,
+    iter_statement_page_lines,
+)
+
+if TYPE_CHECKING:
+    from ccas.parser.result import ParseResult
 
 logger = logging.getLogger(__name__)
 
@@ -64,8 +72,6 @@ _CATHAY_KEYWORDS_FALLBACK = ("多利金", "信用卡")
 
 # -- Summary extraction patterns --
 
-# 帳單月份：2026年03月 or 帳單月份：2026/03
-_RE_BILLING_MONTH = re.compile(r"(\d{4})\s*[年/]\s*(\d{1,2})\s*月?\s*(?:份|月)")
 # 繳費截止日：2026/04/15 or 繳款截止日：2026-04-15
 _RE_DUE_DATE = re.compile(r"繳[費款]截止日[：:]\s*(\d{4})[/-](\d{1,2})[/-](\d{1,2})")
 # 本期應繳總額：NT$ 12,345（最精確，優先採用以避免誤抓「本期最低應繳金額」）。
@@ -110,7 +116,6 @@ _RE_ROC_CLOSING_DATE_LINE = re.compile(
     r"^[ \t]*(\d{3}/\d{1,2}/\d{1,2})[ \t]+(?:\d{1,3}(?:,\d{3})+|\d+)[ \t]*$",
     re.MULTILINE,
 )
-_RE_ROC_BILLING_MONTH = re.compile(r"(\d{2,3})\s*年\s*(\d{1,2})\s*月")
 # 真實 PDF：`以下為您108年5月份的信用卡電子帳單`
 _RE_ROC_BILLING_MONTH_REAL = re.compile(r"以下為您(\d{2,3})年(\d{1,2})月份")
 # 真實 PDF（115+）：`信用卡帳單 115年3月`
@@ -338,6 +343,67 @@ _RE_SHORT_DATE_SPLIT_FOREIGN_FEE_LINE = re.compile(
     r"(?:[ \t]*([^\n]+?)[ \t]*)?$",
     re.MULTILINE,
 )
+_CATHAY_SHORT_DATE_ROW_PATTERNS = (
+    _RE_SHORT_DATE_PAYMENT_LINE,
+    _RE_SHORT_DATE_FOREIGN_FEE_LINE,
+    _RE_SHORT_DATE_NO_MERCHANT_LINE,
+    _RE_SHORT_DATE_FOREIGN_REFUND_LINE,
+    _RE_SHORT_DATE_TRANSACTION_LINE,
+    _RE_SHORT_DATE_INSTALLMENT_CURRENCY_LINE,
+    _RE_SHORT_DATE_INSTALLMENT_INTEREST_LINE,
+)
+
+
+def _cathay_short_date_row_match(line: str) -> re.Match[str] | None:
+    for pattern in _CATHAY_SHORT_DATE_ROW_PATTERNS:
+        match = pattern.match(line)
+        if match is not None:
+            return match
+    return None
+
+
+def _cathay_prepare_transaction_text(_page_index: int, raw: str) -> str:
+    text = _crop_transaction_section(raw)
+    text = _RE_SHORT_DATE_SPLIT_FOREIGN_FEE_LINE.sub(_replace_split_foreign_fee, text)
+    return _RE_CATHAY_SPLIT_FEE_NOTICE.sub(
+        r"\g<dates> \g<card>年費優惠 0 \g<last4>", text
+    )
+
+
+_RE_CATHAY_HEADER_DATES = re.compile(r"^\d{3}/\d{2}/\d{2}\s+\d{3}/\d{2}/\d{2}$")
+_CATHAY_FEE_CARD = r"(?:(?:CUBE|KOKOicash)[ \t]+卡|好市多御璽卡)"
+_CATHAY_FEE_DATES = r"\d{2}/\d{2}[ \t]+\d{2}/\d{2}"
+_RE_CATHAY_FEE_NOTICE = re.compile(
+    rf"^{_CATHAY_FEE_DATES}\s+{_CATHAY_FEE_CARD}年費優惠\s+0\s+\d{{4}}$"
+)
+_RE_CATHAY_SPLIT_FEE_NOTICE = re.compile(
+    rf"^[ \t]*(?P<card>{_CATHAY_FEE_CARD})年費優[ \t]*\n"
+    rf"[ \t]*(?P<dates>{_CATHAY_FEE_DATES})[ \t]+0[ \t]+(?P<last4>\d{{4}})[ \t]*\n"
+    r"[ \t]*惠[ \t]*$",
+    re.MULTILINE,
+)
+_RE_CATHAY_FOREIGN_TWD_ROW = re.compile(
+    r"^\d{1,2}/\d{1,2}\s+\d{1,2}/\d{1,2}\s+[A-Z]{2}\s+TWD\s+"
+)
+_RE_CATHAY_PAYMENT_SUMMARY_ROW = re.compile(
+    r"^\d{1,2}/\d{1,2}\s+\d{1,2}/\d{1,2}\s+(?:繳款小計|正卡本期消費|上期帳單)\b"
+)
+
+
+def _cathay_ignorable_unmatched_line(line: str) -> bool:
+    stripped = line.strip()
+    return (
+        _RE_CATHAY_HEADER_DATES.fullmatch(stripped) is not None
+        or _RE_CATHAY_FEE_NOTICE.fullmatch(stripped) is not None
+        or _RE_CATHAY_FOREIGN_TWD_ROW.match(stripped) is not None
+        or _RE_CATHAY_PAYMENT_SUMMARY_ROW.match(stripped) is not None
+    )
+
+
+_CATHAY_UNMATCHED_ROW_POLICY = UnmatchedRowPolicy(
+    date_led=_RE_TRANSACTION_ROW_START,
+    ignorable_line=_cathay_ignorable_unmatched_line,
+)
 
 
 def _is_split_fee_merchant_tail(line: str) -> bool:
@@ -440,12 +506,21 @@ _ROW_LAYOUT = RowLayout(
 
 
 _SUMMARY_LAYOUT = SummaryLayout(
+    statement_balance=lambda ctx: _extract_statement_balance(
+        ctx.statement.full_text, ctx.billing_month
+    ),
+    min_payment=lambda ctx: _extract_min_payment(ctx.statement.full_text),
+    closing_date=lambda ctx: _extract_closing_date(
+        ctx.statement.full_text,
+        page1_text=ctx.statement.first_page_text,
+        due_date=ctx.due_date,
+    ),
     billing_month_extractors=(
-        western_billing_month(_RE_BILLING_MONTH),
+        western_billing_month(RE_BILLING_MONTH),
         roc_billing_month(_RE_ROC_BILLING_MONTH_REAL),
         roc_billing_month(_RE_ROC_BILLING_MONTH_HEADER),
         roc_billing_month(_RE_ROC_CLOSING_DUE_PAIR, guard=True),
-        roc_billing_month(_RE_ROC_BILLING_MONTH),
+        roc_billing_month(RE_ROC_BILLING_MONTH),
     ),
     due_date_extractors=(
         western_date(_RE_DUE_DATE),
@@ -460,7 +535,7 @@ _SUMMARY_LAYOUT = SummaryLayout(
 )
 
 
-class CathayV1Parser(BankParser):
+class CathayV1Parser(TableStatementParser):
     """國泰世華銀行信用卡帳單 v1 parser。"""
 
     bank_code = "CATHAY"
@@ -492,42 +567,12 @@ class CathayV1Parser(BankParser):
             )
         return ()
 
-    def parse(self, pages: StatementPages) -> ParseResult:
-        """Parse Cathay United Bank statement PDF into structured result."""
-        source = SummarySource.from_pages(pages)
-        summary = extract_bill_summary(source, _SUMMARY_LAYOUT)
-        summary = replace(
-            summary,
-            min_payment=_extract_min_payment(source.full_text),
-            closing_date=_extract_closing_date(
-                source.full_text,
-                page1_text=source.first_page_text,
-                due_date=summary.due_date,
-            ),
-            statement_balance=_extract_statement_balance(
-                source.full_text, summary.billing_month
-            ),
-        )
-        billing_year = int(summary.billing_month.split("-")[0])
-        billing_month_num = int(summary.billing_month.split("-")[1])
-        transactions = extract_transactions_table(
-            pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
-        )
-        if not transactions:
-            transactions = _extract_transactions_text(
-                pages, billing_year, billing_month_num
-            )
-
-        return ParseResult(
-            bank_code=self.bank_code,
-            billing_month=summary.billing_month,
-            total_amount=summary.total_amount,
-            due_date=summary.due_date,
-            transactions=tuple(transactions),
-            min_payment=summary.min_payment,
-            closing_date=summary.closing_date,
-            statement_balance=summary.statement_balance,
-        )
+    summary_layout = _SUMMARY_LAYOUT
+    row_layout = _ROW_LAYOUT
+    transaction_logger = logger
+    text_fallback = staticmethod(
+        lambda pages, year, month: _extract_transactions_text(pages, year, month)
+    )
 
     def _identify(self, text: str) -> bool:
         """Check if text contains Cathay United Bank statement markers."""
@@ -546,7 +591,7 @@ def _extract_transactions_text(
     pages: Sequence[StatementPage],
     billing_year: int,
     billing_month_num: int = 0,
-) -> list[TransactionItem]:
+) -> ExtractedTransactionRows:
     """Extract transactions from text lines.
 
     Explicit payment and foreign-fee descriptions use their own short row
@@ -558,52 +603,51 @@ def _extract_transactions_text(
     skip the simple-format fallback on later pages and silently drop rows.
     """
     items: list[TransactionItem] = []
-    # The two explicit row descriptions identify short payment and fee rows.
-    # Other short-date rows must retain the purchase layout's trailing currency
-    # columns, so a numeric merchant suffix cannot be mistaken for a fee/card.
-    for page_index, page in enumerate(pages, start=1):
-        raw_text = page.text() or ""
-        text = _crop_transaction_section(raw_text)
-        text = _RE_SHORT_DATE_SPLIT_FOREIGN_FEE_LINE.sub(
-            _replace_split_foreign_fee, text
-        )
-        for line_index, line in enumerate(text.splitlines(), start=1):
-            match = _RE_SHORT_DATE_PAYMENT_LINE.match(line)
-            if match is None:
-                match = _RE_SHORT_DATE_FOREIGN_FEE_LINE.match(line)
-            if match is None:
-                match = _RE_SHORT_DATE_NO_MERCHANT_LINE.match(line)
-            if match is None:
-                match = _RE_SHORT_DATE_FOREIGN_REFUND_LINE.match(line)
-            if match is None:
-                match = _RE_SHORT_DATE_TRANSACTION_LINE.match(line)
-            if match is None:
-                match = _RE_SHORT_DATE_INSTALLMENT_CURRENCY_LINE.match(line)
-            if match is None:
-                match = _RE_SHORT_DATE_INSTALLMENT_INTEREST_LINE.match(line)
-            if match is None:
-                if _RE_TRANSACTION_ROW_START.match(line):
-                    logger.warning(
-                        "忽略無法辨識的交易列（頁次 %d，行次 %d）",
-                        page_index,
-                        line_index,
-                    )
-                continue
-            item = _parse_short_date_text_transaction(
-                match, billing_year, billing_month_num
-            )
-            if item is not None:
-                items.append(item)
-    if items:
-        return items
-
-    return extract_legacy_text_transactions(
+    consumed = ConsumedStatementLines()
+    line_splitter = str.splitlines
+    for line_ctx in iter_statement_page_lines(
         pages,
-        billing_year,
-        billing_month_num,
-        _ROW_LAYOUT,
-        logger,
-        text_transform=_crop_transaction_section,
+        page_text_transform=_cathay_prepare_transaction_text,
+        line_splitter=line_splitter,
+    ):
+        line = line_ctx.text
+        page_index = line_ctx.page_index + 1
+        line_index = line_ctx.line_index + 1
+        match = _cathay_short_date_row_match(line)
+        if match is None:
+            if _RE_TRANSACTION_ROW_START.match(line):
+                logger.warning(
+                    "忽略無法辨識的交易列（頁次 %d，行次 %d）",
+                    page_index,
+                    line_index,
+                )
+            continue
+        item = _parse_short_date_text_transaction(
+            match, billing_year, billing_month_num
+        )
+        if item is not None:
+            consumed.consume(line_ctx.page_index, line_ctx.line_index)
+            items.append(item)
+    unmatched = count_unmatched_transaction_lines(
+        pages,
+        _CATHAY_UNMATCHED_ROW_POLICY,
+        consumed,
+        page_text_transform=_cathay_prepare_transaction_text,
+        line_splitter=line_splitter,
+    )
+    if items:
+        return ExtractedTransactionRows.from_rows(items, unmatched_row_count=unmatched)
+
+    return ExtractedTransactionRows.from_rows(
+        extract_legacy_text_transactions(
+            pages,
+            billing_year,
+            billing_month_num,
+            _ROW_LAYOUT,
+            logger,
+            text_transform=_crop_transaction_section,
+        ),
+        unmatched_row_count=None,
     )
 
 

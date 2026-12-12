@@ -31,7 +31,7 @@ from .conftest import (
     TAISHIN_TRANSACTION_ROWS,
     make_mock_page,
     make_statement_pages,
-    parse_fixture_summary,
+    parse_fixture_result,
     parse_fixture_transactions,
 )
 
@@ -146,25 +146,25 @@ class TestExtractSummary:
         parser = _make_parser()
         page = make_mock_page(TAISHIN_FIRST_PAGE_TEXT)
 
-        billing_month, total_amount, due_date = parse_fixture_summary(parser, [page])
+        result = parse_fixture_result(parser, [page])
 
-        assert billing_month == EXPECTED_TAISHIN_BILLING_MONTH
-        assert total_amount == EXPECTED_TAISHIN_TOTAL_AMOUNT
-        assert due_date == EXPECTED_TAISHIN_DUE_DATE
+        assert result.billing_month == EXPECTED_TAISHIN_BILLING_MONTH
+        assert result.total_amount == EXPECTED_TAISHIN_TOTAL_AMOUNT
+        assert result.due_date == EXPECTED_TAISHIN_DUE_DATE
 
     def test_raises_on_missing_due_date(self):
         parser = _make_parser()
         page = make_mock_page(TAISHIN_SUMMARY_MISSING_DUE_DATE_TEXT)
 
         with pytest.raises(ParseError, match="繳費截止日"):
-            parse_fixture_summary(parser, [page])
+            parse_fixture_result(parser, [page])
 
     def test_raises_on_missing_total_amount(self):
         parser = _make_parser()
         page = make_mock_page(TAISHIN_SUMMARY_MISSING_TOTAL_TEXT)
 
         with pytest.raises(ParseError, match="應繳總額"):
-            parse_fixture_summary(parser, [page])
+            parse_fixture_result(parser, [page])
 
     def test_raises_on_missing_billing_month(self):
         parser = _make_parser()
@@ -172,7 +172,7 @@ class TestExtractSummary:
         page = make_mock_page(text)
 
         with pytest.raises(ParseError, match="帳單月份"):
-            parse_fixture_summary(parser, [page])
+            parse_fixture_result(parser, [page])
 
 
 # -- _extract_transactions tests --
@@ -382,37 +382,37 @@ class TestRealPdfFormat:
             "台新銀行\n2024年11月份帳單\n"
             "帳務資訊\n繳款截止日 113/11/27\n本期應繳總額 1,000元\n"
         )
-        _, _, due_date = parse_fixture_summary(parser, [make_mock_page(text)])
-        assert due_date == date(2024, 11, 27)
+        result = parse_fixture_result(parser, [make_mock_page(text)])
+        assert result.due_date == date(2024, 11, 27)
 
     def test_extracts_due_date_with_colon(self):
         parser = _make_parser()
         text = (
             "台新銀行\n2024年11月份帳單\n繳款截止日：113/11/27\n本期應繳總額 1,000元\n"
         )
-        _, _, due_date = parse_fixture_summary(parser, [make_mock_page(text)])
-        assert due_date == date(2024, 11, 27)
+        result = parse_fixture_result(parser, [make_mock_page(text)])
+        assert result.due_date == date(2024, 11, 27)
 
     def test_extracts_real_summary(self):
         parser = _make_parser()
         page = make_mock_page(TAISHIN_REAL_SUMMARY_TEXT)
 
-        billing_month, total_amount, due_date = parse_fixture_summary(parser, [page])
+        result = parse_fixture_result(parser, [page])
 
-        assert billing_month == EXPECTED_TAISHIN_REAL_BILLING_MONTH
-        assert total_amount == EXPECTED_TAISHIN_REAL_TOTAL_AMOUNT
-        assert due_date == EXPECTED_TAISHIN_REAL_DUE_DATE
+        assert result.billing_month == EXPECTED_TAISHIN_REAL_BILLING_MONTH
+        assert result.total_amount == EXPECTED_TAISHIN_REAL_TOTAL_AMOUNT
+        assert result.due_date == EXPECTED_TAISHIN_REAL_DUE_DATE
 
     def test_total_amount_prefers_cumulative_over_previous(self):
         """Guard: must match 本期累計應繳金額, not 上期應繳總額."""
         parser = _make_parser()
         page = make_mock_page(TAISHIN_REAL_SUMMARY_TEXT)
 
-        _, total_amount, _ = parse_fixture_summary(parser, [page])
+        result = parse_fixture_result(parser, [page])
 
         # 上期應繳總額 is 43,642; 本期累計應繳金額 is 35,366
-        assert total_amount == 35366
-        assert total_amount != 43642
+        assert result.total_amount == 35366
+        assert result.total_amount != 43642
 
     def test_extracts_roc_text_transactions(self):
         parser = _make_parser()

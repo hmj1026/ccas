@@ -50,6 +50,8 @@ def test_applies_former_regex_corrections() -> None:
     assert normalize_ocr_merchant("Pi一了Y一ELEVEN") == "7-ELEVEN"
     assert normalize_ocr_merchant("Pi一了Y了一ELEVEN") == "7-ELEVEN"
     assert normalize_ocr_merchant("PIiI一了Y一ELEVEN") == "7-ELEVEN"
+    assert normalize_ocr_merchant("Pi－了－ELEVEN") == "Pi－7-ELEVEN"
+    assert normalize_ocr_merchant("Pi－了一ELEVEN") == "Pi－7-ELEVEN"
     assert normalize_ocr_merchant("連加未麥芝勞") == "麥當勞"
     assert normalize_ocr_merchant("台灣麥當馮") == "麥當勞"
     assert normalize_ocr_merchant("無印恨品") == "無印良品"

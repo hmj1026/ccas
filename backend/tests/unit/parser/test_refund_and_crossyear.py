@@ -171,8 +171,7 @@ class TestRefundNegation:
         )
         assert txns[0].amount == -680
 
-    def test_fubon_payment_line_still_skipped(self) -> None:
-        # Deliberate behaviour preserved: free-text negative payment lines drop.
+    def test_fubon_payment_line_is_kept_as_negative_transaction(self) -> None:
         parser = FubonV1Parser()
         txns = parse_fixture_transactions(
             parser,
@@ -180,7 +179,9 @@ class TestRefundNegation:
             2026,
             3,
         )
-        assert len(txns) == 0
+        assert len(txns) == 1
+        assert txns[0].merchant == "自動扣繳"
+        assert txns[0].amount == -3793
 
     def test_taishin_table_refund_merchant_is_negative(self) -> None:
         parser = TaishinV1Parser()

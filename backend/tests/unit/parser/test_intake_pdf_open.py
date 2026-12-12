@@ -11,9 +11,9 @@ from pathlib import Path
 
 import pytest
 
-import ccas.parser.intake as intake_module
-from ccas.parser.base import BankParser
-from ccas.parser.pages import StatementPages
+from ccas.parser.base import BankParser, InMemoryPdf
+from ccas.parser.candidate_gate import Accepted, Rejected, parse_rules
+from ccas.parser.pages import StatementPages, open_statement_pages
 from ccas.parser.result import ParseResult, StatementBalance
 
 from .conftest import make_mock_page, make_statement_pages
@@ -68,20 +68,20 @@ def _parse_result() -> ParseResult:
 
 
 def test_real_open_failure_is_a_can_parse_false_for_each_candidate(
-    caplog: pytest.LogCaptureFixture, tmp_path: Path
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    caplog.set_level(logging.DEBUG, logger="ccas.parser.intake")
+    caplog.set_level(logging.DEBUG, logger="ccas.parser.candidate_gate")
     candidates = [_NeverCalledParser("FUBON"), _NeverCalledParser("CTBC", "v2")]
 
-    success, result, error = intake_module._try_parse(
+    verdict = parse_rules(
         candidates,
-        tmp_path / "garbage.pdf",
-        pdf_bytes=b"this is not a PDF",
+        InMemoryPdf(b"this is not a PDF", "garbage.pdf"),
+        open_pages=open_statement_pages,
     )
 
-    assert success is False
-    assert result is None
-    assert error == "FUBON/v1: can_parse=False; CTBC/v2: can_parse=False"
+    assert isinstance(verdict, Rejected)
+    assert verdict.candidate is None
+    assert verdict.reason == "FUBON/v1: can_parse=False; CTBC/v2: can_parse=False"
     open_failure_logs = [
         record
         for record in caplog.records
@@ -94,9 +94,9 @@ def test_real_open_failure_is_a_can_parse_false_for_each_candidate(
 
 
 def test_close_failure_does_not_discard_successful_parse(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    caplog.set_level(logging.DEBUG, logger="ccas.parser.intake")
+    caplog.set_level(logging.DEBUG, logger="ccas.parser.candidate_gate")
     pages = make_statement_pages(make_mock_page("fixture"), source_name="bill.pdf")
     expected = _parse_result()
 
@@ -105,14 +105,14 @@ def test_close_failure_does_not_discard_successful_parse(
         yield pages
         raise RuntimeError("close failed")
 
-    monkeypatch.setattr(intake_module, "open_statement_pages", close_fails_after_yield)
-    success, result, error = intake_module._try_parse(
-        [_SuccessfulParser(expected)], Path("bill.pdf")
+    verdict = parse_rules(
+        [_SuccessfulParser(expected)],
+        Path("bill.pdf"),
+        open_pages=close_fails_after_yield,
     )
 
-    assert success is True
-    assert result == expected
-    assert error == ""
+    assert isinstance(verdict, Accepted)
+    assert verdict.candidate == expected
     assert any(
         record.levelno == logging.DEBUG
         and record.getMessage() == "無法關閉 PDF 頁面: pdf=bill.pdf"
@@ -120,9 +120,7 @@ def test_close_failure_does_not_discard_successful_parse(
     )
 
 
-def test_keyboard_interrupt_still_closes_statement_pages(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_keyboard_interrupt_still_closes_statement_pages() -> None:
     pages = make_statement_pages(make_mock_page("fixture"), source_name="bill.pdf")
     closed: list[bool] = []
     managers = []
@@ -139,12 +137,11 @@ def test_keyboard_interrupt_still_closes_statement_pages(
         managers.append(manager)
         return manager
 
-    monkeypatch.setattr(intake_module, "open_statement_pages", open_pages)
-
     with pytest.raises(KeyboardInterrupt):
-        intake_module._try_parse(
+        parse_rules(
             [_InterruptingParser()],
             Path("bill.pdf"),
+            open_pages=open_pages,
         )
 
     assert closed == [True]

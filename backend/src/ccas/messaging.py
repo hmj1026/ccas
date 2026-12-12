@@ -17,6 +17,8 @@ from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import httpx
 
+from ccas.shared.due_date import format_due_date
+
 if TYPE_CHECKING:
     from datetime import date
 
@@ -156,7 +158,7 @@ def render_new_bill_notification(
         bank_name: 銀行名稱。
         billing_month: 帳單月份（YYYY-MM）。
         total_amount: 應繳金額（NTD 元）。
-        due_date: 繳費到期日。
+        due_date: 繳費到期日；無需繳款的帳單為 None，顯示為「無需繳款」。
         foreign_balances: 非臺幣應繳餘額清單（選填）。
 
     Returns:
@@ -168,7 +170,7 @@ def render_new_bill_notification(
         f"銀行：{bank_name}\n"
         f"帳單月份：{billing_month}\n"
         f"應繳金額：{amount_text}\n"
-        f"到期日：{due_date}"
+        f"到期日：{format_due_date(due_date)}"
     )
 
 
@@ -210,7 +212,7 @@ def render_due_reminder(
         f"繳費提醒\n\n"
         f"銀行：{bank_name}\n"
         f"應繳金額：{amount_text}\n"
-        f"到期日：{due_date}（{urgency}）\n\n"
+        f"到期日：{format_due_date(due_date)}（{urgency}）\n\n"
         f"使用 /paid {bill_id} 標記已繳"
     )
 

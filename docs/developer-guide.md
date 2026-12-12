@@ -283,7 +283,7 @@ GitHub Actions 的工作定義以 [ci.yaml](../.github/workflows/ci.yaml) 為準
 
 ```bash
 python3 scripts/check_docs.py
-python3 -m unittest discover -s tests/scripts -p 'test_*.py'
+python3 tests/scripts/run_python_tests.py standalone
 python3 scripts/ci_plan.py --base origin/develop --head HEAD
 ```
 

@@ -39,6 +39,10 @@ TBD - created by archiving change add-sinopac-bank-support. Update Purpose after
 - **WHEN** PDF 中找不到必要的摘要欄位（月份、金額或到期日）
 - **THEN** SHALL 拋出 `ParseError`，包含缺失欄位的說明
 
+#### Scenario: 無需繳款且有交易的永豐帳單沒有截止日
+- **WHEN** 永豐帳單印有「無需繳款」、應繳總額為 0 或負數、讀不到繳費截止日，且解析出至少一筆消費交易
+- **THEN** `SinopacV1Parser.parse()` SHALL 回傳 `due_date=None`、`no_payment_due=True` 的 `ParseResult`（見 `bank-parser-contract`）；沒有消費交易時仍依零結帳單規則略過或以 `找不到繳費截止日` 失敗
+
 ### Requirement: parse 提取交易明細
 
 `SinopacV1Parser.parse()` SHALL 從永豐帳單 PDF 提取所有**消費**交易明細，並 MUST NOT 將退款、退費、沖銷、取消授權等負值或回補類行納入 `ParseResult.transactions`。退款行的識別 SHALL 以「merchant 前綴或全字命中 refund keyword」或「amount < 0」或「原始行首含 `(-)` / 全形 `－` 標記」任一條件成立為判準。

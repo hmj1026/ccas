@@ -74,7 +74,7 @@ def build_bill_reconciliation_key(
     bank_code: str,
     billing_month: str,
     card_last4s: Sequence[str],
-    due_date: date,
+    due_date: date | None,
 ) -> str:
     """Derive Bill reconciliation key.
 
@@ -82,6 +82,8 @@ def build_bill_reconciliation_key(
     Format:
     - With cards: {bank_code}:{billing_month}:{sorted_last4s}
     - No cards:   {bank_code}:{billing_month}:due-{due_date.isoformat()}
+    - No cards and no due date (bank marked 無需繳款):
+                  {bank_code}:{billing_month}:no-due
     """
     if contains_sensitive_data(bank_code) or contains_sensitive_data(billing_month):
         raise AgentQueryError(QueryErrorKind.SENSITIVE_BILL_DATA)
@@ -96,6 +98,9 @@ def build_bill_reconciliation_key(
         cards_str = ",".join(canonical_quote(c) for c in clean_cards)
         return f"{encoded_bank}:{encoded_month}:{cards_str}"
 
+    if due_date is None:
+        # (bank_code, billing_month) is unique, so a fixed suffix stays stable.
+        return f"{encoded_bank}:{encoded_month}:no-due"
     fallback = canonical_quote(f"due-{due_date.isoformat()}")
     return f"{encoded_bank}:{encoded_month}:{fallback}"
 

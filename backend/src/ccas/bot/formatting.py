@@ -7,6 +7,7 @@
 from collections.abc import Sequence
 from datetime import date
 
+from ccas.shared.due_date import format_due_date
 from ccas.storage.models import Bill
 
 
@@ -39,7 +40,8 @@ def format_status(
         for b in bank_bills:
             paid_mark = "v" if b.is_paid else "x"
             lines.append(
-                f"  [{paid_mark}] #{b.id} ${b.total_amount:,} 到期 {b.due_date}"
+                f"  [{paid_mark}] #{b.id} ${b.total_amount:,} "
+                f"到期 {format_due_date(b.due_date)}"
             )
 
     total = sum(b.total_amount for b in bills)
@@ -62,6 +64,9 @@ def format_upcoming(bills: Sequence[Bill], bank_names: dict[str, str]) -> str:
 
     lines: list[str] = ["未來 7 天到期帳單："]
     for b in bills:
+        if b.due_date is None:
+            # Upcoming bills are selected by due date; one without cannot be due.
+            continue
         name = bank_names.get(b.bank_code, b.bank_code)
         days_left = (b.due_date - date.today()).days
         lines.append(

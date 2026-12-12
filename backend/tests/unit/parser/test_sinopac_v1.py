@@ -11,6 +11,7 @@ import pytest
 
 from ccas.parser.base import ParseError
 from ccas.parser.pages import StatementPage
+from ccas.parser.result import TransactionItem
 
 from .conftest import (
     EXPECTED_SINOPAC_BILLING_MONTH,
@@ -29,10 +30,9 @@ from .conftest import (
     SINOPAC_SUMMARY_MISSING_TOTAL_TEXT,
     SINOPAC_TABLE_HEADER_ROW,
     SINOPAC_TRANSACTION_ROWS,
-    SINOPAC_ZERO_BALANCE_FIRST_PAGE_TEXT,
     make_mock_page,
     make_statement_pages,
-    parse_fixture_summary,
+    parse_fixture_result,
     parse_fixture_transactions,
 )
 
@@ -94,25 +94,25 @@ class TestExtractSummary:
         parser = _make_parser()
         page = make_mock_page(SINOPAC_FIRST_PAGE_TEXT)
 
-        billing_month, total_amount, due_date = parse_fixture_summary(parser, [page])
+        result = parse_fixture_result(parser, [page])
 
-        assert billing_month == EXPECTED_SINOPAC_BILLING_MONTH
-        assert total_amount == EXPECTED_SINOPAC_TOTAL_AMOUNT
-        assert due_date == EXPECTED_SINOPAC_DUE_DATE
+        assert result.billing_month == EXPECTED_SINOPAC_BILLING_MONTH
+        assert result.total_amount == EXPECTED_SINOPAC_TOTAL_AMOUNT
+        assert result.due_date == EXPECTED_SINOPAC_DUE_DATE
 
     def test_raises_on_missing_due_date(self):
         parser = _make_parser()
         page = make_mock_page(SINOPAC_SUMMARY_MISSING_DUE_DATE_TEXT)
 
         with pytest.raises(ParseError, match="繳費截止日"):
-            parse_fixture_summary(parser, [page])
+            parse_fixture_result(parser, [page])
 
     def test_raises_on_missing_total_amount(self):
         parser = _make_parser()
         page = make_mock_page(SINOPAC_SUMMARY_MISSING_TOTAL_TEXT)
 
         with pytest.raises(ParseError, match="應繳總額"):
-            parse_fixture_summary(parser, [page])
+            parse_fixture_result(parser, [page])
 
     def test_raises_on_missing_billing_month(self):
         parser = _make_parser()
@@ -120,7 +120,7 @@ class TestExtractSummary:
         page = make_mock_page(text)
 
         with pytest.raises(ParseError, match="帳單月份"):
-            parse_fixture_summary(parser, [page])
+            parse_fixture_result(parser, [page])
 
 
 class TestRocSummaryHelpers:
@@ -130,17 +130,17 @@ class TestRocSummaryHelpers:
         parser = _make_parser()
         page = make_mock_page(_SINOPAC_ROC_SUMMARY_TEXT)
 
-        billing_month, _, _ = parse_fixture_summary(parser, [page])
+        result = parse_fixture_result(parser, [page])
 
-        assert billing_month == "2026-03"
+        assert result.billing_month == "2026-03"
 
     def test_extract_due_date_roc_year(self):
         parser = _make_parser()
         page = make_mock_page(_SINOPAC_ROC_SUMMARY_TEXT)
 
-        _, _, due_date = parse_fixture_summary(parser, [page])
+        result = parse_fixture_result(parser, [page])
 
-        assert due_date == date(2026, 3, 27)
+        assert result.due_date == date(2026, 3, 27)
 
 
 # -- _extract_transactions tests --
@@ -648,18 +648,23 @@ class TestForeignTrailersAndSections:
         assert currency_label in msg
         assert "1" in msg
 
-    def test_foreign_section_ends_at_page_break(self):
-        parser = _make_parser()
-        page1 = make_mock_page("本期應繳金額摘要\n美元\n")
-        page2 = make_mock_page(
-            "03/10 03/17 3305 AMAZON CO JP 745 03/12 JPY3,716.000\n"
-            "03/10 03/17 3305 AMAZON CO JP 國外交易服務費 11\n"
+    @pytest.mark.parametrize("end", ["您的正卡，本期應繳金額合計 1.00", "臺幣"])
+    @pytest.mark.parametrize("bad", ["", "03/10 03/17 UNKNOWN"])
+    def test_foreign_section_across_pages(self, end: str, bad: str) -> None:
+        pages = make_statement_pages(
+            make_mock_page(SINOPAC_FIRST_PAGE_TEXT + "美元\n"),
+            make_mock_page(
+                "03/01 03/02 1234 國外交易服務費 -1.00\n"
+                f"{end}\n"
+                "03/10 03/17 3305 AMAZON CO JP 745 03/12 JPY3,716.000\n"
+                "03/10 03/17 3305 AMAZON CO JP 國外交易服務費 11\n"
+                f"{bad}\n"
+            ),
         )
-        pages = cast(list[StatementPage], [page1, page2])
-        txns = parse_fixture_transactions(parser, pages, 2026, 3)
-
-        assert len(txns) == 2
-        assert [t.amount for t in txns] == [745, 11]
+        result = _make_parser().parse(pages)
+        assert [t.amount for t in result.transactions] == [745, 11]
+        assert result.skipped_foreign_txn_count == 1
+        assert result.unmatched_row_count == int(bool(bad))
 
 
 # internal seam
@@ -672,18 +677,11 @@ class TestRealPdfFormat:
         parser = _make_parser()
         page = make_mock_page(SINOPAC_REAL_FIRST_PAGE_TEXT)
 
-        billing_month, total_amount, due_date = parse_fixture_summary(parser, [page])
+        result = parse_fixture_result(parser, [page])
 
-        assert billing_month == EXPECTED_SINOPAC_REAL_BILLING_MONTH
-        assert total_amount == EXPECTED_SINOPAC_REAL_TOTAL_AMOUNT
-        assert due_date == EXPECTED_SINOPAC_REAL_DUE_DATE
-
-    def test_zero_balance_bill_raises_identifiable_parse_error(self):
-        parser = _make_parser()
-        page = make_mock_page(SINOPAC_ZERO_BALANCE_FIRST_PAGE_TEXT)
-
-        with pytest.raises(ParseError, match="zero-balance"):
-            parse_fixture_summary(parser, [page])
+        assert result.billing_month == EXPECTED_SINOPAC_REAL_BILLING_MONTH
+        assert result.total_amount == EXPECTED_SINOPAC_REAL_TOTAL_AMOUNT
+        assert result.due_date == EXPECTED_SINOPAC_REAL_DUE_DATE
 
     def test_extracts_transactions_from_real_text_layout(self):
         parser = _make_parser()
@@ -725,11 +723,11 @@ class TestRealPdfFormat:
         page = make_mock_page(SINOPAC_EXTRA_COLUMN_FIRST_PAGE_TEXT)
 
         with caplog.at_level(logging.WARNING):
-            _, total_amount, _ = parse_fixture_summary(parser, [page])
+            result = parse_fixture_result(parser, [page])
 
-        assert total_amount == EXPECTED_SINOPAC_EXTRA_COLUMN_TOTAL_AMOUNT
+        assert result.total_amount == EXPECTED_SINOPAC_EXTRA_COLUMN_TOTAL_AMOUNT
         # 必須不是位置列 group(6)（12,579），證明沒被錯誤欄位污染。
-        assert total_amount != 12579
+        assert result.total_amount != 12579
         assert caplog.text  # 有 warning 記錄
 
     def test_cross_year_mmdd_real_text(self):
@@ -752,3 +750,49 @@ class TestRealPdfFormat:
         assert dec.posting_date == date(2025, 12, 30)
         jan = next(t for t in txns if t.merchant == "一月商店")
         assert jan.trans_date == date(2026, 1, 5)
+
+
+def test_twd_amount_header_ends_foreign_section_on_next_page() -> None:
+    pages = make_statement_pages(
+        make_mock_page(SINOPAC_FIRST_PAGE_TEXT + "美元\n03/01 03/02 1234 SHOP 1.20"),
+        make_mock_page(
+            "消費日 入帳起息日 卡號末四碼 帳單說明 臺幣金額\n"
+            "03/03 03/04 1234 STORE 350\n03/05 03/06 5678 MARKET 200"
+        ),
+    )
+    result = _make_parser().parse(pages)
+    assert result.transactions == (
+        TransactionItem(
+            date(2026, 3, 3), "STORE", 350, date(2026, 3, 4), card_last4="1234"
+        ),
+        TransactionItem(
+            date(2026, 3, 5), "MARKET", 200, date(2026, 3, 6), card_last4="5678"
+        ),
+    )
+    assert result.skipped_foreign_txn_count == 1
+    assert result.unmatched_row_count == 0
+
+
+def test_usd_amount_header_continues_and_reopens_foreign_section(caplog) -> None:
+    header = "消費日 帳單說明 美元金額 折算日 消費地 幣別 金額\n"
+    pages = make_statement_pages(
+        make_mock_page(SINOPAC_FIRST_PAGE_TEXT + "美元\n03/01 03/02 1234 SHOP 1.20"),
+        make_mock_page(
+            header + "03/03 03/04 1234 SHOP 2.30\n"
+            "臺幣\n03/05 03/06 1234 STORE 350\n" + header + "03/07 03/08 1234 SHOP 3.40"
+        ),
+    )
+    result = _make_parser().parse(pages)
+    assert result.skipped_foreign_txn_count == 3
+    assert result.unmatched_row_count == 0
+    assert sum("略過永豐外幣帳單區塊" in message for message in caplog.messages) == 2
+
+
+def test_foreign_section_stays_open_on_next_page_without_signal() -> None:
+    pages = make_statement_pages(
+        make_mock_page(SINOPAC_FIRST_PAGE_TEXT + "03/01 03/02 1234 SHOP 100\n美元"),
+        make_mock_page("03/03 03/04 1234 國外交易服務費 -1.20"),
+    )
+    result = _make_parser().parse(pages)
+    assert result.skipped_foreign_txn_count == 1
+    assert result.unmatched_row_count == 0

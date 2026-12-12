@@ -146,6 +146,12 @@ async def update_bill(
     bill = await _get_bill_or_404(session, bill_id)
     bank_names = await fetch_bank_names(session)
 
+    if bill.due_date is None and not body.is_paid:
+        # Nothing is owed on a bill the bank marked 無需繳款, so it stays settled
+        # and out of every unpaid list and reminder.
+        raise HTTPException(
+            status_code=409, detail=f"帳單 #{bill_id} 無需繳款，無法標為未繳"
+        )
     bill.is_paid = body.is_paid
     await session.commit()
     bill = await _get_bill_or_404(session, bill_id)

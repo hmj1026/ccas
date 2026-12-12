@@ -102,6 +102,8 @@ async def get_overview(
                 is_paid=b.is_paid,
             )
             for b in upcoming_bills
+            # The due-date range already excludes a bill without a due date.
+            if b.due_date is not None
         ],
         reminder_banners=[
             ReminderBannerItem(

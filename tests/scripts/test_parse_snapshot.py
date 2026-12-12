@@ -1,14 +1,22 @@
 """Snapshot comparison tests use synthetic JSON, never a real statement."""
 
+import ast
 import contextlib
 import importlib.util
 import io
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+BACKEND_SRC = ROOT / "backend" / "src"
+
+
+def with_backend_src():
+    if str(BACKEND_SRC) not in sys.path:
+        sys.path.insert(0, str(BACKEND_SRC))
 
 
 def module():
@@ -239,6 +247,24 @@ def parsed(job):
 def failed(job):
     bank, pdf = job
     return bank, Path(pdf).stem, {"candidates": [{"parse": {"error": "boom"}}]}
+
+
+class SnapshotStructureTests(unittest.TestCase):
+    def test_snapshot_script_does_not_finalize_or_apply_quality_directly(self):
+        tree = ast.parse((ROOT / "scripts" / "parse_snapshot.py").read_text("utf-8"))
+        forbidden = set()
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom):
+                continue
+            if node.module != "ccas.parser.result":
+                continue
+            for alias in node.names:
+                if alias.name in (
+                    "apply_quality_findings",
+                    "finalize_parse_result",
+                ):
+                    forbidden.add(alias.name)
+        self.assertEqual(forbidden, set())
 
 
 if __name__ == "__main__":

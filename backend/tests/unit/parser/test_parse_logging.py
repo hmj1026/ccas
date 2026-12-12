@@ -1,34 +1,10 @@
-"""Parse failure structured logging tests.
-
-Verifies that _try_parse() produces structured log output with
-pdf_filename, bank_code, error_type, and error_detail fields.
-"""
-
 import logging
-from contextlib import contextmanager
 from datetime import date
-from pathlib import Path
 
-import pytest
-
-import ccas.parser.intake as intake_module
 from ccas.parser.base import BankParser, ParseError
-from ccas.parser.intake import _try_parse
+from ccas.parser.candidate_gate import Accepted, Rejected, evaluate_rules
 from ccas.parser.pages import StatementPages
 from ccas.parser.result import ParseResult
-
-from .conftest import make_mock_page, make_statement_pages
-
-
-@pytest.fixture(autouse=True)
-def _open_fixture_pages(monkeypatch: pytest.MonkeyPatch) -> None:
-    @contextmanager
-    def open_pages(pdf_path: Path):
-        yield make_statement_pages(
-            make_mock_page("test statement"), source_name=pdf_path.name
-        )
-
-    monkeypatch.setattr(intake_module, "open_statement_pages", open_pages)
 
 
 class _FakeParser(BankParser):
@@ -59,23 +35,27 @@ class _FakeParser(BankParser):
         )
 
 
-class TestTryParseLogging:
+class TestRulesLogging:
     def test_successful_match_logs_info(self, caplog):
         parser = _FakeParser()
-        with caplog.at_level(logging.INFO, logger="ccas.parser.intake"):
-            success, result, error = _try_parse([parser], Path("/tmp/test.pdf"))
+        with caplog.at_level(logging.INFO, logger="ccas.parser.candidate_gate"):
+            verdict = evaluate_rules(
+                StatementPages((), "test.pdf"), [parser], pdf_filename="test.pdf"
+            )
 
-        assert success is True
+        assert isinstance(verdict, Accepted)
         assert any("parser 匹配成功" in r.message for r in caplog.records)
 
     def test_parse_error_logs_structured_fields(self, caplog):
         parser = _FakeParser(
             parse_error=ParseError("帳單摘要缺失", reason="找不到帳單月份"),
         )
-        with caplog.at_level(logging.ERROR, logger="ccas.parser.intake"):
-            success, _, _ = _try_parse([parser], Path("/tmp/bill.pdf"))
+        with caplog.at_level(logging.ERROR, logger="ccas.parser.candidate_gate"):
+            verdict = evaluate_rules(
+                StatementPages((), "bill.pdf"), [parser], pdf_filename="bill.pdf"
+            )
 
-        assert success is False
+        assert isinstance(verdict, Rejected)
         error_records = [r for r in caplog.records if r.levelno == logging.ERROR]
         assert len(error_records) >= 1
         record = error_records[0]
@@ -85,10 +65,12 @@ class TestTryParseLogging:
 
     def test_unexpected_error_logs_with_traceback(self, caplog):
         parser = _FakeParser(parse_error=RuntimeError("crash"))
-        with caplog.at_level(logging.ERROR, logger="ccas.parser.intake"):
-            success, _, _ = _try_parse([parser], Path("/tmp/crash.pdf"))
+        with caplog.at_level(logging.ERROR, logger="ccas.parser.candidate_gate"):
+            verdict = evaluate_rules(
+                StatementPages((), "crash.pdf"), [parser], pdf_filename="crash.pdf"
+            )
 
-        assert success is False
+        assert isinstance(verdict, Rejected)
         error_records = [r for r in caplog.records if r.levelno == logging.ERROR]
         assert len(error_records) >= 1
         record = error_records[0]
@@ -100,10 +82,12 @@ class TestTryParseLogging:
             _FakeParser(bank_code="A", can_parse_result=False),
             _FakeParser(bank_code="B", can_parse_result=False),
         ]
-        with caplog.at_level(logging.WARNING, logger="ccas.parser.intake"):
-            success, _, _ = _try_parse(parsers, Path("/tmp/unknown.pdf"))
+        with caplog.at_level(logging.WARNING, logger="ccas.parser.candidate_gate"):
+            verdict = evaluate_rules(
+                StatementPages((), "unknown.pdf"), parsers, pdf_filename="unknown.pdf"
+            )
 
-        assert success is False
+        assert isinstance(verdict, Rejected)
         warn_records = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert len(warn_records) >= 1
         record = warn_records[0]
@@ -112,8 +96,46 @@ class TestTryParseLogging:
 
     def test_can_parse_false_logs_debug(self, caplog):
         parser = _FakeParser(can_parse_result=False)
-        with caplog.at_level(logging.DEBUG, logger="ccas.parser.intake"):
-            _try_parse([parser], Path("/tmp/skip.pdf"))
+        with caplog.at_level(logging.DEBUG, logger="ccas.parser.candidate_gate"):
+            evaluate_rules(
+                StatementPages((), "skip.pdf"), [parser], pdf_filename="skip.pdf"
+            )
 
         debug_records = [r for r in caplog.records if r.levelno == logging.DEBUG]
         assert any("can_parse=False" in r.message for r in debug_records)
+
+    def test_can_parse_exception_logs_error_and_tries_next_parser(self, caplog):
+        class BrokenParser(_FakeParser):
+            def can_parse(self, pages: StatementPages) -> bool:
+                raise RuntimeError("broken pages")
+
+        verdict = evaluate_rules(
+            StatementPages((), "bill.pdf"),
+            [BrokenParser(), _FakeParser(bank_code="NEXT")],
+            pdf_filename="bill.pdf",
+        )
+
+        assert isinstance(verdict, Accepted)
+        assert verdict.candidate.bank_code == "NEXT"
+        assert any(
+            r.levelno == logging.ERROR and "TEST/v1" in r.message and r.exc_info
+            for r in caplog.records
+        )
+
+    def test_parse_error_with_can_parse_suffix_is_not_a_format_mismatch(self, caplog):
+        parser = _FakeParser(parse_error=ParseError("x: can_parse=False"))
+        with caplog.at_level(logging.DEBUG, logger="ccas.parser.candidate_gate"):
+            verdict = evaluate_rules(
+                StatementPages((), "bill.pdf"), [parser], pdf_filename="bill.pdf"
+            )
+
+        assert isinstance(verdict, Rejected)
+        assert verdict.reason == "TEST/v1: [Parse] x: can_parse=False"
+        assert any(
+            r.levelno == logging.ERROR and "parse 失敗" in r.message
+            for r in caplog.records
+        )
+        assert not any(
+            r.levelno == logging.DEBUG and "can_parse=False" in r.message
+            for r in caplog.records
+        )

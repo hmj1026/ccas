@@ -21,6 +21,9 @@ _OCR_REGEX_CORRECTIONS: tuple[tuple[str, str], ...] = (
     ("Pi一全家便利商店", "全家便利商店"),
     (r"Pi一了Y[一了]+ELEVEN", "7-ELEVEN"),
     (r"PIiI一了Y一ELEVEN", "7-ELEVEN"),
+    # The embedded-bitmap reading keeps the printed ``Pi－`` prefix and both
+    # dashes but still misreads the 7.
+    (r"Pi－了[－一]ELEVEN", "Pi－7-ELEVEN"),
     ("連加未麥芝勞", "麥當勞"),
     ("台灣麥當馮", "麥當勞"),
     ("無印恨品", "無印良品"),

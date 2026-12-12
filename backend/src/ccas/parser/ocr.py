@@ -10,14 +10,14 @@ import functools
 import logging
 import re
 import shutil
-from dataclasses import replace
+from dataclasses import dataclass
 from datetime import date
 
 from PIL import Image
 
 from ccas.parser.base import PdfInput
 from ccas.parser.pages import open_statement_pages
-from ccas.parser.result import ParseResult, finalize_parse_result
+from ccas.parser.result import ParseResult
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +36,49 @@ def is_ocr_available() -> bool:
             "安裝方式：apt-get install tesseract-ocr tesseract-ocr-chi-tra"
         )
     return available
+
+
+@dataclass(frozen=True, slots=True)
+class OcrBox:
+    """One recognised character and its horizontal extent in image pixels."""
+
+    char: str
+    x0: int
+    x1: int
+
+
+def extract_boxes_from_image(
+    image: Image.Image,
+    lang: str = "chi_tra",
+    *,
+    config: str = "--psm 7",
+) -> list[OcrBox]:
+    """Return tesseract's characters with their left and right pixel edges.
+
+    Returns an empty list when tesseract is unavailable or fails (logged), so
+    callers that use boxes only to check a reading can skip the check.
+    """
+    if not is_ocr_available():
+        return []
+    try:
+        import pytesseract
+
+        raw = pytesseract.image_to_boxes(image, lang=lang, config=config)
+    except Exception as exc:  # noqa: BLE001 -- OCR backends raise varied exceptions
+        logger.warning(
+            "OCR 字框辨識失敗: error_type=%s", type(exc).__name__, exc_info=True
+        )
+        return []
+    boxes: list[OcrBox] = []
+    for line in raw.splitlines():
+        fields = line.split(" ")
+        if len(fields) < 6:
+            continue
+        try:
+            boxes.append(OcrBox(fields[0], int(fields[1]), int(fields[3])))
+        except ValueError:
+            continue
+    return boxes
 
 
 def extract_text_from_image(
@@ -155,17 +198,13 @@ def parse_ocr_text(text: str, bank_code: str) -> ParseResult | None:
     if not billing_month and due_date is None and total_amount < 0:
         return None
 
-    result = ParseResult(
+    return ParseResult(
         bank_code=bank_code if bank_code.strip() else "",
         billing_month=billing_month,
         total_amount=total_amount,
         due_date=due_date or date.min,
         transactions=(),
     )
-    finalized = finalize_parse_result(result, method="ocr")
-    if finalized.parse_confidence >= 1.0 and not finalized.needs_review:
-        finalized = replace(finalized, parse_confidence=0.95)
-    return finalized
 
 
 def _first_match(

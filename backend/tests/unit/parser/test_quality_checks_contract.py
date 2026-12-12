@@ -8,6 +8,7 @@ from pathlib import Path
 from ccas.parser import banks
 from ccas.parser.registry import registry
 from ccas.parser.result import (
+    AdvisoryReason,
     ParseResult,
     QualityFinding,
     TransactionItem,
@@ -35,29 +36,19 @@ def test_result_module_does_not_name_registered_bank_codes() -> None:
     )
 
 
-def test_quality_checks_calls_are_confined_to_intake() -> None:
+def test_quality_checks_are_confined_to_candidate_gate() -> None:
     ccas_root = Path(__file__).parents[3] / "src/ccas"
-    intake_path = ccas_root / "parser/intake.py"
+    gate_path = ccas_root / "parser/candidate_gate.py"
     call_paths: set[Path] = set()
 
     for path in ccas_root.rglob("*.py"):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            function = node.func
-            name = (
-                function.attr
-                if isinstance(function, ast.Attribute)
-                else function.id
-                if isinstance(function, ast.Name)
-                else None
-            )
-            if name == "quality_checks":
+            if isinstance(node, ast.Attribute) and node.attr == "quality_checks":
                 call_paths.add(path)
 
-    assert call_paths <= {intake_path}, (
-        "quality_checks() may only be called from parser/intake.py: "
+    assert call_paths == {gate_path}, (
+        "quality_checks() may only be called from parser/candidate_gate.py: "
         f"{sorted(str(path.relative_to(ccas_root)) for path in call_paths)}"
     )
 
@@ -88,8 +79,7 @@ def test_apply_quality_findings_preserves_order_deduplicates_and_splits() -> Non
             ),
         ),
         parse_confidence=0.83,
-        review_reasons=("既有原因", "重複原因"),
-        non_blocking_review_reasons=("既有非阻擋原因",),
+        review_reasons=("既有原因", "重複原因", AdvisoryReason("既有非阻擋原因")),
     )
     findings = (
         QualityFinding("阻擋原因", blocking=True),
@@ -105,10 +95,13 @@ def test_apply_quality_findings_preserves_order_deduplicates_and_splits() -> Non
     assert updated.review_reasons == (
         "既有原因",
         "重複原因",
+        "既有非阻擋原因",
         "阻擋原因",
         "非阻擋原因",
     )
-    assert updated.non_blocking_review_reasons == (
+    assert tuple(
+        r for r in updated.review_reasons if isinstance(r, AdvisoryReason)
+    ) == (
         "既有非阻擋原因",
         "非阻擋原因",
     )

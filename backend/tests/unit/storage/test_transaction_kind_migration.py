@@ -122,7 +122,7 @@ def test_transaction_kind_migration_recovers_when_ddl_already_exists(
         return original_batch_alter_table(operations, table_name, *args, **kwargs)
 
     monkeypatch.setattr(Operations, "batch_alter_table", track_batch_alter_table)
-    command.upgrade(config, "head")
+    command.upgrade(config, _REVISION)
     assert batch_alter_calls == []
 
     engine = create_engine(f"sqlite:///{db_path}")

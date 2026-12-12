@@ -73,6 +73,7 @@ PAYMENT_ROW_RULES: Final[Mapping[str, tuple[TransactionKindRule, ...]]] = (
                 _exact("CASH PAYMENT TSB-DD"),
             ),
             "SINOPAC": (_exact("永豐自扣已入帳，謝謝！"),),
+            "FUBON": (_exact("自動扣繳"),),
         }
     )
 )

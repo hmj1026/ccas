@@ -12,6 +12,11 @@ TBD - created by archiving change bills-management-and-insights. Update Purpose 
 - **WHEN** 前端呼叫 `GET /api/reminders/settings`
 - **THEN** response SHALL 含未來 60 天內到期的 bill 對應 reminder、含完整 reminder 設定欄位
 
+#### Scenario: 無需繳款的帳單不出現在列表
+
+- **WHEN** 某 bill 因銀行註明無需繳款而沒有 `due_date`
+- **THEN** SHALL 不出現在 `GET /api/reminders/settings` 回應中；`PUT /api/reminders/{bill_id}/settings` 與 `POST /api/reminders/{bill_id}/test` 對它 SHALL 回 409，因為沒有任何金額到期
+
 #### Scenario: 過期 bill 不出現在列表
 
 - **WHEN** 某 bill due_date 已過 7 天

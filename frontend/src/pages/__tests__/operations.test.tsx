@@ -27,8 +27,11 @@ async function pickOption(
   optionName: string,
 ) {
   await user.click(screen.getByLabelText(triggerLabel))
-  const listbox = await screen.findByRole('listbox')
-  // findByRole waits for async option data (e.g. banks query) to populate.
+  const listboxes = await screen.findAllByRole('listbox')
+  const listbox = listboxes.at(-1)
+  if (!listbox) {
+    throw new Error(`No listbox open for ${triggerLabel}`)
+  }
   await user.click(await within(listbox).findByRole('option', { name: optionName }))
 }
 
@@ -103,6 +106,48 @@ beforeEach(() => {
     success: true,
     data: { job_id: 'job-new', run_id: 'run-new' },
     message: '',
+  })
+})
+
+describe('OperationsPage trigger mutation isolation', () => {
+  it('leaves a hung pipeline trigger in flight after the assertion', async () => {
+    const user = userEvent.setup()
+    setupMocks()
+    mockApiPost.mockImplementation(
+      () =>
+        new Promise(() => {
+          /* never settles — simulates slow host during prior test timeout */
+        }),
+    )
+
+    renderWithProviders(<OperationsPage />)
+    await screen.findByLabelText('銀行')
+    await pickOption(user, '銀行', '中國信託')
+    await pickOption(user, '年度', '2026')
+    await pickOption(user, '月份', '3')
+    await pickOption(user, '起始階段', '解析')
+    await pickOption(user, '結束階段', '分類')
+    await user.click(screen.getByRole('button', { name: '開始執行' }))
+
+    await waitFor(() => {
+      expect(mockApiPost).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  it('does not observe the prior hung trigger when validating stages', async () => {
+    const user = userEvent.setup()
+    setupMocks()
+
+    renderWithProviders(<OperationsPage />)
+    await screen.findByLabelText('銀行')
+    await pickOption(user, '起始階段', '分類')
+    await pickOption(user, '結束階段', '解析')
+    await user.click(screen.getByRole('button', { name: '開始執行' }))
+
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'from_stage 必須在 to_stage 之前或相同',
+    )
+    expect(mockApiPost).not.toHaveBeenCalled()
   })
 })
 

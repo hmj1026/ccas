@@ -1,0 +1,29 @@
+# Private names that tests already import from ccas.parser.banks.*
+# (<test file> <module>.<name>). Enforced by
+# test_private_bank_import_ratchet.py: lines may be deleted, never added.
+unit/parser/test_bill_summary_metadata.py ccas.parser.banks.cathay_v1._extract_closing_date
+unit/parser/test_bill_summary_metadata.py ccas.parser.banks.cathay_v1._extract_min_payment
+unit/parser/test_bill_summary_metadata.py ccas.parser.banks.fubon_v1._extract_closing_date
+unit/parser/test_bill_summary_metadata.py ccas.parser.banks.sinopac_v1._extract_closing_date
+unit/parser/test_cathay_v1.py ccas.parser.banks.cathay_v1._extract_closing_date
+unit/parser/test_ctbc_v1.py ccas.parser.banks.ctbc_v1._RE_TRANSACTION_LINE_ROC
+unit/parser/test_ctbc_v1.py ccas.parser.banks.ctbc_v1._description_cell_bbox
+unit/parser/test_ctbc_v1.py ccas.parser.banks.ctbc_v1._extract_due_date_page1
+unit/parser/test_ctbc_v1.py ccas.parser.banks.ctbc_v1._extract_due_date_roc
+unit/parser/test_ctbc_v1.py ccas.parser.banks.ctbc_v1._extract_total_amount_page1
+unit/parser/test_ctbc_v1.py ccas.parser.banks.ctbc_v1._is_garbled
+unit/parser/test_ctbc_v1.py ccas.parser.banks.ctbc_v1._is_non_transaction_merchant
+unit/parser/test_esun_v1.py ccas.parser.banks.esun_v1._ESUN_TOTAL_AMOUNT_EXTRACTORS
+unit/parser/test_esun_v1.py ccas.parser.banks.esun_v1._RE_TOTAL_AMOUNT
+unit/parser/test_transaction_rows.py ccas.parser.banks.cathay_v1._ROW_LAYOUT
+unit/parser/test_unmatched_transaction_rows.py ccas.parser.banks.cathay_v1._cathay_short_date_row_match
+unit/parser/test_unmatched_transaction_rows.py ccas.parser.banks.cathay_v1._extract_transactions_text
+unit/parser/test_unmatched_transaction_rows.py ccas.parser.banks.ctbc_v1._RE_TRANSACTION_LINE_ROC
+unit/parser/test_unmatched_transaction_rows.py ccas.parser.banks.ctbc_v1._extract_transactions_roc
+unit/parser/test_unmatched_transaction_rows.py ccas.parser.banks.esun_v1._esun_transaction_section_bounds
+unit/parser/test_unmatched_transaction_rows.py ccas.parser.banks.esun_v1._extract_transactions_text
+unit/parser/test_unmatched_transaction_rows.py ccas.parser.banks.fubon_v1._RE_FUBON_TRANSACTION_LINE
+unit/parser/test_unmatched_transaction_rows.py ccas.parser.banks.fubon_v1._extract_transactions_text
+unit/parser/test_unmatched_transaction_rows.py ccas.parser.banks.sinopac_v1._extract_transactions_text
+unit/parser/test_unmatched_transaction_rows.py ccas.parser.banks.taishin_v1._extract_transactions_real
+unit/parser/test_unmatched_transaction_rows.py ccas.parser.banks.ubot_v1._extract_transactions_real

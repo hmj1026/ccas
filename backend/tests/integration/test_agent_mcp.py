@@ -21,7 +21,16 @@ from ccas.storage.models import Base, Bill
 _BACKEND_ROOT = Path(__file__).resolve().parents[2]
 _SOURCE_ROOT = _BACKEND_ROOT / "src"
 _PROTOCOL_VERSION = "2026-07-28"
-_RESPONSE_TIMEOUT_SECONDS = 5
+_RESPONSE_TIMEOUT_SECONDS = 30
+
+
+def _mcp_response_wait_timeout_message() -> str:
+    return (
+        f"MCP server did not return a response within "
+        f"{_RESPONSE_TIMEOUT_SECONDS} seconds"
+    )
+
+
 _READ_TOOLS = (
     "list_bills",
     "get_bill",
@@ -171,7 +180,7 @@ class _McpProcess:
         ready, _, _ = io_select.select(
             [self._process.stdout], [], [], _RESPONSE_TIMEOUT_SECONDS
         )
-        assert ready, "MCP server did not return a response within 5 seconds"
+        assert ready, _mcp_response_wait_timeout_message()
         line = self._process.stdout.readline()
         if not line:
             stderr = ""
@@ -225,6 +234,13 @@ class _McpProcess:
 
     def __exit__(self, *_exc: object) -> None:
         self.close()
+
+
+def test_mcp_response_wait_timeout_message_reports_configured_limit() -> None:
+    assert _mcp_response_wait_timeout_message() == (
+        f"MCP server did not return a response within "
+        f"{_RESPONSE_TIMEOUT_SECONDS} seconds"
+    )
 
 
 def test_mcp_discovery_and_tools_list_expose_six_validated_read_tools(

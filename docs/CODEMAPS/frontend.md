@@ -25,6 +25,7 @@ React, Vite, TypeScript, Tailwind CSS, shadcn, TanStack React Query, React Route
 | `/settings/reminders` | `settings-reminders.tsx` | 每張帳單的 reminder days_before / channel |
 | `/settings/budgets` | `settings-budgets.tsx` | 預算 CRUD + scope（monthly_total / monthly_category / monthly_bank） |
 | `/settings/rules` | `settings-rules.tsx` | ClassificationRule CRUD + dry-run test |
+| `/settings/merchant-corrections` | `settings-merchant-corrections.tsx` | 商家名稱更正：依銀行與關鍵字列出解析商家文字、套用並記住（確認筆數）、刪除即還原；成功後 invalidate `merchant-corrections`、`transactions`、`insights` |
 | `/setup` | `setup/layout.tsx` | Setup wizard shell；redirect → `/setup/gmail` |
 | `/setup/gmail` | `setup/gmail.tsx` | OAuth 流程：上傳 client secret → 授權 → status |
 | `/setup/gmail/callback` | `setup/gmail-callback.tsx` | OAuth code 接收頁，回填到 `/setup/gmail` |
@@ -47,7 +48,7 @@ App (QueryClient + BrowserRouter)
 ## Code Splitting
 
 17 route modules lazy-loaded via `React.lazy()` + `<Suspense fallback={<LoadingState />}>`：
-`overview`、`transactions`、`transaction-detail`、`insights`、`bills`、`operations`、`settings`、`settings-reminders`、`settings-budgets`、`settings-rules`、`setup/layout`、`setup/gmail`、`setup/gmail-callback`、`setup/banks`、`setup/secrets`、`setup/login-credentials`、`setup/admin`
+`overview`、`transactions`、`transaction-detail`、`insights`、`bills`、`operations`、`settings`、`settings-reminders`、`settings-budgets`、`settings-rules`、`settings-merchant-corrections`、`setup/layout`、`setup/gmail`、`setup/gmail-callback`、`setup/banks`、`setup/secrets`、`setup/login-credentials`、`setup/admin`
 
 ## Shared Components
 

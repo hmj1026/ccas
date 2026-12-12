@@ -23,7 +23,7 @@ SQLite triggers 同步維護 `updated_at`（避開 ORM `onupdate=` 在 Core-styl
 | total_amount | int | TWD（整數元） |
 | min_payment | int? | Minimum payment；TWD 整數元，未擷取時為 NULL |
 | closing_date | date? | Closing date；未擷取時為 NULL |
-| due_date | date | |
+| due_date | date? | NULL 僅用於銀行註明「無需繳款」、應繳 <= 0 且有交易的帳單；此類帳單建立時即 `is_paid=1`（ADR-0005） |
 | due_date_estimated | bool | default 0；CTBC 部分帳單繳款期為估計值，不直接列於 PDF（v0.4.0+） |
 | is_paid | bool | |
 | is_notified | bool | default False, set after Telegram notify |
@@ -38,6 +38,8 @@ SQLite triggers 同步維護 `updated_at`（避開 ORM `onupdate=` 在 Core-styl
 #### Bank parser support for summary metadata
 
 未支援或無法從帳單文字層可靠擷取的欄位保留為 `NULL`。
+
+CTBC 民國年格式的商家名稱多半是內嵌的 1-bit 點陣圖，同一描述在各列共用位元組相同的點陣圖。Parser 以 `image_mask_bitmap()` 取出點陣圖本身交給 Tesseract：先加 10 px 白邊辨識，空白時改讀未加邊的點陣圖，兩者皆空白才退回該列 300 dpi 頁面渲染的裁切（舊路徑）。同一份帳單內相同點陣圖只辨識一次，因此同一描述的各列得到同一段文字；頁面渲染會在每列以不同的次像素位置重新取樣，曾使同一描述讀成多種文字（#250）。無法解碼點陣圖的圖片（含以 JBIG2、JPX、DCT、CCITT 等不產生原始位元列的濾鏡儲存者，或測試替身）直接走頁面渲染。點陣圖讀出的文字再經 `banks/ctbc/merchant_bitmap.py` 以點陣圖本身校正：字型把全形破折號 `－` 畫成 24×3 px、數字「一」畫成 30×2 px 的橫槓，Tesseract 兩者都讀成「一」；橫槓數與文字中橫槓類字元數相符時依序比對，短槓改為 `－`，橫槓黏到鄰字、長度不明或數量不符時保留原文。文字結尾是接在其他文字後的英文字母時，另取 Tesseract 字框計算墨跡塊：字框下的墨跡塊與前一字字框右側（須落在空白欄）的墨跡塊都恰好比字母少一個，且不合併 1 px 間隙時塊數不變（間隙可能在字母內也可能在兩字母之間，合併後數目改變就無法判定），才刪除最後一個字母；Tesseract 偶爾把兩個字母框疊在同一墨跡塊上，只看字框範圍會誤刪真實字母。頁面渲染讀法沒有點陣圖可比對，不套用這些校正。
 
 CTBC 會用既有 Tesseract 路徑 OCR 文字層缺少描述的渲染欄位，裁切範圍取同列入帳日右緣至金額左緣；每頁只渲染一次，再逐列裁切。裁切範圍為單行文字，描述若換行至第二行，只會辨識第一行。OCR 有文字時以清理後的文字作為商家名稱；OCR 不可用、失敗或沒有結果時，保留「商家名稱無法辨識」佔位並在 `review_reasons` 記錄未辨識筆數。只有仍有佔位商家的交易會觸發這項複核原因，該提示不降低信心分數。
 
@@ -58,7 +60,8 @@ CTBC 會用既有 Tesseract 路徑 OCR 文字層缺少描述的渲染欄位，�
 | bill_id | int FK(bills) | cascade delete |
 | trans_date | date | |
 | posting_date | date? | |
-| merchant | str | |
+| merchant | str | 商家名稱；有商家名稱更正時為更正後的名稱 |
+| parsed_merchant | str? | 解析商家文字；只有套用商家名稱更正的交易才有值（ADR-0006） |
 | amount | int | TWD（整數元） |
 | kind | str | `spending` / `payment` / `installment_principal`；解析時計算一次，消費彙總只查 `spending` |
 | currency | str | default "TWD" |
@@ -131,6 +134,19 @@ bill_id (FK), reminder_type, sent_at, delivery_claimed_at? | **UQ** (bill_id, re
 | enabled | bool | default 1 |
 | created_at / updated_at | datetime | trigger 維護 |
 | **IX** | (priority DESC, enabled) | classifier 熱路徑 |
+
+### merchant_corrections  *(商家名稱更正，ADR-0006)*
+| Column | Type | Notes |
+|--------|------|-------|
+| id | int PK | |
+| bank_code | str | 與 `bills.bank_code` 相同的純文字，無 FK |
+| parsed_text | str | 解析商家文字原樣，完全相等比對 |
+| corrected_text | str | 更正後的商家名稱 |
+| created_at / updated_at | datetime | trigger 維護 |
+| **UQ** | (bank_code, parsed_text) | `uq_merchant_corrections_bank_parsed_text` |
+| **CK** | parsed_text <> corrected_text | `ck_merchant_corrections_changes_text` |
+
+解析寫入交易時套用（`parser/merchant_corrections.py`）；建立、修改、刪除更正時以 `services/merchant_corrections.sync_transactions` 比對 `COALESCE(parsed_merchant, merchant)` 改寫既有交易，所以更正不會接續。
 
 ### budgets
 | Column | Type | Notes |
@@ -229,3 +245,7 @@ PipelineRun (no FK，獨立紀錄)
 | c7e2a9d4b6f1 | Add reminder_banners（付款提醒橫幅，UQ (bill_id, kind)） |
 | e91a72c4d608 | Add nullable bills.min_payment and bills.closing_date |
 | f21a8c4d9b73 | Add transactions.kind and backfill from bank-specific classification rules |
+| a9c4e7f2b1d8 | Add bill_foreign_balances（雙幣卡外幣應繳餘額，ADR-0004） |
+| b8e5d2c41f07 | Make bills.due_date nullable（無需繳款的帳單，batch 重建；downgrade 回填帳單月份最後一天） |
+| c4f7a2e9d1b3 | Add merchant_corrections 與 nullable transactions.parsed_merchant（原生 ADD COLUMN，不重建 transactions；downgrade 先把 merchant 改回 parsed_merchant） |
+| d6e8f0a2b4c6 | 恢復 transactions、budgets updated_at triggers 與 budget_alerts 降冪索引，不重建資料表 |
