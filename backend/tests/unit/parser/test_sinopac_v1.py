@@ -11,6 +11,7 @@ import pytest
 
 from ccas.parser.base import ParseError
 from ccas.parser.pages import StatementPage
+from ccas.parser.result import TransactionItem
 
 from .conftest import (
     EXPECTED_SINOPAC_BILLING_MONTH,
@@ -749,3 +750,49 @@ class TestRealPdfFormat:
         assert dec.posting_date == date(2025, 12, 30)
         jan = next(t for t in txns if t.merchant == "一月商店")
         assert jan.trans_date == date(2026, 1, 5)
+
+
+def test_twd_amount_header_ends_foreign_section_on_next_page() -> None:
+    pages = make_statement_pages(
+        make_mock_page(SINOPAC_FIRST_PAGE_TEXT + "美元\n03/01 03/02 1234 SHOP 1.20"),
+        make_mock_page(
+            "消費日 入帳起息日 卡號末四碼 帳單說明 臺幣金額\n"
+            "03/03 03/04 1234 STORE 350\n03/05 03/06 5678 MARKET 200"
+        ),
+    )
+    result = _make_parser().parse(pages)
+    assert result.transactions == (
+        TransactionItem(
+            date(2026, 3, 3), "STORE", 350, date(2026, 3, 4), card_last4="1234"
+        ),
+        TransactionItem(
+            date(2026, 3, 5), "MARKET", 200, date(2026, 3, 6), card_last4="5678"
+        ),
+    )
+    assert result.skipped_foreign_txn_count == 1
+    assert result.unmatched_row_count == 0
+
+
+def test_usd_amount_header_continues_and_reopens_foreign_section(caplog) -> None:
+    header = "消費日 帳單說明 美元金額 折算日 消費地 幣別 金額\n"
+    pages = make_statement_pages(
+        make_mock_page(SINOPAC_FIRST_PAGE_TEXT + "美元\n03/01 03/02 1234 SHOP 1.20"),
+        make_mock_page(
+            header + "03/03 03/04 1234 SHOP 2.30\n"
+            "臺幣\n03/05 03/06 1234 STORE 350\n" + header + "03/07 03/08 1234 SHOP 3.40"
+        ),
+    )
+    result = _make_parser().parse(pages)
+    assert result.skipped_foreign_txn_count == 3
+    assert result.unmatched_row_count == 0
+    assert sum("略過永豐外幣帳單區塊" in message for message in caplog.messages) == 2
+
+
+def test_foreign_section_stays_open_on_next_page_without_signal() -> None:
+    pages = make_statement_pages(
+        make_mock_page(SINOPAC_FIRST_PAGE_TEXT + "03/01 03/02 1234 SHOP 100\n美元"),
+        make_mock_page("03/03 03/04 1234 國外交易服務費 -1.20"),
+    )
+    result = _make_parser().parse(pages)
+    assert result.skipped_foreign_txn_count == 1
+    assert result.unmatched_row_count == 0

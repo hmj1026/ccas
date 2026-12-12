@@ -15,6 +15,7 @@ from ccas.parser.banks.cathay_v1 import (
 )
 from ccas.parser.base import ParseError
 from ccas.parser.pages import StatementPage
+from ccas.parser.result import TransactionItem
 
 from .conftest import (
     CATHAY_FIRST_PAGE_TEXT,
@@ -1172,11 +1173,16 @@ def test_cathay_notice_leaves_unmatched_transactions_visible(notice: str) -> Non
             )
         )
 
-    assert parse("").unmatched_row_count == 0
+    result = parse("")
+    assert result.unmatched_row_count == 0
+    assert result.transactions == (
+        TransactionItem(date(2026, 3, 3), "SHOP", 100, posting_date=date(2026, 3, 4)),
+    )
     for bad in (
         "115/03/01 115/03/02 UNKNOWN",
         "03/01 03/02 CUBE 卡年費優惠 100 1234",
         "03/01 03/02 UNKNOWN 卡年費優惠 0 1234",
+        "03/01 03/02 非指定年費優惠 0 1234",
         "CUBE 卡年費優\n03/01 03/02 100 1234\n惠",
         "OTHER\n03/01 03/02 0 1234\n惠",
         "CUBE 卡年費優\n03/01 03/02 0 1234\nOTHER",
