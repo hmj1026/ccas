@@ -96,7 +96,14 @@ def test_upgrade_adds_table_and_column_and_downgrade_restores_merchant(
     config, db_path = alembic_scratch
     command.upgrade(config, _OLD_HEAD)
     _seed_bill_and_transactions(db_path)
+    # A table rebuild drops triggers, so give transactions one to lose.
+    _execute(
+        db_path,
+        "CREATE TRIGGER transactions_rebuild_canary AFTER UPDATE ON transactions "
+        "BEGIN SELECT 1; END",
+    )
     triggers_before = _query(db_path, _TRANSACTION_TRIGGERS_SQL)
+    assert triggers_before
 
     command.upgrade(config, _REVISION)
 
@@ -151,3 +158,28 @@ def test_upgrade_adds_table_and_column_and_downgrade_restores_merchant(
     command.upgrade(config, "head")
     assert "merchant_corrections" in _tables(db_path)
     assert "parsed_merchant" in _transaction_columns(db_path)
+
+
+def test_upgrade_and_downgrade_finish_a_run_that_stopped_half_way(
+    alembic_scratch: tuple[Config, Path],
+) -> None:
+    config, db_path = alembic_scratch
+    command.upgrade(config, _REVISION)
+    # As after an upgrade that created the table and then stopped.
+    _execute(db_path, "DROP TRIGGER merchant_corrections_updated_at_trigger")
+    command.stamp(config, _OLD_HEAD)
+
+    command.upgrade(config, _REVISION)
+
+    assert _query(
+        db_path,
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' "
+        "AND tbl_name = 'merchant_corrections'",
+    ) == [("merchant_corrections_updated_at_trigger",)]
+
+    # As after a downgrade that dropped the column and then stopped.
+    _execute(db_path, "ALTER TABLE transactions DROP COLUMN parsed_merchant")
+
+    command.downgrade(config, _OLD_HEAD)
+
+    assert "merchant_corrections" not in _tables(db_path)

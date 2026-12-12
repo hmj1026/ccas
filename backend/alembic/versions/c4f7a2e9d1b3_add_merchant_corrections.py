@@ -57,21 +57,23 @@ def upgrade() -> None:
                 name="ck_merchant_corrections_changes_text",
             ),
         )
-        # Same pattern as classification_rules: refresh updated_at on Core-style
-        # bulk UPDATE, which bypasses the ORM onupdate.
-        op.execute(
-            """
-            CREATE TRIGGER merchant_corrections_updated_at_trigger
-            AFTER UPDATE ON merchant_corrections
-            FOR EACH ROW
-            WHEN NEW.updated_at = OLD.updated_at
-            BEGIN
-              UPDATE merchant_corrections
-                SET updated_at = CURRENT_TIMESTAMP
-                WHERE id = NEW.id;
-            END;
-            """
-        )
+    # Same pattern as classification_rules: refresh updated_at on Core-style
+    # bulk UPDATE, which bypasses the ORM onupdate. Outside the table guard:
+    # SQLite DDL is not transactional, so a run that stopped after creating the
+    # table must still get its trigger when it is run again.
+    op.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS merchant_corrections_updated_at_trigger
+        AFTER UPDATE ON merchant_corrections
+        FOR EACH ROW
+        WHEN NEW.updated_at = OLD.updated_at
+        BEGIN
+          UPDATE merchant_corrections
+            SET updated_at = CURRENT_TIMESTAMP
+            WHERE id = NEW.id;
+        END;
+        """
+    )
 
     transaction_columns = {
         column["name"] for column in inspector.get_columns("transactions")
@@ -83,10 +85,18 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.execute(
-        "UPDATE transactions SET merchant = parsed_merchant "
-        "WHERE parsed_merchant IS NOT NULL"
-    )
-    op.drop_column("transactions", "parsed_merchant")
+    # Each step checks what is left, so a downgrade that stopped half way can
+    # be run again. The stored corrections themselves are not kept: upgrading
+    # again starts with an empty table.
+    inspector = sa.inspect(op.get_bind())
+    transaction_columns = {
+        column["name"] for column in inspector.get_columns("transactions")
+    }
+    if "parsed_merchant" in transaction_columns:
+        op.execute(
+            "UPDATE transactions SET merchant = parsed_merchant "
+            "WHERE parsed_merchant IS NOT NULL"
+        )
+        op.drop_column("transactions", "parsed_merchant")
     op.execute("DROP TRIGGER IF EXISTS merchant_corrections_updated_at_trigger")
-    op.drop_table("merchant_corrections")
+    op.execute("DROP TABLE IF EXISTS merchant_corrections")
