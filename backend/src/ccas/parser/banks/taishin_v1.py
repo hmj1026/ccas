@@ -363,7 +363,8 @@ class TaishinV1Parser(BankParser):
         return ExtractedTransactionRows.from_rows(
             extract_legacy_text_transactions(
                 pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
-            )
+            ),
+            unmatched_row_count=None,
         )
 
 

@@ -35,7 +35,6 @@ _REAL_LAYOUT_EXTRACTORS = {
 }
 _SHARED_LINE_API = "iter_statement_page_lines"
 _SHARED_COUNT_API = "count_unmatched_transaction_lines"
-_CONSUMED_API = "ConsumedStatementLines"
 _LINE_ITERATED_EXTRACTORS = frozenset(
     {
         "cathay_v1.py",
@@ -178,37 +177,104 @@ def _load_extractor_cases() -> dict[str, tuple[_Extractor, str]]:
     from ccas.parser.banks.ubot_v1 import _extract_transactions_real as ubot_extract
 
     return {
-        "UBOT": (ubot_extract, "12/01 12/02 MY MERCHANT NO AMOUNT COLUMN"),
-        "TAISHIN": (taishin_extract, "114/03/01 114/03/02 UNPARSEABLE ROW"),
-        "SINOPAC": (sinopac_extract, "12/01 12/02 UNPARSEABLE ROW"),
-        "FUBON": (fubon_extract, "114/03/01 UNPARSEABLE 114/03/02 TWD"),
-        "CATHAY": (cathay_extract, "03/01 03/02 UNPARSEABLE ROW WITHOUT AMOUNT"),
-        "CTBC": (ctbc_extract, "115/03/01 115/03/02 UNPARSEABLE ROW"),
-        "ESUN": (esun_extract, "03/01 03/02 UNPARSEABLE ROW"),
+        "UBOT": (ubot_extract, "12/01 12/02 SHOP 1o0"),
+        "TAISHIN": (taishin_extract, "114/03/01 114/03/02 SHOP 1o0"),
+        "SINOPAC": (
+            sinopac_extract,
+            "12/01 12/02 4300 OK SHOP 100\n12/01 12/02 4300 小計 1,000",
+        ),
+        "FUBON": (
+            fubon_extract,
+            "114/03/01 OK 114/03/02 100\n114/03/01 BAD 114/03/02 -100",
+        ),
+        "CATHAY": (
+            cathay_extract,
+            "03/01 03/02 全聯 -100\n03/01 03/02 商店繳款小計 -1,000",
+        ),
+        "CTBC": (ctbc_extract, "115/13/01 115/03/02 SHOP 1,000 1234"),
+        "ESUN": (
+            esun_extract,
+            "消費明細\n03/01 03/02 SHOP TWD 100\n03/01 03/02 BAD TWD 1o0\n本期消費",
+        ),
     }
 
 
 _BANK_CODES = ("UBOT", "TAISHIN", "SINOPAC", "FUBON", "CATHAY", "CTBC", "ESUN")
 
 
+def _unmatched_from_extractor(
+    bank_code: str,
+    extractor: _Extractor,
+    pages: list[StatementPage],
+    *,
+    year: int = 2026,
+    month: int = 3,
+) -> int | None:
+    if bank_code == "CTBC":
+        _, unmatched = cast(tuple[object, int], extractor(pages))
+        return cast(int, unmatched)
+    if bank_code == "UBOT":
+        _, unmatched = cast(tuple[object, int], extractor(pages, year, month))
+        return cast(int, unmatched)
+    if bank_code == "TAISHIN":
+        _, unmatched = cast(tuple[object, int], extractor(pages, year))
+        return cast(int, unmatched)
+    extracted = extractor(pages, year, month)
+    assert isinstance(extracted, ExtractedTransactionRows)
+    return extracted.unmatched_row_count
+
+
 @pytest.mark.parametrize("bank_code", _BANK_CODES)
-def test_real_layout_extractor_counts_unmatched_date_led_line(
+def test_real_layout_extractor_counts_regex_match_rejected_by_parse_helper(
     bank_code: str,
 ) -> None:
     extractor, bad_row = _load_extractor_cases()[bank_code]
     pages = cast(list[StatementPage], [make_mock_page(bad_row)])
-    year, month = 2026, 3
-    if bank_code == "CTBC":
-        _, unmatched = cast(tuple[object, int], extractor(pages))
-    elif bank_code == "UBOT":
-        _, unmatched = cast(tuple[object, int], extractor(pages, year, month))
-    elif bank_code == "TAISHIN":
-        _, unmatched = cast(tuple[object, int], extractor(pages, year))
-    else:
-        extracted = extractor(pages, year, month)
-        assert isinstance(extracted, ExtractedTransactionRows)
-        unmatched = extracted.unmatched_row_count
+    unmatched = _unmatched_from_extractor(bank_code, extractor, pages)
     assert unmatched == 1
+
+
+@pytest.mark.parametrize(
+    ("extractor_name", "page_text"),
+    [
+        (
+            "esun",
+            "消費明細\n03/01 03/02 SHOP TWD 100\n"
+            "03/03 03/04 AMAZON JPY 1,000\n本期消費",
+        ),
+        (
+            "sinopac",
+            "日圓\n03/01 03/02 SHOP JP 1,000\n臺幣\n03/05 03/06 4300 SHOP 100",
+        ),
+        (
+            "ctbc",
+            "115/03/01 115/03/02 消費暨收費摘要表 1,000 1234",
+        ),
+    ],
+)
+def test_deliberately_skipped_rows_are_not_unmatched(
+    extractor_name: str,
+    page_text: str,
+) -> None:
+    pages = cast(list[StatementPage], [make_mock_page(page_text)])
+    year, month = 2026, 3
+    if extractor_name == "esun":
+        from ccas.parser.banks.esun_v1 import _extract_transactions_text
+
+        extracted = _extract_transactions_text(pages, year, month)
+        assert extracted.unmatched_row_count == 0
+        assert extracted.skipped_foreign_txn_count == 1
+    elif extractor_name == "sinopac":
+        from ccas.parser.banks.sinopac_v1 import _extract_transactions_text
+
+        extracted = _extract_transactions_text(pages, year, month)
+        assert extracted.unmatched_row_count == 0
+        assert extracted.skipped_foreign_txn_count == 1
+    else:
+        from ccas.parser.banks.ctbc_v1 import _extract_transactions_roc
+
+        _, unmatched = _extract_transactions_roc(pages)
+        assert unmatched == 0
 
 
 def _function_source(path: Path, name: str) -> str:
@@ -242,6 +308,15 @@ def _function_calls_api(source: str, api_name: str) -> bool:
     return False
 
 
+def _function_instantiates_consumed(source: str) -> bool:
+    module = ast.parse(source)
+    for node in ast.walk(module):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id == "ConsumedStatementLines":
+                return True
+    return False
+
+
 def _function_builds_transactions_from_finditer(source: str) -> bool:
     module = ast.parse(source)
     builds_transaction = False
@@ -265,10 +340,16 @@ def _function_builds_transactions_from_finditer(source: str) -> bool:
     return uses_finditer and builds_transaction
 
 
+def _extractor_bypasses_shared_unmatched_api(source: str) -> bool:
+    return _function_builds_transactions_from_finditer(
+        source
+    ) and not _function_calls_api(source, _SHARED_COUNT_API)
+
+
 def _extractor_satisfies_unmatched_contract(filename: str, source: str) -> bool:
     if not _function_calls_api(source, _SHARED_COUNT_API):
         return False
-    if _CONSUMED_API not in source:
+    if not _function_instantiates_consumed(source):
         return False
     if filename in _LINE_ITERATED_EXTRACTORS:
         return _function_calls_api(source, _SHARED_LINE_API)
@@ -292,13 +373,49 @@ def test_real_layout_extractors_use_shared_unmatched_detection(
 def test_structure_check_catches_finditer_without_shared_count() -> None:
     bad = """
 def _extract_custom(pages):
-    consumed = ConsumedStatementLines()
     for page in pages:
         for match in _RE_TXN.finditer(page.text() or ""):
             _parse_roc_transaction(match)
 """
+    assert _extractor_bypasses_shared_unmatched_api(bad)
     assert not _extractor_satisfies_unmatched_contract("ctbc_v1.py", bad)
-    assert _function_builds_transactions_from_finditer(bad)
+
+
+@pytest.mark.parametrize(
+    ("filename", "function_name"),
+    tuple(_REAL_LAYOUT_EXTRACTORS.items()),
+)
+def test_real_layout_extractors_do_not_bypass_shared_unmatched_api(
+    filename: str,
+    function_name: str,
+) -> None:
+    source = _function_source(_BANKS_DIR / filename, function_name)
+    assert not _extractor_bypasses_shared_unmatched_api(source)
+
+
+def test_cathay_legacy_fallback_leaves_unmatched_not_measured() -> None:
+    from ccas.parser.banks.cathay_v1 import _extract_transactions_text
+
+    pages = cast(
+        list[StatementPage],
+        [make_mock_page("2026/03/01 2026/03/02 FULL FORMAT SHOP 100\n")],
+    )
+    extracted = _extract_transactions_text(pages, 2026, 3)
+    assert extracted.rows
+    assert extracted.unmatched_row_count is None
+
+
+def test_ubot_legacy_fallback_leaves_unmatched_not_measured() -> None:
+    from ccas.parser.banks.ubot_v1 import UbotV1Parser
+
+    pages = cast(
+        list[StatementPage],
+        [make_mock_page("2026/03/01 2026/03/02 LEGACY MERCHANT 100\n")],
+    )
+    parser = UbotV1Parser()
+    extracted = parser._extract_transactions(pages, 2026, 3)
+    assert extracted.rows
+    assert extracted.unmatched_row_count is None
 
 
 def test_ubot_parse_indented_card_header_attaches_card_last4() -> None:

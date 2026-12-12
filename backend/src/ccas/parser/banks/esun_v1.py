@@ -567,6 +567,7 @@ def _extract_transactions_text(
         for match in _RE_ESUN_FOREIGN_TXN_LINE.finditer(text):
             if any(s <= match.start() < e for s, e in page_spans):
                 continue
+            consumed.consume_text_span(page_index, text, *match.span())
             currency = match.group(1)
             skipped_foreign_counts[currency] = (
                 skipped_foreign_counts.get(currency, 0) + 1
@@ -595,7 +596,7 @@ def _extract_transactions_text(
             pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
         ),
         skipped_foreign_txn_count=foreign_txn_count,
-        unmatched_row_count=unmatched,
+        unmatched_row_count=None,
     )
 
 

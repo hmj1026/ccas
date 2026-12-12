@@ -367,20 +367,18 @@ def _cathay_prepare_transaction_text(_page_index: int, raw: str) -> str:
     return _RE_SHORT_DATE_SPLIT_FOREIGN_FEE_LINE.sub(_replace_split_foreign_fee, text)
 
 
-_RE_CATHAY_FOREIGN_FEE_LINE = re.compile(r"^國外交易手續費\b")
 _RE_CATHAY_FOREIGN_TWD_ROW = re.compile(
     r"^\d{1,2}/\d{1,2}\s+\d{1,2}/\d{1,2}\s+[A-Z]{2}\s+TWD\s+"
 )
 _RE_CATHAY_PAYMENT_SUMMARY_ROW = re.compile(
-    r"^\d{1,2}/\d{1,2}\s+\d{1,2}/\d{1,2}\s+.*(?:繳款小計|正卡本期消費|上期帳單)"
+    r"^\d{1,2}/\d{1,2}\s+\d{1,2}/\d{1,2}\s+(?:繳款小計|正卡本期消費|上期帳單)\b"
 )
 
 
 def _cathay_ignorable_unmatched_line(line: str) -> bool:
     stripped = line.strip()
     return (
-        _RE_CATHAY_FOREIGN_FEE_LINE.match(stripped) is not None
-        or _RE_CATHAY_FOREIGN_TWD_ROW.match(stripped) is not None
+        _RE_CATHAY_FOREIGN_TWD_ROW.match(stripped) is not None
         or _RE_CATHAY_PAYMENT_SUMMARY_ROW.match(stripped) is not None
     )
 
@@ -632,7 +630,7 @@ def _extract_transactions_text(
             logger,
             text_transform=_crop_transaction_section,
         ),
-        unmatched_row_count=unmatched,
+        unmatched_row_count=None,
     )
 
 

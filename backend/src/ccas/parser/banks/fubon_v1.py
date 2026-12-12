@@ -139,7 +139,6 @@ _RE_FUBON_TRANSACTION_LINE = re.compile(
     re.MULTILINE,
 )
 _RE_FUBON_DATED_ROW_PREFIX = re.compile(r"^\d{2,3}/\d{1,2}/\d{1,2}\b")
-_RE_FUBON_CARD_HEADER_LINE = re.compile(r"^末[４4]碼(\d{4})")
 _FUBON_UNMATCHED_ROW_POLICY = UnmatchedRowPolicy(date_led=_RE_FUBON_DATED_ROW_PREFIX)
 
 _ROW_LAYOUT = RowLayout(
@@ -353,7 +352,7 @@ def _extract_transactions_text(
         extract_legacy_text_transactions(
             pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
         ),
-        unmatched_row_count=unmatched,
+        unmatched_row_count=None,
     )
 
 

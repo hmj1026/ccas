@@ -179,17 +179,8 @@ _TWD_SECTION_LABEL = "臺幣"
 _RE_DATED_ROW_PREFIX = re.compile(r"^\d{1,2}/\d{1,2}\s+\d{1,2}/\d{1,2}\b")
 
 
-def _sinopac_ignorable_unmatched_line(line: str) -> bool:
-    return (
-        line in _FOREIGN_CURRENCY_LABELS
-        or line == _TWD_SECTION_LABEL
-        or line == _FOREIGN_SECTION_END_MARKER
-    )
-
-
 _SINOPAC_UNMATCHED_ROW_POLICY = UnmatchedRowPolicy(
     date_led=_RE_DATED_ROW_PREFIX,
-    ignorable_line=_sinopac_ignorable_unmatched_line,
 )
 
 # Text line-based transactions:
@@ -439,6 +430,7 @@ def _extract_transactions_text(
         if foreign_currency is not None:
             if _RE_DATED_ROW_PREFIX.match(stripped):
                 foreign_skipped += 1
+                consumed.consume(page_index, line_index)
             continue
 
         match = _RE_SINOPAC_REAL_TXN.match(line)
@@ -465,7 +457,7 @@ def _extract_transactions_text(
         extract_legacy_text_transactions(
             pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
         ),
-        unmatched_row_count=unmatched,
+        unmatched_row_count=None,
         skipped_foreign_txn_count=skipped_foreign_total,
     )
 

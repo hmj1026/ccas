@@ -885,6 +885,17 @@ def _extract_transactions_roc(
         merchant_images = _find_merchant_images(page)
         used_indices: set[int] = set()
         matches = list(_RE_TRANSACTION_LINE_ROC.finditer(text))
+        for line_number, line in enumerate(text.splitlines(), start=1):
+            if (
+                _RE_TWO_ROC_DATES_LINE.match(line)
+                and _RE_TRANSACTION_LINE_ROC.search(line) is None
+            ):
+                logger.warning(
+                    "CTBC ROC two-date line did not match transaction pattern: "
+                    "page=%d line=%d",
+                    page_number,
+                    line_number,
+                )
         needs_positions = bool(merchant_images) or any(
             cell_ocr_available and not (match.group("description") or "").strip()
             for match in matches
@@ -930,17 +941,6 @@ def _extract_transactions_roc(
                     len(transaction_positions),
                 )
 
-        for line_number, line in enumerate(text.splitlines(), start=1):
-            if (
-                _RE_TWO_ROC_DATES_LINE.match(line)
-                and _RE_TRANSACTION_LINE_ROC.search(line) is None
-            ):
-                logger.warning(
-                    "CTBC ROC two-date line did not match transaction pattern: "
-                    "page=%d line=%d",
-                    page_number,
-                    line_number,
-                )
         page_words: list[dict[str, str | float]] | None = None
         page_image: Image.Image | None = None
         unmatched_rows = 0
@@ -971,6 +971,7 @@ def _extract_transactions_roc(
                     page_number,
                     index + 1,
                 )
+                consumed.consume_text_span(page_index, text, *match.span())
                 continue
             # Cell-OCR text intentionally skips _is_non_transaction_merchant
             # (image-OCR text above does not): the row count must not change
