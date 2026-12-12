@@ -84,9 +84,13 @@ def _to_item(correction: MerchantCorrection, count: int) -> MerchantCorrectionIt
     )
 
 
-async def _commit_or_422(session: AsyncSession) -> None:
+async def _write_or_422(session: AsyncSession, *, commit: bool) -> None:
+    """Flush, or commit, mapping a duplicate correction to a sanitised 422."""
     try:
-        await session.commit()
+        if commit:
+            await session.commit()
+        else:
+            await session.flush()
     except IntegrityError as exc:
         await session.rollback()
         # Only the unique (bank_code, parsed_text) constraint can fire here: the
@@ -248,13 +252,17 @@ async def create_correction(
         corrected_text=body.corrected_text,
     )
     session.add(correction)
+    # Insert now: a concurrent request can pass the check above, and the
+    # query in sync_transactions would otherwise autoflush this insert and
+    # raise the duplicate outside the 422 mapping.
+    await _write_or_422(session, commit=False)
     counts = await sync_transactions(
         session,
         bank_code=body.bank_code,
         parsed_text=body.parsed_text,
         corrected_text=body.corrected_text,
     )
-    await _commit_or_422(session)
+    await _write_or_422(session, commit=True)
     await session.refresh(correction)
     return _apply_result(correction, counts)
 
@@ -278,7 +286,7 @@ async def update_correction(
         parsed_text=correction.parsed_text,
         corrected_text=body.corrected_text,
     )
-    await _commit_or_422(session)
+    await _write_or_422(session, commit=True)
     await session.refresh(correction)
     return _apply_result(correction, counts)
 

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from datetime import date
 
+import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -405,6 +406,26 @@ class TestRejections:
         assert same_bank.status_code == 422
         assert "merchant_corrections" not in same_bank.json()["message"]
         assert other_bank.status_code == 201
+
+    async def test_duplicate_that_slips_past_the_check_is_still_422(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # Two requests can both pass the existence check; the second then hits
+        # the unique constraint. Stand in for that by blinding the check.
+        await _create(client, _GARBLED, _CORRECTED)
+
+        async def sees_nothing(*args: object, **kwargs: object) -> None:
+            return None
+
+        monkeypatch.setattr(AsyncSession, "scalar", sees_nothing)
+
+        raced = await _create(client, _GARBLED, "別的商店")
+
+        assert raced.status_code == 422
+        assert "merchant_corrections" not in raced.json()["message"]
 
     async def test_requires_a_token(
         self, client: AsyncClient, db_session: AsyncSession

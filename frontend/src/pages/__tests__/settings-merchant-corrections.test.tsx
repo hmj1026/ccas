@@ -202,6 +202,10 @@ describe('SettingsMerchantCorrectionsPage', () => {
     })
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ['transactions'] })
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ['insights'] })
+    // Every other screen that shows a merchant name or a category total.
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['bill-transactions'] })
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['overview'] })
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['analytics'] })
     expect(screen.getByLabelText('搜尋解析商家文字')).toHaveValue('殘字')
     expect(
       await screen.findByText('已更新 3 筆交易，其中 1 筆保留手動指定的類別'),

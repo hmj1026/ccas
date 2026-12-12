@@ -89,6 +89,9 @@ function SettingsMerchantCorrectionsPage() {
     queryClient.invalidateQueries({ queryKey: ['merchant-corrections'] })
     queryClient.invalidateQueries({ queryKey: ['transactions'] })
     queryClient.invalidateQueries({ queryKey: ['insights'] })
+    queryClient.invalidateQueries({ queryKey: ['bill-transactions'] })
+    queryClient.invalidateQueries({ queryKey: ['overview'] })
+    queryClient.invalidateQueries({ queryKey: ['analytics'] })
   }
 
   const applyMutation = useMutation({
