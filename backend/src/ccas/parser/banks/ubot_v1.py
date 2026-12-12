@@ -52,7 +52,6 @@ from ccas.parser.transaction_rows import (
 )
 from ccas.parser.zero_balance import (
     ZeroBalanceEvidence,
-    enforce_zero_balance_outcome,
     raise_if_zero_balance_statement,
 )
 
@@ -259,18 +258,39 @@ def _extract_statement_balance(
     )
 
 
+_UBOT_ZERO_BALANCE_MARKER = "無需繳款"
 _UBOT_ZERO_BALANCE_SKIP_REASON = "UBOT 無需繳款零結帳單，略過"
 
 
-def _ubot_zero_balance_amounts(
+def _ubot_zero_balance_evidence(
     source: SummarySource,
-) -> tuple[tuple[str, int], ...] | None:
-    if _RE_UBOT_TOTAL_REAL.search(source.full_text) is None:
+    transactions: Sequence[TransactionItem],
+    skipped_foreign: int,
+) -> ZeroBalanceEvidence | None:
+    if _UBOT_ZERO_BALANCE_MARKER not in source.full_text:
         return None
     total_amount = first_value(_SUMMARY_LAYOUT.total_amount_extractors, source)
     if total_amount is None:
         return None
-    return (("TWD", total_amount),)
+    return ZeroBalanceEvidence(
+        currency_amounts_due=(("TWD", total_amount),),
+        transaction_count=len(transactions),
+        skipped_foreign_consumer_count=skipped_foreign,
+        all_currency_amounts_due_established=False,
+        zero_balance_marker_present=True,
+    )
+
+
+def _ubot_raise_if_zero_balance(
+    source: SummarySource,
+    transactions: Sequence[TransactionItem],
+    skipped_foreign: int,
+) -> None:
+    evidence = _ubot_zero_balance_evidence(source, transactions, skipped_foreign)
+    if evidence is not None:
+        raise_if_zero_balance_statement(
+            evidence, skip_reason=_UBOT_ZERO_BALANCE_SKIP_REASON
+        )
 
 
 def _extract_closing_date(text: str) -> date | None:
@@ -368,24 +388,10 @@ class UbotV1Parser(BankParser):
                 raise
             year, month = billing_period(billing_month)
             transactions = self._extract_transactions(pages, year, month)
-            amounts = _ubot_zero_balance_amounts(source)
-            if amounts is not None:
-                raise_if_zero_balance_statement(
-                    ZeroBalanceEvidence(
-                        currency_amounts_due=amounts,
-                        transaction_count=len(transactions),
-                    ),
-                    skip_reason=_UBOT_ZERO_BALANCE_SKIP_REASON,
-                )
+            _ubot_raise_if_zero_balance(source, transactions, 0)
             raise
-        amounts = _ubot_zero_balance_amounts(source)
-        if amounts is None:
-            return result
-        return enforce_zero_balance_outcome(
-            result,
-            skip_reason=_UBOT_ZERO_BALANCE_SKIP_REASON,
-            currency_amounts_due=amounts,
-        )
+        _ubot_raise_if_zero_balance(source, result.transactions, 0)
+        return result
 
     def _identify(self, text: str) -> bool:
         """Check if the joined statement text contains UBOT markers.

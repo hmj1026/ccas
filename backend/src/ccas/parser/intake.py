@@ -273,6 +273,22 @@ class ParserIntake:
             llm=self.llm_reference,
             llm_enabled=self.llm_enabled_provider,
         )
+        if isinstance(verdict, ZeroBalance):
+            error_detail = verdict.reason
+            summary.skipped_count += 1
+            logger.info(
+                "略過零額歷史帳單: bank_code=%s pdf=%s detail=%s",
+                bank_code,
+                pdf_filename,
+                error_detail,
+            )
+            await self.persistence.set_status(
+                session,
+                attachment,
+                status=StagedAttachmentStatus.PARSE_SKIPPED,
+                error_reason=error_detail,
+            )
+            return
         if isinstance(verdict, Rejected):
             return await fail(
                 f"所有 parser 皆失敗，所有解析路徑皆失敗 "
@@ -280,7 +296,8 @@ class ParserIntake:
                 detail=verdict.reason,
                 error_type="AllParsersFailed",
             )
-        assert isinstance(verdict, Accepted)
+        if not isinstance(verdict, Accepted):
+            raise RuntimeError(f"unexpected select_candidate verdict: {type(verdict)}")
         parse_result = verdict.candidate
         outcome = await self.persistence.write_statement(
             session,

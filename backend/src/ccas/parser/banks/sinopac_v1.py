@@ -21,6 +21,7 @@ from ccas.parser.bill_summary import (
     TableStatementParser,
     billing_period,
     first_value,
+    parse_statement,
     roc_billing_month,
     roc_date,
     select_consistent_statement_row,
@@ -50,7 +51,6 @@ from ccas.parser.transaction_rows import (
 )
 from ccas.parser.zero_balance import (
     ZeroBalanceEvidence,
-    enforce_zero_balance_outcome,
     raise_if_zero_balance_statement,
 )
 
@@ -89,18 +89,39 @@ _RE_SINOPAC_MIN_PAYMENT = re.compile(
     r"本期最低應繳金額[^\n]*\r?\n[ \t]*臺幣[ \t]+"
     r"([+-]?[\d,]+(?:[ \t]+[+-]?[\d,]+)*)"
 )
+_SINOPAC_ZERO_BALANCE_MARKER = "無需繳款"
 _SINOPAC_ZERO_BALANCE_SKIP_REASON = "SINOPAC 無消費帳單無 due_date 與金額，略過"
 
 
-def _sinopac_zero_balance_amounts(
+def _sinopac_zero_balance_evidence(
     source: SummarySource,
-) -> tuple[tuple[str, int], ...] | None:
-    if _RE_SUMMARY_ROW.search(source.full_text) is None:
+    transactions: Sequence[TransactionItem],
+    skipped_foreign: int,
+) -> ZeroBalanceEvidence | None:
+    if _SINOPAC_ZERO_BALANCE_MARKER not in source.full_text:
         return None
     total_amount = _sinopac_total_amount(source)
     if total_amount is None:
         return None
-    return (("TWD", total_amount),)
+    return ZeroBalanceEvidence(
+        currency_amounts_due=(("TWD", total_amount),),
+        transaction_count=len(transactions),
+        skipped_foreign_consumer_count=skipped_foreign,
+        all_currency_amounts_due_established=False,
+        zero_balance_marker_present=True,
+    )
+
+
+def _sinopac_raise_if_zero_balance(
+    source: SummarySource,
+    transactions: Sequence[TransactionItem],
+    skipped_foreign: int,
+) -> None:
+    evidence = _sinopac_zero_balance_evidence(source, transactions, skipped_foreign)
+    if evidence is not None:
+        raise_if_zero_balance_statement(
+            evidence, skip_reason=_SINOPAC_ZERO_BALANCE_SKIP_REASON
+        )
 
 
 # -- ROC date support --
@@ -279,45 +300,51 @@ class SinopacV1Parser(TableStatementParser):
     row_layout = _ROW_LAYOUT
     transaction_logger = logger
     text_fallback = staticmethod(
-        lambda pages, year, month: _extract_transactions_text(pages, year, month)
+        lambda pages, year, month: _extract_transactions_text(pages, year, month)[0]
     )
 
     def parse(self, pages: StatementPages):
         source = SummarySource.from_pages(pages)
+        skipped_foreign_rows = 0
+
+        def extract_transactions(
+            year: int, month: int, _closing: date | None
+        ) -> tuple[Sequence[TransactionItem], int]:
+            nonlocal skipped_foreign_rows
+            rows = extract_transactions_table(
+                pages, year, month, self.row_layout, self.transaction_logger
+            )
+            if rows:
+                skipped_foreign_rows = 0
+                return rows, 0
+            transactions, skipped_foreign_rows = _extract_transactions_text(
+                pages, year, month
+            )
+            return transactions, 0
+
         try:
-            result = super().parse(pages)
+            result = parse_statement(
+                self.bank_code,
+                source,
+                self.summary_layout,
+                extract_transactions,
+            )
         except ParseError as exc:
             if "找不到繳費截止日" not in exc.message:
                 raise
             billing_month = first_value(
                 self.summary_layout.billing_month_extractors, source
             )
-            total_amount = _sinopac_total_amount(source)
-            if billing_month is None or total_amount is None:
+            if billing_month is None or _sinopac_total_amount(source) is None:
                 raise
             year, month = billing_period(billing_month)
-            rows = extract_transactions_table(
-                pages, year, month, self.row_layout, self.transaction_logger
-            )
-            transactions = rows or self.text_fallback(pages, year, month)
-            amounts = _sinopac_zero_balance_amounts(source)
-            if amounts is not None:
-                raise_if_zero_balance_statement(
-                    ZeroBalanceEvidence(
-                        currency_amounts_due=amounts,
-                        transaction_count=len(transactions),
-                    ),
-                    skip_reason=_SINOPAC_ZERO_BALANCE_SKIP_REASON,
-                )
+            transactions, skipped = _extract_transactions_text(pages, year, month)
+            _sinopac_raise_if_zero_balance(source, transactions, skipped)
             raise
-        amounts = _sinopac_zero_balance_amounts(source)
-        if amounts is None:
-            return result
-        return enforce_zero_balance_outcome(
-            result,
-            skip_reason=_SINOPAC_ZERO_BALANCE_SKIP_REASON,
-            currency_amounts_due=amounts,
+        _sinopac_raise_if_zero_balance(
+            source, result.transactions, skipped_foreign_rows
         )
+        return result
 
     def _identify(self, text: str) -> bool:
         """Check if first-page text contains SinoPac statement markers."""
@@ -334,7 +361,7 @@ def _extract_transactions_text(
     pages: Sequence[StatementPage],
     billing_year: int,
     billing_month_num: int = 0,
-) -> list[TransactionItem]:
+) -> tuple[list[TransactionItem], int]:
     """Extract transactions from text lines.
 
     Tries the real-PDF MM/DD format first (covers all production SINOPAC
@@ -346,14 +373,16 @@ def _extract_transactions_text(
     # outside the page loop, otherwise a multi-page bill that matched an earlier
     # tier on page 1 would silently skip later pages' rows.
     items: list[TransactionItem] = []
+    skipped_foreign_total = 0
 
     # Tier 1: real-PDF MM/DD format (covers all production SINOPAC bills).
     foreign_currency: str | None = None
     foreign_skipped = 0
 
     def _flush_foreign_warning() -> None:
-        nonlocal foreign_currency, foreign_skipped
+        nonlocal foreign_currency, foreign_skipped, skipped_foreign_total
         if foreign_currency is not None and foreign_skipped > 0:
+            skipped_foreign_total += foreign_skipped
             logger.warning(
                 "略過永豐外幣帳單區塊 (%s): 共 %d 筆交易",
                 foreign_currency,
@@ -391,10 +420,11 @@ def _extract_transactions_text(
         _flush_foreign_warning()
 
     if items:
-        return items
-    return extract_legacy_text_transactions(
+        return items, skipped_foreign_total
+    legacy = extract_legacy_text_transactions(
         pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
     )
+    return legacy, skipped_foreign_total
 
 
 def _parse_real_text_transaction(

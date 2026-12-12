@@ -168,6 +168,7 @@ def evaluate_rules(
     pdf_filename: str,
 ) -> Accepted | Rejected | ZeroBalance:
     errors: list[str] = []
+    zero_balance_errors: list[str] = []
     for parser in candidates:
         try:
             logger.debug(
@@ -201,13 +202,16 @@ def evaluate_rules(
             return verdict
         except ZeroBalanceStatement as exc:
             logger.info(
-                "零結帳單略過: parser=%s/%s, pdf=%s, detail=%s",
+                "零結帳單判定: parser=%s/%s, pdf=%s, detail=%s",
                 parser.bank_code,
                 parser.version,
                 pdf_filename,
                 str(exc),
             )
-            return ZeroBalance(f"{parser.bank_code}/{parser.version}: {exc}")
+            detail = f"{parser.bank_code}/{parser.version}: {exc}"
+            errors.append(detail)
+            zero_balance_errors.append(detail)
+            continue
         except ParseError as exc:
             logger.error(
                 "parse 失敗: parser=%s/%s, pdf=%s, error_type=ParseError, detail=%s",
@@ -249,11 +253,14 @@ def evaluate_rules(
             "attempted_parsers": [f"{p.bank_code}/{p.version}" for p in candidates],
         },
     )
-    return Rejected("; ".join(errors))
+    joined = "; ".join(errors)
+    if errors and len(zero_balance_errors) == len(errors):
+        return ZeroBalance(joined)
+    return Rejected(joined)
 
 
 async def select_candidate(
-    rules: Accepted | Rejected,
+    rules: Accepted | Rejected | ZeroBalance,
     *,
     pdf: PdfInput,
     pdf_filename: str,
@@ -263,7 +270,7 @@ async def select_candidate(
     llm: LlmReferencePort | None,
     llm_enabled: Callable[[], bool],
 ) -> Accepted | Rejected | ZeroBalance:
-    if isinstance(rules, Accepted):
+    if isinstance(rules, (Accepted, ZeroBalance)):
         return rules
 
     checks = candidates[0].quality_checks if candidates else None

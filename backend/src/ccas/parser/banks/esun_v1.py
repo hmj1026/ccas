@@ -293,6 +293,7 @@ def _esun_zero_balance_evidence(
         currency_amounts_due=tuple((row.currency, int(row.total_due)) for row in rows),
         transaction_count=len(transactions),
         skipped_foreign_consumer_count=foreign_txn_count,
+        all_currency_amounts_due_established=True,
     )
 
 

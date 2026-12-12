@@ -20,11 +20,13 @@ class ZeroBalanceStatement(CcasError):  # noqa: N818
 
 @dataclass(frozen=True)
 class ZeroBalanceEvidence:
-    """各銀行提供的零結帳單證據；不在此處解讀銀行專用標記。"""
+    """各銀行提供的零結帳單證據；共用規則在此判定是否為零結帳單。"""
 
     currency_amounts_due: tuple[tuple[str, int], ...]
     transaction_count: int
     skipped_foreign_consumer_count: int = 0
+    all_currency_amounts_due_established: bool = True
+    zero_balance_marker_present: bool = False
 
 
 def is_zero_balance_statement(evidence: ZeroBalanceEvidence) -> bool:
@@ -36,6 +38,9 @@ def is_zero_balance_statement(evidence: ZeroBalanceEvidence) -> bool:
         return False
     if evidence.skipped_foreign_consumer_count != 0:
         return False
+    if not evidence.all_currency_amounts_due_established:
+        if not evidence.zero_balance_marker_present:
+            return False
     return True
 
 
@@ -62,6 +67,7 @@ def evidence_from_parse_result(
         currency_amounts_due=tuple(currency_amounts_due),
         transaction_count=len(result.transactions),
         skipped_foreign_consumer_count=result.skipped_foreign_txn_count,
+        all_currency_amounts_due_established=True,
     )
 
 

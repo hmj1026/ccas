@@ -62,7 +62,6 @@ class SummarySource:
 type BillingMonthExtractor = Callable[[SummarySource], str | None]
 type DueDateExtractor = Callable[[SummarySource], date | DueDateValue | None]
 type AmountExtractor = Callable[[SummarySource], int | None]
-type SummaryHook = Callable[[SummarySource], None]
 
 
 def select_consistent_statement_row(
@@ -101,7 +100,6 @@ class SummaryLayout:
     billing_month_extractors: tuple[BillingMonthExtractor, ...]
     due_date_extractors: tuple[DueDateExtractor, ...]
     total_amount_extractors: tuple[AmountExtractor, ...]
-    before_extract: SummaryHook | None = None
     min_payment: Callable[[SummaryContext], int | None] | None = None
     closing_date: Callable[[SummaryContext], date | None] | None = None
     statement_balance: Callable[[SummaryContext], StatementBalance | None] | None = None
@@ -209,9 +207,6 @@ def extract_bill_summary(
     pre_ocr: SummarySource | None = None,
     before_optional_fields: Callable[[SummaryContext], None] | None = None,
 ) -> BillSummary:
-    if layout.before_extract is not None:
-        layout.before_extract(source)
-
     billing_month = first_value(layout.billing_month_extractors, source)
     if billing_month is None:
         raise ParseError("帳單摘要缺失", reason="找不到帳單月份")
