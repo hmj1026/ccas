@@ -100,7 +100,8 @@ class Bill(Base):
     total_amount: Mapped[int] = mapped_column(Integer, nullable=False)
     min_payment: Mapped[int | None] = mapped_column(Integer, nullable=True)
     closing_date: Mapped[date | None] = mapped_column(Date, nullable=True)
-    due_date: Mapped[date] = mapped_column(Date, nullable=False)
+    # NULL：銀行註明無需繳款的信用卡帳單（建立時即為已繳，見 ADR-0005）。
+    due_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     # 內部觀測旗標（不對外暴露於任何 API/前端 schema）：True 表示 due_date 為估算值
     # （目前僅 CTBC 兩頁帳單缺乏精確截止日時估算為當月 28 日）。提醒邏輯據此放寬比對窗。
     due_date_estimated: Mapped[bool] = mapped_column(

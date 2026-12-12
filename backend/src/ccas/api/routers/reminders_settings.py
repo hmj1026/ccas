@@ -14,6 +14,7 @@ CRUD for ``reminder_settings`` 表 + 即時測試推送：
 from __future__ import annotations
 
 import logging
+from datetime import date
 from typing import cast, get_args
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -89,7 +90,7 @@ async def list_reminder_settings(
 
     bills_stmt = (
         select(Bill)
-        .where(Bill.is_paid.is_(False))
+        .where(Bill.is_paid.is_(False), Bill.due_date.is_not(None))
         .order_by(Bill.due_date.asc(), Bill.bank_code)
     )
     bills = (await session.execute(bills_stmt)).scalars().all()
@@ -100,6 +101,8 @@ async def list_reminder_settings(
 
     items: list[ReminderSettingItem] = []
     for bill in bills:
+        if bill.due_date is None:  # excluded by the query; narrows the type
+            continue
         setting = by_bill_id.get(bill.id)
         if setting is not None:
             items.append(
@@ -135,11 +138,22 @@ async def list_reminder_settings(
     return ApiResponse(data=items)
 
 
-async def _get_bill_or_404(session: AsyncSession, bill_id: int) -> Bill:
+async def _get_remindable_bill(
+    session: AsyncSession, bill_id: int
+) -> tuple[Bill, date]:
+    """Load a bill that can have a payment reminder, with its due date.
+
+    404 when the bill does not exist; 409 when it has no due date (the bank
+    marked it 無需繳款), because nothing falls due and no reminder applies.
+    """
     bill = await load_bill_for_reminder(session, bill_id)
     if bill is None:
         raise HTTPException(status_code=404, detail=f"找不到帳單 #{bill_id}")
-    return bill
+    if bill.due_date is None:
+        raise HTTPException(
+            status_code=409, detail=f"帳單 #{bill_id} 無需繳款，沒有付款提醒"
+        )
+    return bill, bill.due_date
 
 
 @router.put(
@@ -152,7 +166,7 @@ async def update_reminder_setting(
     session: AsyncSession = Depends(get_db_session),
 ) -> ApiResponse[ReminderSettingItem]:
     """Upsert reminder setting for the given bill。"""
-    bill = await _get_bill_or_404(session, bill_id)
+    bill, due_date = await _get_remindable_bill(session, bill_id)
 
     setting = await session.get(ReminderSetting, bill_id)
     if setting is None:
@@ -185,7 +199,7 @@ async def update_reminder_setting(
             bank_code=bill.bank_code,
             bank_name=bank_names.get(bill.bank_code),
             billing_month=bill.billing_month,
-            due_date=bill.due_date,
+            due_date=due_date,
             is_paid=bill.is_paid,
             enabled=setting.enabled,
             days_before=list(setting.days_before),
@@ -209,7 +223,7 @@ async def push_reminder_test(
     ``ui_banner`` / ``both`` 寫入 10 分鐘的測試橫幅；``none`` 不做任何事。
     settings 不存在時走預設管道。
     """
-    bill = await _get_bill_or_404(session, bill_id)
+    bill, _due_date = await _get_remindable_bill(session, bill_id)
     setting = await session.get(ReminderSetting, bill_id)
     channel_str = _channel_str(setting.channel if setting else DEFAULT_CHANNEL)
     channel = ReminderChannel(channel_str)

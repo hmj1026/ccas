@@ -239,7 +239,8 @@ class BillItem(BaseModel):
     min_payment: int | None = None
     foreign_balances: list[ForeignCurrencyBalanceSchema] = Field(default_factory=list)
     closing_date: date | None = None
-    due_date: date
+    due_date: date | None
+    """None: the bank marked the bill 無需繳款; such a bill is always paid."""
     is_paid: bool
     pdf_url: str | None
     created_at: datetime
