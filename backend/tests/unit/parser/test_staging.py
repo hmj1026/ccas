@@ -912,3 +912,221 @@ class TestMerchantCorrectionsAtParseTime:
         assert await _stored_rows(db_session) == [
             ("測試商店", "測試殘字店", TransactionKind.SPENDING)
         ]
+
+
+# -- manual edits survive a forced re-parse (#278) --
+
+
+def _result_with(*items: TransactionItem) -> ParseResult:
+    return replace(_make_parse_result(), transactions=items)
+
+
+def _item(merchant: str, amount: int, day: int = 4) -> TransactionItem:
+    return TransactionItem(
+        trans_date=date(2026, 3, day), merchant=merchant, amount=amount
+    )
+
+
+async def _write(
+    session: AsyncSession, result: ParseResult, *, force: bool
+) -> StatementWriteOutcome:
+    attachment = (await session.execute(select(StagedAttachment))).scalar_one_or_none()
+    if attachment is None:
+        attachment = _make_attachment("decrypted")
+        session.add(attachment)
+        await session.flush()
+    return await write_parsed_statement(
+        session, attachment, result, file_path="a.pdf", force=force
+    )
+
+
+async def _transactions(session: AsyncSession) -> list[Transaction]:
+    rows = await session.execute(select(Transaction).order_by(Transaction.id))
+    return list(rows.scalars().all())
+
+
+class TestManualEditsSurviveForcedReparse:
+    async def test_every_manual_edit_is_carried_to_the_rebuilt_transaction(
+        self, db_session
+    ):
+        result = _result_with(_item("甲店", 100), _item("乙店", 200))
+        await _write(db_session, result, force=False)
+        edited = (await _transactions(db_session))[1]
+        edited.category = "餐飲"
+        edited.manual_category_override = True
+        edited.note = "聚餐"
+        edited.tags = ["報帳", "三月"]
+        edited.merchant_alias = "乙"
+        await db_session.flush()
+
+        await _write(db_session, result, force=True)
+
+        untouched, rebuilt = await _transactions(db_session)
+        assert (rebuilt.merchant, rebuilt.category) == ("乙店", "餐飲")
+        assert rebuilt.manual_category_override is True
+        assert rebuilt.note == "聚餐"
+        assert rebuilt.tags == ["報帳", "三月"]
+        assert rebuilt.merchant_alias == "乙"
+        assert untouched.category is None
+        assert untouched.manual_category_override is False
+        assert (untouched.note, untouched.tags, untouched.merchant_alias) == (
+            None,
+            [],
+            "",
+        )
+
+    async def test_an_automatic_category_is_not_carried(self, db_session):
+        result = _result_with(_item("甲店", 100))
+        await _write(db_session, result, force=False)
+        (row,) = await _transactions(db_session)
+        row.category = "餐飲"
+        row.note = "備註"
+        await db_session.flush()
+
+        await _write(db_session, result, force=True)
+
+        (rebuilt,) = await _transactions(db_session)
+        assert rebuilt.note == "備註"
+        assert rebuilt.category is None
+        assert rebuilt.manual_category_override is False
+
+    async def test_edit_follows_its_transaction_when_the_merchant_reading_changes(
+        self, db_session
+    ):
+        await _write(db_session, _result_with(_item("殘字店", 100)), force=False)
+        (row,) = await _transactions(db_session)
+        row.note = "備註"
+        await db_session.flush()
+
+        await _write(db_session, _result_with(_item("正確商店", 100)), force=True)
+
+        (rebuilt,) = await _transactions(db_session)
+        assert (rebuilt.merchant, rebuilt.note) == ("正確商店", "備註")
+
+    async def test_same_day_same_amount_rows_keep_their_own_edits(self, db_session):
+        result = _result_with(_item("捷運", 35), _item("公車", 35), _item("捷運", 35))
+        await _write(db_session, result, force=False)
+        rows = await _transactions(db_session)
+        rows[1].note = "公車那筆"
+        rows[2].note = "第二趟捷運"
+        await db_session.flush()
+
+        await _write(db_session, result, force=True)
+
+        assert [(t.merchant, t.note) for t in await _transactions(db_session)] == [
+            ("捷運", None),
+            ("公車", "公車那筆"),
+            ("捷運", "第二趟捷運"),
+        ]
+
+    async def test_merchant_text_decides_when_the_row_count_changes(self, db_session):
+        await _write(
+            db_session, _result_with(_item("捷運", 35), _item("公車", 35)), force=False
+        )
+        rows = await _transactions(db_session)
+        rows[1].note = "公車那筆"
+        await db_session.flush()
+
+        await _write(
+            db_session,
+            _result_with(_item("新增列", 35), _item("捷運", 35), _item("公車", 35)),
+            force=True,
+        )
+
+        assert [(t.merchant, t.note) for t in await _transactions(db_session)] == [
+            ("新增列", None),
+            ("捷運", None),
+            ("公車", "公車那筆"),
+        ]
+
+    async def test_edit_with_no_matching_row_is_dropped_and_reported(
+        self, db_session, caplog
+    ):
+        await _write(
+            db_session,
+            _result_with(_item("甲店", 100), _item("乙店", 200)),
+            force=False,
+        )
+        rows = await _transactions(db_session)
+        rows[0].note = "留得住"
+        rows[1].note = "對不上"
+        await db_session.flush()
+
+        with caplog.at_level(logging.WARNING, logger="ccas.parser.staging"):
+            outcome = await _write(
+                db_session,
+                _result_with(_item("甲店", 100), _item("乙店", 999)),
+                force=True,
+            )
+
+        assert outcome is StatementWriteOutcome.REBUILT
+        assert [t.note for t in await _transactions(db_session)] == ["留得住", None]
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert warnings[0].args == ("CTBC", "2026-03", 1, 2)
+
+    async def test_ambiguous_rows_are_not_guessed(self, db_session, caplog):
+        await _write(
+            db_session,
+            _result_with(_item("殘字一", 35), _item("殘字二", 35)),
+            force=False,
+        )
+        rows = await _transactions(db_session)
+        rows[1].note = "第二筆"
+        await db_session.flush()
+
+        with caplog.at_level(logging.WARNING, logger="ccas.parser.staging"):
+            await _write(
+                db_session,
+                _result_with(_item("新一", 35), _item("新二", 35), _item("新三", 35)),
+                force=True,
+            )
+
+        assert [t.note for t in await _transactions(db_session)] == [None, None, None]
+        assert [r.args for r in caplog.records if r.levelno == logging.WARNING] == [
+            ("CTBC", "2026-03", 1, 1)
+        ]
+
+    async def test_edit_survives_a_merchant_correction(self, db_session):
+        result = _result_with(_item("殘字店", 100))
+        await _write(db_session, result, force=False)
+        (row,) = await _transactions(db_session)
+        row.note = "備註"
+        db_session.add(
+            MerchantCorrection(
+                bank_code="CTBC", parsed_text="殘字店", corrected_text="測試商店"
+            )
+        )
+        await db_session.flush()
+
+        await _write(db_session, result, force=True)
+
+        (rebuilt,) = await _transactions(db_session)
+        assert (rebuilt.merchant, rebuilt.note) == ("測試商店", "備註")
+
+    async def test_a_bill_marked_paid_stays_paid(self, db_session):
+        result = _result_with(_item("甲店", 100))
+        await _write(db_session, result, force=False)
+        bill = (await db_session.execute(select(Bill))).scalar_one()
+        assert bill.is_paid is False
+        bill.is_paid = True
+        await db_session.flush()
+
+        await _write(db_session, result, force=True)
+
+        rebuilt = (await db_session.execute(select(Bill))).scalar_one()
+        assert rebuilt.is_paid is True
+
+    async def test_paid_is_not_carried_to_a_statement_with_another_total(
+        self, db_session
+    ):
+        result = _result_with(_item("甲店", 100))
+        await _write(db_session, result, force=False)
+        bill = (await db_session.execute(select(Bill))).scalar_one()
+        bill.is_paid = True
+        await db_session.flush()
+
+        await _write(db_session, replace(result, total_amount=99999), force=True)
+
+        rebuilt = (await db_session.execute(select(Bill))).scalar_one()
+        assert rebuilt.is_paid is False
