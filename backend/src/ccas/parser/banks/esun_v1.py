@@ -42,10 +42,10 @@ from ccas.parser.refund_utils import (
 from ccas.parser.registry import registry
 from ccas.parser.result import (
     ForeignCurrencyBalance,
-    QualityFinding,
     StatementBalance,
     TransactionItem,
 )
+from ccas.parser.skipped_foreign_quality import SkippedForeignTxnQualityMixin
 from ccas.parser.transaction_rows import (
     RowLayout,
     TableRowColumns,
@@ -426,7 +426,7 @@ _SUMMARY_LAYOUT = SummaryLayout(
 )
 
 
-class EsunV1Parser(BankParser):
+class EsunV1Parser(SkippedForeignTxnQualityMixin, BankParser):
     """玉山銀行信用卡帳單 v1 parser。"""
 
     bank_code = "ESUN"
@@ -446,17 +446,6 @@ class EsunV1Parser(BankParser):
         except Exception:
             logger.debug("無法讀取帳單頁面: %s", pages.source_name, exc_info=True)
             return False
-
-    def quality_checks(self, result: ParseResult) -> tuple[QualityFinding, ...]:
-        if result.skipped_foreign_txn_count > 0 and not result.foreign_balances:
-            return (
-                QualityFinding(
-                    f"ESUN 帳單含 {result.skipped_foreign_txn_count} 筆外幣交易明細，"
-                    "但未擷取到外幣應繳餘額",
-                    blocking=False,
-                ),
-            )
-        return ()
 
     def parse(self, pages: StatementPages) -> ParseResult:
         source = SummarySource.from_pages(pages)

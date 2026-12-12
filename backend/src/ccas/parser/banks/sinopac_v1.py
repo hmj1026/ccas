@@ -43,6 +43,7 @@ from ccas.parser.refund_utils import (
 )
 from ccas.parser.registry import registry
 from ccas.parser.result import StatementBalance, TransactionItem
+from ccas.parser.skipped_foreign_quality import SkippedForeignTxnQualityMixin
 from ccas.parser.transaction_rows import (
     RowLayout,
     TableRowColumns,
@@ -292,7 +293,7 @@ _SUMMARY_LAYOUT = SummaryLayout(
 )
 
 
-class SinopacV1Parser(TableStatementParser):
+class SinopacV1Parser(SkippedForeignTxnQualityMixin, TableStatementParser):
     """永豐銀行信用卡帳單 v1 parser。"""
 
     bank_code = "SINOPAC"
