@@ -18,6 +18,7 @@ from ccas.parser.base import BankParser, ParseError
 from ccas.parser.bill_summary import (
     RE_BILLING_MONTH,
     RE_ROC_BILLING_MONTH,
+    ExtractedTransactionRows,
     SummaryContext,
     SummaryLayout,
     SummarySource,
@@ -50,6 +51,12 @@ from ccas.parser.transaction_rows import (
     TableRowColumns,
     extract_legacy_text_transactions,
     extract_transactions_table,
+)
+from ccas.parser.unmatched_transaction_rows import (
+    ConsumedStatementLines,
+    StatementLine,
+    UnmatchedRowPolicy,
+    count_unmatched_transaction_lines,
 )
 from ccas.parser.zero_balance import (
     ZeroBalanceEvidence,
@@ -153,6 +160,51 @@ _RE_ESUN_FOREIGN_TXN_LINE = re.compile(
     r"\s+-?[\d,]+(?:\.\d+)?(?:\s+[A-Z])?\s*$",
     re.MULTILINE,
 )
+_RE_ESUN_DATE_LED_LINE = re.compile(
+    r"^\d{1,2}/\d{1,2}(?:\s+\d{1,2}/\d{1,2}\b|\s+\S)",
+    re.MULTILINE,
+)
+_ESUN_TXN_SECTION_START_MARKERS = ("消費明細", "帳單明細", "消費日")
+_ESUN_TXN_SECTION_END_MARKERS = (
+    "本期消費",
+    "繳款資訊",
+    "貼心提醒",
+    "玉山銀行客服",
+    "本期應繳",
+)
+
+_ESUN_UNMATCHED_ROW_POLICY = UnmatchedRowPolicy(
+    date_led=_RE_ESUN_DATE_LED_LINE,
+)
+
+
+def _esun_transaction_section_bounds(text: str) -> tuple[int, int]:
+    """Character bounds of the transaction detail block within one page."""
+    start = 0
+    for marker in _ESUN_TXN_SECTION_START_MARKERS:
+        idx = text.find(marker)
+        if idx != -1:
+            start = max(start, idx)
+    if start == 0:
+        date_match = _RE_ESUN_DATE_LED_LINE.search(text)
+        if date_match is not None:
+            start = date_match.start()
+    end = len(text)
+    for marker in _ESUN_TXN_SECTION_END_MARKERS:
+        idx = text.find(marker, start)
+        if idx != -1 and idx < end:
+            end = idx
+    return start, end
+
+
+def _page_line_char_bounds(text: str) -> list[tuple[int, int]]:
+    bounds: list[tuple[int, int]] = []
+    offset = 0
+    for line in text.split("\n"):
+        bounds.append((offset, offset + len(line)))
+        offset += len(line) + 1
+    return bounds
+
 
 # Text line-based transactions:
 # YYYY/MM/DD  YYYY/MM/DD  MERCHANT  AMOUNT
@@ -330,12 +382,15 @@ def _count_foreign_txn_lines(pages: Sequence[StatementPage]) -> int:
 
 def _extract_all_transactions(
     pages: StatementPages, billing_year: int, billing_month_num: int
-) -> tuple[list[TransactionItem], int]:
+) -> ExtractedTransactionRows:
     transactions = extract_transactions_table(
         pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
     )
     if transactions:
-        return transactions, _count_foreign_txn_lines(pages)
+        return ExtractedTransactionRows.from_rows(
+            transactions,
+            skipped_foreign_txn_count=_count_foreign_txn_lines(pages),
+        )
     return _extract_transactions_text(pages, billing_year, billing_month_num)
 
 
@@ -405,7 +460,7 @@ class EsunV1Parser(BankParser):
 
     def parse(self, pages: StatementPages) -> ParseResult:
         source = SummarySource.from_pages(pages)
-        extracted: tuple[list[TransactionItem], int] | None = None
+        extracted: ExtractedTransactionRows | None = None
 
         def check_zero_balance(ctx: SummaryContext) -> None:
             if ctx.total_amount != 0:
@@ -417,8 +472,8 @@ class EsunV1Parser(BankParser):
             _enforce_esun_zero_balance(
                 total_amount=ctx.total_amount,
                 full_text=ctx.statement.full_text,
-                transactions=extracted[0],
-                foreign_txn_count=extracted[1],
+                transactions=extracted.rows,
+                foreign_txn_count=extracted.skipped_foreign_txn_count,
             )
 
         try:
@@ -441,14 +496,14 @@ class EsunV1Parser(BankParser):
             if billing_month is None or total_amount != 0:
                 raise
             billing_year, billing_month_num = billing_period(billing_month)
-            transactions, foreign_txn_count = _extract_all_transactions(
+            extracted_rows = _extract_all_transactions(
                 pages, billing_year, billing_month_num
             )
             _enforce_esun_zero_balance(
                 total_amount=total_amount,
                 full_text=source.full_text,
-                transactions=transactions,
-                foreign_txn_count=foreign_txn_count,
+                transactions=extracted_rows.rows,
+                foreign_txn_count=extracted_rows.skipped_foreign_txn_count,
             )
             raise
 
@@ -467,7 +522,7 @@ def _extract_transactions_text(
     pages: Sequence[StatementPage],
     billing_year: int,
     billing_month_num: int = 0,
-) -> tuple[list[TransactionItem], int]:
+) -> ExtractedTransactionRows:
     """Extract transactions from text lines and count skipped foreign rows.
 
     Tries the real ESUN MM/DD + TWD format first, then falls back to the
@@ -475,12 +530,26 @@ def _extract_transactions_text(
     """
     items: list[TransactionItem] = []
     skipped_foreign_counts: dict[str, int] = {}
-    for page in pages:
-        text = page.text() or ""
+    consumed = ConsumedStatementLines()
+    page_texts = [page.text() or "" for page in pages]
+    section_bounds = [_esun_transaction_section_bounds(text) for text in page_texts]
+    page_line_bounds = [_page_line_char_bounds(text) for text in page_texts]
+
+    def _esun_line_in_section(line_ctx: StatementLine) -> bool:
+        start, end = section_bounds[line_ctx.page_index]
+        bounds = page_line_bounds[line_ctx.page_index]
+        if line_ctx.line_index >= len(bounds):
+            return False
+        line_start, line_end = bounds[line_ctx.line_index]
+        return line_start >= start and line_end <= end
+
+    for page_index, page in enumerate(pages):
+        text = page_texts[page_index]
         page_spans: list[tuple[int, int]] = []
         for match in _RE_ESUN_TXN_LINE.finditer(text):
             item = _parse_esun_real_transaction(match, billing_year, billing_month_num)
             if item is not None:
+                consumed.consume_text_span(page_index, text, *match.span())
                 items.append(item)
                 page_spans.append(match.span())
         # Single-date rows (refunds, payments) — skip text already captured
@@ -492,11 +561,13 @@ def _extract_transactions_text(
                 match, billing_year, billing_month_num
             )
             if item is not None:
+                consumed.consume_text_span(page_index, text, *match.span())
                 items.append(item)
                 page_spans.append(match.span())
         for match in _RE_ESUN_FOREIGN_TXN_LINE.finditer(text):
             if any(s <= match.start() < e for s, e in page_spans):
                 continue
+            consumed.consume_text_span(page_index, text, *match.span())
             currency = match.group(1)
             skipped_foreign_counts[currency] = (
                 skipped_foreign_counts.get(currency, 0) + 1
@@ -504,17 +575,28 @@ def _extract_transactions_text(
     for currency, count in skipped_foreign_counts.items():
         logger.warning("略過外幣 (%s) 交易明細區塊，共 %d 筆", currency, count)
     foreign_txn_count = sum(skipped_foreign_counts.values())
+    unmatched = count_unmatched_transaction_lines(
+        pages,
+        _ESUN_UNMATCHED_ROW_POLICY,
+        consumed,
+        line_in_section=_esun_line_in_section,
+    )
     if items:
-        return items, foreign_txn_count
+        return ExtractedTransactionRows.from_rows(
+            items,
+            skipped_foreign_txn_count=foreign_txn_count,
+            unmatched_row_count=unmatched,
+        )
 
     # Legacy text fallback. Full format across all pages first; the simple-format
     # guard must sit OUTSIDE the page loop so a multi-page bill does not skip the
     # fallback on later pages once an earlier page matched full format.
-    return (
+    return ExtractedTransactionRows.from_rows(
         extract_legacy_text_transactions(
             pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
         ),
-        foreign_txn_count,
+        skipped_foreign_txn_count=foreign_txn_count,
+        unmatched_row_count=None,
     )
 
 

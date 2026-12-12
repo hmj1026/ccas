@@ -133,6 +133,7 @@ class ParseResult:
     statement_balance: StatementBalance | None = None
     foreign_balances: tuple[ForeignCurrencyBalance, ...] = ()
     skipped_foreign_txn_count: int = 0
+    unmatched_row_count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -197,6 +198,91 @@ def _field_validity(result: ParseResult) -> tuple[bool, bool, bool, bool]:
     )
 
 
+def _transaction_amount_totals(result: ParseResult) -> tuple[int, int]:
+    payment_amount = sum(
+        item.amount
+        for item in result.transactions
+        if classify_transaction(result.bank_code, item.merchant, item.amount)
+        is TransactionKind.PAYMENT
+    )
+    non_payment_amount = sum(
+        item.amount
+        for item in result.transactions
+        if classify_transaction(result.bank_code, item.merchant, item.amount)
+        is not TransactionKind.PAYMENT
+    )
+    return payment_amount, non_payment_amount
+
+
+def statement_balance_reconciliation_failures(
+    result: ParseResult,
+) -> tuple[str, ...] | None:
+    """摘要勾稽失敗原因；若未讀到摘要列則回傳 ``None``。"""
+    if result.statement_balance is None:
+        return None
+    balance = result.statement_balance
+    payment_amount, non_payment_amount = _transaction_amount_totals(result)
+    failures: list[str] = []
+    if balance.new_charges is not None:
+        summary_total = (
+            balance.carried_balance + balance.new_charges + balance.other_charges
+        )
+        if summary_total != result.total_amount:
+            failures.append(
+                "摘要勾稽不符：摘要計算金額 "
+                f"{summary_total:,} ≠ 本期應繳 {result.total_amount:,}"
+            )
+        if non_payment_amount != balance.new_charges:
+            failures.append(
+                "摘要勾稽不符：交易明細合計 "
+                f"{non_payment_amount:,} ≠ 本期新增 {balance.new_charges:,}"
+            )
+    else:
+        calculated_total = (
+            balance.carried_balance + non_payment_amount + balance.other_charges
+        )
+        if calculated_total != result.total_amount:
+            failures.append(
+                "摘要勾稽不符：結轉餘額與交易明細合計 "
+                f"{calculated_total:,} ≠ 本期應繳 {result.total_amount:,}"
+            )
+    if balance.payments_received is not None:
+        received_from_rows = -payment_amount
+        if received_from_rows != balance.payments_received:
+            failures.append(
+                "摘要勾稽不符：繳款列合計 "
+                f"{received_from_rows:,} ≠ 摘要已繳金額 "
+                f"{balance.payments_received:,}"
+            )
+    return tuple(failures)
+
+
+def statement_balance_reconciliation_confirmed(result: ParseResult) -> bool:
+    """是否已執行且通過摘要勾稽。"""
+    failures = statement_balance_reconciliation_failures(result)
+    return failures is not None and not failures
+
+
+_UNMATCHED_ROW_ADVISORY = "有 {count} 筆日期開頭的明細列無法符合交易格式"
+
+
+def quality_findings_for_unmatched_rows(
+    result: ParseResult,
+) -> tuple[QualityFinding, ...]:
+    """Advisory for unmatched rows only when summary reconciliation did not pass."""
+    count = result.unmatched_row_count
+    if count is None or count <= 0:
+        return ()
+    if statement_balance_reconciliation_confirmed(result):
+        return ()
+    return (
+        QualityFinding(
+            _UNMATCHED_ROW_ADVISORY.format(count=count),
+            blocking=False,
+        ),
+    )
+
+
 def _applicable_checks(
     result: ParseResult,
 ) -> tuple[int, int, tuple[QualityFinding, ...]]:
@@ -205,56 +291,12 @@ def _applicable_checks(
     total = 0
     findings: list[QualityFinding] = []
 
-    if result.statement_balance is not None:
-        balance = result.statement_balance
-        payment_amount = sum(
-            item.amount
-            for item in result.transactions
-            if classify_transaction(result.bank_code, item.merchant, item.amount)
-            is TransactionKind.PAYMENT
-        )
-        non_payment_amount = sum(
-            item.amount
-            for item in result.transactions
-            if classify_transaction(result.bank_code, item.merchant, item.amount)
-            is not TransactionKind.PAYMENT
-        )
-        failures: list[str] = []
-        if balance.new_charges is not None:
-            summary_total = (
-                balance.carried_balance + balance.new_charges + balance.other_charges
-            )
-            if summary_total != result.total_amount:
-                failures.append(
-                    "摘要勾稽不符：摘要計算金額 "
-                    f"{summary_total:,} ≠ 本期應繳 {result.total_amount:,}"
-                )
-            if non_payment_amount != balance.new_charges:
-                failures.append(
-                    "摘要勾稽不符：交易明細合計 "
-                    f"{non_payment_amount:,} ≠ 本期新增 {balance.new_charges:,}"
-                )
-        else:
-            calculated_total = (
-                balance.carried_balance + non_payment_amount + balance.other_charges
-            )
-            if calculated_total != result.total_amount:
-                failures.append(
-                    "摘要勾稽不符：結轉餘額與交易明細合計 "
-                    f"{calculated_total:,} ≠ 本期應繳 {result.total_amount:,}"
-                )
-        if balance.payments_received is not None:
-            received_from_rows = -payment_amount
-            if received_from_rows != balance.payments_received:
-                failures.append(
-                    "摘要勾稽不符：繳款列合計 "
-                    f"{received_from_rows:,} ≠ 摘要已繳金額 "
-                    f"{balance.payments_received:,}"
-                )
+    balance_failures = statement_balance_reconciliation_failures(result)
+    if balance_failures is not None:
         total += 1
-        if failures:
+        if balance_failures:
             findings.extend(
-                QualityFinding(reason, blocking=True) for reason in failures
+                QualityFinding(reason, blocking=True) for reason in balance_failures
             )
         else:
             passed += 1

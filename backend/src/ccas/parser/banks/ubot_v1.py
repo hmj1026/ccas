@@ -19,6 +19,7 @@ from ccas.parser.bill_summary import (
     RE_BILLING_MONTH,
     RE_ROC_BILLING_MONTH,
     DueDateValue,
+    ExtractedTransactionRows,
     SummaryLayout,
     SummarySource,
     amount,
@@ -49,6 +50,12 @@ from ccas.parser.transaction_rows import (
     extract_legacy_text_transactions,
     extract_transactions_table,
     parse_integer_amount,
+)
+from ccas.parser.unmatched_transaction_rows import (
+    ConsumedStatementLines,
+    UnmatchedRowPolicy,
+    count_unmatched_transaction_lines,
+    iter_statement_page_lines,
 )
 from ccas.parser.zero_balance import (
     ZeroBalanceEvidence,
@@ -133,6 +140,10 @@ _RE_UBOT_TXN_REAL = re.compile(
     r"(-?[\d,]+)\s*$",  # NT amount at EOL (signed)
     re.MULTILINE,
 )
+_RE_UBOT_DATED_ROW_PREFIX = re.compile(
+    r"^(?:\+\s*)?\d{1,2}/\d{1,2}\s+\d{1,2}/\d{1,2}\b"
+)
+_UBOT_UNMATCHED_ROW_POLICY = UnmatchedRowPolicy(date_led=_RE_UBOT_DATED_ROW_PREFIX)
 
 # -- Transaction patterns --
 
@@ -372,9 +383,8 @@ class UbotV1Parser(BankParser):
                 self.bank_code,
                 source,
                 _SUMMARY_LAYOUT,
-                lambda year, month, closing: (
-                    self._extract_transactions(pages, year, month),
-                    0,
+                lambda year, month, closing: self._extract_transactions(
+                    pages, year, month
                 ),
             )
         except ParseError as exc:
@@ -387,8 +397,8 @@ class UbotV1Parser(BankParser):
             if billing_month is None or total_amount is None:
                 raise
             year, month = billing_period(billing_month)
-            transactions = self._extract_transactions(pages, year, month)
-            _ubot_raise_if_zero_balance(source, transactions, 0)
+            extracted = self._extract_transactions(pages, year, month)
+            _ubot_raise_if_zero_balance(source, extracted.rows, 0)
             raise
         _ubot_raise_if_zero_balance(source, result.transactions, 0)
         return result
@@ -408,7 +418,7 @@ class UbotV1Parser(BankParser):
         pages: Sequence[StatementPage],
         billing_year: int,
         billing_month_num: int = 0,
-    ) -> tuple[TransactionItem, ...]:
+    ) -> ExtractedTransactionRows:
         """Extract transaction items from all pages.
 
         Tries table extraction first, then text line parsing.
@@ -417,16 +427,22 @@ class UbotV1Parser(BankParser):
             pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
         )
         if items:
-            return tuple(items)
+            return ExtractedTransactionRows.from_rows(items)
 
-        items = _extract_transactions_real(pages, billing_year, billing_month_num)
-        if items:
-            return tuple(items)
-
-        items = extract_legacy_text_transactions(
-            pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
+        items, unmatched = _extract_transactions_real(
+            pages, billing_year, billing_month_num
         )
-        return tuple(items)
+        if items:
+            return ExtractedTransactionRows.from_rows(
+                items, unmatched_row_count=unmatched
+            )
+
+        return ExtractedTransactionRows.from_rows(
+            extract_legacy_text_transactions(
+                pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
+            ),
+            unmatched_row_count=None,
+        )
 
 
 # -- Real UBOT text extraction (unlabeled grid layout) --
@@ -436,7 +452,7 @@ def _extract_transactions_real(
     pages: Sequence[StatementPage],
     billing_year: int,
     billing_month_num: int = 0,
-) -> list[TransactionItem]:
+) -> tuple[list[TransactionItem], int]:
     """Extract transactions from real UBOT PDF text format.
 
     Processes each page line by line so we can track the currently-active
@@ -446,30 +462,34 @@ def _extract_transactions_real(
     negative amounts.
     """
     items: list[TransactionItem] = []
-    for page in pages:
-        text = page.text() or ""
-        current_card: str | None = None
-        for raw_line in text.split("\n"):
-            line = raw_line.rstrip()
-            if not line:
-                continue
+    consumed = ConsumedStatementLines()
+    current_card: str | None = None
+    last_page_index = -1
+    for line_ctx in iter_statement_page_lines(pages):
+        if line_ctx.page_index != last_page_index:
+            current_card = None
+            last_page_index = line_ctx.page_index
+        line = line_ctx.text.rstrip()
 
-            card_match = _RE_UBOT_CARD_HEADER.search(line)
-            if card_match:
-                current_card = card_match.group(1)
-                # A card-header line may only contain the header; continue.
-                continue
+        card_match = _RE_UBOT_CARD_HEADER.search(line)
+        if card_match:
+            current_card = card_match.group(1)
+            continue
 
-            match = _RE_UBOT_TXN_REAL.match(line)
-            if match is None:
-                continue
+        match = _RE_UBOT_TXN_REAL.match(line)
+        if match is None:
+            continue
 
-            item = _parse_ubot_real_transaction(
-                match, billing_year, billing_month_num, current_card
-            )
-            if item is not None:
-                items.append(item)
-    return items
+        item = _parse_ubot_real_transaction(
+            match, billing_year, billing_month_num, current_card
+        )
+        if item is not None:
+            consumed.consume(line_ctx.page_index, line_ctx.line_index)
+            items.append(item)
+    unmatched = count_unmatched_transaction_lines(
+        pages, _UBOT_UNMATCHED_ROW_POLICY, consumed
+    )
+    return items, unmatched
 
 
 def _parse_ubot_real_transaction(

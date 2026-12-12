@@ -16,6 +16,7 @@ from ccas.parser.base import BankParser
 from ccas.parser.bill_summary import (
     RE_BILLING_MONTH,
     RE_ROC_BILLING_MONTH,
+    ExtractedTransactionRows,
     SummaryLayout,
     SummarySource,
     amount,
@@ -46,6 +47,12 @@ from ccas.parser.transaction_rows import (
     extract_legacy_text_transactions,
     extract_transactions_table,
     parse_integer_amount,
+)
+from ccas.parser.unmatched_transaction_rows import (
+    ConsumedStatementLines,
+    UnmatchedRowPolicy,
+    count_unmatched_transaction_lines,
+    iter_statement_page_lines,
 )
 
 if TYPE_CHECKING:
@@ -153,6 +160,11 @@ _RE_TAISHIN_INTEREST_ROW = re.compile(r"^循環信用利息\s+([\d,]+)\s*$")
 _RE_TAISHIN_SPLIT_CJK_SUFFIX = re.compile(r"^[\u4e00-\u9fff](?:$|[\s/])")
 _RE_TAISHIN_DATED_ROW_PREFIX = re.compile(
     r"^\d{2,3}/\d{1,2}/\d{1,2}\s+\d{2,3}/\d{1,2}/\d{1,2}(?:\s|$)"
+)
+
+
+_TAISHIN_UNMATCHED_ROW_POLICY = UnmatchedRowPolicy(
+    date_led=_RE_TAISHIN_DATED_ROW_PREFIX,
 )
 _RE_TAISHIN_MONTHLY_STATEMENT_TITLE = re.compile(r"\d{2,4}年\d{1,2}月信用卡電子帳單")
 _RE_TAISHIN_STATEMENT_GREETING = re.compile(
@@ -313,9 +325,8 @@ class TaishinV1Parser(BankParser):
             self.bank_code,
             source,
             _SUMMARY_LAYOUT,
-            lambda year, month, closing: (
-                self._extract_transactions(pages, year, month, closing_date=closing),
-                0,
+            lambda year, month, closing: self._extract_transactions(
+                pages, year, month, closing_date=closing
             ),
         )
 
@@ -330,7 +341,7 @@ class TaishinV1Parser(BankParser):
         billing_month_num: int = 0,
         *,
         closing_date: date | None = None,
-    ) -> tuple[TransactionItem, ...]:
+    ) -> ExtractedTransactionRows:
         """Extract transaction items from all pages.
 
         Tries table extraction first, then text line parsing.
@@ -339,21 +350,29 @@ class TaishinV1Parser(BankParser):
             pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
         )
         if items:
-            return tuple(items)
+            return ExtractedTransactionRows.from_rows(items)
 
-        items = _extract_transactions_real(
+        items, unmatched = _extract_transactions_real(
             pages, billing_year, closing_date=closing_date
         )
         if items:
-            return tuple(items)
+            return ExtractedTransactionRows.from_rows(
+                items, unmatched_row_count=unmatched
+            )
 
-        items = extract_legacy_text_transactions(
-            pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
+        return ExtractedTransactionRows.from_rows(
+            extract_legacy_text_transactions(
+                pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
+            ),
+            unmatched_row_count=None,
         )
-        return tuple(items)
 
 
 # -- Real TAISHIN text extraction (ROC year, text-based layout) --
+
+
+def _taishin_page_line_split(text: str) -> list[str]:
+    return text.split("\n")
 
 
 def _extract_transactions_real(
@@ -361,7 +380,7 @@ def _extract_transactions_real(
     billing_year: int,
     *,
     closing_date: date | None = None,
-) -> list[TransactionItem]:
+) -> tuple[list[TransactionItem], int]:
     """Extract transactions from real TAISHIN PDF text format.
 
     Processes each page line by line so we can track the currently-active
@@ -377,95 +396,119 @@ def _extract_transactions_real(
     """
     items: list[TransactionItem] = []
     seen_interest = False
-    for page_index, page in enumerate(pages):
-        text = page.text() or ""
-        current_card: str | None = None
-        lines = [raw_line.strip() for raw_line in text.split("\n")]
-        for line_index, line in enumerate(lines):
-            if not line:
+    consumed = ConsumedStatementLines()
+    line_splitter = _taishin_page_line_split
+    page_lines = {
+        page_index: [
+            raw_line.strip() for raw_line in _taishin_page_line_split(page.text() or "")
+        ]
+        for page_index, page in enumerate(pages)
+    }
+    current_card: str | None = None
+    last_page_index = -1
+    for line_ctx in iter_statement_page_lines(pages, line_splitter=line_splitter):
+        page_index = line_ctx.page_index
+        if page_index != last_page_index:
+            current_card = None
+            last_page_index = page_index
+        line_index = line_ctx.line_index
+        line = line_ctx.stripped
+        lines = page_lines[page_index]
+
+        card_match = _RE_TAISHIN_CARD_LAST4.search(line)
+        if card_match:
+            current_card = card_match.group(1)
+            continue
+
+        interest_match = _RE_TAISHIN_INTEREST_ROW.match(line)
+        if interest_match:
+            interest_amount = int(interest_match.group(1).replace(",", ""))
+            if interest_amount == 0:
                 continue
-
-            card_match = _RE_TAISHIN_CARD_LAST4.search(line)
-            if card_match:
-                current_card = card_match.group(1)
+            if closing_date is None:
+                logger.warning(
+                    "跳過無結帳日之台新循環信用利息列 (page=%d, line=%d)",
+                    page_index,
+                    line_index,
+                )
                 continue
+            if not seen_interest:
+                items.append(
+                    TransactionItem(
+                        trans_date=closing_date,
+                        merchant="循環信用利息",
+                        amount=interest_amount,
+                        posting_date=closing_date,
+                        card_last4=current_card,
+                    )
+                )
+                consumed.consume(page_index, line_index)
+                seen_interest = True
+            continue
 
-            interest_match = _RE_TAISHIN_INTEREST_ROW.match(line)
-            if interest_match:
-                interest_amount = int(interest_match.group(1).replace(",", ""))
-                if interest_amount == 0:
-                    continue
-                if closing_date is None:
-                    logger.warning(
-                        "跳過無結帳日之台新循環信用利息列 (page=%d, line=%d)",
-                        page_index,
-                        line_index,
-                    )
-                    continue
-                if not seen_interest:
-                    items.append(
-                        TransactionItem(
-                            trans_date=closing_date,
-                            merchant="循環信用利息",
-                            amount=interest_amount,
-                            posting_date=closing_date,
-                            card_last4=current_card,
-                        )
-                    )
-                    seen_interest = True
-                continue
+        match = _RE_TAISHIN_TXN_REAL.match(line)
+        if match is None:
+            if _RE_TAISHIN_DATED_ROW_PREFIX.match(line) is not None:
+                logger.warning(
+                    "跳過無法解析的台新交易列（格式不符, page=%d, line=%d）",
+                    page_index,
+                    line_index,
+                )
+            continue
 
-            match = _RE_TAISHIN_TXN_REAL.match(line)
-            if match is None:
-                if _RE_TAISHIN_DATED_ROW_PREFIX.match(line) is not None:
-                    logger.warning(
-                        "跳過無法解析的台新交易列（格式不符, page=%d, line=%d）",
-                        page_index,
-                        line_index,
+        merchant_override: str | None = None
+        merchant_line_indices: list[int] = []
+        if not (match.group(3) or "").strip():
+            previous_line = lines[line_index - 1] if line_index > 0 else ""
+            if _is_taishin_merchant_name_candidate(previous_line):
+                merchant_override = previous_line
+                merchant_line_indices.append(line_index - 1)
+                following_line = (
+                    lines[line_index + 1] if line_index + 1 < len(lines) else ""
+                )
+                following_match = (
+                    _RE_TAISHIN_TXN_REAL.match(lines[line_index + 2])
+                    if line_index + 2 < len(lines)
+                    else None
+                )
+                following_line_belongs_to_next_row = (
+                    following_match is not None
+                    and not (following_match.group(3) or "").strip()
+                    and _is_taishin_merchant_name_candidate(following_line)
+                )
+                if (
+                    _is_taishin_merchant_name_candidate(following_line)
+                    and not following_line_belongs_to_next_row
+                ):
+                    separator = (
+                        ""
+                        if _RE_TAISHIN_SPLIT_CJK_SUFFIX.match(following_line)
+                        else " "
                     )
-                continue
+                    merchant_override = _RE_TAISHIN_TRAILING_COUNTRY_TOKEN.sub(
+                        "", f"{merchant_override}{separator}{following_line}"
+                    )
+                    merchant_line_indices.append(line_index + 1)
 
-            merchant_override: str | None = None
-            if not (match.group(3) or "").strip():
-                previous_line = lines[line_index - 1] if line_index > 0 else ""
-                if _is_taishin_merchant_name_candidate(previous_line):
-                    merchant_override = previous_line
-                    following_line = (
-                        lines[line_index + 1] if line_index + 1 < len(lines) else ""
-                    )
-                    following_match = (
-                        _RE_TAISHIN_TXN_REAL.match(lines[line_index + 2])
-                        if line_index + 2 < len(lines)
-                        else None
-                    )
-                    following_line_belongs_to_next_row = (
-                        following_match is not None
-                        and not (following_match.group(3) or "").strip()
-                        and _is_taishin_merchant_name_candidate(following_line)
-                    )
-                    if (
-                        _is_taishin_merchant_name_candidate(following_line)
-                        and not following_line_belongs_to_next_row
-                    ):
-                        separator = (
-                            ""
-                            if _RE_TAISHIN_SPLIT_CJK_SUFFIX.match(following_line)
-                            else " "
-                        )
-                        merchant_override = _RE_TAISHIN_TRAILING_COUNTRY_TOKEN.sub(
-                            "", f"{merchant_override}{separator}{following_line}"
-                        )
-
-            item = _parse_taishin_real_transaction(
-                match,
-                current_card,
-                merchant=merchant_override,
-                page_index=page_index,
-                line_index=line_index,
-            )
-            if item is not None:
-                items.append(item)
-    return items
+        item = _parse_taishin_real_transaction(
+            match,
+            current_card,
+            merchant=merchant_override,
+            page_index=page_index,
+            line_index=line_index,
+        )
+        if item is not None:
+            consumed.consume(page_index, line_index)
+            for consumed_index in merchant_line_indices:
+                consumed.consume(page_index, consumed_index)
+            items.append(item)
+    unmatched = count_unmatched_transaction_lines(
+        pages,
+        _TAISHIN_UNMATCHED_ROW_POLICY,
+        consumed,
+        line_splitter=line_splitter,
+    )
+    return items, unmatched
 
 
 def _parse_taishin_real_transaction(

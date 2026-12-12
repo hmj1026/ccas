@@ -16,6 +16,7 @@ from ccas.parser.base import ParseError
 from ccas.parser.bill_summary import (
     RE_BILLING_MONTH,
     RE_ROC_BILLING_MONTH,
+    ExtractedTransactionRows,
     SummaryLayout,
     SummarySource,
     TableStatementParser,
@@ -48,6 +49,12 @@ from ccas.parser.transaction_rows import (
     extract_legacy_text_transactions,
     extract_transactions_table,
     parse_integer_amount,
+)
+from ccas.parser.unmatched_transaction_rows import (
+    ConsumedStatementLines,
+    UnmatchedRowPolicy,
+    count_unmatched_transaction_lines,
+    iter_statement_page_lines,
 )
 from ccas.parser.zero_balance import (
     ZeroBalanceEvidence,
@@ -170,6 +177,11 @@ _FOREIGN_CURRENCY_LABELS = frozenset(
 _FOREIGN_SECTION_END_MARKER = "您的正卡，本期應繳金額合計"
 _TWD_SECTION_LABEL = "臺幣"
 _RE_DATED_ROW_PREFIX = re.compile(r"^\d{1,2}/\d{1,2}\s+\d{1,2}/\d{1,2}\b")
+
+
+_SINOPAC_UNMATCHED_ROW_POLICY = UnmatchedRowPolicy(
+    date_led=_RE_DATED_ROW_PREFIX,
+)
 
 # Text line-based transactions:
 # YYYY/MM/DD  YYYY/MM/DD  MERCHANT  AMOUNT  (or similar)
@@ -300,17 +312,17 @@ class SinopacV1Parser(TableStatementParser):
     row_layout = _ROW_LAYOUT
     transaction_logger = logger
     text_fallback = staticmethod(
-        lambda pages, year, month: _extract_transactions_text(pages, year, month)[0]
+        lambda pages, year, month: _extract_transactions_text(pages, year, month)
     )
 
     def _extract_sinopac_transactions(
         self, pages: StatementPages, year: int, month: int
-    ) -> tuple[Sequence[TransactionItem], int]:
+    ) -> ExtractedTransactionRows:
         rows = extract_transactions_table(
             pages, year, month, self.row_layout, self.transaction_logger
         )
         if rows:
-            return rows, 0
+            return ExtractedTransactionRows.from_rows(rows)
         return _extract_transactions_text(pages, year, month)
 
     def parse(self, pages: StatementPages):
@@ -319,12 +331,11 @@ class SinopacV1Parser(TableStatementParser):
 
         def extract_transactions(
             year: int, month: int, _closing: date | None
-        ) -> tuple[Sequence[TransactionItem], int]:
+        ) -> ExtractedTransactionRows:
             nonlocal skipped_foreign_rows
-            transactions, skipped_foreign_rows = self._extract_sinopac_transactions(
-                pages, year, month
-            )
-            return transactions, 0
+            extracted = self._extract_sinopac_transactions(pages, year, month)
+            skipped_foreign_rows = extracted.skipped_foreign_txn_count
+            return extracted
 
         try:
             result = parse_statement(
@@ -342,10 +353,10 @@ class SinopacV1Parser(TableStatementParser):
             if billing_month is None or _sinopac_total_amount(source) is None:
                 raise
             year, month = billing_period(billing_month)
-            transactions, skipped = self._extract_sinopac_transactions(
-                pages, year, month
+            extracted = self._extract_sinopac_transactions(pages, year, month)
+            _sinopac_raise_if_zero_balance(
+                source, extracted.rows, extracted.skipped_foreign_txn_count
             )
-            _sinopac_raise_if_zero_balance(source, transactions, skipped)
             raise
         _sinopac_raise_if_zero_balance(
             source, result.transactions, skipped_foreign_rows
@@ -367,7 +378,7 @@ def _extract_transactions_text(
     pages: Sequence[StatementPage],
     billing_year: int,
     billing_month_num: int = 0,
-) -> tuple[list[TransactionItem], int]:
+) -> ExtractedTransactionRows:
     """Extract transactions from text lines.
 
     Tries the real-PDF MM/DD format first (covers all production SINOPAC
@@ -384,6 +395,7 @@ def _extract_transactions_text(
     # Tier 1: real-PDF MM/DD format (covers all production SINOPAC bills).
     foreign_currency: str | None = None
     foreign_skipped = 0
+    consumed = ConsumedStatementLines()
 
     def _flush_foreign_warning() -> None:
         nonlocal foreign_currency, foreign_skipped, skipped_foreign_total
@@ -397,40 +409,57 @@ def _extract_transactions_text(
         foreign_currency = None
         foreign_skipped = 0
 
-    for page in pages:
-        text = page.text() or ""
-        for line in text.splitlines():
-            stripped = line.strip()
-            if stripped in _FOREIGN_CURRENCY_LABELS:
+    line_splitter = str.splitlines
+    last_page_index = -1
+    for line_ctx in iter_statement_page_lines(pages, line_splitter=line_splitter):
+        if line_ctx.page_index != last_page_index:
+            if last_page_index >= 0:
                 _flush_foreign_warning()
-                foreign_currency = stripped
-                continue
-            if (
-                stripped == _TWD_SECTION_LABEL
-                or _FOREIGN_SECTION_END_MARKER in stripped
-            ):
-                _flush_foreign_warning()
-                continue
-            if foreign_currency is not None:
-                if _RE_DATED_ROW_PREFIX.match(stripped):
-                    foreign_skipped += 1
-                continue
+            last_page_index = line_ctx.page_index
+        page_index = line_ctx.page_index
+        line_index = line_ctx.line_index
+        line = line_ctx.text
+        stripped = line_ctx.stripped
+        if stripped in _FOREIGN_CURRENCY_LABELS:
+            _flush_foreign_warning()
+            foreign_currency = stripped
+            continue
+        if stripped == _TWD_SECTION_LABEL or _FOREIGN_SECTION_END_MARKER in stripped:
+            _flush_foreign_warning()
+            continue
+        if foreign_currency is not None:
+            if _RE_DATED_ROW_PREFIX.match(stripped):
+                foreign_skipped += 1
+                consumed.consume(page_index, line_index)
+            continue
 
-            match = _RE_SINOPAC_REAL_TXN.match(line)
-            if match is not None:
-                item = _parse_real_text_transaction(
-                    match, billing_year, billing_month_num
-                )
-                if item is not None:
-                    items.append(item)
-        _flush_foreign_warning()
+        match = _RE_SINOPAC_REAL_TXN.match(line)
+        if match is not None:
+            item = _parse_real_text_transaction(match, billing_year, billing_month_num)
+            if item is not None:
+                consumed.consume(page_index, line_index)
+                items.append(item)
+    _flush_foreign_warning()
 
-    if items:
-        return items, skipped_foreign_total
-    legacy = extract_legacy_text_transactions(
-        pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
+    unmatched = count_unmatched_transaction_lines(
+        pages,
+        _SINOPAC_UNMATCHED_ROW_POLICY,
+        consumed,
+        line_splitter=line_splitter,
     )
-    return legacy, skipped_foreign_total
+    if items:
+        return ExtractedTransactionRows.from_rows(
+            items,
+            unmatched_row_count=unmatched,
+            skipped_foreign_txn_count=skipped_foreign_total,
+        )
+    return ExtractedTransactionRows.from_rows(
+        extract_legacy_text_transactions(
+            pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
+        ),
+        unmatched_row_count=None,
+        skipped_foreign_txn_count=skipped_foreign_total,
+    )
 
 
 def _parse_real_text_transaction(
