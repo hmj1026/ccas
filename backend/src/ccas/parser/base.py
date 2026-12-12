@@ -76,3 +76,13 @@ class BankParser(ABC):
 
 class ParseError(_CcasParseError):
     """Parser 解析過程中的錯誤。"""
+
+
+class DueDateNotFoundError(ParseError):
+    """帳單讀不到繳費截止日，且沒有「無需繳款」的完整證據。
+
+    銀行 parser 以型別捕捉此錯誤做後續判斷（例如零結帳單），不比對訊息文字。
+    """
+
+    def __init__(self) -> None:
+        super().__init__("帳單摘要缺失", reason="找不到繳費截止日")

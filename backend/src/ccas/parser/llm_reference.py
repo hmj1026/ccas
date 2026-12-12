@@ -39,7 +39,9 @@ def _candidate_payload(candidate: ParseResult | None) -> dict[str, object] | Non
         "bank_code": candidate.bank_code,
         "billing_month": candidate.billing_month,
         "total_amount": candidate.total_amount,
-        "due_date": candidate.due_date.isoformat(),
+        "due_date": (
+            candidate.due_date.isoformat() if candidate.due_date is not None else None
+        ),
         "transactions": [
             {
                 "trans_date": item.trans_date.isoformat(),

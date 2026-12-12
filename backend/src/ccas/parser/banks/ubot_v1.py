@@ -14,7 +14,7 @@ from datetime import date
 from functools import partial
 from typing import TYPE_CHECKING
 
-from ccas.parser.base import BankParser, ParseError
+from ccas.parser.base import BankParser
 from ccas.parser.bill_summary import (
     RE_BILLING_MONTH,
     RE_ROC_BILLING_MONTH,
@@ -23,7 +23,6 @@ from ccas.parser.bill_summary import (
     SummaryLayout,
     SummarySource,
     amount,
-    billing_period,
     first_value,
     parse_statement,
     roc_date,
@@ -351,6 +350,7 @@ _SUMMARY_LAYOUT = SummaryLayout(
         amount(_RE_TOTAL_AMOUNT_EXACT),
         amount(_RE_TOTAL_AMOUNT),
     ),
+    no_payment_due=lambda source: _UBOT_ZERO_BALANCE_MARKER in source.full_text,
 )
 
 
@@ -378,30 +378,19 @@ class UbotV1Parser(BankParser):
 
     def parse(self, pages: StatementPages) -> ParseResult:
         source = SummarySource.from_pages(pages)
-        try:
-            result = parse_statement(
-                self.bank_code,
-                source,
-                _SUMMARY_LAYOUT,
-                lambda year, month, closing: self._extract_transactions(
-                    pages, year, month
-                ),
-            )
-        except ParseError as exc:
-            if "找不到繳費截止日" not in exc.message:
-                raise
-            billing_month = first_value(
-                _SUMMARY_LAYOUT.billing_month_extractors, source
-            )
-            total_amount = first_value(_SUMMARY_LAYOUT.total_amount_extractors, source)
-            if billing_month is None or total_amount is None:
-                raise
-            year, month = billing_period(billing_month)
+
+        def extract_transactions(
+            year: int, month: int, _closing: date | None
+        ) -> ExtractedTransactionRows:
             extracted = self._extract_transactions(pages, year, month)
+            # Runs before the shared flow decides on a missing due date, so a
+            # 無需繳款 statement with no transactions is skipped, not failed.
             _ubot_raise_if_zero_balance(source, extracted.rows, 0)
-            raise
-        _ubot_raise_if_zero_balance(source, result.transactions, 0)
-        return result
+            return extracted
+
+        return parse_statement(
+            self.bank_code, source, _SUMMARY_LAYOUT, extract_transactions
+        )
 
     def _identify(self, text: str) -> bool:
         """Check if the joined statement text contains UBOT markers.

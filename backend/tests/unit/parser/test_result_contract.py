@@ -6,6 +6,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from ccas.parser.banks.cathay_v1 import CathayV1Parser
 from ccas.parser.bill_summary import StatementBalance
@@ -667,3 +668,63 @@ def test_matching_review_text_cannot_authorize_a_bill() -> None:
 def test_plain_reason_matching_missing_statement_balance_is_blocking() -> None:
     raw = _result(needs_review=True, review_reasons=("讀不到帳單摘要，未執行摘要勾稽",))
     assert isinstance(evaluate_candidate(raw, "rules"), Rejected)
+
+
+@pytest.mark.parametrize("total_amount", [0, -120])
+def test_missing_due_date_with_no_payment_due_evidence_is_valid(
+    total_amount: int,
+) -> None:
+    result = finalize_parse_result(
+        _result(
+            total_amount=total_amount,
+            due_date=None,
+            no_payment_due=True,
+        ),
+        method="rules",
+    )
+
+    assert not any("due_date" in reason for reason in result.review_reasons)
+    assert "交易日期超過繳費截止日" not in result.review_reasons
+    assert is_parse_result_acceptable(result) is True
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param({"total_amount": 0}, id="no-bank-notice"),
+        pytest.param(
+            {"total_amount": 100, "no_payment_due": True}, id="amount-still-owed"
+        ),
+        pytest.param(
+            {"total_amount": 0, "no_payment_due": True, "transactions": ()},
+            id="no-transactions",
+        ),
+    ],
+)
+def test_missing_due_date_without_full_evidence_is_invalid(
+    overrides: dict[str, object],
+) -> None:
+    result = finalize_parse_result(_result(due_date=None, **overrides), method="rules")
+
+    assert "必要欄位 due_date 無效" in result.review_reasons
+    assert is_parse_result_acceptable(result) is False
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param({"due_date": None}, id="null-due-date"),
+        pytest.param({"due_date": None, "no_payment_due": True}, id="claims-notice"),
+    ],
+)
+def test_llm_schema_still_requires_a_due_date(overrides: dict[str, object]) -> None:
+    payload: dict[str, object] = {
+        "bank_code": "CTBC",
+        "billing_month": "2026-03",
+        "total_amount": 0,
+        "transactions": [],
+        **overrides,
+    }
+
+    with pytest.raises(ValidationError):
+        BillParseResultSchema.model_validate(payload)

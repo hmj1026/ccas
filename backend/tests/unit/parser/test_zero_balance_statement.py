@@ -8,8 +8,13 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from ccas.parser.base import BankParser, ParseError
-from ccas.parser.candidate_gate import Accepted, Rejected, ZeroBalance, evaluate_rules
+from ccas.parser.base import BankParser, DueDateNotFoundError, ParseError
+from ccas.parser.candidate_gate import (
+    Accepted,
+    Rejected,
+    ZeroBalance,
+    evaluate_rules,
+)
 from ccas.parser.pages import StatementPages
 from ccas.parser.result import ParseResult, StatementBalance, TransactionItem
 from ccas.parser.zero_balance import (
@@ -202,11 +207,29 @@ def test_no_marker_zero_due_with_due_date_parses_as_bill(
     ],
     ids=["SINOPAC", "UBOT"],
 )
-def test_marker_zero_due_with_transaction_not_skipped(
-    make_parser: Callable[[], BankParser], run_parse: Callable[[BankParser], object]
+def test_marker_zero_due_with_transaction_is_bill_without_due_date(
+    make_parser: Callable[[], BankParser],
+    run_parse: Callable[[BankParser], ParseResult],
 ) -> None:
-    with pytest.raises(ParseError, match="找不到繳費截止日"):
-        run_parse(make_parser())
+    result = run_parse(make_parser())
+
+    assert result.due_date is None
+    assert result.no_payment_due is True
+    assert result.total_amount == 0
+    assert [item.amount for item in result.transactions] == [500]
+
+
+def test_bill_without_due_date_passes_the_rules_gate() -> None:
+    pages = StatementPages(
+        (make_mock_page(UBOT_REAL_ZERO_BALANCE_TEXT + "12/30 12/26 某商店 TW 500\n"),),
+        "ubot-fixture.pdf",
+    )
+
+    verdict = evaluate_rules(pages, [make_ubot_parser()], pdf_filename="ubot.pdf")
+
+    assert isinstance(verdict, Accepted), verdict
+    assert verdict.candidate.due_date is None
+    assert len(verdict.candidate.transactions) == 1
 
 
 def test_sinopac_missing_due_counts_table_transactions_not_text_only() -> None:
@@ -222,8 +245,10 @@ def test_sinopac_missing_due_counts_table_transactions_not_text_only() -> None:
             ]
         ],
     )
-    with pytest.raises(ParseError, match="找不到繳費截止日"):
-        parse_fixture_result(parser, [summary, table_page])
+    result = parse_fixture_result(parser, [summary, table_page])
+
+    assert result.due_date is None
+    assert [item.merchant for item in result.transactions] == ["全聯福利中心"]
 
 
 def test_sinopac_marker_zero_due_skipped_foreign_rows_not_zero_balance() -> None:
@@ -235,8 +260,56 @@ def test_sinopac_marker_zero_due_skipped_foreign_rows_not_zero_balance() -> None
         "03/05 03/05 4300 國外消費 1,000\n"
         "永豐銀行 信用卡\n"
     )
-    with pytest.raises(ParseError, match="找不到繳費截止日"):
+    with pytest.raises(DueDateNotFoundError, match="找不到繳費截止日"):
         parse_fixture_text(make_sinopac_parser(), text)
+
+
+@pytest.mark.parametrize(
+    ("make_parser", "text"),
+    [
+        (
+            make_sinopac_parser,
+            SINOPAC_ZERO_BALANCE_FIRST_PAGE_TEXT.replace(
+                "臺幣 0 0 0 0 0 0 0", "臺幣 0 0 500 0 0 500 500"
+            )
+            + "03/05 03/05 悠遊卡自動加值 500\n",
+        ),
+        (
+            make_ubot_parser,
+            UBOT_REAL_ZERO_BALANCE_TEXT.replace("0 0 2,000,000", "500 500 2,000,000")
+            + "12/30 12/26 某商店 TW 500\n",
+        ),
+    ],
+    ids=["SINOPAC", "UBOT"],
+)
+def test_marker_with_positive_amount_due_and_no_due_date_still_fails(
+    make_parser: Callable[[], BankParser], text: str
+) -> None:
+    with pytest.raises(DueDateNotFoundError, match="找不到繳費截止日"):
+        parse_fixture_text(make_parser(), text)
+
+
+@pytest.mark.parametrize(
+    ("make_parser", "text"),
+    [
+        (
+            make_sinopac_parser,
+            SINOPAC_ZERO_BALANCE_FIRST_PAGE_TEXT.replace("無需繳款", "")
+            + "03/05 03/05 悠遊卡自動加值 500\n",
+        ),
+        (
+            make_ubot_parser,
+            UBOT_REAL_ZERO_BALANCE_TEXT.replace("無需繳款\n", "")
+            + "12/30 12/26 某商店 TW 500\n",
+        ),
+    ],
+    ids=["SINOPAC", "UBOT"],
+)
+def test_zero_amount_due_without_marker_and_no_due_date_still_fails(
+    make_parser: Callable[[], BankParser], text: str
+) -> None:
+    with pytest.raises(DueDateNotFoundError, match="找不到繳費截止日"):
+        parse_fixture_text(make_parser(), text)
 
 
 class FakeZeroBalanceOutcomeParser(BankParser):

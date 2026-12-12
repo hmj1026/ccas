@@ -105,7 +105,10 @@ class ParseResult:
         total_amount: 應繳總額（整數，元為單位）。
         min_payment: 最低應繳金額（TWD 整數元）；未擷取時為 None，不參與解析品質檢查。
         closing_date: 結帳日；未擷取時為 None。
-        due_date: 繳費截止日。
+        due_date: 繳費截止日；僅在 ``no_payment_due`` 成立、應繳總額 <= 0 且至少
+            有一筆交易明細時可為 ``None``（銀行註明無需繳款的信用卡帳單）。
+        no_payment_due: 銀行在帳單上印出「無需繳款」通知，且 parser 因此接受
+            沒有繳費截止日。是 ``due_date=None`` 的必要證據之一。
         transactions: 交易明細列表（tuple，不可變）。
         due_date_estimated: 內部觀測旗標。為 ``True`` 時表示 ``due_date``
             為估算值（非帳單明載），目前僅 CTBC 兩頁帳單在缺乏精確截止日時
@@ -121,7 +124,7 @@ class ParseResult:
     bank_code: str
     billing_month: str
     total_amount: int
-    due_date: date
+    due_date: date | None
     transactions: tuple[TransactionItem, ...]
     due_date_estimated: bool = False
     parse_method: ParseMethod = "rules"
@@ -134,6 +137,7 @@ class ParseResult:
     foreign_balances: tuple[ForeignCurrencyBalance, ...] = ()
     skipped_foreign_txn_count: int = 0
     unmatched_row_count: int | None = None
+    no_payment_due: bool = False
 
 
 @dataclass(frozen=True)
@@ -187,14 +191,36 @@ def _is_valid_billing_month(value: object) -> bool:
     return 1 <= int(match.group(2)) <= 12
 
 
+def _has_no_payment_due_evidence(result: ParseResult, amount_valid: bool) -> bool:
+    """A missing due date is valid only on the bank's notice that nothing is owed.
+
+    All three must hold: the parser saw the 無需繳款 notice, the amount due is
+    zero or less, and at least one transaction was parsed. Anything less is a
+    due date that failed to extract.
+    """
+    return (
+        result.no_payment_due is True
+        and amount_valid
+        and result.total_amount <= 0
+        and bool(result.transactions)
+    )
+
+
 def _field_validity(result: ParseResult) -> tuple[bool, bool, bool, bool]:
     """Return validity for bank, month, amount and due date in that order."""
+    amount_valid = isinstance(result.total_amount, int) and not isinstance(
+        result.total_amount, bool
+    )
+    due_date_valid = (
+        isinstance(result.due_date, date) and result.due_date > date.min
+        if result.due_date is not None
+        else _has_no_payment_due_evidence(result, amount_valid)
+    )
     return (
         isinstance(result.bank_code, str) and bool(result.bank_code.strip()),
         _is_valid_billing_month(result.billing_month),
-        isinstance(result.total_amount, int)
-        and not isinstance(result.total_amount, bool),
-        isinstance(result.due_date, date) and result.due_date > date.min,
+        amount_valid,
+        due_date_valid,
     )
 
 
@@ -327,13 +353,15 @@ def _applicable_checks(
                 QualityFinding("交易明細加總與帳單總額不一致", blocking=True)
             )
 
-    if result.transactions:
+    due_date = result.due_date
+    if result.transactions and due_date is not None:
         total += 1
-        if all(item.trans_date <= result.due_date for item in result.transactions):
+        if all(item.trans_date <= due_date for item in result.transactions):
             passed += 1
         else:
             findings.append(QualityFinding("交易日期超過繳費截止日", blocking=True))
 
+    if result.transactions:
         card_values = [
             item.card_last4 for item in result.transactions if item.card_last4
         ]
