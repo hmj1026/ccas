@@ -10,13 +10,15 @@ from typing import cast
 import pytest
 
 from ccas.parser.bill_summary import ExtractedTransactionRows
+from ccas.parser.candidate_gate import Accepted, evaluate_candidate
 from ccas.parser.pages import StatementPage
-from ccas.parser.result import ParseResult, apply_quality_findings
-from ccas.parser.unmatched_transaction_rows import (
-    ConsumedStatementLines,
-    UnmatchedRowPolicy,
-    count_unmatched_transaction_lines,
-    quality_findings_for_unmatched_row_count,
+from ccas.parser.result import (
+    ParseResult,
+    StatementBalance,
+    TransactionItem,
+    apply_quality_findings,
+    finalize_parse_result,
+    quality_findings_for_unmatched_rows,
 )
 
 from .conftest import make_mock_page
@@ -41,12 +43,19 @@ _SHARED_DETECTION_NAMES = frozenset(
 )
 
 
-def _policy() -> UnmatchedRowPolicy:
+def _policy():
+    from ccas.parser.unmatched_transaction_rows import UnmatchedRowPolicy
+
     dated = re.compile(r"^\d{1,2}/\d{1,2}\s+\d{1,2}/\d{1,2}\b")
     return UnmatchedRowPolicy(date_led=dated)
 
 
 def test_count_unmatched_ignores_consumed_date_led_lines() -> None:
+    from ccas.parser.unmatched_transaction_rows import (
+        ConsumedStatementLines,
+        count_unmatched_transaction_lines,
+    )
+
     pages = cast(
         list[StatementPage],
         [make_mock_page("12/01 12/02 SHOP 100\n12/01 12/02 rogue")],
@@ -56,54 +65,92 @@ def test_count_unmatched_ignores_consumed_date_led_lines() -> None:
     assert count_unmatched_transaction_lines(pages, _policy(), consumed) == 1
 
 
-def test_quality_findings_none_means_not_measured() -> None:
-    assert quality_findings_for_unmatched_row_count(None) == ()
+def _balanced_result(*, unmatched_row_count: int | None) -> ParseResult:
+    return ParseResult(
+        bank_code="CATHAY",
+        billing_month="2026-03",
+        total_amount=100,
+        due_date=date(2026, 4, 15),
+        statement_balance=StatementBalance(carried_balance=0, new_charges=100),
+        transactions=(
+            TransactionItem(
+                trans_date=date(2026, 3, 10),
+                merchant="全聯",
+                amount=100,
+            ),
+        ),
+        unmatched_row_count=unmatched_row_count,
+    )
 
 
-def test_quality_findings_zero_means_measured_clean() -> None:
-    assert quality_findings_for_unmatched_row_count(0) == ()
+def test_unmatched_finding_none_when_count_not_measured() -> None:
+    result = _balanced_result(unmatched_row_count=None)
+    assert quality_findings_for_unmatched_rows(result) == ()
 
 
-def test_quality_findings_positive_count() -> None:
-    findings = quality_findings_for_unmatched_row_count(2)
+def test_unmatched_finding_none_when_count_zero() -> None:
+    result = _balanced_result(unmatched_row_count=0)
+    assert quality_findings_for_unmatched_rows(result) == ()
+
+
+def test_unmatched_finding_skipped_when_balance_confirmed() -> None:
+    result = _balanced_result(unmatched_row_count=3)
+    assert quality_findings_for_unmatched_rows(result) == ()
+
+
+def test_unmatched_finding_when_balance_not_read() -> None:
+    result = ParseResult(
+        bank_code="FUBON",
+        billing_month="2026-03",
+        total_amount=100,
+        due_date=date(2026, 4, 15),
+        transactions=(),
+        unmatched_row_count=2,
+    )
+    findings = quality_findings_for_unmatched_rows(result)
     assert len(findings) == 1
     assert findings[0].blocking is False
+    assert "2" in findings[0].reason
+
+
+def test_unmatched_finding_alongside_balance_failure() -> None:
+    result = ParseResult(
+        bank_code="CATHAY",
+        billing_month="2026-03",
+        total_amount=100,
+        due_date=date(2026, 4, 15),
+        statement_balance=StatementBalance(carried_balance=0, new_charges=100),
+        transactions=(
+            TransactionItem(
+                trans_date=date(2026, 3, 10),
+                merchant="全聯",
+                amount=50,
+            ),
+        ),
+        unmatched_row_count=1,
+    )
+    finalized = finalize_parse_result(
+        apply_quality_findings(result, quality_findings_for_unmatched_rows(result)),
+        method="rules",
+    )
+    assert any("摘要勾稽不符" in reason for reason in finalized.review_reasons)
+    assert any("日期開頭的明細列" in reason for reason in finalized.review_reasons)
+
+
+def test_balance_confirmed_unmatched_does_not_set_needs_review() -> None:
+    before = _balanced_result(unmatched_row_count=2)
+    assert before.needs_review is False
+    after = finalize_parse_result(
+        apply_quality_findings(before, quality_findings_for_unmatched_rows(before)),
+        method="rules",
+    )
+    assert after.needs_review is False
+    assert after.unmatched_row_count == 2
 
 
 def test_table_extraction_leaves_unmatched_not_measured() -> None:
     rows = ExtractedTransactionRows.from_rows(())
     assert rows.unmatched_row_count is None
-
-
-def test_apply_quality_findings_skips_not_measured_unmatched() -> None:
-    result = ParseResult(
-        bank_code="ESUN",
-        billing_month="2026-03",
-        total_amount=0,
-        due_date=date(2026, 3, 15),
-        transactions=(),
-        unmatched_row_count=None,
-    )
-    updated = apply_quality_findings(
-        result, quality_findings_for_unmatched_row_count(result.unmatched_row_count)
-    )
-    assert updated.needs_review is False
-    assert updated.review_reasons == ()
-
-
-def test_apply_quality_findings_marks_measured_positive() -> None:
-    result = ParseResult(
-        bank_code="FUBON",
-        billing_month="2026-03",
-        total_amount=0,
-        due_date=date(2026, 3, 15),
-        transactions=(),
-        unmatched_row_count=1,
-    )
-    updated = apply_quality_findings(
-        result, quality_findings_for_unmatched_row_count(result.unmatched_row_count)
-    )
-    assert updated.needs_review is True
 
 
 _Extractor = Callable[..., object]
@@ -174,20 +221,6 @@ def _function_source(path: Path, name: str) -> str:
     raise AssertionError(f"{path.name} missing {name}")
 
 
-def _split_line_iteration_without_shared_detection(source: str) -> bool:
-    module = ast.parse(source)
-    for node in ast.walk(module):
-        if not isinstance(node, ast.For):
-            continue
-        if not _for_iterates_statement_lines(node):
-            continue
-        if _loop_builds_transactions(node) and not any(
-            name in source for name in _SHARED_DETECTION_NAMES
-        ):
-            return True
-    return False
-
-
 def _for_iterates_statement_lines(loop: ast.For) -> bool:
     for node in ast.walk(loop.iter):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
@@ -211,6 +244,20 @@ def _loop_builds_transactions(loop: ast.For) -> bool:
                 "_parse_roc_transaction",
             }:
                 return True
+    return False
+
+
+def _split_line_iteration_without_shared_detection(source: str) -> bool:
+    module = ast.parse(source)
+    for node in ast.walk(module):
+        if not isinstance(node, ast.For):
+            continue
+        if not _for_iterates_statement_lines(node):
+            continue
+        if _loop_builds_transactions(node) and not any(
+            name in source for name in _SHARED_DETECTION_NAMES
+        ):
+            return True
     return False
 
 
@@ -257,3 +304,15 @@ def test_ubot_parse_resets_card_last4_per_page() -> None:
     by_merchant = {t.merchant: t.card_last4 for t in extracted.rows}
     assert by_merchant["SHOP A"] == "8000"
     assert by_merchant["SHOP B"] is None
+
+
+def test_evaluate_candidate_applies_unmatched_finding_only_without_balance_pass() -> (
+    None
+):
+    balanced = _balanced_result(unmatched_row_count=5)
+    accepted = evaluate_candidate(balanced, "rules")
+    assert isinstance(accepted, Accepted)
+    assert accepted.candidate.unmatched_row_count == 5
+    assert not any(
+        "日期開頭的明細列" in reason for reason in accepted.candidate.review_reasons
+    )

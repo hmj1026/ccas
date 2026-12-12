@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from re import Pattern
 
 from ccas.parser.pages import StatementPage
-from ccas.parser.result import QualityFinding
 
 IgnorableLine = Callable[[str], bool]
 
@@ -145,19 +144,3 @@ def unmatched_line_shapes(
         if policy.date_led.match(stripped):
             shapes[classify(stripped)] += 1
     return shapes
-
-
-_UNMATCHED_ROW_REASON = "有 {count} 筆日期開頭的明細列無法符合交易格式"
-
-
-def quality_findings_for_unmatched_row_count(
-    count: int | None,
-) -> tuple[QualityFinding, ...]:
-    if count is None or count <= 0:
-        return ()
-    return (
-        QualityFinding(
-            _UNMATCHED_ROW_REASON.format(count=count),
-            blocking=False,
-        ),
-    )
