@@ -32,7 +32,7 @@ from .conftest import (
     SINOPAC_ZERO_BALANCE_FIRST_PAGE_TEXT,
     make_mock_page,
     make_statement_pages,
-    parse_fixture_summary,
+    parse_fixture_result,
     parse_fixture_transactions,
 )
 
@@ -94,25 +94,25 @@ class TestExtractSummary:
         parser = _make_parser()
         page = make_mock_page(SINOPAC_FIRST_PAGE_TEXT)
 
-        billing_month, total_amount, due_date = parse_fixture_summary(parser, [page])
+        result = parse_fixture_result(parser, [page])
 
-        assert billing_month == EXPECTED_SINOPAC_BILLING_MONTH
-        assert total_amount == EXPECTED_SINOPAC_TOTAL_AMOUNT
-        assert due_date == EXPECTED_SINOPAC_DUE_DATE
+        assert result.billing_month == EXPECTED_SINOPAC_BILLING_MONTH
+        assert result.total_amount == EXPECTED_SINOPAC_TOTAL_AMOUNT
+        assert result.due_date == EXPECTED_SINOPAC_DUE_DATE
 
     def test_raises_on_missing_due_date(self):
         parser = _make_parser()
         page = make_mock_page(SINOPAC_SUMMARY_MISSING_DUE_DATE_TEXT)
 
         with pytest.raises(ParseError, match="繳費截止日"):
-            parse_fixture_summary(parser, [page])
+            parse_fixture_result(parser, [page])
 
     def test_raises_on_missing_total_amount(self):
         parser = _make_parser()
         page = make_mock_page(SINOPAC_SUMMARY_MISSING_TOTAL_TEXT)
 
         with pytest.raises(ParseError, match="應繳總額"):
-            parse_fixture_summary(parser, [page])
+            parse_fixture_result(parser, [page])
 
     def test_raises_on_missing_billing_month(self):
         parser = _make_parser()
@@ -120,7 +120,7 @@ class TestExtractSummary:
         page = make_mock_page(text)
 
         with pytest.raises(ParseError, match="帳單月份"):
-            parse_fixture_summary(parser, [page])
+            parse_fixture_result(parser, [page])
 
 
 class TestRocSummaryHelpers:
@@ -130,17 +130,17 @@ class TestRocSummaryHelpers:
         parser = _make_parser()
         page = make_mock_page(_SINOPAC_ROC_SUMMARY_TEXT)
 
-        billing_month, _, _ = parse_fixture_summary(parser, [page])
+        result = parse_fixture_result(parser, [page])
 
-        assert billing_month == "2026-03"
+        assert result.billing_month == "2026-03"
 
     def test_extract_due_date_roc_year(self):
         parser = _make_parser()
         page = make_mock_page(_SINOPAC_ROC_SUMMARY_TEXT)
 
-        _, _, due_date = parse_fixture_summary(parser, [page])
+        result = parse_fixture_result(parser, [page])
 
-        assert due_date == date(2026, 3, 27)
+        assert result.due_date == date(2026, 3, 27)
 
 
 # -- _extract_transactions tests --
@@ -672,18 +672,18 @@ class TestRealPdfFormat:
         parser = _make_parser()
         page = make_mock_page(SINOPAC_REAL_FIRST_PAGE_TEXT)
 
-        billing_month, total_amount, due_date = parse_fixture_summary(parser, [page])
+        result = parse_fixture_result(parser, [page])
 
-        assert billing_month == EXPECTED_SINOPAC_REAL_BILLING_MONTH
-        assert total_amount == EXPECTED_SINOPAC_REAL_TOTAL_AMOUNT
-        assert due_date == EXPECTED_SINOPAC_REAL_DUE_DATE
+        assert result.billing_month == EXPECTED_SINOPAC_REAL_BILLING_MONTH
+        assert result.total_amount == EXPECTED_SINOPAC_REAL_TOTAL_AMOUNT
+        assert result.due_date == EXPECTED_SINOPAC_REAL_DUE_DATE
 
     def test_zero_balance_bill_raises_identifiable_parse_error(self):
         parser = _make_parser()
         page = make_mock_page(SINOPAC_ZERO_BALANCE_FIRST_PAGE_TEXT)
 
         with pytest.raises(ParseError, match="zero-balance"):
-            parse_fixture_summary(parser, [page])
+            parse_fixture_result(parser, [page])
 
     def test_extracts_transactions_from_real_text_layout(self):
         parser = _make_parser()
@@ -725,11 +725,11 @@ class TestRealPdfFormat:
         page = make_mock_page(SINOPAC_EXTRA_COLUMN_FIRST_PAGE_TEXT)
 
         with caplog.at_level(logging.WARNING):
-            _, total_amount, _ = parse_fixture_summary(parser, [page])
+            result = parse_fixture_result(parser, [page])
 
-        assert total_amount == EXPECTED_SINOPAC_EXTRA_COLUMN_TOTAL_AMOUNT
+        assert result.total_amount == EXPECTED_SINOPAC_EXTRA_COLUMN_TOTAL_AMOUNT
         # 必須不是位置列 group(6)（12,579），證明沒被錯誤欄位污染。
-        assert total_amount != 12579
+        assert result.total_amount != 12579
         assert caplog.text  # 有 warning 記錄
 
     def test_cross_year_mmdd_real_text(self):

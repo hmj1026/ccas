@@ -10,18 +10,19 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Sequence
-from dataclasses import replace
 from datetime import date
 from functools import partial
 
 from ccas.parser.base import BankParser, ParseError
 from ccas.parser.bill_summary import (
+    RE_BILLING_MONTH,
+    RE_ROC_BILLING_MONTH,
     DueDateValue,
     SummaryLayout,
     SummarySource,
     amount,
-    extract_bill_summary,
     first_value,
+    parse_statement,
     roc_date,
     select_consistent_statement_row,
     western_date,
@@ -59,8 +60,6 @@ _UBOT_KEYWORDS_REAL = ("為您", "月份之信用卡")
 
 # -- Summary extraction patterns --
 
-# Billing month: 2026年03月 or 2026/03
-_RE_BILLING_MONTH = re.compile(r"(\d{4})\s*[年/]\s*(\d{1,2})\s*月?\s*(?:份|月)")
 # Due date: 繳費截止日：2026/04/15 or 繳款截止日：2026-04-15
 _RE_DUE_DATE = re.compile(r"繳[費款]截止日[：:]\s*(\d{4})[/-](\d{1,2})[/-](\d{1,2})")
 # Total amount: 本期應繳總額：NT$ 12,345
@@ -90,7 +89,6 @@ _ROC_OFFSET = ROC_OFFSET
 _RE_ROC_DUE_DATE = re.compile(
     r"繳[費款]截止日[：:]\s*(\d{2,3})[/-](\d{1,2})[/-](\d{1,2})"
 )
-_RE_ROC_BILLING_MONTH = re.compile(r"(\d{2,3})\s*年\s*(\d{1,2})\s*月")
 
 # -- Real PDF anchors (unlabeled grid layout) --
 
@@ -191,10 +189,10 @@ def _ubot_billing_month(source: SummarySource) -> str | None:
         year = to_ad_year(int(close_match.group(1)))
         return f"{year}-{month:02d}"
 
-    match = _RE_BILLING_MONTH.search(text)
+    match = RE_BILLING_MONTH.search(text)
     if match:
         return f"{match.group(1)}-{int(match.group(2)):02d}"
-    match = _RE_ROC_BILLING_MONTH.search(text)
+    match = RE_ROC_BILLING_MONTH.search(text)
     if match:
         year = int(match.group(1)) + _ROC_OFFSET
         return f"{year}-{int(match.group(2)):02d}"
@@ -259,7 +257,44 @@ def _ubot_zero_balance_precheck(source: SummarySource) -> None:
         )
 
 
+def _extract_closing_date(text: str) -> date | None:
+    """Extract the date immediately following the real UBOT due-date row."""
+    match = _RE_UBOT_CLOSING_DATE_REAL.search(text)
+    if match is None:
+        return None
+    raw_date = match.group("closing_date")
+    roc_year = int(raw_date.split("/")[0])
+    if not 50 <= roc_year < 200:
+        return None
+    return parse_slash_date(raw_date, billing_year=0)
+
+
+def _extract_min_payment(text: str) -> int | None:
+    """Extract UBOT's unlabelled minimum payment from the page-1 header row."""
+    match = _RE_UBOT_TOTAL_REAL.search(text)
+    if match is None:
+        return None
+
+    separators = (
+        match.group("separator_1"),
+        match.group("separator_2"),
+        match.group("separator_3"),
+    )
+    if any(not all(char in " \t" for char in separator) for separator in separators):
+        return None
+
+    total_amount = int(match.group("total").replace(",", ""))
+    min_payment = int(match.group("min_payment").replace(",", ""))
+    if min_payment > total_amount:
+        logger.debug("UBOT header-row minimum payment ignored because it exceeds total")
+        return None
+    return min_payment
+
+
 _SUMMARY_LAYOUT = SummaryLayout(
+    statement_balance=_extract_statement_balance,
+    min_payment=lambda ctx: _extract_min_payment(ctx.source.full_text),
+    closing_date=lambda ctx: _extract_closing_date(ctx.source.full_text),
     billing_month_extractors=(_ubot_billing_month,),
     due_date_extractors=_UBOT_DUE_DATE_EXTRACTORS,
     total_amount_extractors=(
@@ -294,32 +329,15 @@ class UbotV1Parser(BankParser):
             return False
 
     def parse(self, pages: StatementPages) -> ParseResult:
-        """Parse UBOT statement PDF into structured result."""
         source = SummarySource.from_pages(pages)
-        summary = extract_bill_summary(source, _SUMMARY_LAYOUT)
-        summary = replace(
-            summary,
-            min_payment=self._extract_min_payment(source.full_text),
-            closing_date=self._extract_closing_date(source.full_text),
-            statement_balance=_extract_statement_balance(
-                source.full_text, summary.billing_month
+        return parse_statement(
+            self.bank_code,
+            source,
+            _SUMMARY_LAYOUT,
+            lambda year, month, closing: (
+                self._extract_transactions(pages, year, month),
+                0,
             ),
-        )
-        billing_year = int(summary.billing_month.split("-")[0])
-        billing_month_num = int(summary.billing_month.split("-")[1])
-        transactions = self._extract_transactions(
-            pages, billing_year, billing_month_num
-        )
-
-        return ParseResult(
-            bank_code=self.bank_code,
-            billing_month=summary.billing_month,
-            total_amount=summary.total_amount,
-            min_payment=summary.min_payment,
-            due_date=summary.due_date,
-            closing_date=summary.closing_date,
-            transactions=tuple(transactions),
-            statement_balance=summary.statement_balance,
         )
 
     def _identify(self, text: str) -> bool:
@@ -331,42 +349,6 @@ class UbotV1Parser(BankParser):
         if all(kw in text for kw in _UBOT_KEYWORDS_LEGACY):
             return True
         return all(kw in text for kw in _UBOT_KEYWORDS_REAL)
-
-    def _extract_closing_date(self, text: str) -> date | None:
-        """Extract the date immediately following the real UBOT due-date row."""
-        match = _RE_UBOT_CLOSING_DATE_REAL.search(text)
-        if match is None:
-            return None
-        raw_date = match.group("closing_date")
-        roc_year = int(raw_date.split("/")[0])
-        if not 50 <= roc_year < 200:
-            return None
-        return parse_slash_date(raw_date, billing_year=0)
-
-    def _extract_min_payment(self, text: str) -> int | None:
-        """Extract UBOT's unlabelled minimum payment from the page-1 header row."""
-        match = _RE_UBOT_TOTAL_REAL.search(text)
-        if match is None:
-            return None
-
-        separators = (
-            match.group("separator_1"),
-            match.group("separator_2"),
-            match.group("separator_3"),
-        )
-        if any(
-            not all(char in " \t" for char in separator) for separator in separators
-        ):
-            return None
-
-        total_amount = int(match.group("total").replace(",", ""))
-        min_payment = int(match.group("min_payment").replace(",", ""))
-        if min_payment > total_amount:
-            logger.debug(
-                "UBOT header-row minimum payment ignored because it exceeds total"
-            )
-            return None
-        return min_payment
 
     def _extract_transactions(
         self,

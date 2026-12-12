@@ -1,19 +1,28 @@
-"""Shared extraction flow for a bank statement's required summary fields."""
+"""Shared extraction flow for a bank statement's summary fields."""
 
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date
 from re import Pattern
 
-from ccas.parser.base import ParseError
+from ccas.parser.base import BankParser, ParseError
 from ccas.parser.dates import ROC_OFFSET
-from ccas.parser.pages import StatementPage
-from ccas.parser.result import ForeignCurrencyBalance, StatementBalance
+from ccas.parser.pages import StatementPage, StatementPages
+from ccas.parser.result import (
+    ForeignCurrencyBalance,
+    ParseResult,
+    StatementBalance,
+    TransactionItem,
+)
+from ccas.parser.transaction_rows import RowLayout, extract_transactions_table
 
 logger = logging.getLogger(__name__)
+RE_ROC_BILLING_MONTH = re.compile(r"(\d{2,3})\s*年\s*(\d{1,2})\s*月")
+RE_BILLING_MONTH = re.compile(r"(\d{4})\s*[年/]\s*(\d{1,2})\s*月?\s*(?:份|月)")
 
 
 @dataclass(frozen=True)
@@ -39,6 +48,7 @@ class SummarySource:
     full_text: str
     first_page_text: str = ""
     last_page_text: str = ""
+    original: SummarySource | None = None
 
     @classmethod
     def from_pages(cls, pages: Sequence[StatementPage]) -> SummarySource:
@@ -75,11 +85,27 @@ def select_consistent_statement_row(
 
 
 @dataclass(frozen=True)
+class SummaryContext:
+    source: SummarySource
+    total_amount: int
+    due_date: date
+    billing_month: str
+
+    @property
+    def billing_year(self) -> int:
+        return billing_period(self.billing_month)[0]
+
+
+@dataclass(frozen=True)
 class SummaryLayout:
     billing_month_extractors: tuple[BillingMonthExtractor, ...]
     due_date_extractors: tuple[DueDateExtractor, ...]
     total_amount_extractors: tuple[AmountExtractor, ...]
     before_extract: SummaryHook | None = None
+    min_payment: Callable[[SummaryContext], int | None] | None = None
+    closing_date: Callable[[SummaryContext], date | None] | None = None
+    statement_balance: Callable[[str, str], StatementBalance | None] | None = None
+    foreign_balances: Callable[[str], tuple[ForeignCurrencyBalance, ...]] | None = None
 
 
 type Group = str | int
@@ -196,9 +222,74 @@ def extract_bill_summary(source: SummarySource, layout: SummaryLayout) -> BillSu
     if total_amount is None:
         raise ParseError("帳單摘要缺失", reason="找不到應繳總額")
 
+    context = SummaryContext(
+        source.original or source, total_amount, due_date, billing_month
+    )
     return BillSummary(
         billing_month=billing_month,
         total_amount=total_amount,
         due_date=due_date,
         due_date_estimated=due_date_estimated,
+        min_payment=layout.min_payment(context) if layout.min_payment else None,
+        closing_date=layout.closing_date(context) if layout.closing_date else None,
+        statement_balance=layout.statement_balance(source.full_text, billing_month)
+        if layout.statement_balance
+        else None,
+        foreign_balances=layout.foreign_balances(source.full_text)
+        if layout.foreign_balances
+        else (),
     )
+
+
+def billing_period(billing_month: str) -> tuple[int, int]:
+    year, month = billing_month.split("-")
+    return int(year), int(month)
+
+
+def parse_statement(
+    bank_code: str,
+    source: SummarySource,
+    layout: SummaryLayout,
+    extract_transactions: Callable[
+        [int, int, date | None], tuple[Sequence[TransactionItem], int]
+    ],
+) -> ParseResult:
+    summary = extract_bill_summary(source, layout)
+    year, month = billing_period(summary.billing_month)
+    transactions, skipped = extract_transactions(year, month, summary.closing_date)
+    return ParseResult(
+        bank_code=bank_code,
+        billing_month=summary.billing_month,
+        total_amount=summary.total_amount,
+        due_date=summary.due_date,
+        due_date_estimated=summary.due_date_estimated,
+        min_payment=summary.min_payment,
+        closing_date=summary.closing_date,
+        statement_balance=summary.statement_balance,
+        foreign_balances=summary.foreign_balances,
+        transactions=tuple(transactions),
+        skipped_foreign_txn_count=skipped,
+    )
+
+
+class TableStatementParser(BankParser):
+    summary_layout: SummaryLayout
+    row_layout: RowLayout
+    transaction_logger: logging.Logger
+    text_fallback: Callable[[StatementPages, int, int], Sequence[TransactionItem]]
+
+    def parse(self, pages: StatementPages) -> ParseResult:
+        def transactions(
+            year: int, month: int, _closing: date | None
+        ) -> tuple[Sequence[TransactionItem], int]:
+            rows = extract_transactions_table(
+                pages, year, month, self.row_layout, self.transaction_logger
+            )
+            return rows or self.text_fallback(pages, year, month), 0
+
+        return parse_statement(
+            self.bank_code,
+            SummarySource.from_pages(pages),
+            self.summary_layout,
+            transactions,
+        )

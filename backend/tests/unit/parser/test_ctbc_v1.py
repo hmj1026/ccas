@@ -43,8 +43,7 @@ from .conftest import (
     EXPECTED_TOTAL_AMOUNT,
     make_mock_page,
     make_statement_pages,
-    parse_ctbc_fixture_summary,
-    parse_fixture_summary,
+    parse_fixture_result,
     parse_fixture_transactions,
 )
 
@@ -212,29 +211,27 @@ class TestExtractSummary:
         parser = _make_parser()
         page = make_mock_page(CTBC_FIRST_PAGE_TEXT)
 
-        billing_month, total_amount, due_date, due_date_estimated = (
-            parse_ctbc_fixture_summary(parser, [page])
-        )
+        result = parse_fixture_result(parser, [page])
 
-        assert billing_month == EXPECTED_BILLING_MONTH
-        assert total_amount == EXPECTED_TOTAL_AMOUNT
-        assert due_date == EXPECTED_DUE_DATE
+        assert result.billing_month == EXPECTED_BILLING_MONTH
+        assert result.total_amount == EXPECTED_TOTAL_AMOUNT
+        assert result.due_date == EXPECTED_DUE_DATE
         # Labeled format carries an exact 繳費截止日 — not estimated.
-        assert due_date_estimated is False
+        assert result.due_date_estimated is False
 
     def test_raises_on_missing_due_date(self):
         parser = _make_parser()
         page = make_mock_page(CTBC_SUMMARY_MISSING_DUE_DATE_TEXT)
 
         with pytest.raises(ParseError, match="繳費截止日"):
-            parse_fixture_summary(parser, [page])
+            parse_fixture_result(parser, [page])
 
     def test_raises_on_missing_total_amount(self):
         parser = _make_parser()
         page = make_mock_page(CTBC_SUMMARY_MISSING_TOTAL_TEXT)
 
         with pytest.raises(ParseError, match="應繳總額"):
-            parse_fixture_summary(parser, [page])
+            parse_fixture_result(parser, [page])
 
 
 class TestBareSummaryMetadata:
@@ -1117,31 +1114,28 @@ class TestExtractSummaryRoc:
         page1 = make_mock_page(CTBC_ROC_FIRST_PAGE_TEXT)
         page3 = make_mock_page(CTBC_ROC_PAYMENT_PAGE_TEXT)
 
-        billing_month, total, due, _estimated = parse_ctbc_fixture_summary(
-            parser, [page1, page3]
-        )
+        result = parse_fixture_result(parser, [page1, page3])
 
-        assert billing_month == EXPECTED_ROC_BILLING_MONTH
+        assert result.billing_month == EXPECTED_ROC_BILLING_MONTH
 
     def test_extracts_roc_total_amount_from_payment_page(self):
         parser = _make_parser()
         page1 = make_mock_page(CTBC_ROC_FIRST_PAGE_TEXT)
         page3 = make_mock_page(CTBC_ROC_PAYMENT_PAGE_TEXT)
 
-        _, total, _, _ = parse_ctbc_fixture_summary(parser, [page1, page3])
+        result = parse_fixture_result(parser, [page1, page3])
 
-        assert total == EXPECTED_ROC_TOTAL_AMOUNT
+        assert result.total_amount == EXPECTED_ROC_TOTAL_AMOUNT
 
     def test_extracts_roc_due_date_from_payment_page(self):
         parser = _make_parser()
         page1 = make_mock_page(CTBC_ROC_FIRST_PAGE_TEXT)
         page3 = make_mock_page(CTBC_ROC_PAYMENT_PAGE_TEXT)
 
-        _, _, due, estimated = parse_ctbc_fixture_summary(parser, [page1, page3])
+        result = parse_fixture_result(parser, [page1, page3])
 
-        assert due == EXPECTED_ROC_DUE_DATE
-        # Payment-slip page provides the precise cutoff — not estimated.
-        assert estimated is False
+        assert result.due_date == EXPECTED_ROC_DUE_DATE
+        assert result.due_date_estimated is False
 
 
 class TestExtractTransactionsRoc:
@@ -1667,17 +1661,15 @@ class TestExtractSummaryZeroBalanceFallback:
         page1 = make_mock_page(CTBC_ROC_ZERO_BALANCE_PAGE1_TEXT)
         page2 = make_mock_page(CTBC_ROC_ZERO_BALANCE_TXN_PAGE_TEXT)
 
-        billing_month, total_amount, due_date, due_date_estimated = (
-            parse_ctbc_fixture_summary(parser, [page1, page2])
-        )
+        result = parse_fixture_result(parser, [page1, page2])
 
-        assert billing_month == "2024-01"
-        assert total_amount == 0
-        assert due_date.day == 28
-        assert due_date.month == 1
-        assert due_date.year == 2024
+        assert result.billing_month == "2024-01"
+        assert result.total_amount == 0
+        assert result.due_date.day == 28
+        assert result.due_date.month == 1
+        assert result.due_date.year == 2024
         # Day-28 fallback path → due date is estimated.
-        assert due_date_estimated is True
+        assert result.due_date_estimated is True
 
     def test_two_page_zero_balance_sets_estimated_flag_on_parse_result(self):
         """End-to-end parse() threads due_date_estimated=True into ParseResult."""

@@ -9,15 +9,16 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Sequence
-from dataclasses import replace
 from datetime import date
 
 from ccas.parser.base import BankParser
 from ccas.parser.bill_summary import (
+    RE_BILLING_MONTH,
+    RE_ROC_BILLING_MONTH,
     SummaryLayout,
     SummarySource,
     amount,
-    extract_bill_summary,
+    parse_statement,
     roc_billing_month,
     roc_date,
     select_consistent_statement_row,
@@ -54,8 +55,6 @@ _TAISHIN_KEYWORDS = ("台新銀行", "信用卡")
 
 # -- Summary extraction patterns --
 
-# 帳單月份：2026年03月 or 帳單月份：2026/03
-_RE_BILLING_MONTH = re.compile(r"(\d{4})\s*[年/]\s*(\d{1,2})\s*月?\s*(?:份|月)")
 # 繳費截止日：2026/04/15 or 繳款截止日 113/11/27 (label may be followed
 # by space instead of a colon in real TAISHIN PDFs)
 _RE_DUE_DATE = re.compile(r"繳[費款]截止日[：:]?\s*(\d{4})[/-](\d{1,2})[/-](\d{1,2})")
@@ -88,7 +87,6 @@ _ROC_OFFSET = ROC_OFFSET
 _RE_ROC_DUE_DATE = re.compile(
     r"繳[費款]截止日[：:]?\s*(\d{2,3})[/-](\d{1,2})[/-](\d{1,2})"
 )
-_RE_ROC_BILLING_MONTH = re.compile(r"(\d{2,3})\s*年\s*(\d{1,2})\s*月")
 
 # -- Transaction patterns --
 
@@ -271,9 +269,12 @@ def _extract_statement_balance(
 
 
 _SUMMARY_LAYOUT = SummaryLayout(
+    statement_balance=_extract_statement_balance,
+    min_payment=lambda ctx: _extract_min_payment(ctx.source.full_text),
+    closing_date=lambda ctx: _extract_closing_date(ctx.source.full_text),
     billing_month_extractors=(
-        western_billing_month(_RE_BILLING_MONTH),
-        roc_billing_month(_RE_ROC_BILLING_MONTH),
+        western_billing_month(RE_BILLING_MONTH),
+        roc_billing_month(RE_ROC_BILLING_MONTH),
     ),
     due_date_extractors=(
         western_date(_RE_DUE_DATE),
@@ -301,35 +302,15 @@ class TaishinV1Parser(BankParser):
             return False
 
     def parse(self, pages: StatementPages) -> ParseResult:
-        """Parse Taishin statement PDF into structured result."""
         source = SummarySource.from_pages(pages)
-        summary = extract_bill_summary(source, _SUMMARY_LAYOUT)
-        summary = replace(
-            summary,
-            min_payment=_extract_min_payment(source.full_text),
-            closing_date=_extract_closing_date(source.full_text),
-            statement_balance=_extract_statement_balance(
-                source.full_text, summary.billing_month
+        return parse_statement(
+            self.bank_code,
+            source,
+            _SUMMARY_LAYOUT,
+            lambda year, month, closing: (
+                self._extract_transactions(pages, year, month, closing_date=closing),
+                0,
             ),
-        )
-        billing_year = int(summary.billing_month.split("-")[0])
-        billing_month_num = int(summary.billing_month.split("-")[1])
-        transactions = self._extract_transactions(
-            pages,
-            billing_year,
-            billing_month_num,
-            closing_date=summary.closing_date,
-        )
-
-        return ParseResult(
-            bank_code=self.bank_code,
-            billing_month=summary.billing_month,
-            total_amount=summary.total_amount,
-            due_date=summary.due_date,
-            transactions=tuple(transactions),
-            min_payment=summary.min_payment,
-            closing_date=summary.closing_date,
-            statement_balance=summary.statement_balance,
         )
 
     def _identify(self, text: str) -> bool:

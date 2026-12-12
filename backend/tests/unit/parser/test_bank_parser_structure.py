@@ -1,5 +1,3 @@
-"""Structural guards for bank parser transaction-row sharing."""
-
 from __future__ import annotations
 
 import ast
@@ -8,6 +6,7 @@ import tokenize
 from collections import defaultdict
 from pathlib import Path
 
+from ccas.parser.bill_summary import RE_BILLING_MONTH, RE_ROC_BILLING_MONTH
 from ccas.parser.refund_utils import (
     GENERAL_REFUND_KEYWORDS,
     SINOPAC_EXTRA_REFUND_KEYWORDS,
@@ -171,3 +170,50 @@ def test_bank_parsers_do_not_import_other_bank_v1_modules() -> None:
                     f"{path.name}:{node.lineno}: imports {imported_module}"
                 )
     assert not violations, "Cross-bank imports found:\n" + "\n".join(violations)
+
+
+def _bank_calls(name: str) -> list[str]:
+    violations = []
+    for path in sorted(_BANKS_DIR.rglob("*.py")):
+        tree = ast.parse(path.read_text())
+        names = {name} | {
+            alias.asname
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom)
+            for alias in node.names
+            if alias.name == name and alias.asname
+        }
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if (
+                isinstance(func, ast.Name)
+                and func.id in names
+                or (
+                    isinstance(func, ast.Attribute)
+                    and func.attr == name
+                    and (name != "replace" or node.keywords)
+                )
+            ):
+                violations.append(f"{path.name}:{node.lineno}")
+    return violations
+
+
+def test_banks_do_not_replace_bill_summary() -> None:
+    assert not _bank_calls("replace")
+
+
+def test_banks_do_not_construct_parse_result() -> None:
+    assert not _bank_calls("ParseResult")
+
+
+def test_banks_do_not_redefine_billing_month_patterns() -> None:
+    patterns = {RE_BILLING_MONTH.pattern, RE_ROC_BILLING_MONTH.pattern}
+    violations = [
+        f"{path.name}:{node.lineno}"
+        for path in sorted(_BANKS_DIR.rglob("*.py"))
+        for node in ast.walk(ast.parse(path.read_text()))
+        if isinstance(node, ast.Constant) and node.value in patterns
+    ]
+    assert not violations

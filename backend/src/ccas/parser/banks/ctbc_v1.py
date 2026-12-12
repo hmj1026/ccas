@@ -12,7 +12,6 @@ import logging
 import math
 import re
 from collections.abc import Sequence
-from dataclasses import replace
 from datetime import date, timedelta
 
 from PIL import Image
@@ -23,7 +22,7 @@ from ccas.parser.bill_summary import (
     DueDateValue,
     SummaryLayout,
     SummarySource,
-    extract_bill_summary,
+    parse_statement,
     select_consistent_statement_row,
 )
 from ccas.parser.dates import (
@@ -302,7 +301,6 @@ class CtbcV1Parser(BankParser):
             return False
 
     def parse(self, pages: StatementPages) -> ParseResult:
-        """Parse CTBC statement PDF into structured result."""
         summary_text = "\n".join(page.text() for page in pages)
         first_page_text = pages[0].text()
         last_page_text = pages[-1].text()
@@ -310,51 +308,32 @@ class CtbcV1Parser(BankParser):
         if _is_garbled(source.full_text):
             logger.info("偵測到亂碼字型，改用 OCR 全頁解析")
             source = SummarySource(
+                original=source,
                 full_text="\n".join(_ocr_page_full(page) for page in pages),
                 first_page_text=_ocr_page_full(pages[0]) if pages else "",
                 last_page_text=_ocr_page_full(pages[-1]) if pages else "",
             )
-        summary = extract_bill_summary(source, _SUMMARY_LAYOUT)
-        billing_year = int(summary.billing_month.split("-")[0])
-        billing_month_num = int(summary.billing_month.split("-")[1])
-        min_payment = _extract_min_payment(
-            first_page_text, last_page_text, summary.total_amount
-        )
-        summary = replace(
-            summary,
-            min_payment=min_payment,
-            closing_date=_extract_closing_date(
-                summary_text, summary.total_amount, billing_year
-            ),
-            statement_balance=_extract_statement_balance(
-                source.full_text, summary.billing_month
+        result = parse_statement(
+            self.bank_code,
+            source,
+            _SUMMARY_LAYOUT,
+            lambda year, month, closing: (
+                self._extract_transactions(pages, year, month),
+                0,
             ),
         )
-        transactions = self._extract_transactions(
-            pages, billing_year, billing_month_num
-        )
-
         unreadable_merchant_count = sum(
-            item.merchant == UNREADABLE_MERCHANT_PLACEHOLDER for item in transactions
+            item.merchant == UNREADABLE_MERCHANT_PLACEHOLDER
+            for item in result.transactions
         )
         if unreadable_merchant_count:
             logger.warning(
                 "CTBC transactions have unreadable merchants: "
                 "unreadable_count=%d total_transaction_count=%d",
                 unreadable_merchant_count,
-                len(transactions),
+                len(result.transactions),
             )
-        return ParseResult(
-            bank_code=self.bank_code,
-            billing_month=summary.billing_month,
-            total_amount=summary.total_amount,
-            due_date=summary.due_date,
-            transactions=tuple(transactions),
-            due_date_estimated=summary.due_date_estimated,
-            min_payment=summary.min_payment,
-            closing_date=summary.closing_date,
-            statement_balance=summary.statement_balance,
-        )
+        return result
 
     def quality_checks(self, result: ParseResult) -> tuple[QualityFinding, ...]:
         unreadable_merchant_count = sum(
@@ -626,6 +605,13 @@ def _ctbc_due_date_page1(source: SummarySource) -> DueDateValue | None:
 
 
 _SUMMARY_LAYOUT = SummaryLayout(
+    statement_balance=_extract_statement_balance,
+    min_payment=lambda ctx: _extract_min_payment(
+        ctx.source.first_page_text, ctx.source.last_page_text, ctx.total_amount
+    ),
+    closing_date=lambda ctx: _extract_closing_date(
+        ctx.source.full_text, ctx.total_amount, ctx.billing_year
+    ),
     billing_month_extractors=(_ctbc_billing_month,),
     due_date_extractors=(
         lambda source: _extract_due_date_labeled(source.full_text),
