@@ -5,7 +5,7 @@ import re
 from collections.abc import Callable
 from datetime import date
 from pathlib import Path
-from typing import cast
+from typing import NamedTuple, cast
 
 import pytest
 
@@ -33,6 +33,7 @@ _REAL_LAYOUT_EXTRACTORS = {
     "taishin_v1.py": "_extract_transactions_real",
     "ubot_v1.py": "_extract_transactions_real",
 }
+_SHARED_MODULE = "ccas.parser.unmatched_transaction_rows"
 _SHARED_LINE_API = "iter_statement_page_lines"
 _SHARED_COUNT_API = "count_unmatched_transaction_lines"
 _LINE_ITERATED_EXTRACTORS = frozenset(
@@ -158,15 +159,27 @@ def test_table_extraction_leaves_unmatched_not_measured() -> None:
 
 _Extractor = Callable[..., object]
 
-_EXTRACTOR_CASES: dict[str, tuple[_Extractor, str]] = {}
+
+class _ExtractorCase(NamedTuple):
+    extractor: _Extractor
+    page_text: str
+    bad_row: str
+    row_matches: Callable[[str], bool]
 
 
-def _load_extractor_cases() -> dict[str, tuple[_Extractor, str]]:
+_EXTRACTOR_CASES: dict[str, _ExtractorCase] = {}
+
+
+def _load_extractor_cases() -> dict[str, _ExtractorCase]:
     if _EXTRACTOR_CASES:
         return _EXTRACTOR_CASES
+    from ccas.parser.banks import esun_v1, sinopac_v1, taishin_v1, ubot_v1
+    from ccas.parser.banks.cathay_v1 import _cathay_short_date_row_match
     from ccas.parser.banks.cathay_v1 import _extract_transactions_text as cathay_extract
+    from ccas.parser.banks.ctbc_v1 import _RE_TRANSACTION_LINE_ROC
     from ccas.parser.banks.ctbc_v1 import _extract_transactions_roc as ctbc_extract
     from ccas.parser.banks.esun_v1 import _extract_transactions_text as esun_extract
+    from ccas.parser.banks.fubon_v1 import _RE_FUBON_TRANSACTION_LINE
     from ccas.parser.banks.fubon_v1 import _extract_transactions_text as fubon_extract
     from ccas.parser.banks.sinopac_v1 import (
         _extract_transactions_text as sinopac_extract,
@@ -176,25 +189,82 @@ def _load_extractor_cases() -> dict[str, tuple[_Extractor, str]]:
     )
     from ccas.parser.banks.ubot_v1 import _extract_transactions_real as ubot_extract
 
+    def ubot_row(line: str) -> bool:
+        return ubot_v1._RE_UBOT_TXN_REAL.match(line) is not None
+
+    def taishin_row(line: str) -> bool:
+        return taishin_v1._RE_TAISHIN_TXN_REAL.match(line) is not None
+
+    def sinopac_row(line: str) -> bool:
+        return sinopac_v1._RE_SINOPAC_REAL_TXN.match(line) is not None
+
+    def fubon_row(line: str) -> bool:
+        return _RE_FUBON_TRANSACTION_LINE.match(line.strip()) is not None
+
+    def cathay_row(line: str) -> bool:
+        return _cathay_short_date_row_match(line) is not None
+
+    def ctbc_row(line: str) -> bool:
+        return _RE_TRANSACTION_LINE_ROC.search(line) is not None
+
+    def esun_row(line: str) -> bool:
+        return (
+            esun_v1._RE_ESUN_TXN_LINE.match(line) is not None
+            or esun_v1._RE_ESUN_TXN_SINGLE_DATE.match(line) is not None
+        )
+
+    # Each bad_row matches the bank's row regex but its parse helper returns
+    # None (verified against the helper bodies), so it exercises case (B).
     return {
-        "UBOT": (ubot_extract, "12/01 12/02 SHOP 1o0"),
-        "TAISHIN": (taishin_extract, "114/03/01 114/03/02 SHOP 1o0"),
-        "SINOPAC": (
+        # month 13/day 45 is not a calendar date: parse_mmdd_loose -> None
+        "UBOT": _ExtractorCase(
+            ubot_extract,
+            "12/01 12/02 SHOP 100\n13/45 12/02 SHOP 100",
+            "13/45 12/02 SHOP 100",
+            ubot_row,
+        ),
+        # ROC month 13: parse_slash_date -> None
+        "TAISHIN": _ExtractorCase(
+            taishin_extract,
+            "114/03/01 114/03/02 SHOP 100\n114/13/01 114/03/02 SHOP 100",
+            "114/13/01 114/03/02 SHOP 100",
+            taishin_row,
+        ),
+        # summary marker 小計 in the merchant field
+        "SINOPAC": _ExtractorCase(
             sinopac_extract,
             "12/01 12/02 4300 OK SHOP 100\n12/01 12/02 4300 小計 1,000",
+            "12/01 12/02 4300 小計 1,000",
+            sinopac_row,
         ),
-        "FUBON": (
+        # negative amount without a refund merchant is dropped
+        "FUBON": _ExtractorCase(
             fubon_extract,
             "114/03/01 OK 114/03/02 100\n114/03/01 BAD 114/03/02 -100",
+            "114/03/01 BAD 114/03/02 -100",
+            fubon_row,
         ),
-        "CATHAY": (
+        # 繳款小計 summary marker in the merchant field
+        "CATHAY": _ExtractorCase(
             cathay_extract,
             "03/01 03/02 全聯 -100\n03/01 03/02 商店繳款小計 -1,000",
+            "03/01 03/02 商店繳款小計 -1,000",
+            cathay_row,
         ),
-        "CTBC": (ctbc_extract, "115/13/01 115/03/02 SHOP 1,000 1234"),
-        "ESUN": (
+        # ROC month 13: _roc_to_date raises ValueError -> None
+        "CTBC": _ExtractorCase(
+            ctbc_extract,
+            "115/13/01 115/03/02 SHOP 1,000 1234",
+            "115/13/01 115/03/02 SHOP 1,000 1234",
+            ctbc_row,
+        ),
+        # 本期 summary marker in the merchant field (both ESUN helpers drop it)
+        "ESUN": _ExtractorCase(
             esun_extract,
-            "消費明細\n03/01 03/02 SHOP TWD 100\n03/01 03/02 BAD TWD 1o0\n本期消費",
+            "消費明細\n03/01 03/02 SHOP TWD 100\n"
+            "03/01 03/02 本期合計 TWD 100\n本期消費",
+            "03/01 03/02 本期合計 TWD 100",
+            esun_row,
         ),
     }
 
@@ -228,9 +298,14 @@ def _unmatched_from_extractor(
 def test_real_layout_extractor_counts_regex_match_rejected_by_parse_helper(
     bank_code: str,
 ) -> None:
-    extractor, bad_row = _load_extractor_cases()[bank_code]
-    pages = cast(list[StatementPage], [make_mock_page(bad_row)])
-    unmatched = _unmatched_from_extractor(bank_code, extractor, pages)
+    case = _load_extractor_cases()[bank_code]
+    # Guard against fixture drift: a line that fails the row regex would be
+    # counted by path (A) and silently stop covering path (B).
+    assert case.row_matches(case.bad_row), (
+        f"{bank_code} fixture line {case.bad_row!r} does not match the bank row regex"
+    )
+    pages = cast(list[StatementPage], [make_mock_page(case.page_text)])
+    unmatched = _unmatched_from_extractor(bank_code, case.extractor, pages)
     assert unmatched == 1
 
 
@@ -300,10 +375,57 @@ def _call_name(node: ast.Call) -> str | None:
     return None
 
 
-def _function_calls_api(source: str, api_name: str) -> bool:
-    module = ast.parse(source)
-    for node in ast.walk(module):
-        if isinstance(node, ast.Call) and _call_name(node) == api_name:
+def _shared_api_local_names(module_source: str, api_name: str) -> set[str]:
+    """Local names under which the module imports the shared API (aliases kept)."""
+    names: set[str] = set()
+    for node in ast.walk(ast.parse(module_source)):
+        if (
+            isinstance(node, ast.ImportFrom)
+            and node.level == 0
+            and node.module == _SHARED_MODULE
+        ):
+            for alias in node.names:
+                if alias.name == api_name:
+                    names.add(alias.asname or alias.name)
+    return names
+
+
+def _module_rebinds_name(module_source: str, name: str) -> bool:
+    """True if the module defines or assigns ``name`` or imports it from elsewhere."""
+    for node in ast.walk(ast.parse(module_source)):
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            and node.name == name
+        ):
+            return True
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                for sub in ast.walk(target):
+                    if isinstance(sub, ast.Name) and sub.id == name:
+                        return True
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            if isinstance(node, ast.ImportFrom) and node.module == _SHARED_MODULE:
+                continue
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                if bound == name:
+                    return True
+    return False
+
+
+def _function_calls_api(source: str, api_name: str, module_source: str) -> bool:
+    local_names = _shared_api_local_names(module_source, api_name)
+    if not local_names:
+        return False
+    if any(_module_rebinds_name(module_source, name) for name in local_names):
+        return False
+    for node in ast.walk(ast.parse(source)):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in local_names
+        ):
             return True
     return False
 
@@ -340,19 +462,21 @@ def _function_builds_transactions_from_finditer(source: str) -> bool:
     return uses_finditer and builds_transaction
 
 
-def _extractor_bypasses_shared_unmatched_api(source: str) -> bool:
+def _extractor_bypasses_shared_unmatched_api(source: str, module_source: str) -> bool:
     return _function_builds_transactions_from_finditer(
         source
-    ) and not _function_calls_api(source, _SHARED_COUNT_API)
+    ) and not _function_calls_api(source, _SHARED_COUNT_API, module_source)
 
 
-def _extractor_satisfies_unmatched_contract(filename: str, source: str) -> bool:
-    if not _function_calls_api(source, _SHARED_COUNT_API):
+def _extractor_satisfies_unmatched_contract(
+    filename: str, source: str, module_source: str
+) -> bool:
+    if not _function_calls_api(source, _SHARED_COUNT_API, module_source):
         return False
     if not _function_instantiates_consumed(source):
         return False
     if filename in _LINE_ITERATED_EXTRACTORS:
-        return _function_calls_api(source, _SHARED_LINE_API)
+        return _function_calls_api(source, _SHARED_LINE_API, module_source)
     return True
 
 
@@ -364,10 +488,17 @@ def test_real_layout_extractors_use_shared_unmatched_detection(
     filename: str,
     function_name: str,
 ) -> None:
-    source = _function_source(_BANKS_DIR / filename, function_name)
-    assert _extractor_satisfies_unmatched_contract(filename, source), (
-        f"{filename}:{function_name} must call shared unmatched counting APIs"
-    )
+    path = _BANKS_DIR / filename
+    source = _function_source(path, function_name)
+    assert _extractor_satisfies_unmatched_contract(
+        filename, source, path.read_text()
+    ), f"{filename}:{function_name} must call shared unmatched counting APIs"
+
+
+_IMPORT_SHARED = (
+    f"from {_SHARED_MODULE} import "
+    f"{_SHARED_COUNT_API}, {_SHARED_LINE_API}, ConsumedStatementLines\n"
+)
 
 
 def test_structure_check_catches_finditer_without_shared_count() -> None:
@@ -377,8 +508,59 @@ def _extract_custom(pages):
         for match in _RE_TXN.finditer(page.text() or ""):
             _parse_roc_transaction(match)
 """
-    assert _extractor_bypasses_shared_unmatched_api(bad)
-    assert not _extractor_satisfies_unmatched_contract("ctbc_v1.py", bad)
+    module_source = _IMPORT_SHARED + bad
+    assert _extractor_bypasses_shared_unmatched_api(bad, module_source)
+    assert not _extractor_satisfies_unmatched_contract("ctbc_v1.py", bad, module_source)
+
+
+_COUNTING_FUNCTION = f"""
+def _extract_custom(pages):
+    consumed = ConsumedStatementLines()
+    for _ in {_SHARED_LINE_API}(pages):
+        pass
+    return {_SHARED_COUNT_API}(pages, None, consumed)
+"""
+
+
+def test_structure_check_accepts_imported_shared_api_including_alias() -> None:
+    direct = _IMPORT_SHARED + _COUNTING_FUNCTION
+    assert _extractor_satisfies_unmatched_contract(
+        "ctbc_v1.py", _COUNTING_FUNCTION, direct
+    )
+    aliased_function = _COUNTING_FUNCTION.replace(_SHARED_COUNT_API, "count_rows")
+    aliased_module = (
+        f"from {_SHARED_MODULE} import {_SHARED_COUNT_API} as count_rows, "
+        f"{_SHARED_LINE_API}, ConsumedStatementLines\n" + aliased_function
+    )
+    assert _extractor_satisfies_unmatched_contract(
+        "ctbc_v1.py", aliased_function, aliased_module
+    )
+    # The original name is no longer bound once it is imported under an alias.
+    assert not _extractor_satisfies_unmatched_contract(
+        "ctbc_v1.py", _COUNTING_FUNCTION, aliased_module
+    )
+
+
+def test_structure_check_rejects_local_function_shadowing_shared_api() -> None:
+    local_def = (
+        f"def {_SHARED_COUNT_API}(pages, policy, consumed):\n    return 0\n"
+        f"def {_SHARED_LINE_API}(pages):\n    return []\n"
+        "class ConsumedStatementLines:\n    pass\n"
+    )
+    module_source = local_def + _COUNTING_FUNCTION
+    assert not _function_calls_api(_COUNTING_FUNCTION, _SHARED_COUNT_API, module_source)
+    assert not _extractor_satisfies_unmatched_contract(
+        "ctbc_v1.py", _COUNTING_FUNCTION, module_source
+    )
+
+
+def test_structure_check_rejects_import_plus_local_redefinition() -> None:
+    redefined = _IMPORT_SHARED + f"{_SHARED_COUNT_API} = lambda *a, **k: 0\n"
+    assert not _function_calls_api(
+        _COUNTING_FUNCTION, _SHARED_COUNT_API, redefined + _COUNTING_FUNCTION
+    )
+    other_source = f"from some.other import {_SHARED_COUNT_API}\n" + _COUNTING_FUNCTION
+    assert not _function_calls_api(_COUNTING_FUNCTION, _SHARED_COUNT_API, other_source)
 
 
 @pytest.mark.parametrize(
@@ -389,8 +571,9 @@ def test_real_layout_extractors_do_not_bypass_shared_unmatched_api(
     filename: str,
     function_name: str,
 ) -> None:
-    source = _function_source(_BANKS_DIR / filename, function_name)
-    assert not _extractor_bypasses_shared_unmatched_api(source)
+    path = _BANKS_DIR / filename
+    source = _function_source(path, function_name)
+    assert not _extractor_bypasses_shared_unmatched_api(source, path.read_text())
 
 
 def test_cathay_legacy_fallback_leaves_unmatched_not_measured() -> None:
