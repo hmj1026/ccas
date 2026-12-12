@@ -135,6 +135,59 @@ def evaluate_candidate(
     return Accepted(result)
 
 
+def evaluate_rules_candidate(
+    parser: BankParser,
+    pages: StatementPages,
+    *,
+    pdf_filename: str,
+) -> Accepted | Rejected | ZeroBalance:
+    """Run the rules gate for one parser candidate (snapshot / diagnostics)."""
+    if not parser.can_parse(pages):
+        return Rejected(f"{parser.bank_code}/{parser.version}: can_parse=False")
+    try:
+        return evaluate_candidate(
+            parser.parse(pages),
+            "rules",
+            parser.quality_checks,
+            pdf_filename=pdf_filename,
+        )
+    except ZeroBalanceStatement as exc:
+        detail = f"{parser.bank_code}/{parser.version}: {exc}"
+        return ZeroBalance(detail)
+    except ParseError as exc:
+        logger.error(
+            "parse 失敗: parser=%s/%s, pdf=%s, error_type=ParseError, detail=%s",
+            parser.bank_code,
+            parser.version,
+            pdf_filename,
+            str(exc),
+            extra={
+                "pdf_filename": pdf_filename,
+                "bank_code": parser.bank_code,
+                "error_type": "ParseError",
+                "error_detail": str(exc),
+            },
+        )
+        return Rejected(f"{parser.bank_code}/{parser.version}: {exc}")
+    except Exception as exc:
+        logger.error(
+            "parse 非預期錯誤: parser=%s/%s, pdf=%s, error_type=%s, detail=%s",
+            parser.bank_code,
+            parser.version,
+            pdf_filename,
+            type(exc).__name__,
+            str(exc),
+            exc_info=True,
+            extra={
+                "pdf_filename": pdf_filename,
+                "bank_code": parser.bank_code,
+                "error_type": type(exc).__name__,
+                "error_detail": str(exc),
+            },
+        )
+        return Rejected(f"{parser.bank_code}/{parser.version}: 非預期錯誤 {exc}")
+
+
 def parse_rules(
     candidates: Sequence[BankParser],
     pdf: PdfInput,
@@ -175,28 +228,17 @@ def evaluate_rules(
     errors: list[str] = []
     zero_balance_errors: list[str] = []
     for parser in candidates:
-        try:
-            logger.debug(
-                "嘗試 parser %s/%s: %s",
-                parser.bank_code,
-                parser.version,
-                pdf_filename,
-            )
-            if pages is None or not parser.can_parse(pages):
-                logger.debug(
-                    "parser %s/%s can_parse=False: %s",
-                    parser.bank_code,
-                    parser.version,
-                    pdf_filename,
-                )
-                errors.append(f"{parser.bank_code}/{parser.version}: can_parse=False")
-                continue
-            verdict = evaluate_candidate(
-                parser.parse(pages),
-                "rules",
-                parser.quality_checks,
-                pdf_filename=pdf_filename,
-            )
+        logger.debug(
+            "嘗試 parser %s/%s: %s",
+            parser.bank_code,
+            parser.version,
+            pdf_filename,
+        )
+        if pages is None:
+            errors.append(f"{parser.bank_code}/{parser.version}: can_parse=False")
+            continue
+        verdict = evaluate_rules_candidate(parser, pages, pdf_filename=pdf_filename)
+        if isinstance(verdict, Accepted):
             logger.info(
                 "parser 匹配成功: parser=%s/%s, bank_code=%s, pdf=%s",
                 parser.bank_code,
@@ -205,50 +247,28 @@ def evaluate_rules(
                 pdf_filename,
             )
             return verdict
-        except ZeroBalanceStatement as exc:
+        if isinstance(verdict, Rejected) and verdict.candidate is not None:
+            return verdict
+        if isinstance(verdict, ZeroBalance):
             logger.info(
                 "零結帳單判定: parser=%s/%s, pdf=%s, detail=%s",
                 parser.bank_code,
                 parser.version,
                 pdf_filename,
-                str(exc),
+                verdict.reason,
             )
-            detail = f"{parser.bank_code}/{parser.version}: {exc}"
-            errors.append(detail)
-            zero_balance_errors.append(detail)
+            errors.append(verdict.reason)
+            zero_balance_errors.append(verdict.reason)
             continue
-        except ParseError as exc:
-            logger.error(
-                "parse 失敗: parser=%s/%s, pdf=%s, error_type=ParseError, detail=%s",
+        reason = verdict.reason
+        if reason.endswith(": can_parse=False"):
+            logger.debug(
+                "parser %s/%s can_parse=False: %s",
                 parser.bank_code,
                 parser.version,
                 pdf_filename,
-                str(exc),
-                extra={
-                    "pdf_filename": pdf_filename,
-                    "bank_code": parser.bank_code,
-                    "error_type": "ParseError",
-                    "error_detail": str(exc),
-                },
             )
-            errors.append(f"{parser.bank_code}/{parser.version}: {exc}")
-        except Exception as exc:
-            logger.error(
-                "parse 非預期錯誤: parser=%s/%s, pdf=%s, error_type=%s, detail=%s",
-                parser.bank_code,
-                parser.version,
-                pdf_filename,
-                type(exc).__name__,
-                str(exc),
-                exc_info=True,
-                extra={
-                    "pdf_filename": pdf_filename,
-                    "bank_code": parser.bank_code,
-                    "error_type": type(exc).__name__,
-                    "error_detail": str(exc),
-                },
-            )
-            errors.append(f"{parser.bank_code}/{parser.version}: 非預期錯誤 {exc}")
+        errors.append(reason)
     logger.warning(
         "所有 parser 均無法匹配: pdf=%s, 嘗試過=%s",
         pdf_filename,
