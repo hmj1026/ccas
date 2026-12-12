@@ -51,7 +51,7 @@ Each rule is paired with what fails when it is broken. A rule with no enforcer d
 | Tests add no new import of a private name from `ccas.parser.banks.*`; assert on `parse()` output | `backend/tests/unit/parser/test_private_bank_import_ratchet.py` (baseline may only shrink) |
 | One parser's failure never stops later parsers in the rules gate, and each attempt keeps its log level | `backend/tests/unit/parser/test_rules_gate_isolation.py` |
 | Gate and parser decisions read typed values, not message text | Types: `RulesAttempt.can_parse`, `ZeroBalance`, `AdvisoryReason`, `DueDateNotFoundError` in `ccas.parser.candidate_gate` / `ccas.parser.result` / `ccas.parser.base`; `backend/tests/unit/parser/test_no_message_text_decisions.py` fails on any `.message` read in `ccas.parser` |
-| SQLite table rebuilds preserve the expected triggers | `backend/tests/unit/storage/test_restore_updated_at_migration.py` fails if the head trigger set changes |
+| A migration that rebuilds a table recreates its triggers; a new trigger is added to the pinned list | `backend/tests/unit/storage/test_restore_updated_at_migration.py` fails when the trigger names and tables at head differ from its list, or a trigger lacks the `updated_at` guard clause |
 | A push needs `backend/.venv` and `frontend/node_modules` | `scripts/pre-push.sh` refuses and names `scripts/bootstrap-worktree.sh` |
 
 ## Skills & External Deps

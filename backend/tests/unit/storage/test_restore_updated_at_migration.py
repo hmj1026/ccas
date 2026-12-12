@@ -61,6 +61,16 @@ def test_head_has_all_expected_triggers(alembic_scratch: tuple[Config, Path]) ->
         "a migration rebuilt a table without recreating its trigger — "
         "recreate it in that migration"
     )
+    # Every one is an updated_at trigger; without this guard clause it would
+    # overwrite a timestamp the ORM set itself.
+    unguarded = [
+        name
+        for name, sql in _query(
+            db_path, "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
+        )
+        if "WHEN NEW.updated_at = OLD.updated_at" not in str(sql)
+    ]
+    assert unguarded == []
 
 
 def test_restored_triggers_refresh_timestamps_and_round_trip(
