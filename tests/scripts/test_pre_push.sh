@@ -18,6 +18,8 @@ git init -q repo
 cd repo
 git config user.name Test
 git config user.email test@example.test
+# The hook runs the script tests through the real runner.
+cp "$ROOT/tests/scripts/run_python_tests.py" tests/scripts/run_python_tests.py
 cat > tests/scripts/test_fixture.py <<'PY'
 import unittest
 

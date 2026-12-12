@@ -41,6 +41,18 @@ Read `docs/CODEMAPS/current-implementation.md` when a task touches pipeline flow
 - **AGENTS.md is the single source** for project instructions; `CLAUDE.md` is a symlink to it — do not duplicate
 - Resolve material ambiguity using the current runtime’s available clarification tools; preserve prior user decisions
 
+## Enforced rules
+
+Each rule is paired with what fails when it is broken. A rule with no enforcer does not belong here: enforce it first, and drop the row once the mistake cannot happen.
+
+| Rule | Enforced by |
+|---|---|
+| A test is never skipped for a missing environment; it lives in the group whose environment it needs | `tests/scripts/run_python_tests.py` (pre-push, CI `scripts-checks` and `backend` shell group) fails on any skip |
+| Tests add no new import of a private name from `ccas.parser.banks.*`; assert on `parse()` output | `backend/tests/unit/parser/test_private_bank_import_ratchet.py` (baseline may only shrink) |
+| One parser's failure never stops later parsers in the rules gate, and each attempt keeps its log level | `backend/tests/unit/parser/test_rules_gate_isolation.py` |
+| Gate decisions read typed values, not message text | Types: `RulesAttempt.can_parse`, `ZeroBalance`, `AdvisoryReason` in `ccas.parser.candidate_gate` / `ccas.parser.result` |
+| A push needs `backend/.venv` and `frontend/node_modules` | `scripts/pre-push.sh` refuses and names `scripts/bootstrap-worktree.sh` |
+
 ## Skills & External Deps
 
 Skills come from installed Claude plugin manifests (dhpk, openspec/`opsx`, codex, …), surfaced at runtime — they are **not** vendored in this repo. Agent client directories such as `.claude/`, `.codex/`, `.cursor/`, `.gemini/`, `.agents/`, and `.agent/` are local-only and intentionally ignored.
