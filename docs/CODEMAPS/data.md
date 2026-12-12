@@ -60,7 +60,8 @@ CTBC 會用既有 Tesseract 路徑 OCR 文字層缺少描述的渲染欄位，�
 | bill_id | int FK(bills) | cascade delete |
 | trans_date | date | |
 | posting_date | date? | |
-| merchant | str | |
+| merchant | str | 商家名稱；有商家名稱更正時為更正後的名稱 |
+| parsed_merchant | str? | 解析商家文字；只有套用商家名稱更正的交易才有值（ADR-0006） |
 | amount | int | TWD（整數元） |
 | kind | str | `spending` / `payment` / `installment_principal`；解析時計算一次，消費彙總只查 `spending` |
 | currency | str | default "TWD" |
@@ -133,6 +134,19 @@ bill_id (FK), reminder_type, sent_at, delivery_claimed_at? | **UQ** (bill_id, re
 | enabled | bool | default 1 |
 | created_at / updated_at | datetime | trigger 維護 |
 | **IX** | (priority DESC, enabled) | classifier 熱路徑 |
+
+### merchant_corrections  *(商家名稱更正，ADR-0006)*
+| Column | Type | Notes |
+|--------|------|-------|
+| id | int PK | |
+| bank_code | str | 與 `bills.bank_code` 相同的純文字，無 FK |
+| parsed_text | str | 解析商家文字原樣，完全相等比對 |
+| corrected_text | str | 更正後的商家名稱 |
+| created_at / updated_at | datetime | trigger 維護 |
+| **UQ** | (bank_code, parsed_text) | `uq_merchant_corrections_bank_parsed_text` |
+| **CK** | parsed_text <> corrected_text | `ck_merchant_corrections_changes_text` |
+
+解析寫入交易時套用（`parser/merchant_corrections.py`）；建立、修改、刪除更正時以 `services/merchant_corrections.sync_transactions` 比對 `COALESCE(parsed_merchant, merchant)` 改寫既有交易，所以更正不會接續。
 
 ### budgets
 | Column | Type | Notes |
@@ -233,3 +247,4 @@ PipelineRun (no FK，獨立紀錄)
 | f21a8c4d9b73 | Add transactions.kind and backfill from bank-specific classification rules |
 | a9c4e7f2b1d8 | Add bill_foreign_balances（雙幣卡外幣應繳餘額，ADR-0004） |
 | b8e5d2c41f07 | Make bills.due_date nullable（無需繳款的帳單，batch 重建；downgrade 回填帳單月份最後一天） |
+| c4f7a2e9d1b3 | Add merchant_corrections 與 nullable transactions.parsed_merchant（原生 ADD COLUMN，不重建 transactions；downgrade 先把 merchant 改回 parsed_merchant） |

@@ -41,6 +41,11 @@ TBD - created by archiving change add-agent-mcp-interface. Update Purpose after 
 - **WHEN** 同一 Bill 內有兩筆 Transaction 的 `trans_date`、`amount`、`merchant` 完全相同
 - **THEN** 系統 SHALL 依 `id` 排序後為第二筆起的識別鍵附加 `#2`、`#3` 等序號後綴
 
+#### Scenario: 商家名稱更正改變識別鍵
+
+- **WHEN** 使用者建立、修改或刪除一筆商家名稱更正（見 `merchant-corrections`），使受影響交易的 `merchant` 改變
+- **THEN** 這些交易的識別鍵 SHALL 依新的 `merchant` 組成；系統 SHALL NOT 以 `parsed_merchant` 維持舊識別鍵，Agent 下次對帳看到的差異交由人工判斷
+
 ### Requirement: CCAS 與 Notion 為獨立資料庫，不自動同步
 
 系統 SHALL 不提供任何自動將 CCAS 資料寫回 Notion、或將 Notion 資料自動寫入 CCAS 的機制。識別鍵僅供 Agent 端比對兩邊資料、產生差異報告使用。

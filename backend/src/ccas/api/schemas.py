@@ -639,6 +639,61 @@ class ClassificationRuleTestResponse(BaseModel):
     matches: bool
 
 
+# -- Merchant corrections（商家名稱更正，ADR-0006）--
+
+# 更正後的商家名稱：去除前後空白後 1–200 字（與 merchant_alias 上限一致）。
+_CorrectedMerchantStr = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)
+]
+
+
+class MerchantTextItem(BaseModel):
+    """``GET /api/merchant-corrections/texts`` 單筆：一段解析商家文字與其交易筆數。"""
+
+    bank_code: str
+    parsed_text: str
+    transaction_count: int
+    corrected_text: str | None
+    correction_id: int | None
+
+
+class MerchantCorrectionItem(BaseModel):
+    """已保存的商家名稱更正，含目前套用的交易筆數。"""
+
+    id: int
+    bank_code: str
+    parsed_text: str
+    corrected_text: str
+    transaction_count: int
+    created_at: datetime
+    updated_at: datetime
+
+
+class MerchantCorrectionCreateRequest(BaseModel):
+    """``POST /api/merchant-corrections`` request body。
+
+    ``parsed_text`` 必須是解析商家文字原樣（不去空白），才能完全相等比對。
+    """
+
+    bank_code: str = Field(min_length=1, max_length=32)
+    parsed_text: str = Field(min_length=1, max_length=500)
+    corrected_text: _CorrectedMerchantStr
+
+
+class MerchantCorrectionUpdateRequest(BaseModel):
+    """``PUT /api/merchant-corrections/{id}`` request body。"""
+
+    corrected_text: _CorrectedMerchantStr
+
+
+class MerchantCorrectionApplyResult(BaseModel):
+    """套用並記住的結果：更正本身、改寫的交易筆數與保留手動分類的筆數。"""
+
+    correction: MerchantCorrectionItem
+    updated_count: int
+    manual_category_kept_count: int
+
+
 # -- bills-management-and-insights §5: Reminder settings ----------------------
 
 ReminderChannelLiteral = Literal["telegram", "ui_banner", "both", "none"]

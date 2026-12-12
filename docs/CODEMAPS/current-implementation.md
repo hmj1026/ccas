@@ -112,7 +112,7 @@ Parser 對外只需要 `BankParser.can_parse()` 與 `BankParser.parse()`，接�
 
 解析流程會先依 `bank_configs.active_parser_version` 排候選，再以 `can_parse()` 判斷格式，成功後才建立資料庫資料。每筆 PDF 的同步解析工作放入 thread，並受 `PDF_PARSE_TIMEOUT_SECONDS` 保護；逾時會標成 `parse_failed`，worker 可繼續下一筆。
 
-`assess_parse_result()` 評估規則、OCR 與 LLM 候選。Rules 路徑先套用銀行專屬品質檢查，再完成必要欄位、日期與卡號末四碼檢查；有摘要勾稽資料時，使用帳單摘要等式檢查摘要自洽、非繳款明細完整度及可辨識的繳款列，即使沒有交易也會執行。Rules 結果沒有摘要時，有交易會附非阻擋的待審原因且不降低信心；零筆交易但應繳總額非零會阻擋並進入 OCR fallback。OCR 與 LLM 結果沒有摘要時，仍只在有交易時檢查消費交易加總。每筆交易寫入時依帳單銀行、商家與金額判定 `Transaction.kind`；帳單繳款列與分期本金仍保留在 `Transaction`。
+`assess_parse_result()` 評估規則、OCR 與 LLM 候選。Rules 路徑先套用銀行專屬品質檢查，再完成必要欄位、日期與卡號末四碼檢查；有摘要勾稽資料時，使用帳單摘要等式檢查摘要自洽、非繳款明細完整度及可辨識的繳款列，即使沒有交易也會執行。Rules 結果沒有摘要時，有交易會附非阻擋的待審原因且不降低信心；零筆交易但應繳總額非零會阻擋並進入 OCR fallback。OCR 與 LLM 結果沒有摘要時，仍只在有交易時檢查消費交易加總。每筆交易寫入時依帳單銀行、商家與金額判定 `Transaction.kind`；帳單繳款列與分期本金仍保留在 `Transaction`。寫入前若該銀行有符合解析商家文字的商家名稱更正（`merchant_corrections`，完全相等比對，佔位文字「商家名稱無法辨識」除外），`merchant` 寫入更正後的名稱、`parsed_merchant` 保留解析商家文字，`kind` 依更正後的名稱判定；品質檢查與摘要勾稽仍使用解析商家文字（ADR-0006）。force 重解析會再次套用。
 
 Ingestor 同時支援兩種帳單來源：一般 Gmail MIME PDF attachment，以及從 Gmail HTML 內連結觸發的 web-fetch。web-fetch 目前實作 FUBON，透過 fetcher registry、銀行登入憑證、captcha OCR／可選 LLM fallback 取得 PDF；來源記錄在 `staged_attachments.source_type`。
 
@@ -142,6 +142,7 @@ PipelineRun                  （獨立執行歷史，不與 Bill 建 FK）
   `needs_review`、`review_reasons` 解析觀測欄位。未知摘要值為 NULL；只有強制重新解析
   會更新既有帳單，沒有自動回填。
 - `categories`：seed 與 user keyword 分類資料；`classification_rules` 是支援 keyword/exact/regex/priority 的進階使用者規則。
+- `merchant_corrections`：商家名稱更正，`(bank_code, parsed_text)` 唯一。`/api/merchant-corrections` 建立、修改或刪除更正時，`services/merchant_corrections.sync_transactions` 在同一個 commit 改寫比對 `COALESCE(parsed_merchant, merchant)` 的既有交易（更正不接續），重新判定 `kind` 與消費類別並保留手動分類覆寫；刪除時還原為解析商家文字。`merchant` 改變也會改變 Agent 的交易穩定識別鍵。
 - `bank_configs` / `bank_settings`：前者是 parser／Gmail 設定，後者是使用者啟用與顯示偏好，兩者並存。
 - `staged_attachments`：來源文件、相對 staging path、處理狀態與錯誤原因；Gmail 的穩定去重鍵是 `(gmail_message_id, gmail_part_id)`。
 - `bank_secrets` / `bank_login_credentials`：以 `master.key` 加密的 PDF 密碼與銀行登入憑證；缺少 DB row 時才走 env fallback。

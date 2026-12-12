@@ -31,6 +31,7 @@ from ccas.storage.models import (
     BankConfig,
     Base,
     Bill,
+    MerchantCorrection,
     PaymentReminder,
     ReminderBanner,
     ReminderChannel,
@@ -774,3 +775,140 @@ class TestBillWithoutDueDate:
         bill = await create_bill_and_transactions(db_session, _make_parse_result())
 
         assert bill.is_paid is False
+
+
+# -- merchant corrections (ADR-0006) --
+
+
+def _one_merchant_result(
+    merchant: str, *, bank_code: str = "CTBC", amount: int = 120
+) -> ParseResult:
+    return replace(
+        _make_parse_result(),
+        bank_code=bank_code,
+        transactions=(
+            TransactionItem(
+                trans_date=date(2026, 3, 4), merchant=merchant, amount=amount
+            ),
+        ),
+    )
+
+
+async def _stored_rows(session: AsyncSession) -> list[tuple[str, str | None, str]]:
+    rows = (
+        await session.execute(
+            select(
+                Transaction.merchant, Transaction.parsed_merchant, Transaction.kind
+            ).order_by(Transaction.id)
+        )
+    ).all()
+    return [(row[0], row[1], row[2]) for row in rows]
+
+
+class TestMerchantCorrectionsAtParseTime:
+    async def test_matching_correction_rewrites_merchant_and_keeps_parsed_text(
+        self, db_session
+    ):
+        db_session.add(
+            MerchantCorrection(
+                bank_code="CTBC", parsed_text="測試殘字店", corrected_text="測試商店"
+            )
+        )
+        await db_session.flush()
+
+        await create_bill_and_transactions(
+            db_session, _one_merchant_result("測試殘字店")
+        )
+
+        assert await _stored_rows(db_session) == [
+            ("測試商店", "測試殘字店", TransactionKind.SPENDING)
+        ]
+
+    async def test_text_without_correction_is_stored_as_parsed(self, db_session):
+        await create_bill_and_transactions(db_session, _one_merchant_result("另一家店"))
+
+        assert await _stored_rows(db_session) == [
+            ("另一家店", None, TransactionKind.SPENDING)
+        ]
+
+    async def test_another_banks_correction_is_not_applied(self, db_session):
+        db_session.add(
+            MerchantCorrection(
+                bank_code="ESUN", parsed_text="測試殘字店", corrected_text="測試商店"
+            )
+        )
+        await db_session.flush()
+
+        await create_bill_and_transactions(
+            db_session, _one_merchant_result("測試殘字店")
+        )
+
+        assert await _stored_rows(db_session) == [
+            ("測試殘字店", None, TransactionKind.SPENDING)
+        ]
+
+    async def test_unreadable_placeholder_is_never_corrected(self, db_session):
+        # The API refuses such a correction; a row written some other way must
+        # still not turn the placeholder into a real merchant.
+        db_session.add(
+            MerchantCorrection(
+                bank_code="CTBC",
+                parsed_text="商家名稱無法辨識",
+                corrected_text="測試商店",
+            )
+        )
+        await db_session.flush()
+
+        await create_bill_and_transactions(
+            db_session, _one_merchant_result("商家名稱無法辨識")
+        )
+
+        assert await _stored_rows(db_session) == [
+            ("商家名稱無法辨識", None, TransactionKind.SPENDING)
+        ]
+
+    async def test_kind_follows_the_corrected_text(self, db_session):
+        db_session.add(
+            MerchantCorrection(
+                bank_code="CATHAY",
+                parsed_text="本行自勤扣繳",
+                corrected_text="本行自動扣繳",
+            )
+        )
+        await db_session.flush()
+
+        await create_bill_and_transactions(
+            db_session,
+            _one_merchant_result("本行自勤扣繳", bank_code="CATHAY", amount=-30),
+        )
+
+        assert await _stored_rows(db_session) == [
+            ("本行自動扣繳", "本行自勤扣繳", TransactionKind.PAYMENT)
+        ]
+
+    async def test_forced_reparse_applies_a_correction_stored_since(self, db_session):
+        attachment = _make_attachment("decrypted")
+        db_session.add(attachment)
+        await db_session.flush()
+        result = _one_merchant_result("測試殘字店")
+        await write_parsed_statement(
+            db_session, attachment, result, file_path="a.pdf", force=False
+        )
+        assert await _stored_rows(db_session) == [
+            ("測試殘字店", None, TransactionKind.SPENDING)
+        ]
+        db_session.add(
+            MerchantCorrection(
+                bank_code="CTBC", parsed_text="測試殘字店", corrected_text="測試商店"
+            )
+        )
+        await db_session.flush()
+
+        outcome = await write_parsed_statement(
+            db_session, attachment, result, file_path="a.pdf", force=True
+        )
+
+        assert outcome is StatementWriteOutcome.REBUILT
+        assert await _stored_rows(db_session) == [
+            ("測試商店", "測試殘字店", TransactionKind.SPENDING)
+        ]

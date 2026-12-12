@@ -11,6 +11,7 @@ from sqlalchemy import delete as sa_delete
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ccas.parser.merchant_corrections import correct_merchant, load_corrections
 from ccas.parser.result import ParseResult, StatementWriteOutcome
 from ccas.shared.filters import apply_pipeline_filters
 from ccas.shared.payment_rows import classify_transaction
@@ -208,16 +209,21 @@ async def create_bill_and_transactions(
             )
         )
 
+    # Quality checks and the statement balance check already ran on the parsed
+    # text; from here on the stored merchant, and the kind decided from it, use
+    # the user's merchant correction (ADR-0006). A forced re-parse deletes and
+    # recreates the rows, so it re-applies the corrections stored by then.
+    corrections = await load_corrections(session, parse_result.bank_code)
     for item in parse_result.transactions:
+        merchant, parsed_merchant = correct_merchant(corrections, item.merchant)
         txn = Transaction(
             bill_id=bill.id,
             trans_date=item.trans_date,
             posting_date=item.posting_date,
-            merchant=item.merchant,
+            merchant=merchant,
+            parsed_merchant=parsed_merchant,
             amount=item.amount,
-            kind=classify_transaction(
-                parse_result.bank_code, item.merchant, item.amount
-            ),
+            kind=classify_transaction(parse_result.bank_code, merchant, item.amount),
             currency=item.currency,
             original_amount=item.original_amount,
             card_last4=item.card_last4,
