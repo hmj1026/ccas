@@ -9,13 +9,14 @@ import pytest
 
 from ccas.parser.banks.cathay_v1 import CathayV1Parser
 from ccas.parser.bill_summary import StatementBalance
+from ccas.parser.candidate_gate import Accepted, Rejected, evaluate_candidate
 from ccas.parser.result import (
     PARSE_CONFIDENCE_THRESHOLD,
     ForeignCurrencyBalance,
+    ParseMethod,
     ParseResult,
     QualityFinding,
     TransactionItem,
-    _applicable_checks,
     apply_quality_findings,
     assess_parse_result,
     finalize_parse_result,
@@ -88,16 +89,6 @@ def test_cross_check_failure_requires_review() -> None:
     assert is_parse_result_acceptable(finalized) is False
 
 
-def test_sum_check_is_excluded_when_disabled() -> None:
-    result = _result(total_amount=101)
-
-    assessment = assess_parse_result(result, check_total_sum=False)
-
-    assert assessment.check_score == 1.0
-    assert assessment.parse_confidence == 1.0
-    assert not any("加總" in reason for reason in assessment.review_reasons)
-
-
 def test_rules_finalization_marks_missing_statement_balance_non_blocking() -> None:
     result = finalize_parse_result(_result(total_amount=101), method="rules")
 
@@ -119,10 +110,8 @@ def test_parser_review_reason_survives_finalization_and_is_persistable() -> None
     reason = "CTBC 有 1 筆交易的商家名稱無法辨識"
     result = _result(
         statement_balance=StatementBalance(0, 100),
-        needs_review=True,
-        review_reasons=(reason,),
-        non_blocking_review_reasons=(reason,),
     )
+    result = apply_quality_findings(result, [QualityFinding(reason, blocking=False)])
 
     finalized = finalize_parse_result(result, method="rules")
 
@@ -136,10 +125,8 @@ def test_non_blocking_reason_does_not_override_an_assessment_failure() -> None:
     reason = "CTBC 有 1 筆交易的商家名稱無法辨識"
     result = _result(
         total_amount=101,
-        needs_review=True,
-        review_reasons=(reason,),
-        non_blocking_review_reasons=(reason,),
     )
+    result = apply_quality_findings(result, [QualityFinding(reason, blocking=False)])
 
     finalized = finalize_parse_result(result, method="ocr")
 
@@ -492,9 +479,14 @@ def test_statement_balance_is_one_applicable_check_even_with_no_transactions() -
         statement_balance=_balance(carried_balance=0, new_charges=0),
     )
 
-    passed, total, reasons = _applicable_checks(result)
-
-    assert (passed, total, reasons) == (1, 1, ())
+    assert isinstance(evaluate_candidate(result, "rules"), Accepted)
+    mismatch = _result(
+        total_amount=1, transactions=(), statement_balance=result.statement_balance
+    )
+    rejected = evaluate_candidate(mismatch, "rules")
+    assert isinstance(rejected, Rejected)
+    assert rejected.candidate is not None
+    assert rejected.candidate.parse_confidence == 0.7
 
 
 def test_rules_without_summary_have_blocking_or_non_blocking_reasons_by_rows() -> None:
@@ -626,3 +618,50 @@ def test_foreign_currency_balance_accepts_exact_decimal_and_none_min_payment() -
     assert balance.currency == "USD"
     assert balance.total_amount == Decimal("-50.00")
     assert balance.min_payment is None
+
+
+@pytest.mark.parametrize("method", ["rules", "ocr", "llm"])
+def test_blocking_finding_survives_identical_advisory_message(
+    method: ParseMethod,
+) -> None:
+    raw = _result(statement_balance=StatementBalance(0, 100))
+    findings = (
+        QualityFinding("同文", blocking=True),
+        QualityFinding("同文", blocking=False),
+    )
+    verdict = evaluate_candidate(raw, method, lambda _: findings)
+    assert isinstance(verdict, Rejected)
+    candidate = verdict.candidate
+    assert candidate is not None
+    assert candidate.review_reasons == ("同文",)
+    assert candidate.parse_confidence == 1.0
+
+
+@pytest.mark.parametrize("method", ["rules", "ocr", "llm"])
+def test_bill_bank_findings_precede_confidence(
+    method: ParseMethod, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    from ccas.parser import result
+
+    assess = Mock(wraps=result.assess_parse_result)
+    monkeypatch.setattr(result, "assess_parse_result", assess)
+    raw = _result(statement_balance=StatementBalance(0, 100))
+    finding = QualityFinding("銀行檢查", blocking=False)
+    verdict = evaluate_candidate(raw, method, lambda _: (finding,))
+    assert isinstance(verdict, Accepted)
+    assess.assert_called_once()
+    assert assess.call_args.args[0].review_reasons == (finding.reason,)
+    assert verdict.candidate.parse_confidence == 1.0
+
+
+def test_matching_review_text_cannot_authorize_a_bill() -> None:
+    raw = _result(
+        total_amount=0,
+        transactions=(),
+        needs_review=True,
+        review_reasons=("同文",),
+        non_blocking_review_reasons=("同文",),
+    )
+    assert not is_parse_result_acceptable(raw)

@@ -1,9 +1,8 @@
 """Optional LLM reference parser for low-confidence bill candidates.
 
 The Anthropic SDK is imported only when this adapter is called. A missing
-credential, unavailable optional dependency, invalid response, timeout, or
-failed result gate all return ``None`` so the parser intake can mark the
-attachment for review without blocking the batch.
+credential, unavailable optional dependency, invalid response, or timeout
+returns ``None`` without blocking the batch.
 """
 
 from __future__ import annotations
@@ -18,8 +17,6 @@ from datetime import UTC, datetime
 from ccas.parser.result import (
     ParseResult,
     TransactionItem,
-    finalize_parse_result,
-    is_parse_result_acceptable,
 )
 from ccas.parser.result_schema import BillParseResultSchema
 
@@ -144,19 +141,9 @@ class BillLlmReference:
             )
             return None
 
-        if validated.parse_confidence < 0.85 or validated.needs_review:
-            logger.warning(
-                "bill_parse_llm_reference_gate_rejected",
-                extra={
-                    "event": "bill_parse_llm_reference_gate_rejected",
-                    "bill_identifier": identifier,
-                    "audit_timestamp": audit_timestamp,
-                    "reason_count": len(validated.review_reasons),
-                },
-            )
-            return None
-
-        result = ParseResult(
+        return ParseResult(
+            parse_confidence=validated.parse_confidence,
+            needs_review=validated.needs_review,
             bank_code=validated.bank_code,
             billing_month=validated.billing_month,
             total_amount=validated.total_amount,
@@ -177,19 +164,6 @@ class BillLlmReference:
             ),
             due_date_estimated=validated.due_date_estimated,
         )
-        result = finalize_parse_result(result, method="llm")
-        if not is_parse_result_acceptable(result):
-            logger.warning(
-                "bill_parse_llm_reference_cross_check_rejected",
-                extra={
-                    "event": "bill_parse_llm_reference_cross_check_rejected",
-                    "bill_identifier": identifier,
-                    "audit_timestamp": audit_timestamp,
-                    "reason_count": len(result.review_reasons),
-                },
-            )
-            return None
-        return result
 
     def _audit(self, identifier: str, timestamp: str) -> None:
         logger.info(

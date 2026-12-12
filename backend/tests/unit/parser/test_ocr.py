@@ -10,6 +10,7 @@ import pytest
 from PIL import Image
 
 from ccas.parser import ocr
+from ccas.parser.candidate_gate import Accepted, Rejected, evaluate_candidate
 from ccas.parser.pages import StatementPages
 
 pytestmark = pytest.mark.real_ocr_probe
@@ -158,6 +159,9 @@ def test_parse_ocr_text_extracts_summary_with_non_rules_confidence() -> None:
     )
 
     assert result is not None
+    verdict = evaluate_candidate(result, "ocr")
+    assert isinstance(verdict, Accepted)
+    result = verdict.candidate
     assert result.parse_method == "ocr"
     assert result.parse_confidence == 0.95
     assert result.needs_review is False
@@ -166,6 +170,10 @@ def test_parse_ocr_text_extracts_summary_with_non_rules_confidence() -> None:
 def test_parse_ocr_text_returns_low_confidence_for_missing_summary_field() -> None:
     result = ocr.parse_ocr_text("帳單月份：2026年03月\n本期應繳總額：NT$ 1,000", "CTBC")
 
+    assert result is not None
+    verdict = evaluate_candidate(result, "ocr")
+    assert isinstance(verdict, Rejected)
+    result = verdict.candidate
     assert result is not None
     assert result.parse_confidence < 0.85
     assert result.needs_review is True

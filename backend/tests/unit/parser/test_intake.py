@@ -24,6 +24,7 @@ from fpdf import FPDF
 
 import ccas.parser.intake as intake_module
 from ccas.parser.base import BankParser, ParseError, PdfInput
+from ccas.parser.candidate_gate import Accepted
 from ccas.parser.intake import OcrFallbackResult, ParserIntake, ParseSummary
 from ccas.parser.pages import StatementPages
 from ccas.parser.registry import _ParserRegistry
@@ -153,7 +154,7 @@ def _make_parse_result(
     )
 
 
-def test_try_parse_opens_once_and_shares_statement_pages(
+def test_parse_rules_opens_once_and_shares_statement_pages(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     pages = make_statement_pages(make_mock_page("shared page"), source_name="bill.pdf")
@@ -181,14 +182,15 @@ def test_try_parse_opens_once_and_shares_statement_pages(
             return result
 
     monkeypatch.setattr(intake_module, "open_statement_pages", open_pages)
-    success, parsed, error = intake_module._try_parse(
+    verdict = intake_module.parse_rules(
         [RecordingParser("ESUN", False), RecordingParser("CTBC", True)],
         Path("/tmp/bill.pdf"),
     )
 
-    assert success is True
-    assert parsed == replace(result, parse_method="rules", parse_confidence=1.0)
-    assert error == ""
+    assert isinstance(verdict, Accepted)
+    assert verdict.candidate == replace(
+        result, parse_method="rules", parse_confidence=1.0
+    )
     assert len(opened_inputs) == 1
     assert all(candidate_pages is pages for candidate_pages in seen_pages)
 
@@ -997,3 +999,69 @@ class TestRun:
         assert summary.failed_count == 1
         assert any("commit boom" in error for error in summary.errors)
         assert persist.status_calls[-1][1] == StagedAttachmentStatus.PARSE_FAILED
+
+
+@pytest.mark.parametrize("method", ["rules", "ocr", "llm"])
+async def test_bill_candidate_bank_finding_is_score_neutral(method: str) -> None:
+    raw = replace(_make_parse_result(), parse_confidence=0.91)
+    invalid = replace(raw, billing_month="")
+    registry = _ParserRegistry()
+    finding = QualityFinding("商家名稱無法辨識", blocking=False)
+    registry.register(
+        FakeParser(
+            "CTBC",
+            "v1",
+            raw if method == "rules" else invalid,
+            quality_findings=(finding,),
+        )
+    )
+    calls: list[str] = []
+    intake, _, persist = _make_intake(
+        registry=registry,
+        ocr_fallback=FakeOcrFallback(raw if method == "ocr" else None, calls),
+        llm_reference=FakeLlmReference(raw, calls),
+        llm_enabled=True,
+    )
+    await intake.process_one(AsyncMock(), _make_attachment(), ParseSummary(), None)
+    saved = persist.writes[-1].result
+    assert saved.parse_method == method
+    assert saved.parse_confidence == 1.0
+    assert saved.review_reasons == (finding.reason,)
+
+
+async def test_llm_bill_candidate_is_decided_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import Mock
+
+    from ccas.parser import candidate_gate, llm_reference, result
+    from ccas.parser.result_schema import BillParseResultSchema
+
+    decide = Mock(wraps=result.is_parse_result_acceptable)
+    for module in (candidate_gate, result, llm_reference, intake_module):
+        if hasattr(module, "is_parse_result_acceptable"):
+            monkeypatch.setattr(module, "is_parse_result_acceptable", decide)
+    adapter = llm_reference.BillLlmReference(lambda: "test", lambda: 1.0)
+    response = BillParseResultSchema(
+        bank_code="CTBC",
+        billing_month="2026-03",
+        total_amount=0,
+        due_date=date(2026, 4, 15),
+        transactions=[],
+    )
+    monkeypatch.setattr(
+        adapter, "_request", AsyncMock(return_value=response.model_dump_json())
+    )
+    registry = _ParserRegistry()
+    registry.register(
+        FakeParser("CTBC", "v1", replace(_make_parse_result(), billing_month=""))
+    )
+    intake, _, persist = _make_intake(
+        registry=registry,
+        ocr_fallback=FakeOcrFallback(None, []),
+        llm_reference=adapter,
+        llm_enabled=True,
+    )
+    await intake.process_one(AsyncMock(), _make_attachment(), ParseSummary(), None)
+    assert persist.writes[-1].result.parse_method == "llm"
+    assert [c.args[0].parse_method for c in decide.call_args_list] == ["rules", "llm"]

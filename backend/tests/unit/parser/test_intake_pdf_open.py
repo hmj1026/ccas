@@ -13,6 +13,7 @@ import pytest
 
 import ccas.parser.intake as intake_module
 from ccas.parser.base import BankParser
+from ccas.parser.candidate_gate import Accepted, Rejected
 from ccas.parser.pages import StatementPages
 from ccas.parser.result import ParseResult, StatementBalance
 
@@ -73,15 +74,15 @@ def test_real_open_failure_is_a_can_parse_false_for_each_candidate(
     caplog.set_level(logging.DEBUG, logger="ccas.parser.intake")
     candidates = [_NeverCalledParser("FUBON"), _NeverCalledParser("CTBC", "v2")]
 
-    success, result, error = intake_module._try_parse(
+    verdict = intake_module.parse_rules(
         candidates,
         tmp_path / "garbage.pdf",
         pdf_bytes=b"this is not a PDF",
     )
 
-    assert success is False
-    assert result is None
-    assert error == "FUBON/v1: can_parse=False; CTBC/v2: can_parse=False"
+    assert isinstance(verdict, Rejected)
+    assert verdict.candidate is None
+    assert verdict.reason == "FUBON/v1: can_parse=False; CTBC/v2: can_parse=False"
     open_failure_logs = [
         record
         for record in caplog.records
@@ -106,13 +107,10 @@ def test_close_failure_does_not_discard_successful_parse(
         raise RuntimeError("close failed")
 
     monkeypatch.setattr(intake_module, "open_statement_pages", close_fails_after_yield)
-    success, result, error = intake_module._try_parse(
-        [_SuccessfulParser(expected)], Path("bill.pdf")
-    )
+    verdict = intake_module.parse_rules([_SuccessfulParser(expected)], Path("bill.pdf"))
 
-    assert success is True
-    assert result == expected
-    assert error == ""
+    assert isinstance(verdict, Accepted)
+    assert verdict.candidate == expected
     assert any(
         record.levelno == logging.DEBUG
         and record.getMessage() == "無法關閉 PDF 頁面: pdf=bill.pdf"
@@ -142,7 +140,7 @@ def test_keyboard_interrupt_still_closes_statement_pages(
     monkeypatch.setattr(intake_module, "open_statement_pages", open_pages)
 
     with pytest.raises(KeyboardInterrupt):
-        intake_module._try_parse(
+        intake_module.parse_rules(
             [_InterruptingParser()],
             Path("bill.pdf"),
         )

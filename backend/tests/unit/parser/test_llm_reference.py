@@ -6,6 +6,7 @@ import logging
 from datetime import date
 from unittest.mock import AsyncMock
 
+from ccas.parser.candidate_gate import Accepted, Rejected, evaluate_candidate
 from ccas.parser.llm_reference import BillLlmReference
 from ccas.parser.result import ParseResult, TransactionItem
 
@@ -58,6 +59,9 @@ async def test_valid_llm_response_is_finalized_as_llm() -> None:
     )
 
     assert result is not None
+    verdict = evaluate_candidate(result, "llm")
+    assert isinstance(verdict, Accepted)
+    result = verdict.candidate
     assert result.parse_method == "llm"
     assert result.parse_confidence == 1.0
     assert result.needs_review is False
@@ -72,17 +76,17 @@ async def test_llm_response_with_amount_mismatch_is_rejected() -> None:
         bank_code="CTBC", source_text="sensitive bill", candidate=None
     )
 
-    assert result is None
+    assert result is not None
+    assert isinstance(evaluate_candidate(result, "llm"), Rejected)
 
 
 async def test_llm_response_below_global_confidence_gate_is_rejected() -> None:
     adapter = BillLlmReference(lambda: "sk-test", lambda: 1.0)
     adapter._request = AsyncMock(return_value=_payload(parse_confidence=0.83))  # type: ignore[method-assign]
 
-    assert (
-        await adapter.parse(bank_code="CTBC", source_text="bill", candidate=None)
-        is None
-    )
+    result = await adapter.parse(bank_code="CTBC", source_text="bill", candidate=None)
+    assert result is not None
+    assert isinstance(evaluate_candidate(result, "llm"), Rejected)
 
 
 async def test_missing_credential_does_not_send_request(caplog) -> None:

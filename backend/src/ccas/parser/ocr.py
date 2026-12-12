@@ -10,14 +10,13 @@ import functools
 import logging
 import re
 import shutil
-from dataclasses import replace
 from datetime import date
 
 from PIL import Image
 
 from ccas.parser.base import PdfInput
 from ccas.parser.pages import open_statement_pages
-from ccas.parser.result import ParseResult, finalize_parse_result
+from ccas.parser.result import ParseResult
 
 logger = logging.getLogger(__name__)
 
@@ -155,17 +154,13 @@ def parse_ocr_text(text: str, bank_code: str) -> ParseResult | None:
     if not billing_month and due_date is None and total_amount < 0:
         return None
 
-    result = ParseResult(
+    return ParseResult(
         bank_code=bank_code if bank_code.strip() else "",
         billing_month=billing_month,
         total_amount=total_amount,
         due_date=due_date or date.min,
         transactions=(),
     )
-    finalized = finalize_parse_result(result, method="ocr")
-    if finalized.parse_confidence >= 1.0 and not finalized.needs_review:
-        finalized = replace(finalized, parse_confidence=0.95)
-    return finalized
 
 
 def _first_match(
