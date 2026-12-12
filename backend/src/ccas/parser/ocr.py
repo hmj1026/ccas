@@ -10,6 +10,7 @@ import functools
 import logging
 import re
 import shutil
+from dataclasses import dataclass
 from datetime import date
 
 from PIL import Image
@@ -35,6 +36,49 @@ def is_ocr_available() -> bool:
             "安裝方式：apt-get install tesseract-ocr tesseract-ocr-chi-tra"
         )
     return available
+
+
+@dataclass(frozen=True, slots=True)
+class OcrBox:
+    """One recognised character and its horizontal extent in image pixels."""
+
+    char: str
+    x0: int
+    x1: int
+
+
+def extract_boxes_from_image(
+    image: Image.Image,
+    lang: str = "chi_tra",
+    *,
+    config: str = "--psm 7",
+) -> list[OcrBox]:
+    """Return tesseract's characters with their left and right pixel edges.
+
+    Returns an empty list when tesseract is unavailable or fails (logged), so
+    callers that use boxes only to check a reading can skip the check.
+    """
+    if not is_ocr_available():
+        return []
+    try:
+        import pytesseract
+
+        raw = pytesseract.image_to_boxes(image, lang=lang, config=config)
+    except Exception as exc:  # noqa: BLE001 -- OCR backends raise varied exceptions
+        logger.warning(
+            "OCR 字框辨識失敗: error_type=%s", type(exc).__name__, exc_info=True
+        )
+        return []
+    boxes: list[OcrBox] = []
+    for line in raw.splitlines():
+        fields = line.split(" ")
+        if len(fields) < 6:
+            continue
+        try:
+            boxes.append(OcrBox(fields[0], int(fields[1]), int(fields[3])))
+        except ValueError:
+            continue
+    return boxes
 
 
 def extract_text_from_image(

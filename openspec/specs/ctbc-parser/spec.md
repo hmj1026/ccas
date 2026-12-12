@@ -47,7 +47,31 @@ TBD - created by archiving change ctbc-parser-v1. Update Purpose after archive.
 
 ### Requirement: CTBC v1 parser 可提取交易明細
 
-系統 SHALL 從 CTBC 帳單 PDF 提取所有交易明細行。ROC 格式交易列若在入帳日期與金額間含有文字，該文字 SHALL 作為商戶名稱並優先於圖片 OCR；否則 SHALL 依交易列的垂直位置配對商戶圖片，tesseract 可用時透過 OCR 提取，找不到圖片或 tesseract 不可用時 fallback 為空字串。
+系統 SHALL 從 CTBC 帳單 PDF 提取所有交易明細行。ROC 格式交易列若在入帳日期與金額間含有文字，該文字 SHALL 作為商戶名稱並優先於圖片 OCR；否則 SHALL 依交易列的垂直位置配對商戶圖片，tesseract 可用時透過 OCR 提取，找不到圖片或 tesseract 不可用時 fallback 為空字串。商戶圖片為內嵌 1-bit image mask 時，OCR SHALL 讀取點陣圖本身（墨跡為深色、加 10 px 白邊），該讀法為空時改讀未加邊的點陣圖，仍為空時才讀該列頁面渲染的裁切；同一份帳單中位元組相同的點陣圖 SHALL 只辨識一次並得到相同文字。
+
+#### Scenario: 商戶圖片以內嵌點陣圖辨識
+- **WHEN** ROC 交易列配對到可解碼的內嵌點陣圖且 tesseract 可用
+- **THEN** OCR SHALL 讀取加白邊的點陣圖而非頁面渲染
+
+#### Scenario: 相同點陣圖的列得到相同商戶名稱
+- **WHEN** 同一份帳單有多列配對到位元組相同的點陣圖
+- **THEN** 該點陣圖 SHALL 只辨識一次，各列 `merchant` SHALL 相同
+
+#### Scenario: 點陣圖讀不到文字時退回頁面渲染
+- **WHEN** 加白邊與未加邊的點陣圖讀法皆為空
+- **THEN** 該列 SHALL 改用頁面渲染裁切的 OCR 結果，與未讀點陣圖時相同
+
+#### Scenario: 依點陣圖橫槓長度區分全形破折號與「一」
+- **WHEN** 點陣圖讀法含「一」，且點陣圖中孤立橫槓的數量與文字中橫槓類字元（`一`、`-`、`－`）數量相同
+- **THEN** 依序對應後，畫成短槓的「一」SHALL 改為 `－`（U+FF0D），畫成長槓者 SHALL 保留；前後皆為 ASCII 英數字的「一」SHALL 留給 hyphen 正規化
+
+#### Scenario: 依點陣圖墨跡塊刪除多讀的結尾英文字母
+- **WHEN** 點陣圖讀法以接在其他文字後的英文字母結尾，字框中的結尾字母與文字一一對應，且字框下與前一字右側（邊界落在空白欄）的墨跡塊數都恰好比字母數少一，且不合併 1 px 間隙時塊數仍相同
+- **THEN** 最後一個英文字母 SHALL 被刪除；任一條件不成立或該列文字來自頁面渲染時，文字 SHALL 保持不變
+
+#### Scenario: 橫槓幾何無法判定時保留原文
+- **WHEN** 橫槓黏到鄰近字形、長度不屬於任一已知字形，或數量與文字不符，或該列文字來自頁面渲染
+- **THEN** 商戶名稱 SHALL 不因橫槓規則改變
 
 #### Scenario: 成功提取交易明細
 - **WHEN** 解析一份含有 N 筆交易的 CTBC 帳單
