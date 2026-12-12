@@ -251,13 +251,35 @@ def billing_period(billing_month: str) -> tuple[int, int]:
     return int(year), int(month)
 
 
+@dataclass(frozen=True)
+class ExtractedTransactionRows:
+    rows: tuple[TransactionItem, ...]
+    skipped_foreign_txn_count: int = 0
+    unmatched_row_count: int = 0
+
+    @classmethod
+    def from_rows(
+        cls,
+        rows: Sequence[TransactionItem],
+        *,
+        skipped_foreign_txn_count: int = 0,
+        unmatched_row_count: int = 0,
+    ) -> ExtractedTransactionRows:
+        return cls(
+            tuple(rows),
+            skipped_foreign_txn_count=skipped_foreign_txn_count,
+            unmatched_row_count=unmatched_row_count,
+        )
+
+
+ExtractTransactions = Callable[[int, int, date | None], ExtractedTransactionRows]
+
+
 def parse_statement(
     bank_code: str,
     source: SummarySource,
     layout: SummaryLayout,
-    extract_transactions: Callable[
-        [int, int, date | None], tuple[Sequence[TransactionItem], int]
-    ],
+    extract_transactions: ExtractTransactions,
     *,
     pre_ocr: SummarySource | None = None,
     before_optional_fields: Callable[[SummaryContext], None] | None = None,
@@ -266,7 +288,7 @@ def parse_statement(
         source, layout, pre_ocr=pre_ocr, before_optional_fields=before_optional_fields
     )
     year, month = billing_period(summary.billing_month)
-    transactions, skipped = extract_transactions(year, month, summary.closing_date)
+    extracted = extract_transactions(year, month, summary.closing_date)
     return ParseResult(
         bank_code=bank_code,
         billing_month=summary.billing_month,
@@ -277,8 +299,9 @@ def parse_statement(
         closing_date=summary.closing_date,
         statement_balance=summary.statement_balance,
         foreign_balances=summary.foreign_balances,
-        transactions=tuple(transactions),
-        skipped_foreign_txn_count=skipped,
+        transactions=extracted.rows,
+        skipped_foreign_txn_count=extracted.skipped_foreign_txn_count,
+        unmatched_row_count=extracted.unmatched_row_count,
     )
 
 
@@ -286,7 +309,7 @@ class TableStatementParser(BankParser):
     summary_layout: SummaryLayout
     row_layout: RowLayout
     transaction_logger: logging.Logger
-    text_fallback: Callable[[StatementPages, int, int], Sequence[TransactionItem]]
+    text_fallback: Callable[[StatementPages, int, int], ExtractedTransactionRows]
 
     def __init_subclass__(cls) -> None:
         super().__init_subclass__()
@@ -302,11 +325,13 @@ class TableStatementParser(BankParser):
     def parse(self, pages: StatementPages) -> ParseResult:
         def transactions(
             year: int, month: int, _closing: date | None
-        ) -> tuple[Sequence[TransactionItem], int]:
+        ) -> ExtractedTransactionRows:
             rows = extract_transactions_table(
                 pages, year, month, self.row_layout, self.transaction_logger
             )
-            return rows or self.text_fallback(pages, year, month), 0
+            if rows:
+                return ExtractedTransactionRows.from_rows(rows)
+            return self.text_fallback(pages, year, month)
 
         return parse_statement(
             self.bank_code,

@@ -16,6 +16,7 @@ from ccas.parser.base import BankParser
 from ccas.parser.bill_summary import (
     RE_BILLING_MONTH,
     RE_ROC_BILLING_MONTH,
+    ExtractedTransactionRows,
     SummaryLayout,
     SummarySource,
     amount,
@@ -46,6 +47,10 @@ from ccas.parser.transaction_rows import (
     extract_legacy_text_transactions,
     extract_transactions_table,
     parse_integer_amount,
+)
+from ccas.parser.unmatched_transaction_rows import (
+    UnmatchedRowCounter,
+    UnmatchedRowPolicy,
 )
 
 if TYPE_CHECKING:
@@ -153,6 +158,28 @@ _RE_TAISHIN_INTEREST_ROW = re.compile(r"^循環信用利息\s+([\d,]+)\s*$")
 _RE_TAISHIN_SPLIT_CJK_SUFFIX = re.compile(r"^[\u4e00-\u9fff](?:$|[\s/])")
 _RE_TAISHIN_DATED_ROW_PREFIX = re.compile(
     r"^\d{2,3}/\d{1,2}/\d{1,2}\s+\d{2,3}/\d{1,2}/\d{1,2}(?:\s|$)"
+)
+
+
+def _taishin_real_row_recognized(line: str) -> bool:
+    return (
+        _RE_TAISHIN_TXN_REAL.match(line) is not None
+        or _RE_TAISHIN_INTEREST_ROW.match(line) is not None
+    )
+
+
+def _taishin_ignorable_transaction_line(line: str) -> bool:
+    return (
+        _RE_TAISHIN_CARD_LAST4.search(line) is not None
+        or _is_taishin_summary_line(line)
+        or _is_taishin_transaction_header_line(line)
+    )
+
+
+_TAISHIN_UNMATCHED_ROW_POLICY = UnmatchedRowPolicy(
+    date_led=_RE_TAISHIN_DATED_ROW_PREFIX,
+    row_recognized=_taishin_real_row_recognized,
+    ignorable_line=_taishin_ignorable_transaction_line,
 )
 _RE_TAISHIN_MONTHLY_STATEMENT_TITLE = re.compile(r"\d{2,4}年\d{1,2}月信用卡電子帳單")
 _RE_TAISHIN_STATEMENT_GREETING = re.compile(
@@ -313,9 +340,8 @@ class TaishinV1Parser(BankParser):
             self.bank_code,
             source,
             _SUMMARY_LAYOUT,
-            lambda year, month, closing: (
-                self._extract_transactions(pages, year, month, closing_date=closing),
-                0,
+            lambda year, month, closing: self._extract_transactions(
+                pages, year, month, closing_date=closing
             ),
         )
 
@@ -330,7 +356,7 @@ class TaishinV1Parser(BankParser):
         billing_month_num: int = 0,
         *,
         closing_date: date | None = None,
-    ) -> tuple[TransactionItem, ...]:
+    ) -> ExtractedTransactionRows:
         """Extract transaction items from all pages.
 
         Tries table extraction first, then text line parsing.
@@ -339,18 +365,20 @@ class TaishinV1Parser(BankParser):
             pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
         )
         if items:
-            return tuple(items)
+            return ExtractedTransactionRows.from_rows(items)
 
-        items = _extract_transactions_real(
+        items, unmatched = _extract_transactions_real(
             pages, billing_year, closing_date=closing_date
         )
         if items:
-            return tuple(items)
+            return ExtractedTransactionRows.from_rows(
+                items, unmatched_row_count=unmatched
+            )
 
         items = extract_legacy_text_transactions(
             pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
         )
-        return tuple(items)
+        return ExtractedTransactionRows.from_rows(items)
 
 
 # -- Real TAISHIN text extraction (ROC year, text-based layout) --
@@ -361,7 +389,7 @@ def _extract_transactions_real(
     billing_year: int,
     *,
     closing_date: date | None = None,
-) -> list[TransactionItem]:
+) -> tuple[list[TransactionItem], int]:
     """Extract transactions from real TAISHIN PDF text format.
 
     Processes each page line by line so we can track the currently-active
@@ -377,6 +405,7 @@ def _extract_transactions_real(
     """
     items: list[TransactionItem] = []
     seen_interest = False
+    counter = UnmatchedRowCounter(_TAISHIN_UNMATCHED_ROW_POLICY)
     for page_index, page in enumerate(pages):
         text = page.text() or ""
         current_card: str | None = None
@@ -388,10 +417,12 @@ def _extract_transactions_real(
             card_match = _RE_TAISHIN_CARD_LAST4.search(line)
             if card_match:
                 current_card = card_match.group(1)
+                counter.observe(line, matched_row=False, ignored=True)
                 continue
 
             interest_match = _RE_TAISHIN_INTEREST_ROW.match(line)
             if interest_match:
+                counter.observe(line, matched_row=True)
                 interest_amount = int(interest_match.group(1).replace(",", ""))
                 if interest_amount == 0:
                     continue
@@ -416,6 +447,7 @@ def _extract_transactions_real(
                 continue
 
             match = _RE_TAISHIN_TXN_REAL.match(line)
+            counter.observe(line, matched_row=match is not None)
             if match is None:
                 if _RE_TAISHIN_DATED_ROW_PREFIX.match(line) is not None:
                     logger.warning(
@@ -465,7 +497,7 @@ def _extract_transactions_real(
             )
             if item is not None:
                 items.append(item)
-    return items
+    return items, counter.count
 
 
 def _parse_taishin_real_transaction(

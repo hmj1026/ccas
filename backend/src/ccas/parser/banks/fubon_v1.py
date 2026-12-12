@@ -14,6 +14,7 @@ from datetime import date
 from ccas.parser.bill_summary import (
     RE_BILLING_MONTH,
     RE_ROC_BILLING_MONTH,
+    ExtractedTransactionRows,
     SummaryLayout,
     SummarySource,
     TableStatementParser,
@@ -41,6 +42,11 @@ from ccas.parser.transaction_rows import (
     RowLayout,
     TableRowColumns,
     extract_legacy_text_transactions,
+)
+from ccas.parser.unmatched_transaction_rows import (
+    UnmatchedRowCounter,
+    UnmatchedRowPolicy,
+    iter_statement_lines,
 )
 
 logger = logging.getLogger(__name__)
@@ -130,6 +136,14 @@ _RE_FUBON_TRANSACTION_LINE = re.compile(
     r"(?:TWD\s+)?"  # optional currency
     r"([+-]?[\d,]+)\s*$",  # signed amount
     re.MULTILINE,
+)
+_RE_FUBON_DATED_ROW_PREFIX = re.compile(r"^\d{2,3}/\d{1,2}/\d{1,2}\b")
+_FUBON_UNMATCHED_ROW_POLICY = UnmatchedRowPolicy(
+    date_led=_RE_FUBON_DATED_ROW_PREFIX,
+    row_recognized=lambda line: (
+        _RE_FUBON_TRANSACTION_LINE.match(line.strip()) is not None
+    ),
+    ignorable_line=lambda line: _RE_CARD_HEADER.search(line) is not None,
 )
 
 _ROW_LAYOUT = RowLayout(
@@ -295,7 +309,7 @@ def _extract_transactions_text(
     pages: Sequence[StatementPage],
     billing_year: int,
     billing_month_num: int = 0,
-) -> list[TransactionItem]:
+) -> ExtractedTransactionRows:
     """Extract transactions from text lines.
 
     Tries FUBON format (date merchant date [TWD] amount) first,
@@ -306,30 +320,39 @@ def _extract_transactions_text(
     """
     items: list[TransactionItem] = []
     current_card: str | None = None
-    for page_index, page in enumerate(pages, start=1):
-        text = page.text() or ""
-        for line_index, line in enumerate(text.splitlines(), start=1):
-            card_match = _RE_CARD_HEADER.search(line)
-            if card_match:
-                current_card = card_match.group(1)
-                continue
-            txn_match = _RE_FUBON_TRANSACTION_LINE.match(line.strip())
-            if txn_match:
-                item = _parse_fubon_text_transaction(
-                    txn_match,
-                    billing_year,
-                    billing_month_num,
-                    card_last4=current_card,
-                    page_index=page_index,
-                    line_index=line_index,
-                )
-                if item is not None:
-                    items.append(item)
+    counter = UnmatchedRowCounter(_FUBON_UNMATCHED_ROW_POLICY)
+    for line_ctx in iter_statement_lines(pages):
+        line = line_ctx.text
+        page_index = line_ctx.page_index + 1
+        line_index = line_ctx.line_index + 1
 
+        card_match = _RE_CARD_HEADER.search(line)
+        if card_match:
+            current_card = card_match.group(1)
+            counter.observe(line, matched_row=False, ignored=True)
+            continue
+        txn_match = _RE_FUBON_TRANSACTION_LINE.match(line.strip())
+        counter.observe(line, matched_row=txn_match is not None)
+        if txn_match:
+            item = _parse_fubon_text_transaction(
+                txn_match,
+                billing_year,
+                billing_month_num,
+                card_last4=current_card,
+                page_index=page_index,
+                line_index=line_index,
+            )
+            if item is not None:
+                items.append(item)
+
+    unmatched = counter.count
     if items:
-        return items
-    return extract_legacy_text_transactions(
-        pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
+        return ExtractedTransactionRows.from_rows(items, unmatched_row_count=unmatched)
+    return ExtractedTransactionRows.from_rows(
+        extract_legacy_text_transactions(
+            pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
+        ),
+        unmatched_row_count=unmatched,
     )
 
 

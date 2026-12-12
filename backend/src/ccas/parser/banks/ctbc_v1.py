@@ -21,6 +21,7 @@ from ccas.parser.banks.ctbc.ocr_postprocess import normalize_ocr_merchant
 from ccas.parser.base import BankParser
 from ccas.parser.bill_summary import (
     DueDateValue,
+    ExtractedTransactionRows,
     SummaryLayout,
     SummarySource,
     parse_statement,
@@ -49,6 +50,11 @@ from ccas.parser.transaction_rows import (
     RowLayout,
     TableRowColumns,
     extract_transactions_table,
+)
+from ccas.parser.unmatched_transaction_rows import (
+    UnmatchedRowCounter,
+    UnmatchedRowPolicy,
+    iter_statement_lines,
 )
 
 if TYPE_CHECKING:
@@ -113,6 +119,27 @@ _RE_TRANSACTION_LINE_ROC = re.compile(
 _RE_TWO_ROC_DATES_LINE = re.compile(
     r"^[ \t]*\d{3}/\d{2}/\d{2}[ \t]+\d{3}/\d{2}/\d{2}(?=$|[ \t])"
 )
+_CTBC_UNMATCHED_ROW_POLICY = UnmatchedRowPolicy(
+    date_led=_RE_TWO_ROC_DATES_LINE,
+    row_recognized=lambda line: _RE_TRANSACTION_LINE_ROC.search(line) is not None,
+)
+
+
+def _count_ctbc_unmatched_transaction_rows(pages: Sequence[StatementPage]) -> int:
+    counter = UnmatchedRowCounter(_CTBC_UNMATCHED_ROW_POLICY)
+    for line_ctx in iter_statement_lines(pages):
+        stripped = line_ctx.text.strip()
+        matched = _RE_TRANSACTION_LINE_ROC.search(stripped) is not None
+        counter.observe(line_ctx.text, matched_row=matched)
+        if _RE_TWO_ROC_DATES_LINE.match(stripped) and not matched:
+            logger.warning(
+                "CTBC ROC two-date line did not match transaction pattern: "
+                "page=%d line=%d",
+                line_ctx.page_index + 1,
+                line_ctx.line_index + 1,
+            )
+    return counter.count
+
 
 # Garbled font detection: PDFs with embedded/non-unicode fonts produce (cid:N) tokens
 _RE_CID = re.compile(r"\(cid:\d+\)")
@@ -320,10 +347,7 @@ class CtbcV1Parser(BankParser):
             self.bank_code,
             source,
             _SUMMARY_LAYOUT,
-            lambda year, month, closing: (
-                self._extract_transactions(pages, year, month),
-                0,
-            ),
+            lambda year, month, closing: self._extract_transactions(pages, year, month),
             pre_ocr=pre_ocr,
         )
         unreadable_merchant_count = sum(
@@ -373,7 +397,7 @@ class CtbcV1Parser(BankParser):
         pages: Sequence[StatementPage],
         billing_year: int,
         billing_month_num: int = 0,
-    ) -> tuple[TransactionItem, ...]:
+    ) -> ExtractedTransactionRows:
         """Extract transaction items from all pages.
 
         Tries table extraction first (labeled format), then
@@ -389,10 +413,10 @@ class CtbcV1Parser(BankParser):
             pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
         )
         if items:
-            return tuple(items)
+            return ExtractedTransactionRows.from_rows(items)
 
-        items = _extract_transactions_roc(pages)
-        return tuple(items)
+        items, unmatched = _extract_transactions_roc(pages)
+        return ExtractedTransactionRows.from_rows(items, unmatched_row_count=unmatched)
 
 
 # -- Labeled format helpers (synthetic test PDFs) --
@@ -861,7 +885,7 @@ def _ocr_description_cell(
 
 def _extract_transactions_roc(
     pages: Sequence[StatementPage],
-) -> list[TransactionItem]:
+) -> tuple[list[TransactionItem], int]:
     """Extract transactions from text lines in ROC date format.
 
     Pattern: 'YYY/MM/DD YYY/MM/DD [DESCRIPTION] AMOUNT [CARD4 [CURRENCY]]'.
@@ -869,6 +893,7 @@ def _extract_transactions_roc(
     tesseract is available and inline text is absent; otherwise falls back
     to inline text or a visible placeholder when none is available.
     """
+    unmatched = _count_ctbc_unmatched_transaction_rows(pages)
     items: list[TransactionItem] = []
     cell_ocr_available = is_ocr_available()
     for page_number, page in enumerate(pages, start=1):
@@ -876,17 +901,6 @@ def _extract_transactions_roc(
         merchant_images = _find_merchant_images(page)
         used_indices: set[int] = set()
         matches = list(_RE_TRANSACTION_LINE_ROC.finditer(text))
-        for line_number, line in enumerate(text.splitlines(), start=1):
-            if (
-                _RE_TWO_ROC_DATES_LINE.match(line)
-                and _RE_TRANSACTION_LINE_ROC.search(line) is None
-            ):
-                logger.warning(
-                    "CTBC ROC two-date line did not match transaction pattern: "
-                    "page=%d line=%d",
-                    page_number,
-                    line_number,
-                )
         needs_positions = bool(merchant_images) or any(
             cell_ocr_available and not (match.group("description") or "").strip()
             for match in matches
@@ -1025,7 +1039,7 @@ def _extract_transactions_roc(
                 unmatched_rows,
                 unused_images,
             )
-    return items
+    return items, unmatched
 
 
 def _parse_roc_transaction(

@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 from ccas.parser.bill_summary import (
     RE_BILLING_MONTH,
     RE_ROC_BILLING_MONTH,
+    ExtractedTransactionRows,
     SummaryLayout,
     TableStatementParser,
     amount,
@@ -47,6 +48,11 @@ from ccas.parser.transaction_rows import (
     RowLayout,
     TableRowColumns,
     extract_legacy_text_transactions,
+)
+from ccas.parser.unmatched_transaction_rows import (
+    UnmatchedRowCounter,
+    UnmatchedRowPolicy,
+    iter_statement_lines,
 )
 
 if TYPE_CHECKING:
@@ -336,6 +342,34 @@ _RE_SHORT_DATE_SPLIT_FOREIGN_FEE_LINE = re.compile(
     r"(?:[ \t]*([^\n]+?)[ \t]*)?$",
     re.MULTILINE,
 )
+_CATHAY_SHORT_DATE_ROW_PATTERNS = (
+    _RE_SHORT_DATE_PAYMENT_LINE,
+    _RE_SHORT_DATE_FOREIGN_FEE_LINE,
+    _RE_SHORT_DATE_NO_MERCHANT_LINE,
+    _RE_SHORT_DATE_FOREIGN_REFUND_LINE,
+    _RE_SHORT_DATE_TRANSACTION_LINE,
+    _RE_SHORT_DATE_INSTALLMENT_CURRENCY_LINE,
+    _RE_SHORT_DATE_INSTALLMENT_INTEREST_LINE,
+)
+
+
+def _cathay_short_date_row_match(line: str) -> re.Match[str] | None:
+    for pattern in _CATHAY_SHORT_DATE_ROW_PATTERNS:
+        match = pattern.match(line)
+        if match is not None:
+            return match
+    return None
+
+
+def _cathay_prepare_transaction_text(_page_index: int, raw: str) -> str:
+    text = _crop_transaction_section(raw)
+    return _RE_SHORT_DATE_SPLIT_FOREIGN_FEE_LINE.sub(_replace_split_foreign_fee, text)
+
+
+_CATHAY_UNMATCHED_ROW_POLICY = UnmatchedRowPolicy(
+    date_led=_RE_TRANSACTION_ROW_START,
+    row_recognized=lambda line: _cathay_short_date_row_match(line) is not None,
+)
 
 
 def _is_split_fee_merchant_tail(line: str) -> bool:
@@ -523,7 +557,7 @@ def _extract_transactions_text(
     pages: Sequence[StatementPage],
     billing_year: int,
     billing_month_num: int = 0,
-) -> list[TransactionItem]:
+) -> ExtractedTransactionRows:
     """Extract transactions from text lines.
 
     Explicit payment and foreign-fee descriptions use their own short row
@@ -535,52 +569,42 @@ def _extract_transactions_text(
     skip the simple-format fallback on later pages and silently drop rows.
     """
     items: list[TransactionItem] = []
-    # The two explicit row descriptions identify short payment and fee rows.
-    # Other short-date rows must retain the purchase layout's trailing currency
-    # columns, so a numeric merchant suffix cannot be mistaken for a fee/card.
-    for page_index, page in enumerate(pages, start=1):
-        raw_text = page.text() or ""
-        text = _crop_transaction_section(raw_text)
-        text = _RE_SHORT_DATE_SPLIT_FOREIGN_FEE_LINE.sub(
-            _replace_split_foreign_fee, text
+    counter = UnmatchedRowCounter(_CATHAY_UNMATCHED_ROW_POLICY)
+    for line_ctx in iter_statement_lines(
+        pages, page_text_transform=_cathay_prepare_transaction_text
+    ):
+        line = line_ctx.text
+        page_index = line_ctx.page_index + 1
+        line_index = line_ctx.line_index + 1
+        match = _cathay_short_date_row_match(line)
+        counter.observe(line, matched_row=match is not None)
+        if match is None:
+            if _RE_TRANSACTION_ROW_START.match(line):
+                logger.warning(
+                    "忽略無法辨識的交易列（頁次 %d，行次 %d）",
+                    page_index,
+                    line_index,
+                )
+            continue
+        item = _parse_short_date_text_transaction(
+            match, billing_year, billing_month_num
         )
-        for line_index, line in enumerate(text.splitlines(), start=1):
-            match = _RE_SHORT_DATE_PAYMENT_LINE.match(line)
-            if match is None:
-                match = _RE_SHORT_DATE_FOREIGN_FEE_LINE.match(line)
-            if match is None:
-                match = _RE_SHORT_DATE_NO_MERCHANT_LINE.match(line)
-            if match is None:
-                match = _RE_SHORT_DATE_FOREIGN_REFUND_LINE.match(line)
-            if match is None:
-                match = _RE_SHORT_DATE_TRANSACTION_LINE.match(line)
-            if match is None:
-                match = _RE_SHORT_DATE_INSTALLMENT_CURRENCY_LINE.match(line)
-            if match is None:
-                match = _RE_SHORT_DATE_INSTALLMENT_INTEREST_LINE.match(line)
-            if match is None:
-                if _RE_TRANSACTION_ROW_START.match(line):
-                    logger.warning(
-                        "忽略無法辨識的交易列（頁次 %d，行次 %d）",
-                        page_index,
-                        line_index,
-                    )
-                continue
-            item = _parse_short_date_text_transaction(
-                match, billing_year, billing_month_num
-            )
-            if item is not None:
-                items.append(item)
+        if item is not None:
+            items.append(item)
+    unmatched = counter.count
     if items:
-        return items
+        return ExtractedTransactionRows.from_rows(items, unmatched_row_count=unmatched)
 
-    return extract_legacy_text_transactions(
-        pages,
-        billing_year,
-        billing_month_num,
-        _ROW_LAYOUT,
-        logger,
-        text_transform=_crop_transaction_section,
+    return ExtractedTransactionRows.from_rows(
+        extract_legacy_text_transactions(
+            pages,
+            billing_year,
+            billing_month_num,
+            _ROW_LAYOUT,
+            logger,
+            text_transform=_crop_transaction_section,
+        ),
+        unmatched_row_count=unmatched,
     )
 
 

@@ -18,6 +18,9 @@ from ccas.parser.result import (
     finalize_parse_result,
     is_parse_result_acceptable,
 )
+from ccas.parser.unmatched_transaction_rows import (
+    quality_findings_for_unmatched_row_count,
+)
 from ccas.parser.zero_balance import ZeroBalanceStatement
 
 logger = logging.getLogger(__name__)
@@ -86,6 +89,10 @@ def evaluate_candidate(
     candidate = replace(raw, parse_method=method)
     if checks is not None:
         candidate = apply_quality_findings(candidate, checks(candidate))
+    candidate = apply_quality_findings(
+        candidate,
+        quality_findings_for_unmatched_row_count(candidate.unmatched_row_count),
+    )
     result = finalize_parse_result(candidate, method=method)
     # Generic OCR extracts only a summary, without supporting transaction rows.
     if (

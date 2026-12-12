@@ -18,6 +18,7 @@ from ccas.parser.base import BankParser, ParseError
 from ccas.parser.bill_summary import (
     RE_BILLING_MONTH,
     RE_ROC_BILLING_MONTH,
+    ExtractedTransactionRows,
     SummaryContext,
     SummaryLayout,
     SummarySource,
@@ -50,6 +51,10 @@ from ccas.parser.transaction_rows import (
     TableRowColumns,
     extract_legacy_text_transactions,
     extract_transactions_table,
+)
+from ccas.parser.unmatched_transaction_rows import (
+    UnmatchedRowPolicy,
+    count_unmatched_date_led_lines,
 )
 from ccas.parser.zero_balance import (
     ZeroBalanceEvidence,
@@ -152,6 +157,15 @@ _RE_ESUN_FOREIGN_TXN_LINE = re.compile(
     rf".+?\s+({_FOREIGN_CURRENCIES})"
     r"\s+-?[\d,]+(?:\.\d+)?(?:\s+[A-Z])?\s*$",
     re.MULTILINE,
+)
+_RE_ESUN_DATE_LED_LINE = re.compile(r"^\d{1,2}/\d{1,2}(?:\s+\d{1,2}/\d{1,2})?\b")
+_ESUN_UNMATCHED_ROW_POLICY = UnmatchedRowPolicy(
+    date_led=_RE_ESUN_DATE_LED_LINE,
+    row_recognized=lambda line: (
+        _RE_ESUN_TXN_LINE.match(line) is not None
+        or _RE_ESUN_TXN_SINGLE_DATE.match(line) is not None
+        or _RE_ESUN_FOREIGN_TXN_LINE.match(line) is not None
+    ),
 )
 
 # Text line-based transactions:
@@ -330,12 +344,15 @@ def _count_foreign_txn_lines(pages: Sequence[StatementPage]) -> int:
 
 def _extract_all_transactions(
     pages: StatementPages, billing_year: int, billing_month_num: int
-) -> tuple[list[TransactionItem], int]:
+) -> ExtractedTransactionRows:
     transactions = extract_transactions_table(
         pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
     )
     if transactions:
-        return transactions, _count_foreign_txn_lines(pages)
+        return ExtractedTransactionRows.from_rows(
+            transactions,
+            skipped_foreign_txn_count=_count_foreign_txn_lines(pages),
+        )
     return _extract_transactions_text(pages, billing_year, billing_month_num)
 
 
@@ -405,7 +422,7 @@ class EsunV1Parser(BankParser):
 
     def parse(self, pages: StatementPages) -> ParseResult:
         source = SummarySource.from_pages(pages)
-        extracted: tuple[list[TransactionItem], int] | None = None
+        extracted: ExtractedTransactionRows | None = None
 
         def check_zero_balance(ctx: SummaryContext) -> None:
             if ctx.total_amount != 0:
@@ -417,8 +434,8 @@ class EsunV1Parser(BankParser):
             _enforce_esun_zero_balance(
                 total_amount=ctx.total_amount,
                 full_text=ctx.statement.full_text,
-                transactions=extracted[0],
-                foreign_txn_count=extracted[1],
+                transactions=extracted.rows,
+                foreign_txn_count=extracted.skipped_foreign_txn_count,
             )
 
         try:
@@ -441,14 +458,14 @@ class EsunV1Parser(BankParser):
             if billing_month is None or total_amount != 0:
                 raise
             billing_year, billing_month_num = billing_period(billing_month)
-            transactions, foreign_txn_count = _extract_all_transactions(
+            extracted_rows = _extract_all_transactions(
                 pages, billing_year, billing_month_num
             )
             _enforce_esun_zero_balance(
                 total_amount=total_amount,
                 full_text=source.full_text,
-                transactions=transactions,
-                foreign_txn_count=foreign_txn_count,
+                transactions=extracted_rows.rows,
+                foreign_txn_count=extracted_rows.skipped_foreign_txn_count,
             )
             raise
 
@@ -467,7 +484,7 @@ def _extract_transactions_text(
     pages: Sequence[StatementPage],
     billing_year: int,
     billing_month_num: int = 0,
-) -> tuple[list[TransactionItem], int]:
+) -> ExtractedTransactionRows:
     """Extract transactions from text lines and count skipped foreign rows.
 
     Tries the real ESUN MM/DD + TWD format first, then falls back to the
@@ -504,17 +521,23 @@ def _extract_transactions_text(
     for currency, count in skipped_foreign_counts.items():
         logger.warning("略過外幣 (%s) 交易明細區塊，共 %d 筆", currency, count)
     foreign_txn_count = sum(skipped_foreign_counts.values())
+    unmatched = count_unmatched_date_led_lines(pages, _ESUN_UNMATCHED_ROW_POLICY)
     if items:
-        return items, foreign_txn_count
+        return ExtractedTransactionRows.from_rows(
+            items,
+            skipped_foreign_txn_count=foreign_txn_count,
+            unmatched_row_count=unmatched,
+        )
 
     # Legacy text fallback. Full format across all pages first; the simple-format
     # guard must sit OUTSIDE the page loop so a multi-page bill does not skip the
     # fallback on later pages once an earlier page matched full format.
-    return (
+    return ExtractedTransactionRows.from_rows(
         extract_legacy_text_transactions(
             pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
         ),
-        foreign_txn_count,
+        skipped_foreign_txn_count=foreign_txn_count,
+        unmatched_row_count=unmatched,
     )
 
 
