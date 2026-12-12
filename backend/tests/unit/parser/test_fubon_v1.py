@@ -30,7 +30,6 @@ from .conftest import (
     make_mock_page,
     make_statement_pages,
     parse_fixture_result,
-    parse_fixture_summary,
     parse_fixture_transactions,
 )
 
@@ -84,25 +83,25 @@ class TestExtractSummary:
         parser = _make_parser()
         page = make_mock_page(FUBON_FIRST_PAGE_TEXT)
 
-        billing_month, total_amount, due_date = parse_fixture_summary(parser, [page])
+        result = parse_fixture_result(parser, [page])
 
-        assert billing_month == FUBON_EXPECTED_BILLING_MONTH
-        assert total_amount == FUBON_EXPECTED_TOTAL_AMOUNT
-        assert due_date == FUBON_EXPECTED_DUE_DATE
+        assert result.billing_month == FUBON_EXPECTED_BILLING_MONTH
+        assert result.total_amount == FUBON_EXPECTED_TOTAL_AMOUNT
+        assert result.due_date == FUBON_EXPECTED_DUE_DATE
 
     def test_raises_on_missing_due_date(self):
         parser = _make_parser()
         page = make_mock_page(FUBON_SUMMARY_MISSING_DUE_DATE_TEXT)
 
         with pytest.raises(ParseError, match="繳費截止日"):
-            parse_fixture_summary(parser, [page])
+            parse_fixture_result(parser, [page])
 
     def test_raises_on_missing_total_amount(self):
         parser = _make_parser()
         page = make_mock_page(FUBON_SUMMARY_MISSING_TOTAL_TEXT)
 
         with pytest.raises(ParseError, match="應繳總額"):
-            parse_fixture_summary(parser, [page])
+            parse_fixture_result(parser, [page])
 
     def test_raises_on_missing_billing_month(self):
         parser = _make_parser()
@@ -112,7 +111,7 @@ class TestExtractSummary:
         page = make_mock_page(text)
 
         with pytest.raises(ParseError, match="帳單月份"):
-            parse_fixture_summary(parser, [page])
+            parse_fixture_result(parser, [page])
 
     def test_extracts_roc_billing_month_and_due_date(self):
         parser = _make_parser()
@@ -124,11 +123,11 @@ class TestExtractSummary:
         )
         page = make_mock_page(text)
 
-        billing_month, total_amount, due_date = parse_fixture_summary(parser, [page])
+        result = parse_fixture_result(parser, [page])
 
-        assert billing_month == "2026-03"
-        assert total_amount == 9200
-        assert due_date == date(2026, 4, 15)
+        assert result.billing_month == "2026-03"
+        assert result.total_amount == 9200
+        assert result.due_date == date(2026, 4, 15)
 
     def test_extracts_real_pdf_summary(self):
         """Real FUBON PDF: tabular billing month, 繳款截止日 header, 元 suffix."""
@@ -136,13 +135,11 @@ class TestExtractSummary:
         page1 = make_mock_page(FUBON_REAL_PAGE1_TEXT)
         page2 = make_mock_page(FUBON_REAL_PAGE2_TEXT)
 
-        billing_month, total_amount, due_date = parse_fixture_summary(
-            parser, [page1, page2]
-        )
+        result = parse_fixture_result(parser, [page1, page2])
 
-        assert billing_month == EXPECTED_FUBON_REAL_BILLING_MONTH
-        assert total_amount == EXPECTED_FUBON_REAL_TOTAL_AMOUNT
-        assert due_date == EXPECTED_FUBON_REAL_DUE_DATE
+        assert result.billing_month == EXPECTED_FUBON_REAL_BILLING_MONTH
+        assert result.total_amount == EXPECTED_FUBON_REAL_TOTAL_AMOUNT
+        assert result.due_date == EXPECTED_FUBON_REAL_DUE_DATE
 
     def test_extracts_due_date_from_payment_deadline_label(self):
         """繳款期限 (without colon) should be recognized."""
@@ -155,8 +152,8 @@ class TestExtractSummary:
         )
         page = make_mock_page(text)
 
-        _, _, due_date = parse_fixture_summary(parser, [page])
-        assert due_date == date(2026, 4, 24)
+        result = parse_fixture_result(parser, [page])
+        assert result.due_date == date(2026, 4, 24)
 
     def test_extracts_due_date_from_payment_deadline_with_colon(self):
         """繳款期限：(with colon) should be recognized."""
@@ -169,8 +166,8 @@ class TestExtractSummary:
         )
         page = make_mock_page(text)
 
-        _, _, due_date = parse_fixture_summary(parser, [page])
-        assert due_date == date(2026, 4, 24)
+        result = parse_fixture_result(parser, [page])
+        assert result.due_date == date(2026, 4, 24)
 
     def test_extracts_due_date_no_colon_after_label(self):
         """繳款截止日 without colon should still match."""
@@ -183,8 +180,8 @@ class TestExtractSummary:
         )
         page = make_mock_page(text)
 
-        _, _, due_date = parse_fixture_summary(parser, [page])
-        assert due_date == date(2026, 4, 24)
+        result = parse_fixture_result(parser, [page])
+        assert result.due_date == date(2026, 4, 24)
 
     def test_extracts_total_with_yuan_suffix(self):
         """本期應繳總額 11,274元 (no NT$, with 元)."""
@@ -197,8 +194,8 @@ class TestExtractSummary:
         )
         page = make_mock_page(text)
 
-        _, total_amount, _ = parse_fixture_summary(parser, [page])
-        assert total_amount == 11274
+        result = parse_fixture_result(parser, [page])
+        assert result.total_amount == 11274
 
     def test_total_amount_prefers_current_period_over_previous(self):
         """「前期應繳總額」 appearing first must not be mistaken for the total.
@@ -216,8 +213,8 @@ class TestExtractSummary:
         )
         page = make_mock_page(text)
 
-        _, total_amount, _ = parse_fixture_summary(parser, [page])
-        assert total_amount == 11274
+        result = parse_fixture_result(parser, [page])
+        assert result.total_amount == 11274
 
     def test_total_amount_falls_back_to_generic_label(self):
         """Bills with only 應繳總額 (no 本期 prefix) still resolve via fallback."""
@@ -230,8 +227,8 @@ class TestExtractSummary:
         )
         page = make_mock_page(text)
 
-        _, total_amount, _ = parse_fixture_summary(parser, [page])
-        assert total_amount == 8560
+        result = parse_fixture_result(parser, [page])
+        assert result.total_amount == 8560
 
     def test_total_amount_three_char_suffix(self):
         """本期應繳總金額 (3-char 總金額 suffix) must be recognized."""
@@ -244,8 +241,8 @@ class TestExtractSummary:
         )
         page = make_mock_page(text)
 
-        _, total_amount, _ = parse_fixture_summary(parser, [page])
-        assert total_amount == 26920
+        result = parse_fixture_result(parser, [page])
+        assert result.total_amount == 26920
 
     def test_total_amount_fallback_skips_previous_period(self):
         """Fallback label must skip 前期應繳總額 and pick the bare 應繳總額.
@@ -263,8 +260,8 @@ class TestExtractSummary:
         )
         page = make_mock_page(text)
 
-        _, total_amount, _ = parse_fixture_summary(parser, [page])
-        assert total_amount == 11274
+        result = parse_fixture_result(parser, [page])
+        assert result.total_amount == 11274
 
     def test_extracts_tabular_billing_month(self):
         """帳單年月 header + ROC short format 115/04 on data row."""
@@ -278,8 +275,8 @@ class TestExtractSummary:
         )
         page = make_mock_page(text)
 
-        billing_month, _, _ = parse_fixture_summary(parser, [page])
-        assert billing_month == "2026-04"
+        result = parse_fixture_result(parser, [page])
+        assert result.billing_month == "2026-04"
 
     def test_tabular_billing_month_not_confused_by_disclaimer(self):
         """Page 2 disclaimer '115年02月' must not override tabular billing month."""
@@ -295,8 +292,8 @@ class TestExtractSummary:
         page1 = make_mock_page(page1_text)
         page2 = make_mock_page(page2_text)
 
-        billing_month, _, _ = parse_fixture_summary(parser, [page1, page2])
-        assert billing_month == "2026-04"
+        result = parse_fixture_result(parser, [page1, page2])
+        assert result.billing_month == "2026-04"
 
     def test_tabular_billing_month_overrides_prior_gregorian_notice(self):
         parser = _make_parser()
@@ -345,9 +342,9 @@ class TestExtractSummary:
         )
         page2 = make_mock_page("帳單年月 信用額度\n115/11 200,000\n")
 
-        billing_month, _, _ = parse_fixture_summary(parser, [page1, page2])
+        result = parse_fixture_result(parser, [page1, page2])
 
-        assert billing_month == "2026-11"
+        assert result.billing_month == "2026-11"
 
 
 # -- _extract_transactions tests --

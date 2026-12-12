@@ -244,3 +244,24 @@ def test_ctbc_page_one_due_date_fallback_sets_estimated_through_shared_flow() ->
     )
     assert payment_slip_summary.due_date == date(2026, 3, 28)
     assert payment_slip_summary.due_date_estimated is False
+
+
+@pytest.mark.parametrize(
+    "missing", ["summary_layout", "row_layout", "transaction_logger", "text_fallback"]
+)
+def test_table_statement_parser_requires_layout_at_definition(missing: str) -> None:
+    from ccas.parser.banks.cathay_v1 import CathayV1Parser
+    from ccas.parser.bill_summary import TableStatementParser
+
+    declarations = {
+        name: vars(CathayV1Parser)[name]
+        for name in (
+            "summary_layout",
+            "row_layout",
+            "transaction_logger",
+            "text_fallback",
+        )
+        if name != missing
+    }
+    with pytest.raises(TypeError, match=missing):
+        type("IncompleteParser", (TableStatementParser,), declarations)

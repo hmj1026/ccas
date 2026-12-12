@@ -56,27 +56,6 @@ def parse_fixture_result(
     )
 
 
-def parse_fixture_summary(
-    parser: BankParser, pages: Sequence[StatementPage]
-) -> tuple[str, int, date]:
-    """Read summary fields from the public parse result for summary-focused tests."""
-    result = parse_fixture_result(parser, pages)
-    return result.billing_month, result.total_amount, result.due_date
-
-
-def parse_ctbc_fixture_summary(
-    parser: BankParser, pages: Sequence[StatementPage]
-) -> tuple[str, int, date, bool]:
-    """Read CTBC's estimated-date flag from the public parse result."""
-    result = parse_fixture_result(parser, pages)
-    return (
-        result.billing_month,
-        result.total_amount,
-        result.due_date,
-        result.due_date_estimated,
-    )
-
-
 def parse_fixture_transactions(
     parser: BankParser,
     pages: Sequence[StatementPage],
