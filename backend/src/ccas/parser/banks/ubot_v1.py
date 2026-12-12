@@ -52,9 +52,9 @@ from ccas.parser.transaction_rows import (
     parse_integer_amount,
 )
 from ccas.parser.unmatched_transaction_rows import (
-    UnmatchedRowCounter,
+    ConsumedStatementLines,
     UnmatchedRowPolicy,
-    iter_statement_lines,
+    count_unmatched_transaction_lines,
 )
 from ccas.parser.zero_balance import (
     ZeroBalanceEvidence,
@@ -144,8 +144,7 @@ _RE_UBOT_DATED_ROW_PREFIX = re.compile(
 )
 _UBOT_UNMATCHED_ROW_POLICY = UnmatchedRowPolicy(
     date_led=_RE_UBOT_DATED_ROW_PREFIX,
-    row_recognized=lambda line: _RE_UBOT_TXN_REAL.match(line) is not None,
-    ignorable_line=lambda line: _RE_UBOT_CARD_HEADER.search(line) is not None,
+    ignorable_line=lambda line: _RE_UBOT_CARD_HEADER.match(line) is not None,
 )
 
 # -- Transaction patterns --
@@ -440,10 +439,11 @@ class UbotV1Parser(BankParser):
                 items, unmatched_row_count=unmatched
             )
 
-        items = extract_legacy_text_transactions(
-            pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
+        return ExtractedTransactionRows.from_rows(
+            extract_legacy_text_transactions(
+                pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
+            )
         )
-        return ExtractedTransactionRows.from_rows(items)
 
 
 # -- Real UBOT text extraction (unlabeled grid layout) --
@@ -463,28 +463,34 @@ def _extract_transactions_real(
     negative amounts.
     """
     items: list[TransactionItem] = []
-    counter = UnmatchedRowCounter(_UBOT_UNMATCHED_ROW_POLICY)
-    current_card: str | None = None
-    for line_ctx in iter_statement_lines(pages):
-        line = line_ctx.text.rstrip()
+    consumed = ConsumedStatementLines()
+    for page_index, page in enumerate(pages):
+        text = page.text() or ""
+        current_card: str | None = None
+        for line_index, raw_line in enumerate(text.split("\n")):
+            line = raw_line.rstrip()
+            if not line:
+                continue
 
-        card_match = _RE_UBOT_CARD_HEADER.search(line)
-        if card_match:
-            current_card = card_match.group(1)
-            counter.observe(line, matched_row=False, ignored=True)
-            continue
+            card_match = _RE_UBOT_CARD_HEADER.match(line)
+            if card_match:
+                current_card = card_match.group(1)
+                continue
 
-        match = _RE_UBOT_TXN_REAL.match(line)
-        counter.observe(line, matched_row=match is not None)
-        if match is None:
-            continue
+            match = _RE_UBOT_TXN_REAL.match(line)
+            if match is None:
+                continue
+            consumed.consume(page_index, line_index)
 
-        item = _parse_ubot_real_transaction(
-            match, billing_year, billing_month_num, current_card
-        )
-        if item is not None:
-            items.append(item)
-    return items, counter.count
+            item = _parse_ubot_real_transaction(
+                match, billing_year, billing_month_num, current_card
+            )
+            if item is not None:
+                items.append(item)
+    unmatched = count_unmatched_transaction_lines(
+        pages, _UBOT_UNMATCHED_ROW_POLICY, consumed
+    )
+    return items, unmatched
 
 
 def _parse_ubot_real_transaction(

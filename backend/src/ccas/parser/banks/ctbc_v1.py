@@ -52,9 +52,10 @@ from ccas.parser.transaction_rows import (
     extract_transactions_table,
 )
 from ccas.parser.unmatched_transaction_rows import (
-    UnmatchedRowCounter,
+    ConsumedStatementLines,
     UnmatchedRowPolicy,
-    iter_statement_lines,
+    count_unmatched_transaction_lines,
+    iter_statement_page_lines,
 )
 
 if TYPE_CHECKING:
@@ -121,24 +122,7 @@ _RE_TWO_ROC_DATES_LINE = re.compile(
 )
 _CTBC_UNMATCHED_ROW_POLICY = UnmatchedRowPolicy(
     date_led=_RE_TWO_ROC_DATES_LINE,
-    row_recognized=lambda line: _RE_TRANSACTION_LINE_ROC.search(line) is not None,
 )
-
-
-def _count_ctbc_unmatched_transaction_rows(pages: Sequence[StatementPage]) -> int:
-    counter = UnmatchedRowCounter(_CTBC_UNMATCHED_ROW_POLICY)
-    for line_ctx in iter_statement_lines(pages):
-        stripped = line_ctx.text.strip()
-        matched = _RE_TRANSACTION_LINE_ROC.search(stripped) is not None
-        counter.observe(line_ctx.text, matched_row=matched)
-        if _RE_TWO_ROC_DATES_LINE.match(stripped) and not matched:
-            logger.warning(
-                "CTBC ROC two-date line did not match transaction pattern: "
-                "page=%d line=%d",
-                line_ctx.page_index + 1,
-                line_ctx.line_index + 1,
-            )
-    return counter.count
 
 
 # Garbled font detection: PDFs with embedded/non-unicode fonts produce (cid:N) tokens
@@ -893,10 +877,11 @@ def _extract_transactions_roc(
     tesseract is available and inline text is absent; otherwise falls back
     to inline text or a visible placeholder when none is available.
     """
-    unmatched = _count_ctbc_unmatched_transaction_rows(pages)
+    consumed = ConsumedStatementLines()
     items: list[TransactionItem] = []
     cell_ocr_available = is_ocr_available()
     for page_number, page in enumerate(pages, start=1):
+        page_index = page_number - 1
         text = page.text() or ""
         merchant_images = _find_merchant_images(page)
         used_indices: set[int] = set()
@@ -950,6 +935,7 @@ def _extract_transactions_roc(
         page_image: Image.Image | None = None
         unmatched_rows = 0
         for index, match in enumerate(matches):
+            consumed.consume_text_span(page_index, text, *match.span())
             transaction_position = (
                 transaction_positions[index]
                 if index < len(transaction_positions)
@@ -1038,6 +1024,20 @@ def _extract_transactions_roc(
                 page_number,
                 unmatched_rows,
                 unused_images,
+            )
+    unmatched = count_unmatched_transaction_lines(
+        pages, _CTBC_UNMATCHED_ROW_POLICY, consumed
+    )
+    for line_ctx in iter_statement_page_lines(pages):
+        stripped = line_ctx.stripped
+        if consumed.is_consumed(line_ctx.page_index, line_ctx.line_index):
+            continue
+        if _RE_TWO_ROC_DATES_LINE.match(stripped):
+            logger.warning(
+                "CTBC ROC two-date line did not match transaction pattern: "
+                "page=%d line=%d",
+                line_ctx.page_index + 1,
+                line_ctx.line_index + 1,
             )
     return items, unmatched
 

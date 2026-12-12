@@ -51,9 +51,9 @@ from ccas.parser.transaction_rows import (
     parse_integer_amount,
 )
 from ccas.parser.unmatched_transaction_rows import (
-    UnmatchedRowCounter,
+    ConsumedStatementLines,
     UnmatchedRowPolicy,
-    iter_statement_lines,
+    count_unmatched_transaction_lines,
 )
 from ccas.parser.zero_balance import (
     ZeroBalanceEvidence,
@@ -178,7 +178,6 @@ _TWD_SECTION_LABEL = "臺幣"
 _RE_DATED_ROW_PREFIX = re.compile(r"^\d{1,2}/\d{1,2}\s+\d{1,2}/\d{1,2}\b")
 _SINOPAC_UNMATCHED_ROW_POLICY = UnmatchedRowPolicy(
     date_led=_RE_DATED_ROW_PREFIX,
-    row_recognized=lambda line: _RE_SINOPAC_REAL_TXN.match(line) is not None,
     ignorable_line=lambda line: (
         line in _FOREIGN_CURRENCY_LABELS
         or line == _TWD_SECTION_LABEL
@@ -398,7 +397,7 @@ def _extract_transactions_text(
     # Tier 1: real-PDF MM/DD format (covers all production SINOPAC bills).
     foreign_currency: str | None = None
     foreign_skipped = 0
-    counter = UnmatchedRowCounter(_SINOPAC_UNMATCHED_ROW_POLICY)
+    consumed = ConsumedStatementLines()
 
     def _flush_foreign_warning() -> None:
         nonlocal foreign_currency, foreign_skipped, skipped_foreign_total
@@ -412,38 +411,42 @@ def _extract_transactions_text(
         foreign_currency = None
         foreign_skipped = 0
 
-    last_page_index: int | None = None
-    for line_ctx in iter_statement_lines(pages):
-        if last_page_index is not None and line_ctx.page_index != last_page_index:
-            _flush_foreign_warning()
-        last_page_index = line_ctx.page_index
-        line = line_ctx.text
-        stripped = line.strip()
-        if stripped in _FOREIGN_CURRENCY_LABELS:
-            _flush_foreign_warning()
-            foreign_currency = stripped
-            counter.observe(line, matched_row=False, ignored=True)
-            continue
-        if stripped == _TWD_SECTION_LABEL or _FOREIGN_SECTION_END_MARKER in stripped:
-            _flush_foreign_warning()
-            counter.observe(line, matched_row=False, ignored=True)
-            continue
-        if foreign_currency is not None:
-            if _RE_DATED_ROW_PREFIX.match(stripped):
-                foreign_skipped += 1
-                counter.observe(line, matched_row=False, ignored=True)
-            continue
+    for page_index, page in enumerate(pages):
+        text = page.text() or ""
+        for line_index, line in enumerate(text.splitlines()):
+            stripped = line.strip()
+            if stripped in _FOREIGN_CURRENCY_LABELS:
+                _flush_foreign_warning()
+                foreign_currency = stripped
+                continue
+            if (
+                stripped == _TWD_SECTION_LABEL
+                or _FOREIGN_SECTION_END_MARKER in stripped
+            ):
+                _flush_foreign_warning()
+                continue
+            if foreign_currency is not None:
+                if _RE_DATED_ROW_PREFIX.match(stripped):
+                    foreign_skipped += 1
+                    consumed.consume(page_index, line_index)
+                continue
 
-        match = _RE_SINOPAC_REAL_TXN.match(line)
-        counter.observe(line, matched_row=match is not None)
-        if match is not None:
-            item = _parse_real_text_transaction(match, billing_year, billing_month_num)
-            if item is not None:
-                items.append(item)
+            match = _RE_SINOPAC_REAL_TXN.match(line)
+            if match is not None:
+                consumed.consume(page_index, line_index)
+                item = _parse_real_text_transaction(
+                    match, billing_year, billing_month_num
+                )
+                if item is not None:
+                    items.append(item)
+        _flush_foreign_warning()
 
-    _flush_foreign_warning()
-
-    unmatched = counter.count
+    unmatched = count_unmatched_transaction_lines(
+        pages,
+        _SINOPAC_UNMATCHED_ROW_POLICY,
+        consumed,
+        line_splitter=lambda text: text.splitlines(),
+    )
     if items:
         return ExtractedTransactionRows.from_rows(
             items,

@@ -133,7 +133,7 @@ class ParseResult:
     statement_balance: StatementBalance | None = None
     foreign_balances: tuple[ForeignCurrencyBalance, ...] = ()
     skipped_foreign_txn_count: int = 0
-    unmatched_row_count: int = 0
+    unmatched_row_count: int | None = None
 
 
 @dataclass(frozen=True)

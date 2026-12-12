@@ -53,8 +53,10 @@ from ccas.parser.transaction_rows import (
     extract_transactions_table,
 )
 from ccas.parser.unmatched_transaction_rows import (
+    ConsumedStatementLines,
+    StatementLine,
     UnmatchedRowPolicy,
-    count_unmatched_date_led_lines,
+    count_unmatched_transaction_lines,
 )
 from ccas.parser.zero_balance import (
     ZeroBalanceEvidence,
@@ -159,14 +161,47 @@ _RE_ESUN_FOREIGN_TXN_LINE = re.compile(
     re.MULTILINE,
 )
 _RE_ESUN_DATE_LED_LINE = re.compile(r"^\d{1,2}/\d{1,2}(?:\s+\d{1,2}/\d{1,2})?\b")
+_ESUN_TXN_SECTION_START_MARKERS = ("消費明細", "帳單明細", "消費日")
+_ESUN_TXN_SECTION_END_MARKERS = (
+    "本期消費",
+    "繳款資訊",
+    "貼心提醒",
+    "玉山銀行客服",
+    "本期應繳",
+)
+
 _ESUN_UNMATCHED_ROW_POLICY = UnmatchedRowPolicy(
     date_led=_RE_ESUN_DATE_LED_LINE,
-    row_recognized=lambda line: (
-        _RE_ESUN_TXN_LINE.match(line) is not None
-        or _RE_ESUN_TXN_SINGLE_DATE.match(line) is not None
-        or _RE_ESUN_FOREIGN_TXN_LINE.match(line) is not None
-    ),
 )
+
+
+def _esun_transaction_section_bounds(text: str) -> tuple[int, int]:
+    """Character bounds of the transaction detail block within one page."""
+    start = 0
+    for marker in _ESUN_TXN_SECTION_START_MARKERS:
+        idx = text.find(marker)
+        if idx != -1:
+            start = max(start, idx)
+    if start == 0:
+        date_match = _RE_ESUN_DATE_LED_LINE.search(text)
+        if date_match is not None:
+            start = date_match.start()
+    end = len(text)
+    for marker in _ESUN_TXN_SECTION_END_MARKERS:
+        idx = text.find(marker, start)
+        if idx != -1 and idx < end:
+            end = idx
+    return start, end
+
+
+def _line_char_bounds(text: str, line_index: int) -> tuple[int, int]:
+    offset = 0
+    for index, line in enumerate(text.split("\n")):
+        if index == line_index:
+            return offset, offset + len(line)
+        offset += len(line) + 1
+    return len(text), len(text)
+
 
 # Text line-based transactions:
 # YYYY/MM/DD  YYYY/MM/DD  MERCHANT  AMOUNT
@@ -492,11 +527,23 @@ def _extract_transactions_text(
     """
     items: list[TransactionItem] = []
     skipped_foreign_counts: dict[str, int] = {}
-    for page in pages:
-        text = page.text() or ""
+    consumed = ConsumedStatementLines()
+    page_texts = [page.text() or "" for page in pages]
+    section_bounds = [_esun_transaction_section_bounds(text) for text in page_texts]
+
+    def _esun_line_in_section(line_ctx: StatementLine) -> bool:
+        start, end = section_bounds[line_ctx.page_index]
+        line_start, line_end = _line_char_bounds(
+            page_texts[line_ctx.page_index], line_ctx.line_index
+        )
+        return line_start >= start and line_end <= end
+
+    for page_index, page in enumerate(pages):
+        text = page_texts[page_index]
         page_spans: list[tuple[int, int]] = []
         for match in _RE_ESUN_TXN_LINE.finditer(text):
             item = _parse_esun_real_transaction(match, billing_year, billing_month_num)
+            consumed.consume_text_span(page_index, text, *match.span())
             if item is not None:
                 items.append(item)
                 page_spans.append(match.span())
@@ -508,12 +555,14 @@ def _extract_transactions_text(
             item = _parse_esun_single_date_transaction(
                 match, billing_year, billing_month_num
             )
+            consumed.consume_text_span(page_index, text, *match.span())
             if item is not None:
                 items.append(item)
                 page_spans.append(match.span())
         for match in _RE_ESUN_FOREIGN_TXN_LINE.finditer(text):
             if any(s <= match.start() < e for s, e in page_spans):
                 continue
+            consumed.consume_text_span(page_index, text, *match.span())
             currency = match.group(1)
             skipped_foreign_counts[currency] = (
                 skipped_foreign_counts.get(currency, 0) + 1
@@ -521,7 +570,12 @@ def _extract_transactions_text(
     for currency, count in skipped_foreign_counts.items():
         logger.warning("略過外幣 (%s) 交易明細區塊，共 %d 筆", currency, count)
     foreign_txn_count = sum(skipped_foreign_counts.values())
-    unmatched = count_unmatched_date_led_lines(pages, _ESUN_UNMATCHED_ROW_POLICY)
+    unmatched = count_unmatched_transaction_lines(
+        pages,
+        _ESUN_UNMATCHED_ROW_POLICY,
+        consumed,
+        line_in_section=_esun_line_in_section,
+    )
     if items:
         return ExtractedTransactionRows.from_rows(
             items,

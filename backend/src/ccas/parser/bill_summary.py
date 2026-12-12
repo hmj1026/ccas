@@ -255,7 +255,7 @@ def billing_period(billing_month: str) -> tuple[int, int]:
 class ExtractedTransactionRows:
     rows: tuple[TransactionItem, ...]
     skipped_foreign_txn_count: int = 0
-    unmatched_row_count: int = 0
+    unmatched_row_count: int | None = None
 
     @classmethod
     def from_rows(
@@ -263,7 +263,7 @@ class ExtractedTransactionRows:
         rows: Sequence[TransactionItem],
         *,
         skipped_foreign_txn_count: int = 0,
-        unmatched_row_count: int = 0,
+        unmatched_row_count: int | None = None,
     ) -> ExtractedTransactionRows:
         return cls(
             tuple(rows),

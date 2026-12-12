@@ -50,9 +50,10 @@ from ccas.parser.transaction_rows import (
     extract_legacy_text_transactions,
 )
 from ccas.parser.unmatched_transaction_rows import (
-    UnmatchedRowCounter,
+    ConsumedStatementLines,
     UnmatchedRowPolicy,
-    iter_statement_lines,
+    count_unmatched_transaction_lines,
+    iter_statement_page_lines,
 )
 
 if TYPE_CHECKING:
@@ -368,7 +369,6 @@ def _cathay_prepare_transaction_text(_page_index: int, raw: str) -> str:
 
 _CATHAY_UNMATCHED_ROW_POLICY = UnmatchedRowPolicy(
     date_led=_RE_TRANSACTION_ROW_START,
-    row_recognized=lambda line: _cathay_short_date_row_match(line) is not None,
 )
 
 
@@ -569,15 +569,14 @@ def _extract_transactions_text(
     skip the simple-format fallback on later pages and silently drop rows.
     """
     items: list[TransactionItem] = []
-    counter = UnmatchedRowCounter(_CATHAY_UNMATCHED_ROW_POLICY)
-    for line_ctx in iter_statement_lines(
+    consumed = ConsumedStatementLines()
+    for line_ctx in iter_statement_page_lines(
         pages, page_text_transform=_cathay_prepare_transaction_text
     ):
         line = line_ctx.text
         page_index = line_ctx.page_index + 1
         line_index = line_ctx.line_index + 1
         match = _cathay_short_date_row_match(line)
-        counter.observe(line, matched_row=match is not None)
         if match is None:
             if _RE_TRANSACTION_ROW_START.match(line):
                 logger.warning(
@@ -586,12 +585,18 @@ def _extract_transactions_text(
                     line_index,
                 )
             continue
+        consumed.consume(line_ctx.page_index, line_ctx.line_index)
         item = _parse_short_date_text_transaction(
             match, billing_year, billing_month_num
         )
         if item is not None:
             items.append(item)
-    unmatched = counter.count
+    unmatched = count_unmatched_transaction_lines(
+        pages,
+        _CATHAY_UNMATCHED_ROW_POLICY,
+        consumed,
+        page_text_transform=_cathay_prepare_transaction_text,
+    )
     if items:
         return ExtractedTransactionRows.from_rows(items, unmatched_row_count=unmatched)
 

@@ -49,8 +49,9 @@ from ccas.parser.transaction_rows import (
     parse_integer_amount,
 )
 from ccas.parser.unmatched_transaction_rows import (
-    UnmatchedRowCounter,
+    ConsumedStatementLines,
     UnmatchedRowPolicy,
+    count_unmatched_transaction_lines,
 )
 
 if TYPE_CHECKING:
@@ -161,25 +162,17 @@ _RE_TAISHIN_DATED_ROW_PREFIX = re.compile(
 )
 
 
-def _taishin_real_row_recognized(line: str) -> bool:
-    return (
-        _RE_TAISHIN_TXN_REAL.match(line) is not None
-        or _RE_TAISHIN_INTEREST_ROW.match(line) is not None
-    )
-
-
-def _taishin_ignorable_transaction_line(line: str) -> bool:
-    return (
-        _RE_TAISHIN_CARD_LAST4.search(line) is not None
-        or _is_taishin_summary_line(line)
-        or _is_taishin_transaction_header_line(line)
-    )
+def _taishin_anchored_card_header(line: str) -> bool:
+    return _RE_TAISHIN_CARD_LAST4.match(line) is not None
 
 
 _TAISHIN_UNMATCHED_ROW_POLICY = UnmatchedRowPolicy(
     date_led=_RE_TAISHIN_DATED_ROW_PREFIX,
-    row_recognized=_taishin_real_row_recognized,
-    ignorable_line=_taishin_ignorable_transaction_line,
+    ignorable_line=lambda line: (
+        _taishin_anchored_card_header(line)
+        or _is_taishin_summary_line(line)
+        or _is_taishin_transaction_header_line(line)
+    ),
 )
 _RE_TAISHIN_MONTHLY_STATEMENT_TITLE = re.compile(r"\d{2,4}年\d{1,2}月信用卡電子帳單")
 _RE_TAISHIN_STATEMENT_GREETING = re.compile(
@@ -375,10 +368,11 @@ class TaishinV1Parser(BankParser):
                 items, unmatched_row_count=unmatched
             )
 
-        items = extract_legacy_text_transactions(
-            pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
+        return ExtractedTransactionRows.from_rows(
+            extract_legacy_text_transactions(
+                pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
+            )
         )
-        return ExtractedTransactionRows.from_rows(items)
 
 
 # -- Real TAISHIN text extraction (ROC year, text-based layout) --
@@ -405,7 +399,7 @@ def _extract_transactions_real(
     """
     items: list[TransactionItem] = []
     seen_interest = False
-    counter = UnmatchedRowCounter(_TAISHIN_UNMATCHED_ROW_POLICY)
+    consumed = ConsumedStatementLines()
     for page_index, page in enumerate(pages):
         text = page.text() or ""
         current_card: str | None = None
@@ -417,12 +411,11 @@ def _extract_transactions_real(
             card_match = _RE_TAISHIN_CARD_LAST4.search(line)
             if card_match:
                 current_card = card_match.group(1)
-                counter.observe(line, matched_row=False, ignored=True)
                 continue
 
             interest_match = _RE_TAISHIN_INTEREST_ROW.match(line)
             if interest_match:
-                counter.observe(line, matched_row=True)
+                consumed.consume(page_index, line_index)
                 interest_amount = int(interest_match.group(1).replace(",", ""))
                 if interest_amount == 0:
                     continue
@@ -447,7 +440,6 @@ def _extract_transactions_real(
                 continue
 
             match = _RE_TAISHIN_TXN_REAL.match(line)
-            counter.observe(line, matched_row=match is not None)
             if match is None:
                 if _RE_TAISHIN_DATED_ROW_PREFIX.match(line) is not None:
                     logger.warning(
@@ -457,11 +449,13 @@ def _extract_transactions_real(
                     )
                 continue
 
+            consumed.consume(page_index, line_index)
             merchant_override: str | None = None
             if not (match.group(3) or "").strip():
                 previous_line = lines[line_index - 1] if line_index > 0 else ""
                 if _is_taishin_merchant_name_candidate(previous_line):
                     merchant_override = previous_line
+                    consumed.consume(page_index, line_index - 1)
                     following_line = (
                         lines[line_index + 1] if line_index + 1 < len(lines) else ""
                     )
@@ -487,6 +481,7 @@ def _extract_transactions_real(
                         merchant_override = _RE_TAISHIN_TRAILING_COUNTRY_TOKEN.sub(
                             "", f"{merchant_override}{separator}{following_line}"
                         )
+                        consumed.consume(page_index, line_index + 1)
 
             item = _parse_taishin_real_transaction(
                 match,
@@ -497,7 +492,10 @@ def _extract_transactions_real(
             )
             if item is not None:
                 items.append(item)
-    return items, counter.count
+    unmatched = count_unmatched_transaction_lines(
+        pages, _TAISHIN_UNMATCHED_ROW_POLICY, consumed
+    )
+    return items, unmatched
 
 
 def _parse_taishin_real_transaction(

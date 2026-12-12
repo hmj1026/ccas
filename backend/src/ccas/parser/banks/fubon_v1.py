@@ -44,9 +44,10 @@ from ccas.parser.transaction_rows import (
     extract_legacy_text_transactions,
 )
 from ccas.parser.unmatched_transaction_rows import (
-    UnmatchedRowCounter,
+    ConsumedStatementLines,
     UnmatchedRowPolicy,
-    iter_statement_lines,
+    count_unmatched_transaction_lines,
+    iter_statement_page_lines,
 )
 
 logger = logging.getLogger(__name__)
@@ -138,12 +139,10 @@ _RE_FUBON_TRANSACTION_LINE = re.compile(
     re.MULTILINE,
 )
 _RE_FUBON_DATED_ROW_PREFIX = re.compile(r"^\d{2,3}/\d{1,2}/\d{1,2}\b")
+_RE_FUBON_CARD_HEADER_LINE = re.compile(r"^末[４4]碼(\d{4})")
 _FUBON_UNMATCHED_ROW_POLICY = UnmatchedRowPolicy(
     date_led=_RE_FUBON_DATED_ROW_PREFIX,
-    row_recognized=lambda line: (
-        _RE_FUBON_TRANSACTION_LINE.match(line.strip()) is not None
-    ),
-    ignorable_line=lambda line: _RE_CARD_HEADER.search(line) is not None,
+    ignorable_line=lambda line: _RE_FUBON_CARD_HEADER_LINE.match(line) is not None,
 )
 
 _ROW_LAYOUT = RowLayout(
@@ -320,8 +319,8 @@ def _extract_transactions_text(
     """
     items: list[TransactionItem] = []
     current_card: str | None = None
-    counter = UnmatchedRowCounter(_FUBON_UNMATCHED_ROW_POLICY)
-    for line_ctx in iter_statement_lines(pages):
+    consumed = ConsumedStatementLines()
+    for line_ctx in iter_statement_page_lines(pages):
         line = line_ctx.text
         page_index = line_ctx.page_index + 1
         line_index = line_ctx.line_index + 1
@@ -329,11 +328,10 @@ def _extract_transactions_text(
         card_match = _RE_CARD_HEADER.search(line)
         if card_match:
             current_card = card_match.group(1)
-            counter.observe(line, matched_row=False, ignored=True)
             continue
         txn_match = _RE_FUBON_TRANSACTION_LINE.match(line.strip())
-        counter.observe(line, matched_row=txn_match is not None)
         if txn_match:
+            consumed.consume(line_ctx.page_index, line_ctx.line_index)
             item = _parse_fubon_text_transaction(
                 txn_match,
                 billing_year,
@@ -345,7 +343,9 @@ def _extract_transactions_text(
             if item is not None:
                 items.append(item)
 
-    unmatched = counter.count
+    unmatched = count_unmatched_transaction_lines(
+        pages, _FUBON_UNMATCHED_ROW_POLICY, consumed
+    )
     if items:
         return ExtractedTransactionRows.from_rows(items, unmatched_row_count=unmatched)
     return ExtractedTransactionRows.from_rows(
