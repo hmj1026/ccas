@@ -12,6 +12,7 @@ import re
 from collections.abc import Sequence
 from datetime import date
 from functools import partial
+from typing import TYPE_CHECKING
 
 from ccas.parser.base import BankParser, ParseError
 from ccas.parser.bill_summary import (
@@ -40,7 +41,7 @@ from ccas.parser.refund_utils import (
     parse_amount_cell,
 )
 from ccas.parser.registry import registry
-from ccas.parser.result import ParseResult, StatementBalance, TransactionItem
+from ccas.parser.result import StatementBalance, TransactionItem
 from ccas.parser.transaction_rows import (
     RowLayout,
     TableRowColumns,
@@ -48,6 +49,9 @@ from ccas.parser.transaction_rows import (
     extract_transactions_table,
     parse_integer_amount,
 )
+
+if TYPE_CHECKING:
+    from ccas.parser.result import ParseResult
 
 logger = logging.getLogger(__name__)
 
@@ -292,9 +296,11 @@ def _extract_min_payment(text: str) -> int | None:
 
 
 _SUMMARY_LAYOUT = SummaryLayout(
-    statement_balance=_extract_statement_balance,
-    min_payment=lambda ctx: _extract_min_payment(ctx.source.full_text),
-    closing_date=lambda ctx: _extract_closing_date(ctx.source.full_text),
+    statement_balance=lambda ctx: _extract_statement_balance(
+        ctx.statement.full_text, ctx.billing_month
+    ),
+    min_payment=lambda ctx: _extract_min_payment(ctx.statement.full_text),
+    closing_date=lambda ctx: _extract_closing_date(ctx.statement.full_text),
     billing_month_extractors=(_ubot_billing_month,),
     due_date_extractors=_UBOT_DUE_DATE_EXTRACTORS,
     total_amount_extractors=(

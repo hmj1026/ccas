@@ -12,11 +12,13 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
+from typing import TYPE_CHECKING
 
 from ccas.parser.base import BankParser, ParseError
 from ccas.parser.bill_summary import (
     RE_BILLING_MONTH,
     RE_ROC_BILLING_MONTH,
+    SummaryContext,
     SummaryLayout,
     SummarySource,
     amount,
@@ -39,7 +41,6 @@ from ccas.parser.refund_utils import (
 from ccas.parser.registry import registry
 from ccas.parser.result import (
     ForeignCurrencyBalance,
-    ParseResult,
     QualityFinding,
     StatementBalance,
     TransactionItem,
@@ -50,6 +51,9 @@ from ccas.parser.transaction_rows import (
     extract_legacy_text_transactions,
     extract_transactions_table,
 )
+
+if TYPE_CHECKING:
+    from ccas.parser.result import ParseResult
 
 logger = logging.getLogger(__name__)
 
@@ -329,9 +333,11 @@ def _foreign_balances(text: str) -> tuple[ForeignCurrencyBalance, ...]:
 
 
 _SUMMARY_LAYOUT = SummaryLayout(
-    statement_balance=_extract_statement_balance,
-    min_payment=lambda ctx: _extract_min_payment(ctx.source.full_text),
-    foreign_balances=_foreign_balances,
+    statement_balance=lambda ctx: _extract_statement_balance(
+        ctx.statement.full_text, ctx.billing_month
+    ),
+    min_payment=lambda ctx: _extract_min_payment(ctx.statement.full_text),
+    foreign_balances=lambda ctx: _foreign_balances(ctx.statement.full_text),
     billing_month_extractors=(
         roc_billing_month(_RE_ESUN_REAL_BILLING, guard=True),
         western_billing_month(RE_BILLING_MONTH),
@@ -380,14 +386,30 @@ class EsunV1Parser(BankParser):
 
     def parse(self, pages: StatementPages) -> ParseResult:
         source = SummarySource.from_pages(pages)
+        extracted: tuple[list[TransactionItem], int] | None = None
+
+        def check_zero_balance(ctx: SummaryContext) -> None:
+            nonlocal extracted
+            if ctx.total_amount != 0:
+                return
+            extracted = _extract_all_transactions(
+                pages, *billing_period(ctx.billing_month)
+            )
+            _raise_if_zero_balance(
+                ctx.total_amount,
+                parse_esun_summary_currency_rows(ctx.statement.full_text),
+                *extracted,
+            )
+
         try:
-            result = parse_statement(
+            return parse_statement(
                 self.bank_code,
                 source,
                 _SUMMARY_LAYOUT,
-                lambda year, month, closing: _extract_all_transactions(
-                    pages, year, month
+                lambda year, month, closing: (
+                    extracted or _extract_all_transactions(pages, year, month)
                 ),
+                before_optional_fields=check_zero_balance,
             )
         except ParseError as exc:
             if "找不到繳費截止日" not in exc.message:
@@ -410,15 +432,6 @@ class EsunV1Parser(BankParser):
                 cause=exc,
             )
             raise
-
-        if result.total_amount == 0:
-            _raise_if_zero_balance(
-                result.total_amount,
-                parse_esun_summary_currency_rows(source.full_text),
-                result.transactions,
-                result.skipped_foreign_txn_count,
-            )
-        return result
 
     def _identify(self, text: str) -> bool:
         """Check if first-page text contains E.SUN statement markers."""

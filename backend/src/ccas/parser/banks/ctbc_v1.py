@@ -13,6 +13,7 @@ import math
 import re
 from collections.abc import Sequence
 from datetime import date, timedelta
+from typing import TYPE_CHECKING
 
 from PIL import Image
 
@@ -39,7 +40,6 @@ from ccas.parser.refund_utils import (
 )
 from ccas.parser.registry import registry
 from ccas.parser.result import (
-    ParseResult,
     QualityFinding,
     StatementBalance,
     TransactionItem,
@@ -50,6 +50,9 @@ from ccas.parser.transaction_rows import (
     TableRowColumns,
     extract_transactions_table,
 )
+
+if TYPE_CHECKING:
+    from ccas.parser.result import ParseResult
 
 logger = logging.getLogger(__name__)
 
@@ -305,10 +308,10 @@ class CtbcV1Parser(BankParser):
         first_page_text = pages[0].text()
         last_page_text = pages[-1].text()
         source = SummarySource(summary_text, first_page_text, last_page_text)
+        pre_ocr = source
         if _is_garbled(source.full_text):
             logger.info("偵測到亂碼字型，改用 OCR 全頁解析")
             source = SummarySource(
-                original=source,
                 full_text="\n".join(_ocr_page_full(page) for page in pages),
                 first_page_text=_ocr_page_full(pages[0]) if pages else "",
                 last_page_text=_ocr_page_full(pages[-1]) if pages else "",
@@ -321,6 +324,7 @@ class CtbcV1Parser(BankParser):
                 self._extract_transactions(pages, year, month),
                 0,
             ),
+            pre_ocr=pre_ocr,
         )
         unreadable_merchant_count = sum(
             item.merchant == UNREADABLE_MERCHANT_PLACEHOLDER
@@ -605,12 +609,14 @@ def _ctbc_due_date_page1(source: SummarySource) -> DueDateValue | None:
 
 
 _SUMMARY_LAYOUT = SummaryLayout(
-    statement_balance=_extract_statement_balance,
+    statement_balance=lambda ctx: _extract_statement_balance(
+        ctx.statement.full_text, ctx.billing_month
+    ),
     min_payment=lambda ctx: _extract_min_payment(
-        ctx.source.first_page_text, ctx.source.last_page_text, ctx.total_amount
+        ctx.pre_ocr.first_page_text, ctx.pre_ocr.last_page_text, ctx.total_amount
     ),
     closing_date=lambda ctx: _extract_closing_date(
-        ctx.source.full_text, ctx.total_amount, ctx.billing_year
+        ctx.pre_ocr.full_text, ctx.total_amount, ctx.billing_year
     ),
     billing_month_extractors=(_ctbc_billing_month,),
     due_date_extractors=(

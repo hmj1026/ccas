@@ -1909,3 +1909,21 @@ class TestCanParseOcrFallback:
             _patch("ccas.parser.banks.ctbc_v1._ocr_page_full", return_value=""),
         ):
             assert parser.can_parse(make_statement_pages(mock_page)) is False
+
+
+def test_garbled_statement_reads_payment_and_closing_date_before_ocr() -> None:
+    raw = f"{CTBC_GARBLED_TEXT}\n帳單結帳日：2026/03/20\n( ) 12,345 7.7%\n800\n"
+    ocr = (
+        CTBC_FIRST_PAGE_TEXT
+        + "\n115/03/25 0 12345 0 0 0 +12345\n( ) 12,345 7.7%\n900\n"
+    )
+    parser = _make_parser()
+    with patch("ccas.parser.banks.ctbc_v1._ocr_page_full", return_value=ocr):
+        result = parser.parse(make_statement_pages(make_mock_page(raw)))
+    assert result.billing_month == EXPECTED_BILLING_MONTH
+    assert result.due_date == EXPECTED_DUE_DATE
+    assert result.total_amount == EXPECTED_TOTAL_AMOUNT
+    assert result.min_payment == 800
+    assert result.closing_date == date(2026, 3, 20)
+    assert result.statement_balance is not None
+    assert result.statement_balance.new_charges == EXPECTED_TOTAL_AMOUNT

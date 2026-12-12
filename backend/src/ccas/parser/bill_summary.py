@@ -48,7 +48,6 @@ class SummarySource:
     full_text: str
     first_page_text: str = ""
     last_page_text: str = ""
-    original: SummarySource | None = None
 
     @classmethod
     def from_pages(cls, pages: Sequence[StatementPage]) -> SummarySource:
@@ -86,7 +85,8 @@ def select_consistent_statement_row(
 
 @dataclass(frozen=True)
 class SummaryContext:
-    source: SummarySource
+    statement: SummarySource
+    pre_ocr: SummarySource
     total_amount: int
     due_date: date
     billing_month: str
@@ -104,8 +104,10 @@ class SummaryLayout:
     before_extract: SummaryHook | None = None
     min_payment: Callable[[SummaryContext], int | None] | None = None
     closing_date: Callable[[SummaryContext], date | None] | None = None
-    statement_balance: Callable[[str, str], StatementBalance | None] | None = None
-    foreign_balances: Callable[[str], tuple[ForeignCurrencyBalance, ...]] | None = None
+    statement_balance: Callable[[SummaryContext], StatementBalance | None] | None = None
+    foreign_balances: (
+        Callable[[SummaryContext], tuple[ForeignCurrencyBalance, ...]] | None
+    ) = None
 
 
 type Group = str | int
@@ -200,7 +202,13 @@ def first_value[T](
     return None
 
 
-def extract_bill_summary(source: SummarySource, layout: SummaryLayout) -> BillSummary:
+def extract_bill_summary(
+    source: SummarySource,
+    layout: SummaryLayout,
+    *,
+    pre_ocr: SummarySource | None = None,
+    before_optional_fields: Callable[[SummaryContext], None] | None = None,
+) -> BillSummary:
     if layout.before_extract is not None:
         layout.before_extract(source)
 
@@ -223,8 +231,10 @@ def extract_bill_summary(source: SummarySource, layout: SummaryLayout) -> BillSu
         raise ParseError("帳單摘要缺失", reason="找不到應繳總額")
 
     context = SummaryContext(
-        source.original or source, total_amount, due_date, billing_month
+        source, pre_ocr or source, total_amount, due_date, billing_month
     )
+    if before_optional_fields is not None:
+        before_optional_fields(context)
     return BillSummary(
         billing_month=billing_month,
         total_amount=total_amount,
@@ -232,10 +242,10 @@ def extract_bill_summary(source: SummarySource, layout: SummaryLayout) -> BillSu
         due_date_estimated=due_date_estimated,
         min_payment=layout.min_payment(context) if layout.min_payment else None,
         closing_date=layout.closing_date(context) if layout.closing_date else None,
-        statement_balance=layout.statement_balance(source.full_text, billing_month)
+        statement_balance=layout.statement_balance(context)
         if layout.statement_balance
         else None,
-        foreign_balances=layout.foreign_balances(source.full_text)
+        foreign_balances=layout.foreign_balances(context)
         if layout.foreign_balances
         else (),
     )
@@ -253,8 +263,13 @@ def parse_statement(
     extract_transactions: Callable[
         [int, int, date | None], tuple[Sequence[TransactionItem], int]
     ],
+    *,
+    pre_ocr: SummarySource | None = None,
+    before_optional_fields: Callable[[SummaryContext], None] | None = None,
 ) -> ParseResult:
-    summary = extract_bill_summary(source, layout)
+    summary = extract_bill_summary(
+        source, layout, pre_ocr=pre_ocr, before_optional_fields=before_optional_fields
+    )
     year, month = billing_period(summary.billing_month)
     transactions, skipped = extract_transactions(year, month, summary.closing_date)
     return ParseResult(
@@ -277,6 +292,17 @@ class TableStatementParser(BankParser):
     row_layout: RowLayout
     transaction_logger: logging.Logger
     text_fallback: Callable[[StatementPages, int, int], Sequence[TransactionItem]]
+
+    def __init_subclass__(cls) -> None:
+        super().__init_subclass__()
+        for name in (
+            "summary_layout",
+            "row_layout",
+            "transaction_logger",
+            "text_fallback",
+        ):
+            if not hasattr(cls, name):
+                raise TypeError(f"{cls.__name__} must declare {name}")
 
     def parse(self, pages: StatementPages) -> ParseResult:
         def transactions(

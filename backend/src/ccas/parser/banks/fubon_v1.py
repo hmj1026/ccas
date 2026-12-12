@@ -222,11 +222,13 @@ def _extract_statement_balance(
 
 
 _SUMMARY_LAYOUT = SummaryLayout(
-    statement_balance=_extract_statement_balance,
-    min_payment=lambda ctx: _extract_min_payment(
-        ctx.source.full_text, ctx.total_amount
+    statement_balance=lambda ctx: _extract_statement_balance(
+        ctx.statement.full_text, ctx.billing_month
     ),
-    closing_date=lambda ctx: _extract_closing_date(ctx.source.full_text),
+    min_payment=lambda ctx: _extract_min_payment(
+        ctx.statement.full_text, ctx.total_amount
+    ),
+    closing_date=lambda ctx: _extract_closing_date(ctx.statement.full_text),
     billing_month_extractors=(
         _fubon_tabular_billing_month,
         western_billing_month(RE_BILLING_MONTH),

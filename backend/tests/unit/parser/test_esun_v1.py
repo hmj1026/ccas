@@ -1053,3 +1053,21 @@ class TestIssue239ZeroBalanceAndMultiCurrency:
         assert parsed.skipped_foreign_txn_count == 1
         assert len(findings) == 1
         assert findings[0].blocking is False
+
+
+def test_zero_balance_precedes_statement_balance_integer_conversion() -> None:
+    import sys
+
+    oversized = "9" * (sys.get_int_max_str_digits() + 1)
+    text = "\n".join(
+        [
+            "玉山 信用卡帳單",
+            "這是您 2026年10月 信用卡帳單",
+            "2026/12/07 7.88%",
+            "繳款幣別 上期未繳餘額 本期新增款項 本期應繳總金額 本期最低應繳金額",
+            f"TWD {oversized} -{oversized} 0 0",
+            "本期應繳總金額： TWD 0",
+        ]
+    )
+    with pytest.raises(ParseError, match="zero-balance historical bill"):
+        _parse_synthetic_text(_make_parser(), text)

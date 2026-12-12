@@ -10,6 +10,7 @@ import logging
 import re
 from collections.abc import Sequence
 from datetime import date
+from typing import TYPE_CHECKING
 
 from ccas.parser.bill_summary import (
     RE_BILLING_MONTH,
@@ -37,7 +38,6 @@ from ccas.parser.refund_utils import (
 )
 from ccas.parser.registry import registry
 from ccas.parser.result import (
-    ParseResult,
     QualityFinding,
     StatementBalance,
     TransactionItem,
@@ -48,6 +48,9 @@ from ccas.parser.transaction_rows import (
     TableRowColumns,
     extract_legacy_text_transactions,
 )
+
+if TYPE_CHECKING:
+    from ccas.parser.result import ParseResult
 
 logger = logging.getLogger(__name__)
 
@@ -435,11 +438,13 @@ _ROW_LAYOUT = RowLayout(
 
 
 _SUMMARY_LAYOUT = SummaryLayout(
-    statement_balance=_extract_statement_balance,
-    min_payment=lambda ctx: _extract_min_payment(ctx.source.full_text),
+    statement_balance=lambda ctx: _extract_statement_balance(
+        ctx.statement.full_text, ctx.billing_month
+    ),
+    min_payment=lambda ctx: _extract_min_payment(ctx.statement.full_text),
     closing_date=lambda ctx: _extract_closing_date(
-        ctx.source.full_text,
-        page1_text=ctx.source.first_page_text,
+        ctx.statement.full_text,
+        page1_text=ctx.statement.first_page_text,
         due_date=ctx.due_date,
     ),
     billing_month_extractors=(

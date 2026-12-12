@@ -231,9 +231,11 @@ def _sinopac_zero_balance_precheck(source: SummarySource) -> None:
 
 
 _SUMMARY_LAYOUT = SummaryLayout(
-    statement_balance=_extract_statement_balance,
-    min_payment=lambda ctx: _extract_min_payment(ctx.source.full_text),
-    closing_date=lambda ctx: _extract_closing_date(ctx.source.full_text),
+    statement_balance=lambda ctx: _extract_statement_balance(
+        ctx.statement.full_text, ctx.billing_month
+    ),
+    min_payment=lambda ctx: _extract_min_payment(ctx.statement.full_text),
+    closing_date=lambda ctx: _extract_closing_date(ctx.statement.full_text),
     billing_month_extractors=(
         western_billing_month(RE_BILLING_MONTH),
         roc_billing_month(RE_ROC_BILLING_MONTH),

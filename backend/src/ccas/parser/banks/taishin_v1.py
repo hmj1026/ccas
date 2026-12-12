@@ -10,6 +10,7 @@ import logging
 import re
 from collections.abc import Sequence
 from datetime import date
+from typing import TYPE_CHECKING
 
 from ccas.parser.base import BankParser
 from ccas.parser.bill_summary import (
@@ -37,7 +38,7 @@ from ccas.parser.refund_utils import (
     parse_optional_amount,
 )
 from ccas.parser.registry import registry
-from ccas.parser.result import ParseResult, StatementBalance, TransactionItem
+from ccas.parser.result import StatementBalance, TransactionItem
 from ccas.parser.transaction_rows import (
     UNREADABLE_MERCHANT_PLACEHOLDER,
     RowLayout,
@@ -46,6 +47,9 @@ from ccas.parser.transaction_rows import (
     extract_transactions_table,
     parse_integer_amount,
 )
+
+if TYPE_CHECKING:
+    from ccas.parser.result import ParseResult
 
 logger = logging.getLogger(__name__)
 
@@ -269,9 +273,11 @@ def _extract_statement_balance(
 
 
 _SUMMARY_LAYOUT = SummaryLayout(
-    statement_balance=_extract_statement_balance,
-    min_payment=lambda ctx: _extract_min_payment(ctx.source.full_text),
-    closing_date=lambda ctx: _extract_closing_date(ctx.source.full_text),
+    statement_balance=lambda ctx: _extract_statement_balance(
+        ctx.statement.full_text, ctx.billing_month
+    ),
+    min_payment=lambda ctx: _extract_min_payment(ctx.statement.full_text),
+    closing_date=lambda ctx: _extract_closing_date(ctx.statement.full_text),
     billing_month_extractors=(
         western_billing_month(RE_BILLING_MONTH),
         roc_billing_month(RE_ROC_BILLING_MONTH),
