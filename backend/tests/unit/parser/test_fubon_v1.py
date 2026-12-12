@@ -9,7 +9,6 @@ from typing import cast
 
 import pytest
 
-from ccas.parser.banks.fubon_v1 import _extract_transactions_text
 from ccas.parser.base import ParseError
 from ccas.parser.pages import StatementPage
 from ccas.shared.payment_rows import TransactionKind, classify_transaction
@@ -590,6 +589,7 @@ class TestExtractTransactions:
         assert len(payments) == 1
         assert payments[0].merchant == "自動扣繳"
         assert payments[0].amount == -3793
+        assert result.unmatched_row_count == 0
 
     def test_fubon_unrecognized_negative_row_stays_unmatched(self, caplog):
         parser = _make_parser()
@@ -598,14 +598,14 @@ class TestExtractTransactions:
             "115/03/08 好市多台中店 115/03/09 TWD 100\n"
             "115/03/25 紅利折抵 115/03/26 -100\n"
         )
-        page = make_mock_page(text)
-        pages = cast(list[StatementPage], [page])
+        page = make_mock_page(FUBON_FIRST_PAGE_TEXT + text)
+        result = parse_fixture_result(parser, cast(list[StatementPage], [page]))
 
-        txns = parse_fixture_transactions(parser, pages, 2026, 3)
-        assert len(txns) == 1
-        extracted = _extract_transactions_text(pages, 2026, 3)
-        assert extracted.unmatched_row_count == 1
+        assert len(result.transactions) == 1
+        assert result.unmatched_row_count == 1
         assert "未標示退款的負數列" in caplog.text
+        assert "紅利折抵" not in caplog.text
+        assert "-100" not in caplog.text
 
     def test_fubon_real_layout_spending_sum_unchanged_when_payment_row_kept(self):
         parser = _make_parser()
