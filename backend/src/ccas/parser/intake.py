@@ -13,7 +13,7 @@ import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, assert_never
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -296,9 +296,10 @@ class ParserIntake:
                 detail=verdict.reason,
                 error_type="AllParsersFailed",
             )
-        if not isinstance(verdict, Accepted):
-            raise RuntimeError(f"unexpected select_candidate verdict: {type(verdict)}")
-        parse_result = verdict.candidate
+        if isinstance(verdict, Accepted):
+            parse_result = verdict.candidate
+        else:
+            assert_never(verdict)
         outcome = await self.persistence.write_statement(
             session,
             attachment,

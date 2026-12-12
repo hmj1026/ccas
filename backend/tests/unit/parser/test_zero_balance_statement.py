@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import date
 from unittest.mock import AsyncMock
 
@@ -17,7 +18,9 @@ from ccas.parser.zero_balance import (
     is_zero_balance_statement,
 )
 from tests.unit.parser.conftest import (
+    EXPECTED_UBOT_REAL_DUE_DATE,
     SINOPAC_REAL_FIRST_PAGE_TEXT,
+    SINOPAC_TABLE_HEADER_ROW,
     SINOPAC_ZERO_BALANCE_FIRST_PAGE_TEXT,
     UBOT_REAL_SUMMARY_TEXT,
     UBOT_REAL_ZERO_BALANCE_TEXT,
@@ -56,28 +59,52 @@ _SINOPAC_ZERO_DUE_WITH_DUE_DATE_TEXT = (
     "永豐銀行 信用卡\n"
 )
 
+_UBOT_ZERO_DUE_WITH_DUE_DATE_TEXT = UBOT_REAL_SUMMARY_TEXT.replace(
+    "6,850 6,850", "0 0"
+).replace("5,839 8,000", "0 0")
+
 
 class TestZeroBalanceStatementDefinition:
     @pytest.mark.parametrize(
-        "make_parser",
-        [make_esun_parser, make_sinopac_parser, make_ubot_parser],
+        ("make_parser", "text"),
+        [
+            (make_esun_parser, _ESUN_ZERO_BALANCE_TEXT),
+            (make_sinopac_parser, SINOPAC_ZERO_BALANCE_FIRST_PAGE_TEXT),
+            (make_ubot_parser, UBOT_REAL_ZERO_BALANCE_TEXT),
+        ],
         ids=["ESUN", "SINOPAC", "UBOT"],
     )
-    def test_marker_or_summary_establishes_true_zero_balance(self, make_parser) -> None:
-        parser = make_parser()
-        if parser.bank_code == "ESUN":
-            text = _ESUN_ZERO_BALANCE_TEXT
-        elif parser.bank_code == "SINOPAC":
-            text = SINOPAC_ZERO_BALANCE_FIRST_PAGE_TEXT
-        else:
-            text = UBOT_REAL_ZERO_BALANCE_TEXT
+    def test_marker_or_summary_establishes_true_zero_balance(
+        self, make_parser: Callable[[], BankParser], text: str
+    ) -> None:
         with pytest.raises(ZeroBalanceStatement, match="zero-balance historical bill"):
-            parse_fixture_text(parser, text)
+            parse_fixture_text(make_parser(), text)
 
     def test_definition_requires_zero_amounts_and_no_transactions(self) -> None:
         assert is_zero_balance_statement(
             ZeroBalanceEvidence(
                 (("TWD", 0),),
+                transaction_count=0,
+                all_currency_amounts_due_established=True,
+            )
+        )
+        assert not is_zero_balance_statement(
+            ZeroBalanceEvidence(
+                (("TWD", 0),),
+                transaction_count=1,
+                all_currency_amounts_due_established=True,
+            )
+        )
+        assert not is_zero_balance_statement(
+            ZeroBalanceEvidence(
+                (("TWD", 100),),
+                transaction_count=0,
+                all_currency_amounts_due_established=True,
+            )
+        )
+        assert not is_zero_balance_statement(
+            ZeroBalanceEvidence(
+                (),
                 transaction_count=0,
                 all_currency_amounts_due_established=True,
             )
@@ -100,86 +127,116 @@ class TestZeroBalanceStatementDefinition:
 
 
 @pytest.mark.parametrize(
-    ("bank_code", "make_parser", "run"),
+    ("make_parser", "text"),
+    [
+        (make_sinopac_parser, SINOPAC_ZERO_BALANCE_FIRST_PAGE_TEXT),
+        (make_ubot_parser, UBOT_REAL_ZERO_BALANCE_TEXT),
+    ],
+    ids=["SINOPAC", "UBOT"],
+)
+def test_marker_zero_due_no_transactions_skips(
+    make_parser: Callable[[], BankParser], text: str
+) -> None:
+    with pytest.raises(ZeroBalanceStatement):
+        parse_fixture_text(make_parser(), text)
+
+
+@pytest.mark.parametrize(
+    ("make_parser", "text"),
     [
         (
-            "SINOPAC",
             make_sinopac_parser,
-            lambda p: parse_fixture_text(p, SINOPAC_ZERO_BALANCE_FIRST_PAGE_TEXT),
+            SINOPAC_REAL_FIRST_PAGE_TEXT
+            + "※本期臺幣應繳總金額為「無需繳款」之說明文字\n",
         ),
+        (make_ubot_parser, UBOT_REAL_SUMMARY_TEXT + "無需繳款\n"),
+    ],
+    ids=["SINOPAC", "UBOT"],
+)
+def test_marker_nonzero_due_parses_as_bill(
+    make_parser: Callable[[], BankParser], text: str
+) -> None:
+    result = parse_fixture_text(make_parser(), text)
+    assert result.total_amount > 0
+
+
+@pytest.mark.parametrize(
+    ("make_parser", "text", "expected_due"),
+    [
+        (make_sinopac_parser, _SINOPAC_ZERO_DUE_WITH_DUE_DATE_TEXT, date(2026, 5, 27)),
         (
-            "UBOT",
             make_ubot_parser,
-            lambda p: parse_fixture_text(p, UBOT_REAL_ZERO_BALANCE_TEXT),
+            _UBOT_ZERO_DUE_WITH_DUE_DATE_TEXT,
+            EXPECTED_UBOT_REAL_DUE_DATE,
         ),
     ],
     ids=["SINOPAC", "UBOT"],
 )
-class TestMarkerBasedZeroBalanceOutcomes:
-    def test_marker_zero_due_no_transactions_skips(
-        self, bank_code: str, make_parser, run
-    ) -> None:
-        del bank_code
-        with pytest.raises(ZeroBalanceStatement):
-            run(make_parser())
+def test_no_marker_zero_due_with_due_date_parses_as_bill(
+    make_parser: Callable[[], BankParser], text: str, expected_due: date
+) -> None:
+    result = parse_fixture_text(make_parser(), text)
+    assert result.total_amount == 0
+    assert result.due_date == expected_due
 
-    def test_marker_nonzero_due_parses_as_bill(
-        self, bank_code: str, make_parser, run
-    ) -> None:
-        del bank_code, run
-        parser = make_parser()
-        if parser.bank_code == "SINOPAC":
-            text = SINOPAC_REAL_FIRST_PAGE_TEXT + (
-                "※本期臺幣應繳總金額為「無需繳款」之說明文字\n"
-            )
-        else:
-            text = UBOT_REAL_SUMMARY_TEXT + "無需繳款\n"
-        result = parse_fixture_text(parser, text)
-        assert result.total_amount > 0
 
-    def test_no_marker_zero_due_with_due_date_parses_as_bill(
-        self, bank_code: str, make_parser, run
-    ) -> None:
-        del bank_code, run
-        parser = make_parser()
-        if parser.bank_code != "SINOPAC":
-            pytest.skip("UBOT layout always uses marker fixture paths separately")
-        result = parse_fixture_text(parser, _SINOPAC_ZERO_DUE_WITH_DUE_DATE_TEXT)
-        assert result.total_amount == 0
-        assert result.due_date == date(2026, 5, 27)
+@pytest.mark.parametrize(
+    ("make_parser", "run_parse"),
+    [
+        (
+            make_sinopac_parser,
+            lambda parser: parse_fixture_result(
+                parser,
+                [
+                    make_mock_page(SINOPAC_ZERO_BALANCE_FIRST_PAGE_TEXT),
+                    make_mock_page("03/05 03/05 悠遊卡自動加值 500\n"),
+                ],
+            ),
+        ),
+        (
+            make_ubot_parser,
+            lambda parser: parse_fixture_text(
+                parser, UBOT_REAL_ZERO_BALANCE_TEXT + "12/30 12/26 某商店 TW 500\n"
+            ),
+        ),
+    ],
+    ids=["SINOPAC", "UBOT"],
+)
+def test_marker_zero_due_with_transaction_not_skipped(
+    make_parser: Callable[[], BankParser], run_parse: Callable[[BankParser], object]
+) -> None:
+    with pytest.raises(ParseError, match="找不到繳費截止日"):
+        run_parse(make_parser())
 
-    def test_marker_zero_due_with_transaction_not_skipped(
-        self, bank_code: str, make_parser, run
-    ) -> None:
-        del bank_code, run
-        parser = make_parser()
-        if parser.bank_code == "SINOPAC":
-            summary = make_mock_page(SINOPAC_ZERO_BALANCE_FIRST_PAGE_TEXT)
-            txn = make_mock_page("03/05 03/05 悠遊卡自動加值 500\n")
-            with pytest.raises(ParseError, match="找不到繳費截止日"):
-                parse_fixture_result(parser, [summary, txn])
-        else:
-            text = UBOT_REAL_ZERO_BALANCE_TEXT + "12/30 12/26 某商店 TW 500\n"
-            with pytest.raises(ParseError, match="找不到繳費截止日"):
-                parse_fixture_text(parser, text)
 
-    def test_marker_zero_due_with_skipped_foreign_rows_not_zero_balance(
-        self, bank_code: str, make_parser, run
-    ) -> None:
-        del bank_code, run
-        parser = make_parser()
-        if parser.bank_code != "SINOPAC":
-            pytest.skip("foreign skip counting is SINOPAC-specific")
-        text = (
-            "2021年5月 信用卡電子帳單\n"
-            "您的結帳日2021/05/12 您的繳款截止日臺幣金額無需繳款\n"
-            "臺幣 0 0 0 0 0 0 0\n"
-            "美元\n"
-            "03/05 03/05 4300 國外消費 1,000\n"
-            "永豐銀行 信用卡\n"
-        )
-        with pytest.raises(ParseError, match="找不到繳費截止日"):
-            parse_fixture_text(parser, text)
+def test_sinopac_missing_due_counts_table_transactions_not_text_only() -> None:
+    """Regression: missing-due path must use table extraction, not text-only."""
+    parser = make_sinopac_parser()
+    summary = make_mock_page(SINOPAC_ZERO_BALANCE_FIRST_PAGE_TEXT)
+    table_page = make_mock_page(
+        "",
+        tables=[
+            [
+                SINOPAC_TABLE_HEADER_ROW,
+                ["03/01", "03/03", "5678", "全聯福利中心", "420"],
+            ]
+        ],
+    )
+    with pytest.raises(ParseError, match="找不到繳費截止日"):
+        parse_fixture_result(parser, [summary, table_page])
+
+
+def test_sinopac_marker_zero_due_skipped_foreign_rows_not_zero_balance() -> None:
+    text = (
+        "2021年5月 信用卡電子帳單\n"
+        "您的結帳日2021/05/12 您的繳款截止日臺幣金額無需繳款\n"
+        "臺幣 0 0 0 0 0 0 0\n"
+        "美元\n"
+        "03/05 03/05 4300 國外消費 1,000\n"
+        "永豐銀行 信用卡\n"
+    )
+    with pytest.raises(ParseError, match="找不到繳費截止日"):
+        parse_fixture_text(make_sinopac_parser(), text)
 
 
 class FakeZeroBalanceOutcomeParser(BankParser):
@@ -216,7 +273,9 @@ def test_evaluate_rules_zero_balance_is_distinct_verdict() -> None:
         StatementPages((), "bill.pdf"), [parser], pdf_filename="bill.pdf"
     )
     assert isinstance(verdict, ZeroBalance)
-    assert "zero-balance historical bill" in verdict.reason
+    assert (
+        verdict.reason == "CTBC/v1: [Parse] zero-balance historical bill: 測試略過原因"
+    )
 
 
 def test_evaluate_rules_continues_after_zero_balance_for_later_parser() -> None:
@@ -262,6 +321,30 @@ def test_evaluate_rules_plain_parse_error_zero_balance_is_rejected() -> None:
     assert "zero-balance" in verdict.reason
 
 
+def test_evaluate_rules_mixed_zero_balance_and_parse_error_is_rejected() -> None:
+    class OtherParseErrorParser(BankParser):
+        bank_code = "CTBC"
+        version = "v2"
+
+        def can_parse(self, pages: StatementPages) -> bool:
+            return True
+
+        def parse(self, pages: StatementPages) -> ParseResult:
+            raise ParseError("帳單摘要缺失", reason="找不到帳單月份")
+
+    verdict = evaluate_rules(
+        StatementPages((), "bill.pdf"),
+        [
+            FakeZeroBalanceOutcomeParser("CTBC", "v1", "略過"),
+            OtherParseErrorParser(),
+        ],
+        pdf_filename="bill.pdf",
+    )
+    assert isinstance(verdict, Rejected)
+    assert "zero-balance historical bill" in verdict.reason
+    assert "找不到帳單月份" in verdict.reason
+
+
 @pytest.mark.asyncio
 async def test_rejected_with_zero_balance_substring_still_reaches_ocr() -> None:
     registry = _ParserRegistry()
@@ -278,6 +361,49 @@ async def test_rejected_with_zero_balance_substring_still_reaches_ocr() -> None:
 
     registry.register(LegacyZeroBalanceParseErrorParser())
     registry.register(FakeCannotParseParser("CTBC", "v1"))
+    calls: list[str] = []
+    intake, _, persist = _make_intake(
+        registry=registry, ocr_fallback=FakeOcrFallback(_make_parse_result(), calls)
+    )
+    summary = ParseSummary()
+    await intake.process_one(
+        AsyncMock(),
+        _make_attachment(staged_path="CTBC/staged.pdf"),
+        summary,
+        None,
+    )
+    assert calls == ["ocr"]
+    assert summary.skipped_count == 0
+    assert persist.writes[0].result.parse_method == "ocr"
+
+
+@pytest.mark.asyncio
+async def test_mixed_zero_balance_statement_and_parse_error_reaches_ocr() -> None:
+    registry = _ParserRegistry()
+
+    class OtherParseErrorParser(BankParser):
+        bank_code = "CTBC"
+        version = "v2"
+
+        def can_parse(self, pages: StatementPages) -> bool:
+            return True
+
+        def parse(self, pages: StatementPages) -> ParseResult:
+            raise ParseError("帳單摘要缺失", reason="找不到帳單月份")
+
+    class ZeroBalanceParser(BankParser):
+        bank_code = "CTBC"
+        version = "v1"
+
+        def can_parse(self, pages: StatementPages) -> bool:
+            return True
+
+        def parse(self, pages: StatementPages) -> ParseResult:
+            raise ZeroBalanceStatement("zero-balance historical bill", reason="略過")
+
+    registry.register(ZeroBalanceParser())
+    registry.register(OtherParseErrorParser())
+    registry.register(FakeCannotParseParser("CTBC", "v3"))
     calls: list[str] = []
     intake, _, persist = _make_intake(
         registry=registry, ocr_fallback=FakeOcrFallback(_make_parse_result(), calls)

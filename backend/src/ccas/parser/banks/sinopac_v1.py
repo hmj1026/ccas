@@ -303,6 +303,16 @@ class SinopacV1Parser(TableStatementParser):
         lambda pages, year, month: _extract_transactions_text(pages, year, month)[0]
     )
 
+    def _extract_sinopac_transactions(
+        self, pages: StatementPages, year: int, month: int
+    ) -> tuple[Sequence[TransactionItem], int]:
+        rows = extract_transactions_table(
+            pages, year, month, self.row_layout, self.transaction_logger
+        )
+        if rows:
+            return rows, 0
+        return _extract_transactions_text(pages, year, month)
+
     def parse(self, pages: StatementPages):
         source = SummarySource.from_pages(pages)
         skipped_foreign_rows = 0
@@ -311,13 +321,7 @@ class SinopacV1Parser(TableStatementParser):
             year: int, month: int, _closing: date | None
         ) -> tuple[Sequence[TransactionItem], int]:
             nonlocal skipped_foreign_rows
-            rows = extract_transactions_table(
-                pages, year, month, self.row_layout, self.transaction_logger
-            )
-            if rows:
-                skipped_foreign_rows = 0
-                return rows, 0
-            transactions, skipped_foreign_rows = _extract_transactions_text(
+            transactions, skipped_foreign_rows = self._extract_sinopac_transactions(
                 pages, year, month
             )
             return transactions, 0
@@ -338,7 +342,9 @@ class SinopacV1Parser(TableStatementParser):
             if billing_month is None or _sinopac_total_amount(source) is None:
                 raise
             year, month = billing_period(billing_month)
-            transactions, skipped = _extract_transactions_text(pages, year, month)
+            transactions, skipped = self._extract_sinopac_transactions(
+                pages, year, month
+            )
             _sinopac_raise_if_zero_balance(source, transactions, skipped)
             raise
         _sinopac_raise_if_zero_balance(
