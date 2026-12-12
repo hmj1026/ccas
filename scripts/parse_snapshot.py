@@ -74,13 +74,14 @@ def _snapshot_one(job: tuple[str, str]) -> Snapshot:
     """
     bank, pdf = job
     import ccas.parser.banks  # noqa: F401  (registers parsers)
+    from ccas.parser.candidate_gate import (
+        Accepted,
+        Rejected,
+        ZeroBalance,
+        evaluate_rules_candidate,
+    )
     from ccas.parser.pages import open_statement_pages
     from ccas.parser.registry import registry
-    from ccas.parser.result import (
-        apply_quality_findings,
-        assess_parse_result,
-        finalize_parse_result,
-    )
 
     path = Path(pdf)
     record: dict[str, Any] = {"bank": bank, "file": path.name, "candidates": []}
@@ -94,21 +95,34 @@ def _snapshot_one(job: tuple[str, str]) -> Snapshot:
         entry: dict[str, Any] = {"version": parser.version}
         try:
             with open_statement_pages(path) as pages:
-                entry["can_parse"] = bool(parser.can_parse(pages))
+                attempt = evaluate_rules_candidate(
+                    parser, pages, pdf_filename=path.name
+                )
+            entry["can_parse"] = (
+                _error(attempt.can_parse)
+                if isinstance(attempt.can_parse, Exception)
+                else attempt.can_parse
+            )
+            verdict = attempt.verdict
         except Exception as exc:  # noqa: BLE001 - recorded in the snapshot
             entry["can_parse"] = _error(exc)
-        try:
-            with open_statement_pages(path) as pages:
-                result = parser.parse(pages)
-            quality_checks = getattr(parser, "quality_checks", None)
-            if callable(quality_checks):
-                result = apply_quality_findings(result, quality_checks(result))
-            result = finalize_parse_result(result, method="rules")
-            entry["result"] = _plain(result)
-            entry["assessment"] = _plain(assess_parse_result(result))
-        except Exception as exc:  # noqa: BLE001 - recorded in the snapshot
             entry["parse"] = _error(exc)
             entry["trace_tail"] = traceback.format_exc().splitlines()[-1]
+            record["candidates"].append(entry)
+            continue
+        if isinstance(verdict, Accepted):
+            entry["verdict"] = verdict.__class__.__name__
+            entry["result"] = _plain(verdict.candidate)
+        elif isinstance(verdict, Rejected):
+            entry["verdict"] = verdict.__class__.__name__
+            entry["reason"] = verdict.reason
+            if verdict.candidate is not None:
+                entry["result"] = _plain(verdict.candidate)
+        elif isinstance(verdict, ZeroBalance):
+            entry["verdict"] = verdict.__class__.__name__
+            entry["reason"] = verdict.reason
+        else:
+            entry["parse"] = _error(RuntimeError(f"unknown verdict {verdict!r}"))
         record["candidates"].append(entry)
     return bank, path.stem, record
 

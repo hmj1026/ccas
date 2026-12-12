@@ -103,3 +103,39 @@ class TestRulesLogging:
 
         debug_records = [r for r in caplog.records if r.levelno == logging.DEBUG]
         assert any("can_parse=False" in r.message for r in debug_records)
+
+    def test_can_parse_exception_logs_error_and_tries_next_parser(self, caplog):
+        class BrokenParser(_FakeParser):
+            def can_parse(self, pages: StatementPages) -> bool:
+                raise RuntimeError("broken pages")
+
+        verdict = evaluate_rules(
+            StatementPages((), "bill.pdf"),
+            [BrokenParser(), _FakeParser(bank_code="NEXT")],
+            pdf_filename="bill.pdf",
+        )
+
+        assert isinstance(verdict, Accepted)
+        assert verdict.candidate.bank_code == "NEXT"
+        assert any(
+            r.levelno == logging.ERROR and "TEST/v1" in r.message and r.exc_info
+            for r in caplog.records
+        )
+
+    def test_parse_error_with_can_parse_suffix_is_not_a_format_mismatch(self, caplog):
+        parser = _FakeParser(parse_error=ParseError("x: can_parse=False"))
+        with caplog.at_level(logging.DEBUG, logger="ccas.parser.candidate_gate"):
+            verdict = evaluate_rules(
+                StatementPages((), "bill.pdf"), [parser], pdf_filename="bill.pdf"
+            )
+
+        assert isinstance(verdict, Rejected)
+        assert verdict.reason == "TEST/v1: [Parse] x: can_parse=False"
+        assert any(
+            r.levelno == logging.ERROR and "parse 失敗" in r.message
+            for r in caplog.records
+        )
+        assert not any(
+            r.levelno == logging.DEBUG and "can_parse=False" in r.message
+            for r in caplog.records
+        )
