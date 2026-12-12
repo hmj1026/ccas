@@ -13,9 +13,9 @@ import math
 import re
 from collections.abc import Sequence
 from datetime import date, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from ccas.parser.banks.ctbc.ocr_postprocess import normalize_ocr_merchant
 from ccas.parser.base import BankParser
@@ -33,7 +33,7 @@ from ccas.parser.dates import (
     parse_slash_date,
 )
 from ccas.parser.ocr import extract_text_from_image, is_ocr_available
-from ccas.parser.pages import StatementPage, StatementPages
+from ccas.parser.pages import StatementPage, StatementPages, image_mask_bitmap
 from ccas.parser.refund_utils import (
     is_refund_merchant,
     parse_amount_cell,
@@ -647,15 +647,23 @@ _SUMMARY_LAYOUT = SummaryLayout(
 _MERCHANT_IMG_X0_MIN = 120.0
 _MERCHANT_IMG_X0_MAX = 135.0
 _MERCHANT_IMG_MIN_WIDTH = 30.0
+# White margin added around the embedded bitmap before OCR. Tesseract drops
+# glyphs that touch the image edge; the bitmap is cropped tight to the ink.
+_BITMAP_OCR_BORDER_PX = 10
+
+# Per-statement cache of merchant readings keyed by bitmap size and pixels, so
+# rows printing the same description (byte-identical bitmaps) read the same.
+_BitmapReadings = dict[tuple[tuple[int, int], bytes], str]
 
 
 def _find_merchant_images(
     page: StatementPage,
-) -> list[dict[str, float]]:
+) -> list[dict[str, Any]]:
     """Find merchant name images in the transaction area.
 
     CTBC PDFs render merchant names as images at x ~ 125.
-    Returns image bounding boxes in stable top-to-bottom order for row matching.
+    Returns image bounding boxes in stable top-to-bottom order for row matching;
+    ``source`` keeps the page's image entry so its bitmap can be decoded.
     """
     return sorted(
         [
@@ -665,6 +673,7 @@ def _find_merchant_images(
                 "width": float(img["width"]),
                 "top": img["top"],
                 "bottom": img["bottom"],
+                "source": img,
             }
             for img in page.images
             if _MERCHANT_IMG_X0_MIN < float(img["x0"]) < _MERCHANT_IMG_X0_MAX
@@ -674,11 +683,47 @@ def _find_merchant_images(
     )
 
 
+def _read_merchant_image(
+    page: StatementPage,
+    image: dict[str, Any],
+    readings: _BitmapReadings,
+) -> str:
+    """Read a merchant image, preferring its embedded bitmap.
+
+    The page render resamples the bitmap at a different sub-pixel offset on
+    every row, so one printed description OCRs as several texts. The bitmap
+    itself is identical for every row printing the same description, so it is
+    read once per statement: with a white border, then unpadded, and only if
+    both are empty from the page render as before. Without a decodable bitmap
+    the page render is the only reading.
+    """
+    bitmap = image_mask_bitmap(image.get("source") or {})
+    if bitmap is None or not is_ocr_available():
+        return _ocr_merchant_image(page, image)
+    key = (bitmap.size, bitmap.tobytes())
+    text = readings.get(key)
+    if text is None:
+        padded = ImageOps.expand(bitmap, border=_BITMAP_OCR_BORDER_PX, fill=255)
+        text = extract_text_from_image(padded) or extract_text_from_image(bitmap)
+        readings[key] = text
+    if text:
+        return text
+    # An empty bitmap reading stays cached so the bitmap is not re-read, but
+    # each row then gets its own page-render reading, exactly as before: reusing
+    # one row's render for all rows would blank rows whose render is readable.
+    logger.info(
+        "CTBC merchant bitmap OCR empty, using page render: x=%.0f y=%.0f",
+        float(image["x0"]),
+        float(image["top"]),
+    )
+    return _ocr_merchant_image(page, image)
+
+
 def _ocr_merchant_image(
     page: StatementPage,
-    img_bbox: dict[str, float],
+    img_bbox: dict[str, Any],
 ) -> str:
-    """Crop a merchant image region and OCR it.
+    """Crop a merchant image region from a 300 dpi page render and OCR it.
 
     Returns the raw recognized text, or empty string on failure. Merchant-name
     normalization is applied once downstream in ``_parse_roc_transaction`` via
@@ -706,10 +751,11 @@ def _ocr_merchant_image(
 
 
 def _match_merchant_to_transaction(
-    merchant_images: list[dict[str, float]],
+    merchant_images: list[dict[str, Any]],
     page: StatementPage,
     transaction_position: dict[str, float] | None,
     used_indices: set[int],
+    readings: _BitmapReadings,
 ) -> str:
     """Assign an unused merchant image overlapping a transaction's y position."""
     if not merchant_images or transaction_position is None:
@@ -732,7 +778,7 @@ def _match_merchant_to_transaction(
     if candidates:
         _, image_index = min(candidates)
         used_indices.add(image_index)
-        return _ocr_merchant_image(page, merchant_images[image_index])
+        return _read_merchant_image(page, merchant_images[image_index], readings)
 
     return ""
 
@@ -879,6 +925,7 @@ def _extract_transactions_roc(
     consumed = ConsumedStatementLines()
     items: list[TransactionItem] = []
     cell_ocr_available = is_ocr_available()
+    bitmap_readings: _BitmapReadings = {}
     for page_number, page in enumerate(pages, start=1):
         page_index = page_number - 1
         text = page.text() or ""
@@ -958,7 +1005,11 @@ def _extract_transactions_roc(
             else:
                 used_count = len(used_indices)
                 merchant = _match_merchant_to_transaction(
-                    merchant_images, page, transaction_position, used_indices
+                    merchant_images,
+                    page,
+                    transaction_position,
+                    used_indices,
+                    bitmap_readings,
                 )
                 if merchant_images and len(used_indices) == used_count:
                     unmatched_rows += 1

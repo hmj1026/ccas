@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -10,11 +11,15 @@ from re import Pattern
 from typing import TYPE_CHECKING, Any, Protocol, overload
 
 import pdfplumber
+from pdfminer.pdftypes import resolve1
+from pdfminer.psparser import PSLiteral
 from pdfplumber.page import Page
-from PIL import Image
+from PIL import Image, ImageOps
 
 if TYPE_CHECKING:
     from ccas.parser.base import PdfInput
+
+logger = logging.getLogger(__name__)
 
 
 class RenderedPage(Protocol):
@@ -123,6 +128,53 @@ class _PdfPlumberPage:
 
     def to_image(self, *, resolution: int) -> RenderedPage:
         return self._page.to_image(resolution=resolution)
+
+
+def image_mask_bitmap(image: Mapping[str, Any]) -> Image.Image | None:
+    """Decode an embedded 1-bit image mask from ``StatementPage.images``.
+
+    Returns the image at its own pixel size as a grayscale ("L") bitmap with
+    ink 0 and background 255, honouring the mask's ``/Decode`` array (a mask
+    may mark ink with either sample value). Returns ``None`` when the entry has
+    no stream (test fakes), is not a 1-bit image mask, or cannot be decoded;
+    callers then fall back to a page render.
+    """
+    stream = image.get("stream")
+    if stream is None:
+        return None
+    try:
+        attrs = {key: resolve1(value) for key, value in stream.attrs.items()}
+        if not _is_true(attrs.get("ImageMask", attrs.get("IM"))):
+            return None
+        width = int(attrs.get("Width", attrs.get("W", 0)))
+        height = int(attrs.get("Height", attrs.get("H", 0)))
+        decode = attrs.get("Decode", attrs.get("D"))
+        ink_bit = 1 if decode is not None and list(resolve1(decode))[:1] == [1] else 0
+        data = stream.get_data()
+        row_bytes = (width + 7) // 8
+        if width <= 0 or height <= 0 or len(data) < row_bytes * height:
+            logger.warning(
+                "embedded image mask unreadable: width=%d height=%d bytes=%d",
+                width,
+                height,
+                len(data),
+            )
+            return None
+        # Mode "1" unpacks rows padded to whole bytes, bit 1 -> 255.
+        bitmap = Image.frombytes("1", (width, height), data[: row_bytes * height])
+        gray = bitmap.convert("L")
+        return ImageOps.invert(gray) if ink_bit == 1 else gray
+    except Exception as exc:  # noqa: BLE001 -- PDF stream decoders raise varied errors
+        logger.warning(
+            "embedded image mask decode failed: error_type=%s",
+            type(exc).__name__,
+            exc_info=True,
+        )
+        return None
+
+
+def _is_true(value: object) -> bool:
+    return value is True or (isinstance(value, PSLiteral) and value.name == "true")
 
 
 def _source_name(pdf: PdfInput) -> str:
