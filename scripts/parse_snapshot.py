@@ -95,15 +95,17 @@ def _snapshot_one(job: tuple[str, str]) -> Snapshot:
         entry: dict[str, Any] = {"version": parser.version}
         try:
             with open_statement_pages(path) as pages:
-                entry["can_parse"] = bool(parser.can_parse(pages))
-        except Exception as exc:  # noqa: BLE001 - recorded in the snapshot
-            entry["can_parse"] = _error(exc)
-        try:
-            with open_statement_pages(path) as pages:
-                verdict = evaluate_rules_candidate(
+                attempt = evaluate_rules_candidate(
                     parser, pages, pdf_filename=path.name
                 )
+            entry["can_parse"] = (
+                _error(attempt.can_parse)
+                if isinstance(attempt.can_parse, Exception)
+                else attempt.can_parse
+            )
+            verdict = attempt.verdict
         except Exception as exc:  # noqa: BLE001 - recorded in the snapshot
+            entry["can_parse"] = _error(exc)
             entry["parse"] = _error(exc)
             entry["trace_tail"] = traceback.format_exc().splitlines()[-1]
             record["candidates"].append(entry)

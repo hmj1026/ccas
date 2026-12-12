@@ -334,9 +334,15 @@ class GateSnapshotTests(unittest.TestCase):
             def quality_checks(self, result: ParseResult) -> tuple[QualityFinding, ...]:
                 return (QualityFinding(advisory, blocking=False),)
 
-        with self.single_parser_job(DemoParser()) as (_bank, _stem, record):
+        parser = DemoParser()
+        with (
+            mock.patch.object(parser, "can_parse", wraps=parser.can_parse) as can_parse,
+            self.single_parser_job(parser) as (_bank, _stem, record),
+        ):
             entry = record["candidates"][0]
 
+        can_parse.assert_called_once()
+        self.assertIs(entry["can_parse"], True)
         self.assertEqual(entry["verdict"], "Accepted")
         self.assertTrue(entry["result"]["needs_review"])
         self.assertIn(advisory, entry["result"]["review_reasons"])
@@ -365,6 +371,8 @@ class GateSnapshotTests(unittest.TestCase):
         self.assertNotIn("parse", entry)
         self.assertIn("reason", entry)
 
+
+class SnapshotStructureTests(unittest.TestCase):
     def test_snapshot_script_does_not_finalize_or_apply_quality_directly(self):
         tree = ast.parse((ROOT / "scripts" / "parse_snapshot.py").read_text("utf-8"))
         forbidden = set()
