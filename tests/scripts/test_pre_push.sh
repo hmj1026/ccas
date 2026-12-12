@@ -49,6 +49,12 @@ cat > "$TMP/bin/pnpm" <<'SH'
 printf '%s\n' "$*" >> "$HOOK_LOG"
 SH
 chmod +x "$TMP/bin/pnpm"
+# Stands in for the shell test group: running the real one here would run
+# this test again.
+cat > tests/scripts/run_shell_tests.sh <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$SHELL_TESTS_LOG"
+SH
 cat > scripts/dev-test.sh <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$SUITE_LOG"
@@ -67,7 +73,8 @@ git tag -a v2 -m v2
 run_hook() {
     printf '%s\n' "$@" | RUN_BACKEND="${RUN_BACKEND_TEST:-0}" \
         RUN_FRONTEND="${RUN_FRONTEND_TEST:-0}" HOOK_LOG="$TMP/hook.log" \
-        SUITE_LOG="$TMP/suites.log" CHECK_DOCS_LOG="$TMP/docs.log" PATH="$TMP/bin:$PATH" \
+        SUITE_LOG="$TMP/suites.log" CHECK_DOCS_LOG="$TMP/docs.log" \
+        SHELL_TESTS_LOG="$TMP/shell-tests.log" PATH="$TMP/bin:$PATH" \
         bash "$TMP/hook.sh" > "$TMP/output" 2>&1
 }
 
@@ -188,6 +195,47 @@ expect_suite_call 'new branch without upstream' '--ci' \
     "refs/heads/docs-only $DOCS_LOCAL refs/heads/new-feature $ZERO"
 expect_suite_call 'undeterminable empty ref list' '--ci' ''
 
+expect_shell_tests() {
+    local label="$1" expected="$2"; shift 2
+    : > "$TMP/shell-tests.log"
+    if ! run_hook "$@"; then
+        echo "FAIL: $label must pass" >&2; cat "$TMP/output" >&2; exit 1
+    fi
+    if [ "$(cat "$TMP/shell-tests.log")" != "$expected" ]; then
+        echo "FAIL: $label must run the shell tests as: '$expected'" >&2
+        cat "$TMP/output" "$TMP/shell-tests.log" >&2
+        exit 1
+    fi
+}
+
+tooling_branch() {
+    local branch="$1" file="$2"
+    git checkout -q -b "$branch" "$PUSHED"
+    mkdir -p "$(dirname "$file")"
+    printf 'tooling change\n' > "$file"
+    git add -f "$file"
+    git -c core.hooksPath=/dev/null commit -qm "$branch"
+}
+
+tooling_branch hook-change scripts/changed.sh
+HOOK_LOCAL="$(git rev-parse HEAD)"
+tooling_branch script-test-change tests/scripts/changed.sh
+SCRIPT_TEST_LOCAL="$(git rev-parse HEAD)"
+tooling_branch workflow-change .github/workflows/changed.yaml
+WORKFLOW_LOCAL="$(git rev-parse HEAD)"
+
+expect_shell_tests 'hook script change' standalone \
+    "refs/heads/hook-change $HOOK_LOCAL refs/heads/hook-change $PUSHED"
+expect_shell_tests 'script test change' standalone \
+    "refs/heads/script-test-change $SCRIPT_TEST_LOCAL refs/heads/script-test-change $PUSHED"
+expect_shell_tests 'workflow change' standalone \
+    "refs/heads/workflow-change $WORKFLOW_LOCAL refs/heads/workflow-change $PUSHED"
+expect_shell_tests 'undeterminable diff' standalone ''
+expect_shell_tests 'backend-only change' '' \
+    "refs/heads/master $BACKEND_LOCAL refs/heads/master $PUSHED"
+expect_shell_tests 'docs-only change' '' \
+    "refs/heads/docs-only $DOCS_LOCAL refs/heads/docs-only $PUSHED"
+
 # git exports GIT_DIR to hooks run from a linked worktree. If the hook passes it
 # on, the fixture repositories of the script tests (git init / config / commit
 # in a temp dir) operate on the real repository instead.
@@ -201,4 +249,4 @@ printf '%s\n' "refs/heads/master $LOCAL refs/heads/master $PUSHED" \
 if [ ! -f child-git-dir ] || [ -s child-git-dir ]; then
     echo "FAIL: hook must not pass GIT_DIR on to its checks" >&2; cat "$TMP/output" >&2; exit 1
 fi
-echo 'PASS: pre-push selects backend suites from pushed changes and ref-only pushes skip checks'
+echo 'PASS: pre-push selects backend suites and shell tests from pushed changes; ref-only pushes skip checks'
