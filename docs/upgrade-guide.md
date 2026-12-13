@@ -14,7 +14,7 @@
 cd ~/ccas    # 你 docker-compose.yml 所在的目錄
 
 # 1) 修改 .env 的版本
-sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.18.0/' .env
+sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.18.1/' .env
 
 # 2) 拉新 image 並重啟
 docker compose -f docker-compose.yml pull
@@ -79,7 +79,7 @@ if uv run --directory backend --no-sync supervisorctl \
 fi
 
 git fetch --tags
-git checkout v0.18.0    # 改成目標 tag
+git checkout v0.18.1    # 改成目標 tag
 
 cd backend
 uv sync --frozen --extra supervisor
@@ -112,7 +112,7 @@ cd ..
 [`non-docker-agent-host.md`](non-docker-agent-host.md) 與
 [`non-docker-host-services.md`](non-docker-host-services.md)。
 `host-services.sh` 不會跑 alembic；有 schema 變更時先在 `backend/` 執行
-`uv run alembic upgrade head`。v0.18.0 含資料庫 schema 變更（`bills.due_date` 可空、`merchant_corrections` 表、`transactions.parsed_merchant` 與補回的 `updated_at` trigger）；v0.17.0 含資料庫 schema 變更（`transactions.kind` 與 `bill_foreign_balances` 表）；v0.15.0 含資料庫 schema 變更（`bills` 表新增可空的 `min_payment` 與 `closing_date`）；v0.16.0、v0.15.3、v0.15.2、v0.15.1 與 v0.14.1 無 schema 變更。自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表；v0.15.0 新增帳單繳款摘要欄位）。
+`uv run alembic upgrade head`。v0.18.1 無 schema 變更；v0.18.0 含資料庫 schema 變更（`bills.due_date` 可空、`merchant_corrections` 表、`transactions.parsed_merchant` 與補回的 `updated_at` trigger）；v0.17.0 含資料庫 schema 變更（`transactions.kind` 與 `bill_foreign_balances` 表）；v0.15.0 含資料庫 schema 變更（`bills` 表新增可空的 `min_payment` 與 `closing_date`）；v0.16.0、v0.15.3、v0.15.2、v0.15.1 與 v0.14.1 無 schema 變更。自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表；v0.15.0 新增帳單繳款摘要欄位）。
 
 升級後**不必**重跑 seed 命令，但重跑無害：已初始化的資料庫升級時沿用既有資料；只有
 全新資料庫（migration 後資料表為空）必須執行一次 `./scripts/host-services.sh bootstrap`。
@@ -134,6 +134,20 @@ CCAS 採 [SemVer](https://semver.org/)：
 | Major（`v0.x.x` → `v1.0.0`） | 可能 breaking change；release notes 會明示 | 升級前**閱讀 release notes**、備份 |
 
 每次 release 的詳細 changelog 見 [GitHub Releases](https://github.com/<owner>/ccas/releases)。
+
+---
+
+## v0.18.1（Patch）— 2026-12-13 — 玉山結帳日與 force 重解析不再重複通知
+
+**適用對象**：v0.18.0 升級至 v0.18.1。無資料庫 schema 變更，不需執行 migration。建議所有 v0.18.0 部署升級，尤其打算對既有帳單做 force 重解析者。
+
+**升級後建議**：既有玉山帳單需 force 重解析才會補上結帳日（#281）；中信帳單同 v0.18.0 建議（#274）。本版起 force 重解析不會再重複發送新帳單通知與已寄出的繳款提醒（#283）。
+
+**Parser（#282）**：
+- 玉山：結帳日改從第 1 頁「預借現金額度 / 信用額度」那一行開頭的日期讀取（標籤為圖片、文字層只有數值），支援民國與西元年；只在落於繳款截止日前 1–45 天時採用。
+
+**Force 重解析（#284）**：
+- 應繳總額與到期日都沒變時，重建後的帳單沿用已通知狀態與已確認送出的通知、提醒紀錄，不再重複發送 Telegram；總額或到期日變了則視為新帳單重新通知。
 
 ---
 
