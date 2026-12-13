@@ -32,7 +32,7 @@ from ccas.parser.bill_summary import (
     western_billing_month,
     western_date,
 )
-from ccas.parser.dates import ROC_OFFSET, parse_mmdd_loose
+from ccas.parser.dates import ROC_OFFSET, parse_full_date_token, parse_mmdd_loose
 from ccas.parser.pages import StatementPage, StatementPages
 from ccas.parser.refund_utils import (
     is_refund_merchant,
@@ -88,6 +88,16 @@ _RE_DUE_DATE = re.compile(r"繳[費款]截止日[：:]\s*(\d{4})[/-](\d{1,2})[/-
 _RE_ESUN_REAL_DUE_DATE = re.compile(
     r"(?<!\d)(\d{2,3}|\d{4})/(\d{1,2})/(\d{1,2})\s+\d+\.\d+\s*%"
 )
+# The 帳單結帳日 label is part of a bitmap (#281); only its value reaches the
+# text layer. It opens the page-1 line ending "<cash advance> / <limit> 元",
+# e.g. "2026/11/21 12,345 / 123,456 元" or ROC "115/11/21 ...".
+_RE_ESUN_CLOSING_DATE = re.compile(
+    r"^[ \t]*(?P<date>\d{2,4}/\d{1,2}/\d{1,2})[ \t]+"
+    r"[\d,]+[ \t]*/[ \t]*[\d,]+[ \t]*元[ \t]*$",
+    re.MULTILINE,
+)
+# A closing date is accepted only this close before the due date.
+_ESUN_MAX_CLOSING_TO_DUE_DAYS = 45
 # Prefer "本期應繳總金額： TWD 26,920" on later pages (real format), including
 # negative TWD overpayments. The first-pass regex avoids minimum-payment headers.
 _RE_TOTAL_AMOUNT_REAL = re.compile(
@@ -270,6 +280,22 @@ def _esun_real_due_date(source: SummarySource) -> date | None:
     return date(year, int(match.group(2)), int(match.group(3)))
 
 
+def _esun_closing_date(ctx: SummaryContext) -> date | None:
+    """Return the unlabelled page-1 closing date when it precedes the due date."""
+    if ctx.due_date is None:
+        return None
+    match = _RE_ESUN_CLOSING_DATE.search(ctx.statement.first_page_text)
+    if match is None:
+        return None
+    closing_date = parse_full_date_token(match.group("date"))
+    if closing_date is None:
+        return None
+    days_to_due = (ctx.due_date - closing_date).days
+    if not 0 < days_to_due <= _ESUN_MAX_CLOSING_TO_DUE_DAYS:
+        return None
+    return closing_date
+
+
 def _esun_summary_amount(
     pattern: re.Pattern[str],
 ) -> Callable[[SummarySource], int | None]:
@@ -411,6 +437,7 @@ _SUMMARY_LAYOUT = SummaryLayout(
         ctx.statement.full_text, ctx.billing_month
     ),
     min_payment=lambda ctx: _extract_min_payment(ctx.statement.full_text),
+    closing_date=_esun_closing_date,
     foreign_balances=lambda ctx: _foreign_balances(ctx.statement.full_text),
     billing_month_extractors=(
         roc_billing_month(_RE_ESUN_REAL_BILLING, guard=True),
