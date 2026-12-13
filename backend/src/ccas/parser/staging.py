@@ -6,6 +6,7 @@
 
 import logging
 from collections.abc import Sequence
+from datetime import datetime
 
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import select
@@ -111,6 +112,23 @@ async def get_existing_bill(
     )
     result = await session.execute(stmt)
     return result.scalar_one_or_none()
+
+
+async def _snapshot_sent_reminders(
+    session: AsyncSession, bill_id: int
+) -> list[tuple[str, datetime]]:
+    """讀取帳單已確認送出的通知與提醒（reminder_type、sent_at）。
+
+    force 重建會刪除寄送紀錄，呼叫端以此快照寫回新帳單，避免重複通知
+    （#283）。仍在投遞中的認領（``delivery_claimed_at`` 非空）不沿用。
+    """
+    rows = await session.execute(
+        select(PaymentReminder.reminder_type, PaymentReminder.sent_at).where(
+            PaymentReminder.bill_id == bill_id,
+            PaymentReminder.delivery_claimed_at.is_(None),
+        )
+    )
+    return [(kind, sent_at) for kind, sent_at in rows.all()]
 
 
 async def _snapshot_reminder_setting(
@@ -269,7 +287,7 @@ async def write_parsed_statement(
 
     同銀行同帳單月份已有帳單時：非 force 略過寫入；force 先刪除舊帳單與其
     提醒資料再重建，並將使用者自訂的提醒設定（enabled / days_before / channel）、
-    已繳狀態（應繳總額與到期日都沒變時）與交易的手動編輯（手動分類覆寫、備註、標籤、商家別名）寫回新帳單；
+    已繳狀態、已通知狀態與已送出的提醒紀錄（皆限應繳總額與到期日都沒變時）與交易的手動編輯（手動分類覆寫、備註、標籤、商家別名）寫回新帳單；
     對不到交易的手動編輯不保留並記錄警告（``ccas.parser.manual_edits``）。
     三種情況附件皆標為 ``parsed``。只 flush 不 commit，
     提交或回滾由逐附件持久化（``ccas.shared.attachment_persistence``）負責。
@@ -311,25 +329,38 @@ async def write_parsed_statement(
         saved_setting = None
         saved_rows = None
         was_paid = False
+        was_notified = False
+        sent_reminders: list[tuple[str, datetime]] = []
         if existing_bill is not None:
             saved_setting = await _snapshot_reminder_setting(
                 session, bank_code, billing_month
             )
             saved_rows = await snapshot_bill(session, existing_bill.id)
-            # 已繳狀態只在應繳總額與到期日都沒變時沿用：內容不同的帳單
-            # （例如銀行重新出帳）不能因舊帳單已繳就視為已繳。
-            was_paid = (
-                existing_bill.is_paid
-                and existing_bill.total_amount == parse_result.total_amount
+            # 已繳與已通知狀態只在應繳總額與到期日都沒變時沿用：內容不同的
+            # 帳單（例如銀行重新出帳）不能因舊帳單已繳就視為已繳，也該再通知。
+            same_statement = (
+                existing_bill.total_amount == parse_result.total_amount
                 and existing_bill.due_date == parse_result.due_date
             )
+            if same_statement:
+                was_paid = existing_bill.is_paid
+                was_notified = existing_bill.is_notified
+                sent_reminders = await _snapshot_sent_reminders(
+                    session, existing_bill.id
+                )
             await delete_existing_bill(session, bank_code, billing_month)
         new_bill = await create_bill_and_transactions(
             session, parse_result, file_path=file_path
         )
         if was_paid and not new_bill.is_paid:
             new_bill.is_paid = True
-            await session.flush()
+        if was_notified:
+            new_bill.is_notified = True
+        session.add_all(
+            PaymentReminder(bill_id=new_bill.id, reminder_type=kind, sent_at=sent_at)
+            for kind, sent_at in sent_reminders
+        )
+        await session.flush()
         if saved_rows is not None:
             report = await restore_edits(session, saved_rows, new_bill.id)
             if report.dropped:
