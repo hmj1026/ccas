@@ -1130,3 +1130,67 @@ class TestManualEditsSurviveForcedReparse:
 
         rebuilt = (await db_session.execute(select(Bill))).scalar_one()
         assert rebuilt.is_paid is False
+
+
+# -- delivery state survives a forced re-parse (#283) --
+
+
+async def _sent_reminders(session: AsyncSession) -> list[tuple[int, str]]:
+    rows = await session.execute(
+        select(PaymentReminder.bill_id, PaymentReminder.reminder_type).order_by(
+            PaymentReminder.reminder_type
+        )
+    )
+    return [(bill_id, kind) for bill_id, kind in rows.all()]
+
+
+async def _notify_and_send_reminders(session: AsyncSession) -> Bill:
+    """Mark the bill notified with confirmed 3day/new_bill and an in-flight 1day."""
+    bill = (await session.execute(select(Bill))).scalar_one()
+    bill.is_notified = True
+    session.add_all(
+        [
+            PaymentReminder(bill_id=bill.id, reminder_type="new_bill"),
+            PaymentReminder(bill_id=bill.id, reminder_type="3day"),
+            PaymentReminder(
+                bill_id=bill.id,
+                reminder_type="1day",
+                delivery_claimed_at=datetime.now(UTC),
+            ),
+        ]
+    )
+    await session.flush()
+    return bill
+
+
+class TestDeliveryStateSurvivesForcedReparse:
+    async def test_notified_flag_and_sent_reminders_move_to_the_rebuilt_bill(
+        self, db_session
+    ):
+        result = _result_with(_item("甲店", 100))
+        await _write(db_session, result, force=False)
+        await _notify_and_send_reminders(db_session)
+
+        await _write(db_session, result, force=True)
+
+        rebuilt = (await db_session.execute(select(Bill))).scalar_one()
+        assert rebuilt.is_notified is True
+        assert await _sent_reminders(db_session) == [
+            (rebuilt.id, "3day"),
+            (rebuilt.id, "new_bill"),
+        ]
+
+    async def test_a_statement_with_another_due_date_is_notified_again(
+        self, db_session
+    ):
+        result = _result_with(_item("甲店", 100))
+        await _write(db_session, result, force=False)
+        await _notify_and_send_reminders(db_session)
+
+        await _write(
+            db_session, replace(result, due_date=date(2026, 4, 30)), force=True
+        )
+
+        rebuilt = (await db_session.execute(select(Bill))).scalar_one()
+        assert rebuilt.is_notified is False
+        assert await _sent_reminders(db_session) == []

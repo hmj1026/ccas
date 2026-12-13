@@ -1079,3 +1079,53 @@ def test_zero_balance_precedes_statement_balance_integer_conversion() -> None:
 
     with pytest.raises(ZeroBalanceStatement, match="zero-balance historical bill"):
         _parse_synthetic_text(_make_parser(), text)
+
+
+class TestIssue281ClosingDate:
+    """#281: the 帳單結帳日 label is a bitmap; only its value is in the text layer.
+
+    The closing date opens the page-1 line that ends with
+    ``<cash advance> / <credit limit> 元``, under the minimum-payment line.
+    """
+
+    _CLOSING_LINE = "2026/11/21 12,345 / 123,456 元"
+
+    def _parse_with_closing_line(self, closing_line: str):
+        text = ESUN_2026_OCT_REPORTER_TEXT.replace(
+            self._CLOSING_LINE, closing_line
+        ).replace("無需繳款", "免郵寄")
+        return _parse_synthetic_text(_make_parser(), text)
+
+    @pytest.mark.parametrize(
+        "closing_line",
+        [
+            "2026/11/21 12,345 / 123,456 元",
+            "115/11/21 12,345 / 123,456 元",
+            "                       2026/11/21                     12,345 / 123,456 元",
+            "2026/11/21 12,345/123,456元",
+        ],
+        ids=["gregorian", "roc", "pdftotext-layout", "no-spaces"],
+    )
+    def test_closing_date_read_from_cash_advance_line(self, closing_line):
+        result = self._parse_with_closing_line(closing_line)
+
+        assert result.closing_date == date(2026, 11, 21)
+        assert result.due_date == date(2026, 12, 7)
+
+    def test_closing_date_is_none_without_cash_advance_line(self):
+        result = self._parse_with_closing_line("")
+
+        assert result.closing_date is None
+
+    @pytest.mark.parametrize(
+        "closing_line",
+        [
+            "2026/12/08 12,345 / 123,456 元",
+            "2026/09/01 12,345 / 123,456 元",
+        ],
+        ids=["after-due-date", "too-early"],
+    )
+    def test_closing_date_outside_due_date_window_is_none(self, closing_line):
+        result = self._parse_with_closing_line(closing_line)
+
+        assert result.closing_date is None
