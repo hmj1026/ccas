@@ -4,7 +4,7 @@
 
 - **執行環境**：Docker compose 完整堆疊
 - **資料來源**：真實 Gmail + 真實 PDF（`.env` 內的 `PDF_PASSWORD_<BANK>`）
-- **問題處理**：每發現一個問題立即 `/opsx:new` 開 change，不批次合併
+- **問題處理**：每發現一個問題立即 `/openspec-new-change` 開 change，不批次合併
 - **詳細 SOP**：依本文件與對應 OpenSpec change 的 `tasks.md` 執行；Agent 工具的本機 plan 不納入版控
 
 ---
@@ -22,7 +22,7 @@
 
 ## Per-Bank Checklist
 
-每家銀行跑 Stage 1~7。發現問題 → 在「問題追蹤表」加一列 → `/opsx:new` → 修完再打勾。
+每家銀行跑 Stage 1~7。發現問題 → 在「問題追蹤表」加一列 → `/openspec-new-change` → 修完再打勾。
 
 CLI 範本（把 `<BANK>` 換成 `CTBC` / `SINOPAC` / `ESUN` / `UBOT` / `CATHAY` / `TAISHIN` / `FUBON`）：
 
@@ -141,11 +141,11 @@ docker exec -it ccas-backend-1 uv run python -m ccas.pipeline --bank <BANK> --fr
 ### 新增問題 SOP
 
 1. 這張表加一列，`change slug` 先填 `TBD`
-2. 執行 `/opsx:new`，slug 建議 `YYYY-MM-DD-fix-<bank>-<stage>-<short>`（對齊 `openspec/changes/archive/` 既有命名）
+2. 執行 `/openspec-new-change`，slug 建議 `YYYY-MM-DD-fix-<bank>-<stage>-<short>`（對齊 `openspec/changes/archive/` 既有命名）
 3. **先建 `tasks.md`**（OpenSpec workflow 要求先規劃，禁止先寫 code）
 4. 回填本表 `對應 change slug`
-5. `tdd-guide` → 實作 → `python-reviewer`（若動 SQL 加 `database-reviewer`）
-6. `/opsx:apply` → `/opsx:verify` → `/opsx:archive`
+5. `dhpk:tdd-guide` → 實作 → `dhpk:code-reviewer`（若動 SQL 加 `dhpk:database-reviewer`）
+6. `/openspec-apply-change` → `/openspec-verify-change` → `/openspec-archive-change`
 7. 把狀態改成 `archived`，回到上方該 stage 打勾
 8. 繼續下一個 stage 或下一家銀行
 

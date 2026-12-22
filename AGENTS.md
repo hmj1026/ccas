@@ -6,9 +6,9 @@ Gmail PDF → decrypt → parse → classify → REST API / Telegram notificatio
 
 | Scenario | Skill |
 |---|---|
-| OpenSpec spec-driven workflow | `/opsx:*` series |
-| Bug root-cause investigation | `dhpk:code-trace` (`diagnose` mode; replaces retired `bug-investigation`) |
-| Architecture decisions, module boundaries | `dhpk:dhpk-module-design` (canonical DHPK name; not projected as a local Codex symlink) |
+| OpenSpec spec-driven workflow | `/openspec` and `/openspec-*` skills |
+| Bug root-cause investigation | `dhpk:failure-diagnose` |
+| Architecture decisions, module boundaries | `dhpk:architect` agent |
 | Free-text task routing (feature/bug/maintenance) | `/dhpk:flow-guide` |
 | Feature development workflow | `/dhpk:flow-drive` |
 
@@ -56,7 +56,7 @@ Each rule is paired with what fails when it is broken. A rule with no enforcer d
 
 ## Skills & External Deps
 
-Skills come from installed Claude plugin manifests (dhpk, openspec/`opsx`, codex, …), surfaced at runtime — they are **not** vendored in this repo. Agent client directories such as `.claude/`, `.codex/`, `.cursor/`, `.gemini/`, `.agents/`, and `.agent/` are local-only and intentionally ignored.
+Skills come from installed Claude plugin manifests (dhpk, codex, …), and OpenSpec skills from the global install (`~/.agents/skills/openspec*`), surfaced at runtime — they are **not** vendored in this repo. Agent client directories such as `.claude/`, `.codex/`, `.cursor/`, `.gemini/`, `.agents/`, and `.agent/` are local-only and intentionally ignored.
 
 Do not vendor or manually sync installed skills or their lock files. Project instructions belong in the root `AGENTS.md` and versioned `docs/`.
 
