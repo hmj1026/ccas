@@ -15,10 +15,14 @@ with the same date and amount:
 2. the rows left over pair up in statement order only when both sides have the
    same number left; otherwise their edits are dropped and counted, because a
    guess would put a note on the wrong purchase.
+
+Statements print most dates as MM/DD, so a parser fix can move a row to another
+year (#286). Rows that found no partner by full date go through the same two
+steps once more, grouped by month, day and amount.
 """
 
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Hashable, Sequence
 from dataclasses import dataclass
 from datetime import date
 
@@ -114,7 +118,7 @@ def _apply(edits: ManualEdits, txn: Transaction) -> None:
 def _pair(
     old_rows: list[SnapshotRow], new_rows: list[Transaction]
 ) -> list[tuple[SnapshotRow, Transaction | None]]:
-    """Pair rows that share a date and an amount; None means no safe match."""
+    """Pair rows of one group; None means no safe match."""
     unused = list(new_rows)
     paired: dict[int, Transaction] = {}
     for index, old in enumerate(old_rows):
@@ -128,6 +132,35 @@ def _pair(
     return [(old, paired.get(index)) for index, old in enumerate(old_rows)]
 
 
+def _pair_by(
+    key: Callable[[date, int], Hashable],
+    old_rows: Sequence[SnapshotRow],
+    new_rows: Sequence[Transaction],
+) -> tuple[list[tuple[SnapshotRow, Transaction]], list[SnapshotRow], list[Transaction]]:
+    """Pair rows within equal keys; also return the rows left on each side."""
+    old_groups: dict[Hashable, list[SnapshotRow]] = defaultdict(list)
+    for row in old_rows:
+        old_groups[key(row.trans_date, row.amount)].append(row)
+    new_groups: dict[Hashable, list[Transaction]] = defaultdict(list)
+    for txn in new_rows:
+        new_groups[key(txn.trans_date, txn.amount)].append(txn)
+
+    pairs: list[tuple[SnapshotRow, Transaction]] = []
+    paired_old: set[int] = set()
+    paired_new: set[int] = set()
+    for group, rows in old_groups.items():
+        for old, new in _pair(rows, new_groups.get(group, [])):
+            if new is not None:
+                pairs.append((old, new))
+                paired_old.add(id(old))
+                paired_new.add(id(new))
+    return (
+        pairs,
+        [row for row in old_rows if id(row) not in paired_old],
+        [txn for txn in new_rows if id(txn) not in paired_new],
+    )
+
+
 async def restore_edits(
     session: AsyncSession, snapshot: Sequence[SnapshotRow], bill_id: int
 ) -> RestoreReport:
@@ -136,21 +169,17 @@ async def restore_edits(
     if edited == 0:
         return RestoreReport(edited=0, dropped=0)
 
-    old_groups: dict[tuple[date, int], list[SnapshotRow]] = defaultdict(list)
-    for row in snapshot:
-        old_groups[(row.trans_date, row.amount)].append(row)
-    new_groups: dict[tuple[date, int], list[Transaction]] = defaultdict(list)
-    for txn in await _bill_transactions(session, bill_id):
-        new_groups[(txn.trans_date, txn.amount)].append(txn)
-
-    dropped = 0
-    for key, old_rows in old_groups.items():
-        for old, new in _pair(old_rows, new_groups.get(key, [])):
-            if old.edits is None:
-                continue
-            if new is None:
-                dropped += 1
-            else:
-                _apply(old.edits, new)
+    pairs, old_left, new_left = _pair_by(
+        lambda day, amount: (day, amount),
+        snapshot,
+        await _bill_transactions(session, bill_id),
+    )
+    year_shifted, old_left, _ = _pair_by(
+        lambda day, amount: (day.month, day.day, amount), old_left, new_left
+    )
+    for old, new in (*pairs, *year_shifted):
+        if old.edits is not None:
+            _apply(old.edits, new)
+    dropped = sum(1 for row in old_left if row.edits is not None)
     await session.flush()
     return RestoreReport(edited=edited, dropped=dropped)

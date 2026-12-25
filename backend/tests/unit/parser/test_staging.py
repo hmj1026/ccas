@@ -1087,6 +1087,50 @@ class TestManualEditsSurviveForcedReparse:
             ("CTBC", "2026-03", 1, 1)
         ]
 
+    async def test_edit_follows_a_row_whose_year_was_corrected(
+        self, db_session, caplog
+    ):
+        """#286: a parser fix moves the row to another year, same MM/DD."""
+        wrong_year = replace(_item("甲店", 100), trans_date=date(2025, 3, 4))
+        await _write(
+            db_session, _result_with(wrong_year, _item("乙店", 100, 5)), force=False
+        )
+        rows = await _transactions(db_session)
+        rows[0].note = "年份修正"
+        rows[1].note = "日期沒變"
+        await db_session.flush()
+
+        with caplog.at_level(logging.WARNING, logger="ccas.parser.staging"):
+            await _write(
+                db_session,
+                _result_with(_item("甲店", 100), _item("乙店", 100, 5)),
+                force=True,
+            )
+
+        assert [t.note for t in await _transactions(db_session)] == [
+            "年份修正",
+            "日期沒變",
+        ]
+        assert not [r for r in caplog.records if r.levelno == logging.WARNING]
+
+    async def test_exact_date_wins_over_the_same_day_of_another_year(self, db_session):
+        last_year = replace(_item("分期", 100), trans_date=date(2025, 3, 4))
+        await _write(
+            db_session, _result_with(last_year, _item("分期", 100)), force=False
+        )
+        rows = await _transactions(db_session)
+        rows[0].note = "去年"
+        rows[1].note = "今年"
+        await db_session.flush()
+
+        await _write(
+            db_session, _result_with(_item("分期", 100), last_year), force=True
+        )
+
+        assert [
+            (t.trans_date.year, t.note) for t in await _transactions(db_session)
+        ] == [(2026, "今年"), (2025, "去年")]
+
     async def test_edit_survives_a_merchant_correction(self, db_session):
         result = _result_with(_item("殘字店", 100))
         await _write(db_session, result, force=False)
