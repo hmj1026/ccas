@@ -11,6 +11,7 @@ from ccas.parser.dates import (
     parse_labelled_closing_date,
     parse_mmdd,
     parse_mmdd_loose,
+    parse_mmdd_on_or_before,
     parse_slash_date,
     resolve_year,
     to_ad_year,
@@ -62,6 +63,27 @@ class TestParseMmddLoose:
     @pytest.mark.parametrize("raw", ["2/29", "x/1", "1/2/3", ""])
     def test_invalid_returns_none(self, raw: str) -> None:
         assert parse_mmdd_loose(raw, 2026, 3) is None
+
+
+class TestParseMmddOnOrBefore:
+    @pytest.mark.parametrize(
+        ("raw", "latest", "expected"),
+        [
+            ("12/19", date(2031, 12, 19), date(2031, 12, 19)),  # the day itself
+            ("12/20", date(2031, 12, 19), date(2030, 12, 20)),  # a day later
+            ("11/5", date(2031, 12, 19), date(2031, 11, 5)),
+            ("12/25", date(2032, 1, 19), date(2031, 12, 25)),
+            ("02/29", date(2032, 3, 19), date(2032, 2, 29)),
+        ],
+    )
+    def test_uses_latest_year_not_after_the_limit(
+        self, raw: str, latest: date, expected: date
+    ) -> None:
+        assert parse_mmdd_on_or_before(raw, latest) == expected
+
+    @pytest.mark.parametrize("raw", ["02/29", "13/1", "x/1", "1/2/3", ""])
+    def test_invalid_returns_none(self, raw: str) -> None:
+        assert parse_mmdd_on_or_before(raw, date(2031, 12, 19)) is None
 
 
 class TestParseSlashDate:

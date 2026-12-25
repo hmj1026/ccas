@@ -646,9 +646,8 @@ class TestRealPdfFormat:
         # Expect: refund -10615 + 2 consumption rows = 3 items
         assert len(txns) == 3
         refund = next(t for t in txns if t.amount == -10615)
-        # The public parser derives the February billing month from this real
-        # statement, so its March MM/DD row resolves to the prior year.
-        assert refund.trans_date == date(2025, 3, 9)
+        # The February statement closes in March, so its March row is this year's.
+        assert refund.trans_date == date(2026, 3, 9)
 
         consumption_142 = next(t for t in txns if t.amount == 142)
         assert consumption_142.trans_date == date(2026, 2, 12)
@@ -1129,3 +1128,106 @@ class TestIssue281ClosingDate:
         result = self._parse_with_closing_line(closing_line)
 
         assert result.closing_date is None
+
+
+class TestIssue286TransactionYear:
+    """#286: billing month M closes in month M+1, so M+1 dates are not last year's."""
+
+    @staticmethod
+    def _parse(
+        billing_month: str,
+        due: str,
+        closing: str | None,
+        rows: list[str],
+        *,
+        total: str = "8,888",
+        tables: list[list[list[str]]] | None = None,
+    ):
+        lines = [
+            "玉山 信用卡帳單",
+            f"這是您 {billing_month} 信用卡帳單",
+            f"{due} 8.88%",
+            *([f"{closing} 20,000 / 200,000 元"] if closing else []),
+            "繳款幣別 上期未繳餘額 本期新增款項 本期應繳總金額 本期最低應繳金額",
+            f"TWD 0 {total} {total} 0",
+            f"本期應繳總金額： TWD {total}",
+            *rows,
+        ]
+        page = make_mock_page("\n".join(lines), tables=tables)
+        return _make_parser().parse(make_statement_pages(page))
+
+    @staticmethod
+    def _dates(result) -> list[tuple[date, date | None]]:
+        return [(t.trans_date, t.posting_date) for t in result.transactions]
+
+    @pytest.mark.parametrize("total", ["8,888", "0"], ids=["amount-due", "zero-total"])
+    @pytest.mark.parametrize("closing", ["2031/12/19", None], ids=["closing", "none"])
+    def test_month_after_billing_month_stays_in_statement_year(self, closing, total):
+        result = self._parse(
+            "2031年11月",
+            "2032/01/05",
+            closing,
+            [
+                "11/20 11/22 MERCHANT_A TWD 250",
+                "11/28 12/02 MERCHANT_B TWD 500",
+                "12/05 12/08 MERCHANT_C TWD 1,000",
+                "12/05 自動轉帳繳款 TWD -7,777",
+            ],
+            total=total,
+        )
+
+        assert self._dates(result) == [
+            (date(2031, 11, 20), date(2031, 11, 22)),
+            (date(2031, 11, 28), date(2031, 12, 2)),
+            (date(2031, 12, 5), date(2031, 12, 8)),
+            (date(2031, 12, 5), None),
+        ]
+
+    @pytest.mark.parametrize("closing", ["2032/01/19", None], ids=["closing", "none"])
+    def test_december_statement_puts_january_in_next_year(self, closing):
+        result = self._parse(
+            "2031年12月",
+            "2032/02/05",
+            closing,
+            ["12/28 01/02 MERCHANT_A TWD 250", "01/05 01/08 MERCHANT_B TWD 500"],
+        )
+
+        assert self._dates(result) == [
+            (date(2031, 12, 28), date(2032, 1, 2)),
+            (date(2032, 1, 5), date(2032, 1, 8)),
+        ]
+
+    @pytest.mark.parametrize("closing", ["2032/02/19", None], ids=["closing", "none"])
+    def test_january_statement_keeps_december_in_previous_year(self, closing):
+        result = self._parse(
+            "2032年01月",
+            "2032/03/05",
+            closing,
+            ["12/30 02/02 MERCHANT_A TWD 250"],
+        )
+
+        assert self._dates(result) == [(date(2031, 12, 30), date(2032, 2, 2))]
+
+    def test_installment_purchase_day_after_closing_day_is_previous_year(self):
+        result = self._parse(
+            "2031年11月",
+            "2032/01/05",
+            "2031/12/19",
+            ["12/25 12/19 MERCHANT_A 分12期之第12期 TWD 12,000 TWD 1,000"],
+        )
+
+        assert self._dates(result) == [(date(2030, 12, 25), date(2031, 12, 19))]
+
+    @pytest.mark.parametrize("closing", ["2031/12/19", None], ids=["closing", "none"])
+    def test_table_rows_use_the_closing_month(self, closing):
+        result = self._parse(
+            "2031年11月",
+            "2032/01/05",
+            closing,
+            [],
+            tables=[
+                [ESUN_TABLE_HEADER_ROW, ["11/28", "12/02", "1234", "MERCHANT_A", "500"]]
+            ],
+        )
+
+        assert self._dates(result) == [(date(2031, 11, 28), date(2031, 12, 2))]

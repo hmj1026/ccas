@@ -286,6 +286,10 @@ def _unmatched_from_extractor(
     if bank_code == "UBOT":
         _, unmatched = cast(tuple[object, int], extractor(pages, year, month))
         return cast(int, unmatched)
+    if bank_code == "ESUN":
+        rows = extractor(pages, date(year, month, 31))
+        assert isinstance(rows, ExtractedTransactionRows)
+        return rows.unmatched_row_count
     if bank_code == "TAISHIN":
         _, unmatched = cast(tuple[object, int], extractor(pages, year))
         return cast(int, unmatched)
@@ -336,7 +340,7 @@ def test_deliberately_skipped_rows_are_not_unmatched(
     if extractor_name == "esun":
         from ccas.parser.banks.esun_v1 import _extract_transactions_text
 
-        extracted = _extract_transactions_text(pages, year, month)
+        extracted = _extract_transactions_text(pages, date(year, month, 31))
         assert extracted.unmatched_row_count == 0
         assert extracted.skipped_foreign_txn_count == 1
     elif extractor_name == "sinopac":

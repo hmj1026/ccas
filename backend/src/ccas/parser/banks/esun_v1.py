@@ -10,7 +10,7 @@ import logging
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
@@ -32,7 +32,11 @@ from ccas.parser.bill_summary import (
     western_billing_month,
     western_date,
 )
-from ccas.parser.dates import ROC_OFFSET, parse_full_date_token, parse_mmdd_loose
+from ccas.parser.dates import (
+    ROC_OFFSET,
+    parse_full_date_token,
+    parse_mmdd_on_or_before,
+)
 from ccas.parser.pages import StatementPage, StatementPages
 from ccas.parser.refund_utils import (
     is_refund_merchant,
@@ -296,6 +300,19 @@ def _esun_closing_date(ctx: SummaryContext) -> date | None:
     return closing_date
 
 
+def _latest_transaction_date(year: int, month: int, closing_date: date | None) -> date:
+    """Return the last day an ``MM/DD`` row of this statement can fall on.
+
+    Billing month M closes late in month M+1 (#286), so without a closing date
+    the limit is the end of month M+1.
+    """
+    if closing_date is not None:
+        return closing_date
+    logger.info("ESUN %04d-%02d 無結帳日，以帳單月份次月月底補齊交易年份", year, month)
+    months = year * 12 + month + 1  # zero-based index of month M+2
+    return date(months // 12, months % 12 + 1, 1) - timedelta(days=1)
+
+
 def _esun_summary_amount(
     pattern: re.Pattern[str],
 ) -> Callable[[SummarySource], int | None]:
@@ -407,17 +424,17 @@ def _count_foreign_txn_lines(pages: Sequence[StatementPage]) -> int:
 
 
 def _extract_all_transactions(
-    pages: StatementPages, billing_year: int, billing_month_num: int
+    pages: StatementPages, latest_date: date
 ) -> ExtractedTransactionRows:
     transactions = extract_transactions_table(
-        pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
+        pages, latest_date.year, latest_date.month, _ROW_LAYOUT, logger
     )
     if transactions:
         return ExtractedTransactionRows.from_rows(
             transactions,
             skipped_foreign_txn_count=_count_foreign_txn_lines(pages),
         )
-    return _extract_transactions_text(pages, billing_year, billing_month_num)
+    return _extract_transactions_text(pages, latest_date)
 
 
 def _foreign_balances(text: str) -> tuple[ForeignCurrencyBalance, ...]:
@@ -483,7 +500,10 @@ class EsunV1Parser(SkippedForeignTxnQualityMixin, BankParser):
                 return
             nonlocal extracted
             extracted = _extract_all_transactions(
-                pages, *billing_period(ctx.billing_month)
+                pages,
+                _latest_transaction_date(
+                    *billing_period(ctx.billing_month), _esun_closing_date(ctx)
+                ),
             )
             _enforce_esun_zero_balance(
                 total_amount=ctx.total_amount,
@@ -498,7 +518,10 @@ class EsunV1Parser(SkippedForeignTxnQualityMixin, BankParser):
                 source,
                 _SUMMARY_LAYOUT,
                 lambda year, month, closing: (
-                    extracted or _extract_all_transactions(pages, year, month)
+                    extracted
+                    or _extract_all_transactions(
+                        pages, _latest_transaction_date(year, month, closing)
+                    )
                 ),
                 before_optional_fields=check_zero_balance,
             )
@@ -511,9 +534,8 @@ class EsunV1Parser(SkippedForeignTxnQualityMixin, BankParser):
             total_amount = first_value(_ESUN_TOTAL_AMOUNT_EXTRACTORS, source)
             if billing_month is None or total_amount != 0:
                 raise
-            billing_year, billing_month_num = billing_period(billing_month)
             extracted_rows = _extract_all_transactions(
-                pages, billing_year, billing_month_num
+                pages, _latest_transaction_date(*billing_period(billing_month), None)
             )
             _enforce_esun_zero_balance(
                 total_amount=total_amount,
@@ -535,9 +557,7 @@ class EsunV1Parser(SkippedForeignTxnQualityMixin, BankParser):
 
 
 def _extract_transactions_text(
-    pages: Sequence[StatementPage],
-    billing_year: int,
-    billing_month_num: int = 0,
+    pages: Sequence[StatementPage], latest_date: date
 ) -> ExtractedTransactionRows:
     """Extract transactions from text lines and count skipped foreign rows.
 
@@ -563,7 +583,7 @@ def _extract_transactions_text(
         text = page_texts[page_index]
         page_spans: list[tuple[int, int]] = []
         for match in _RE_ESUN_TXN_LINE.finditer(text):
-            item = _parse_esun_real_transaction(match, billing_year, billing_month_num)
+            item = _parse_esun_real_transaction(match, latest_date)
             if item is not None:
                 consumed.consume_text_span(page_index, text, *match.span())
                 items.append(item)
@@ -573,9 +593,7 @@ def _extract_transactions_text(
         for match in _RE_ESUN_TXN_SINGLE_DATE.finditer(text):
             if any(s <= match.start() < e for s, e in page_spans):
                 continue
-            item = _parse_esun_single_date_transaction(
-                match, billing_year, billing_month_num
-            )
+            item = _parse_esun_single_date_transaction(match, latest_date)
             if item is not None:
                 consumed.consume_text_span(page_index, text, *match.span())
                 items.append(item)
@@ -609,7 +627,7 @@ def _extract_transactions_text(
     # fallback on later pages once an earlier page matched full format.
     return ExtractedTransactionRows.from_rows(
         extract_legacy_text_transactions(
-            pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
+            pages, latest_date.year, latest_date.month, _ROW_LAYOUT, logger
         ),
         skipped_foreign_txn_count=foreign_txn_count,
         unmatched_row_count=None,
@@ -617,14 +635,12 @@ def _extract_transactions_text(
 
 
 def _parse_esun_real_transaction(
-    match: re.Match[str],
-    billing_year: int,
-    billing_month_num: int = 0,
+    match: re.Match[str], latest_date: date
 ) -> TransactionItem | None:
     """Parse a real-ESUN MM/DD + TWD transaction line."""
     try:
-        trans_date = parse_mmdd_loose(match.group(1), billing_year, billing_month_num)
-        posting_date = parse_mmdd_loose(match.group(2), billing_year, billing_month_num)
+        trans_date = parse_mmdd_on_or_before(match.group(1), latest_date)
+        posting_date = parse_mmdd_on_or_before(match.group(2), latest_date)
         merchant = match.group(3).strip()
         amount = parse_amount_cell(match.group(4))
 
@@ -652,13 +668,11 @@ def _parse_esun_real_transaction(
 
 
 def _parse_esun_single_date_transaction(
-    match: re.Match[str],
-    billing_year: int,
-    billing_month_num: int = 0,
+    match: re.Match[str], latest_date: date
 ) -> TransactionItem | None:
     """Parse a single-date ESUN refund/payment line."""
     try:
-        trans_date = parse_mmdd_loose(match.group(1), billing_year, billing_month_num)
+        trans_date = parse_mmdd_on_or_before(match.group(1), latest_date)
         merchant = match.group(2).strip()
         amount = parse_amount_cell(match.group(3))
 
