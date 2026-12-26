@@ -142,7 +142,7 @@ class Settings(BaseSettings):
     public_base_url: str = "http://localhost:8080"
 
     _env_map: dict[str, str] = PrivateAttr(default_factory=dict)
-    _master_key_manager: "MasterKeyManager | None" = PrivateAttr(default=None)
+    _master_key_manager: MasterKeyManager | None = PrivateAttr(default=None)
 
     def __init__(self, **kwargs: Any) -> None:
         raw = kwargs.get("_env_file", ENV_FILE_SENTINEL)
@@ -293,7 +293,7 @@ class Settings(BaseSettings):
         return self.public_base_url.rstrip("/")
 
     @property
-    def master_key_manager(self) -> "MasterKeyManager":
+    def master_key_manager(self) -> MasterKeyManager:
         """Lazy 取得 ``MasterKeyManager``（首次存取時 instantiate）。
 
         不在 ``__init__`` 讀檔；entrypoint 已負責確保 master.key 存在，

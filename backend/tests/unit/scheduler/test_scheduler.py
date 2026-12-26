@@ -31,7 +31,7 @@ def _run_main_with_mock_scheduler() -> MagicMock:
     ):
         try:
             main()
-        except (KeyboardInterrupt, SystemExit):
+        except KeyboardInterrupt, SystemExit:
             pass
 
     mock_cls.scheduler_instance = mock_scheduler
@@ -55,7 +55,7 @@ class TestSchedulerJobRegistration:
         ):
             try:
                 main()
-            except (KeyboardInterrupt, SystemExit):
+            except KeyboardInterrupt, SystemExit:
                 pass
 
         # add_job called four times: pipeline / reminders / budget evaluator / heartbeat
@@ -83,7 +83,7 @@ class TestSchedulerJobRegistration:
         ):
             try:
                 main()
-            except (KeyboardInterrupt, SystemExit):
+            except KeyboardInterrupt, SystemExit:
                 pass
 
         pipeline_call = None
@@ -111,7 +111,7 @@ class TestSchedulerJobRegistration:
         ):
             try:
                 main()
-            except (KeyboardInterrupt, SystemExit):
+            except KeyboardInterrupt, SystemExit:
                 pass
 
         reminders_call = None
@@ -139,7 +139,7 @@ class TestSchedulerJobRegistration:
         ):
             try:
                 main()
-            except (KeyboardInterrupt, SystemExit):
+            except KeyboardInterrupt, SystemExit:
                 pass
 
         heartbeat_call = None
@@ -197,7 +197,7 @@ class TestSchedulerJobRegistration:
         ):
             try:
                 main()
-            except (KeyboardInterrupt, SystemExit):
+            except KeyboardInterrupt, SystemExit:
                 pass
 
         # Scheduler must still start (interval job will retry the touch every 30s)
@@ -227,7 +227,7 @@ class TestSchedulerJobRegistration:
         ):
             try:
                 main()
-            except (KeyboardInterrupt, SystemExit):
+            except KeyboardInterrupt, SystemExit:
                 pass
 
         evaluator_call = None

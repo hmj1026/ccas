@@ -129,7 +129,7 @@ async def is_login_rate_limited(ip: str) -> bool:
         return False
     try:
         count = int(raw)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return False
     return count >= LOGIN_FAIL_THRESHOLD
 

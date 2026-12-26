@@ -189,7 +189,7 @@ Pipeline 階段順序：`ingest` -> `decrypt` -> `parse` -> `classify` -> `notif
 ### D. 自動化測試
 
 > 自動化測試需在**本機**執行（production container 不含 `tests/` 目錄與開發套件）。  
-> 前置需求：本機安裝 Python 3.12+ 與 uv。
+> 前置需求：本機安裝 Python 3.14+ 與 uv。
 
 ```bash
 # 執行全部自動化測試（本機）

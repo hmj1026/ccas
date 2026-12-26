@@ -38,7 +38,7 @@ Pipeline stages move PDFs through a state machine: `staged → decrypted → par
 
 | Layer | Stack |
 |---|---|
-| **Backend** | Python 3.12, FastAPI, SQLAlchemy (async) + aiosqlite, Alembic, RQ + Redis, APScheduler |
+| **Backend** | Python 3.14, FastAPI, SQLAlchemy (async) + aiosqlite, Alembic, RQ + Redis, APScheduler |
 | **Frontend** | React, Vite, TypeScript, Tailwind CSS, TanStack Query, React Router, Recharts（versions in `frontend/package.json`） |
 | **PDF / OCR** | pdfplumber, pikepdf, tabula-py, pytesseract, ddddocr (Fubon captcha) |
 | **Testing** | pytest (asyncio_mode=auto, cov ≥ 80%), Vitest, Playwright |
@@ -81,7 +81,7 @@ Non-Docker worker/scheduler: [docs/non-docker-host-services.md](docs/non-docker-
 
 ## Local Development
 
-Without Docker — requires Python 3.12+, Node.js 22+, `uv`, and `pnpm`.
+Without Docker — requires Python 3.14+, Node.js 22+, `uv`, and `pnpm`.
 
 ```bash
 cp .env.example .env

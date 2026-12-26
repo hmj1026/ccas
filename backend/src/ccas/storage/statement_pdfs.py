@@ -81,7 +81,7 @@ def has_fernet_token_shape(content: bytes) -> bool:
         return False
     try:
         token = base64.b64decode(content, altchars=b"-_", validate=True)
-    except (binascii.Error, ValueError):
+    except binascii.Error, ValueError:
         return False
     # Fernet: version + timestamp + IV + one or more AES blocks + HMAC-SHA256.
     return len(token) >= 73 and token[0] == 0x80 and (len(token) - 57) % 16 == 0

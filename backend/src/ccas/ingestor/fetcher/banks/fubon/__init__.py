@@ -86,7 +86,7 @@ class FubonFetcher(BankFetcher):
             return False
         try:
             soup = BeautifulSoup(html_body, "html.parser")
-        except (AttributeError, TypeError):
+        except AttributeError, TypeError:
             logger.warning("FUBON can_fetch HTML 解析失敗", exc_info=True)
             return False
         for link in soup.find_all("a", href=True):
@@ -223,7 +223,7 @@ class FubonFetcher(BankFetcher):
                     llm_api_key=api_key or None,
                 )
             )
-        except (FetchCredentialError, FetchLinkExpiredError):
+        except FetchCredentialError, FetchLinkExpiredError:
             raise
         except FetchError as exc:
             logger.info("SPA fetch 失敗，嘗試 manual-staging fallback: %s", exc)

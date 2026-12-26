@@ -1,8 +1,8 @@
 # Stage: uv — single source for the uv binary (pinned)
-FROM ghcr.io/astral-sh/uv:0.10 AS uv
+FROM ghcr.io/astral-sh/uv:0.14 AS uv
 
 # Stage: builder — install production dependencies
-FROM python:3.12-slim AS builder
+FROM python:3.14-slim AS builder
 COPY --from=uv /uv /usr/local/bin/uv
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
@@ -19,7 +19,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # removed via fix-fubon-captcha-solver-accuracy.
 
 # Stage: dev — hot reload, source bind-mounted at runtime
-FROM python:3.12-slim AS dev
+FROM python:3.14-slim AS dev
 RUN apt-get update -qq \
     && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-chi-tra fonts-wqy-zenhei \
     && rm -rf /var/lib/apt/lists/*
@@ -39,7 +39,7 @@ EXPOSE 8000
 CMD ["uv", "run", "uvicorn", "ccas.api.app:create_app", "--host", "0.0.0.0", "--port", "8000", "--factory"]
 
 # Stage: production — non-root user, health check, image-internal entrypoint + config templates
-FROM python:3.12-slim AS production
+FROM python:3.14-slim AS production
 LABEL org.opencontainers.image.title="ccas-backend" \
       org.opencontainers.image.description="CCAS Backend API, worker, scheduler, and bot" \
       org.opencontainers.image.source="https://github.com/hmj1026/ccas"

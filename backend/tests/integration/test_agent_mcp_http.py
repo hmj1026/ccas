@@ -54,7 +54,7 @@ _TOOLS_LIST_TTL_MS = 300_000
 @pytest.fixture(autouse=True)
 def _loopback_mcp_http_settings(
     monkeypatch: pytest.MonkeyPatch,
-) -> Generator[None, None, None]:
+) -> Generator[None]:
     monkeypatch.setenv("MCP_HTTP_HOST", "127.0.0.1")
     monkeypatch.setenv("MCP_HTTP_PORT", "8001")
     get_settings.cache_clear()

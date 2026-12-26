@@ -23,7 +23,7 @@ def _settings_cache():
     get_settings.cache_clear()
 
 
-async def _build_client() -> AsyncGenerator[AsyncClient, None]:
+async def _build_client() -> AsyncGenerator[AsyncClient]:
     app = create_app()
     transport = ASGITransport(app=app)
     # https scheme for parity with the shared client fixture: Secure session

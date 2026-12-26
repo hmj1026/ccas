@@ -3,11 +3,11 @@ name = "ccas"
 dynamic = ["version"]
 description = "Credit Card Artifact System - automated bill parsing and reporting"
 license = {text = "MIT"}
-requires-python = ">=3.12"
+requires-python = ">=3.14"
 dependencies = [
     "fastapi[standard]",
     "uvicorn[standard]",
-    "sqlalchemy[asyncio]",
+    "sqlalchemy[asyncio]<2.1",
     "aiosqlite",
     "alembic",
     "pydantic-settings",
@@ -18,8 +18,8 @@ dependencies = [
     "google-api-python-client",
     "google-auth-oauthlib",
     "pyyaml",
-    "rq",
-    "redis",
+    "rq<3",
+    "redis<8",
     "apscheduler",
     "python-dotenv>=1.2.2",
     "pytesseract>=0.3.13",
@@ -123,7 +123,7 @@ show_missing = true
 fail_under = 80
 
 [tool.ruff]
-target-version = "py312"
+target-version = "py314"
 line-length = 88
 
 [tool.ruff.lint]
@@ -135,7 +135,7 @@ known-first-party = ["ccas"]
 [tool.pyright]
 venvPath = "."
 venv = ".venv"
-pythonVersion = "3.12"
+pythonVersion = "3.14"
 
 [dependency-groups]
 dev = [

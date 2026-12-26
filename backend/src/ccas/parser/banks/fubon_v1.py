@@ -395,7 +395,7 @@ def _parse_fubon_text_transaction(
             installment_current=inst_cur,
             installment_total=inst_tot,
         )
-    except (ValueError, IndexError):
+    except ValueError, IndexError:
         logger.warning("跳過無法解析的交易行: %s", match.group(0))
         return None
 

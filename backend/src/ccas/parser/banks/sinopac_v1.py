@@ -436,7 +436,7 @@ def _parse_real_text_transaction(
             posting_date=posting_date,
             card_last4=card_last4,
         )
-    except (ValueError, IndexError):
+    except ValueError, IndexError:
         logger.warning("跳過無法解析的交易行: %s", match.group(0))
         return None
 

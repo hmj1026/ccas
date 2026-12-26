@@ -51,7 +51,7 @@ class AgentQueryRoute(APIRoute):
         async def _run(request: Request) -> Response:
             try:
                 return await handler(request)
-            except (StarletteHTTPException, RequestValidationError):
+            except StarletteHTTPException, RequestValidationError:
                 raise
             except AgentQueryError as exc:
                 return _error_response(

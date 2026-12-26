@@ -254,7 +254,7 @@ def _ocr_page_full(page: StatementPage) -> str:
         return pytesseract.image_to_string(
             pil_image, lang="chi_tra", config="--psm 3"
         ).strip()
-    except (RuntimeError, OSError, AttributeError):
+    except RuntimeError, OSError, AttributeError:
         logger.debug("整頁 OCR 失敗（用於識別）", exc_info=True)
         return ""
 
@@ -457,7 +457,7 @@ def _extract_due_date_roc(text: str, billing_month: str) -> date | None:
     try:
         billing_year, billing_month_num = (int(p) for p in billing_month.split("-"))
         window_start = date(billing_year, billing_month_num, 1)
-    except (ValueError, IndexError):
+    except ValueError, IndexError:
         # Malformed billing_month — preserve the legacy last-match behaviour.
         roc_year, month, day = matches[-1]
         return _roc_to_date(int(roc_year), int(month), int(day))
@@ -750,7 +750,7 @@ def _ocr_merchant_image(
         cropped = page.crop((x0, top, x1, bottom))
         pil_image = cropped.to_image(resolution=300).original
         return extract_text_from_image(pil_image)
-    except (ValueError, AttributeError, OSError):
+    except ValueError, AttributeError, OSError:
         logger.warning(
             "商戶圖片 OCR 失敗: x=%.0f y=%.0f",
             img_bbox["x0"],
@@ -1135,7 +1135,7 @@ def _parse_roc_transaction(
             posting_date=posting_date,
             card_last4=card_last4,
         )
-    except (ValueError, IndexError):
+    except ValueError, IndexError:
         logger.warning("跳過無法解析的 ROC 交易行: %s", match.group(0))
         return None
 
