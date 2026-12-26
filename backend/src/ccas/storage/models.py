@@ -574,9 +574,10 @@ class PipelineRunTerminalReason(StrEnum):
 class PipelineRun(Base):
     """Pipeline 執行歷史與即時進度 SSOT（pipeline-operations-center §1）。
 
-    取代「trigger 後只回 job_id、跑完即遺」的舊行為；每筆 trigger 對應
-    一筆 row，由 ``DbProgressReporter`` 在 worker 執行期間更新進度欄位。
-    CLI 與 scheduler 路徑走 ``NoopProgressReporter`` 不寫此表（D10）。
+    取代「trigger 後只回 job_id、跑完即遺」的舊行為；每筆 API / scheduler / CLI
+    trigger 對應一筆 row，由 ``DbProgressReporter`` 在執行期間更新進度欄位
+    （``run_pipeline()`` 未傳入 ``progress_reporter`` 時才預設
+    ``NoopProgressReporter``）。
 
     欄位：
     - ``id``: UUID PK，由 router 端產生（不依賴 DB autoincrement）
