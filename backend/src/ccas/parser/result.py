@@ -292,6 +292,28 @@ def statement_balance_reconciliation_confirmed(result: ParseResult) -> bool:
 _UNMATCHED_ROW_ADVISORY = "有 {count} 筆日期開頭的明細列無法符合交易格式"
 
 
+_SKIPPED_FOREIGN_TXN_ADVISORY = (
+    "{bank_code} 帳單含 {count} 筆外幣交易明細，但未擷取到外幣應繳餘額"
+)
+
+
+def _skipped_foreign_findings(
+    result: ParseResult,
+) -> tuple[QualityFinding, ...]:
+    count = result.skipped_foreign_txn_count
+    if count <= 0 or result.foreign_balances:
+        return ()
+    return (
+        QualityFinding(
+            _SKIPPED_FOREIGN_TXN_ADVISORY.format(
+                bank_code=result.bank_code,
+                count=count,
+            ),
+            blocking=False,
+        ),
+    )
+
+
 def _unmatched_row_findings(
     result: ParseResult,
 ) -> tuple[QualityFinding, ...]:
@@ -386,7 +408,7 @@ def assess_parse_result(
 ) -> ParseAssessment:
     """Assess a parse candidate once, from raw parser output to gate verdict.
 
-    In order: bank-specific findings, unmatched-row advisory, required fields,
+    Bank findings and row advisories precede required fields,
     cross checks, and the method rules (an OCR summary without rows caps at
     0.95; an LLM answer the model itself flagged is rejected). Confidence is
     ``round_half_up(0.7 * field_score + 0.3 * check_score, 2)``. The candidate
@@ -395,6 +417,7 @@ def assess_parse_result(
     """
     candidate = replace(raw, parse_method=method)
     findings = list(bank_checks(candidate)) if bank_checks is not None else []
+    findings.extend(_skipped_foreign_findings(candidate))
     findings.extend(_unmatched_row_findings(candidate))
 
     fields = _field_validity(candidate)

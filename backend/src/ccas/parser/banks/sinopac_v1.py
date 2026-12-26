@@ -8,18 +8,19 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Sequence
 from datetime import date
 from functools import partial
 from typing import TYPE_CHECKING
 
+from ccas.parser.base import BankParser
 from ccas.parser.bill_summary import (
     RE_BILLING_MONTH,
     RE_ROC_BILLING_MONTH,
     ExtractedTransactionRows,
     SummaryLayout,
     SummarySource,
-    TableStatementParser,
+    TransactionLayout,
+    TransactionPeriod,
     parse_statement,
     roc_billing_month,
     roc_date,
@@ -32,7 +33,7 @@ from ccas.parser.dates import (
     parse_labelled_closing_date,
     parse_mmdd,
 )
-from ccas.parser.pages import StatementPage, StatementPages
+from ccas.parser.pages import StatementPages
 from ccas.parser.refund_utils import (
     SINOPAC_EXTRA_REFUND_KEYWORDS,
     is_refund_row,
@@ -41,23 +42,14 @@ from ccas.parser.refund_utils import (
 )
 from ccas.parser.registry import registry
 from ccas.parser.result import StatementBalance, TransactionItem
-from ccas.parser.skipped_foreign_quality import SkippedForeignTxnQualityMixin
 from ccas.parser.transaction_rows import (
     RowLayout,
     TableRowColumns,
-    extract_legacy_text_transactions,
-    extract_transactions_table,
     parse_integer_amount,
 )
 from ccas.parser.unmatched_transaction_rows import (
-    ConsumedStatementLines,
+    StatementLineScanner,
     UnmatchedRowPolicy,
-    count_unmatched_transaction_lines,
-    iter_statement_page_lines,
-)
-from ccas.parser.zero_balance import (
-    ZeroBalanceEvidence,
-    raise_if_zero_balance_statement,
 )
 
 if TYPE_CHECKING:
@@ -100,37 +92,6 @@ _RE_SINOPAC_MIN_PAYMENT = re.compile(
 )
 _SINOPAC_ZERO_BALANCE_MARKER = "無需繳款"
 _SINOPAC_ZERO_BALANCE_SKIP_REASON = "SINOPAC 無消費帳單無 due_date 與金額，略過"
-
-
-def _sinopac_zero_balance_evidence(
-    source: SummarySource,
-    transactions: Sequence[TransactionItem],
-    skipped_foreign: int,
-) -> ZeroBalanceEvidence | None:
-    if _SINOPAC_ZERO_BALANCE_MARKER not in source.full_text:
-        return None
-    total_amount = _sinopac_total_amount(source)
-    if total_amount is None:
-        return None
-    return ZeroBalanceEvidence(
-        currency_amounts_due=(("TWD", total_amount),),
-        transaction_count=len(transactions),
-        skipped_foreign_consumer_count=skipped_foreign,
-        all_currency_amounts_due_established=False,
-        zero_balance_marker_present=True,
-    )
-
-
-def _sinopac_raise_if_zero_balance(
-    source: SummarySource,
-    transactions: Sequence[TransactionItem],
-    skipped_foreign: int,
-) -> None:
-    evidence = _sinopac_zero_balance_evidence(source, transactions, skipped_foreign)
-    if evidence is not None:
-        raise_if_zero_balance_statement(
-            evidence, skip_reason=_SINOPAC_ZERO_BALANCE_SKIP_REASON
-        )
 
 
 # -- ROC date support --
@@ -300,7 +261,7 @@ _SUMMARY_LAYOUT = SummaryLayout(
 )
 
 
-class SinopacV1Parser(SkippedForeignTxnQualityMixin, TableStatementParser):
+class SinopacV1Parser(BankParser):
     """永豐銀行信用卡帳單 v1 parser。"""
 
     bank_code = "SINOPAC"
@@ -316,39 +277,13 @@ class SinopacV1Parser(SkippedForeignTxnQualityMixin, TableStatementParser):
             logger.debug("無法讀取帳單頁面: %s", pages.source_name, exc_info=True)
             return False
 
-    summary_layout = _SUMMARY_LAYOUT
-    row_layout = _ROW_LAYOUT
-    transaction_logger = logger
-    text_fallback = staticmethod(
-        lambda pages, year, month: _extract_transactions_text(pages, year, month)
-    )
-
-    def _extract_sinopac_transactions(
-        self, pages: StatementPages, year: int, month: int
-    ) -> ExtractedTransactionRows:
-        rows = extract_transactions_table(
-            pages, year, month, self.row_layout, self.transaction_logger
-        )
-        if rows:
-            return ExtractedTransactionRows.from_rows(rows)
-        return _extract_transactions_text(pages, year, month)
-
     def parse(self, pages: StatementPages) -> ParseResult:
-        source = SummarySource.from_pages(pages)
-
-        def extract_transactions(
-            year: int, month: int, _closing: date | None
-        ) -> ExtractedTransactionRows:
-            extracted = self._extract_sinopac_transactions(pages, year, month)
-            # Runs before the shared flow decides on a missing due date, so a
-            # 無需繳款 statement with no transactions is skipped, not failed.
-            _sinopac_raise_if_zero_balance(
-                source, extracted.rows, extracted.skipped_foreign_txn_count
-            )
-            return extracted
-
         return parse_statement(
-            self.bank_code, source, self.summary_layout, extract_transactions
+            self.bank_code,
+            pages,
+            _SUMMARY_LAYOUT,
+            TransactionLayout(_ROW_LAYOUT, _extract_transactions_text, logger),
+            zero_balance_reason=_SINOPAC_ZERO_BALANCE_SKIP_REASON,
         )
 
     def _identify(self, text: str) -> bool:
@@ -363,9 +298,7 @@ class SinopacV1Parser(SkippedForeignTxnQualityMixin, TableStatementParser):
 
 
 def _extract_transactions_text(
-    pages: Sequence[StatementPage],
-    billing_year: int,
-    billing_month_num: int = 0,
+    pages: StatementPages, period: TransactionPeriod
 ) -> ExtractedTransactionRows:
     """Extract transactions from text lines.
 
@@ -373,6 +306,7 @@ def _extract_transactions_text(
     bills), then falls back to legacy YYYY/MM/DD patterns for back-compat
     with older fixtures.
     """
+    billing_year, billing_month_num = period.year, period.month
     # Three fallback tiers for mutually-exclusive PDF formats. Each tier scans
     # ALL pages before the next tier's guard is evaluated — guards must live
     # outside the page loop, otherwise a multi-page bill that matched an earlier
@@ -383,7 +317,9 @@ def _extract_transactions_text(
     # Tier 1: real-PDF MM/DD format (covers all production SINOPAC bills).
     foreign_currency: str | None = None
     foreign_skipped = 0
-    consumed = ConsumedStatementLines()
+    scanner = StatementLineScanner(
+        pages, _SINOPAC_UNMATCHED_ROW_POLICY, line_splitter=str.splitlines
+    )
 
     def _flush_foreign_warning() -> None:
         nonlocal foreign_currency, foreign_skipped, skipped_foreign_total
@@ -397,8 +333,7 @@ def _extract_transactions_text(
         foreign_currency = None
         foreign_skipped = 0
 
-    line_splitter = str.splitlines
-    for line_ctx in iter_statement_page_lines(pages, line_splitter=line_splitter):
+    for line_ctx in scanner.lines():
         page_index = line_ctx.page_index
         line_index = line_ctx.line_index
         line = line_ctx.text
@@ -416,34 +351,21 @@ def _extract_transactions_text(
         if foreign_currency is not None:
             if _RE_DATED_ROW_PREFIX.match(stripped):
                 foreign_skipped += 1
-                consumed.consume(page_index, line_index)
+                scanner.consume(page_index, line_index)
             continue
 
         match = _RE_SINOPAC_REAL_TXN.match(line)
         if match is not None:
             item = _parse_real_text_transaction(match, billing_year, billing_month_num)
             if item is not None:
-                consumed.consume(page_index, line_index)
+                scanner.consume(page_index, line_index)
                 items.append(item)
     _flush_foreign_warning()
 
-    unmatched = count_unmatched_transaction_lines(
-        pages,
-        _SINOPAC_UNMATCHED_ROW_POLICY,
-        consumed,
-        line_splitter=line_splitter,
-    )
-    if items:
-        return ExtractedTransactionRows.from_rows(
-            items,
-            unmatched_row_count=unmatched,
-            skipped_foreign_txn_count=skipped_foreign_total,
-        )
+    unmatched = scanner.unmatched_count()
     return ExtractedTransactionRows.from_rows(
-        extract_legacy_text_transactions(
-            pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
-        ),
-        unmatched_row_count=None,
+        items,
+        unmatched_row_count=unmatched,
         skipped_foreign_txn_count=skipped_foreign_total,
     )
 

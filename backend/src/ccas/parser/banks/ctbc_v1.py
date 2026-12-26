@@ -11,7 +11,6 @@ from __future__ import annotations
 import logging
 import math
 import re
-from collections.abc import Sequence
 from datetime import date, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -29,6 +28,8 @@ from ccas.parser.bill_summary import (
     ExtractedTransactionRows,
     SummaryLayout,
     SummarySource,
+    TransactionLayout,
+    TransactionPeriod,
     parse_statement,
     select_consistent_statement_row,
 )
@@ -58,12 +59,10 @@ from ccas.parser.transaction_rows import (
     UNREADABLE_MERCHANT_PLACEHOLDER,
     RowLayout,
     TableRowColumns,
-    extract_transactions_table,
 )
 from ccas.parser.unmatched_transaction_rows import (
-    ConsumedStatementLines,
+    StatementLineScanner,
     UnmatchedRowPolicy,
-    count_unmatched_transaction_lines,
 )
 
 if TYPE_CHECKING:
@@ -323,24 +322,14 @@ class CtbcV1Parser(BankParser):
             return False
 
     def parse(self, pages: StatementPages) -> ParseResult:
-        summary_text = "\n".join(page.text() for page in pages)
-        first_page_text = pages[0].text()
-        last_page_text = pages[-1].text()
-        source = SummarySource(summary_text, first_page_text, last_page_text)
-        pre_ocr = source
-        if _is_garbled(source.full_text):
-            logger.info("偵測到亂碼字型，改用 OCR 全頁解析")
-            source = SummarySource(
-                full_text="\n".join(_ocr_page_full(page) for page in pages),
-                first_page_text=_ocr_page_full(pages[0]) if pages else "",
-                last_page_text=_ocr_page_full(pages[-1]) if pages else "",
-            )
         result = parse_statement(
             self.bank_code,
-            source,
+            pages,
             _SUMMARY_LAYOUT,
-            lambda year, month, closing: self._extract_transactions(pages, year, month),
-            pre_ocr=pre_ocr,
+            TransactionLayout(
+                _ROW_LAYOUT, _extract_transactions_roc, logger, legacy=False
+            ),
+            prepare_summary=_prepare_summary,
         )
         unreadable_merchant_count = sum(
             item.merchant == UNREADABLE_MERCHANT_PLACEHOLDER
@@ -384,31 +373,13 @@ class CtbcV1Parser(BankParser):
         has_roc_header = _RE_BILLING_LINE_ROC.search(text) is not None
         return has_keywords or has_roc_header
 
-    def _extract_transactions(
-        self,
-        pages: Sequence[StatementPage],
-        billing_year: int,
-        billing_month_num: int = 0,
-    ) -> ExtractedTransactionRows:
-        """Extract transaction items from all pages.
 
-        Tries table extraction first (labeled format), then
-        text line parsing (ROC format). Skips malformed rows.
-
-        ``billing_month_num`` (1-12) enables cross-year correction for the
-        labeled MM/DD format: a January bill listing December transactions
-        must roll the year back by one. ``0`` (default) disables the shift
-        for backward compatibility. The ROC path uses full 民國年 dates and
-        is unaffected.
-        """
-        items = extract_transactions_table(
-            pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
-        )
-        if items:
-            return ExtractedTransactionRows.from_rows(items)
-
-        items, unmatched = _extract_transactions_roc(pages)
-        return ExtractedTransactionRows.from_rows(items, unmatched_row_count=unmatched)
+def _prepare_summary(pages: StatementPages, source: SummarySource) -> SummarySource:
+    if not _is_garbled(source.full_text):
+        return source
+    logger.info("偵測到亂碼字型，改用 OCR 全頁解析")
+    texts = [_ocr_page_full(page) for page in pages]
+    return SummarySource("\n".join(texts), texts[0], texts[-1])
 
 
 # -- Labeled format helpers (synthetic test PDFs) --
@@ -952,8 +923,8 @@ def _ocr_description_cell(
 
 
 def _extract_transactions_roc(
-    pages: Sequence[StatementPage],
-) -> tuple[list[TransactionItem], int]:
+    pages: StatementPages, _period: TransactionPeriod
+) -> ExtractedTransactionRows:
     """Extract transactions from text lines in ROC date format.
 
     Pattern: 'YYY/MM/DD YYY/MM/DD [DESCRIPTION] AMOUNT [CARD4 [CURRENCY]]'.
@@ -961,13 +932,13 @@ def _extract_transactions_roc(
     tesseract is available and inline text is absent; otherwise falls back
     to inline text or a visible placeholder when none is available.
     """
-    consumed = ConsumedStatementLines()
+    scanner = StatementLineScanner(pages, _CTBC_UNMATCHED_ROW_POLICY)
     items: list[TransactionItem] = []
     cell_ocr_available = is_ocr_available()
     bitmap_readings: _BitmapReadings = {}
     for page_number, page in enumerate(pages, start=1):
         page_index = page_number - 1
-        text = page.text() or ""
+        text = scanner.page_text(page_index)
         merchant_images = _find_merchant_images(page)
         used_indices: set[int] = set()
         matches = list(_RE_TRANSACTION_LINE_ROC.finditer(text))
@@ -1061,7 +1032,7 @@ def _extract_transactions_roc(
                     page_number,
                     index + 1,
                 )
-                consumed.consume_text_span(page_index, text, *match.span())
+                scanner.consume_text_span(page_index, *match.span())
                 continue
             # Cell-OCR text intentionally skips _is_non_transaction_merchant
             # (image-OCR text above does not): the row count must not change
@@ -1115,7 +1086,7 @@ def _extract_transactions_roc(
                         )
             item = _parse_roc_transaction(match, merchant=merchant)
             if item is not None:
-                consumed.consume_text_span(page_index, text, *match.span())
+                scanner.consume_text_span(page_index, *match.span())
                 items.append(item)
         unused_images = len(merchant_images) - len(used_indices)
         if merchant_images and (unmatched_rows or unused_images):
@@ -1126,10 +1097,8 @@ def _extract_transactions_roc(
                 unmatched_rows,
                 unused_images,
             )
-    unmatched = count_unmatched_transaction_lines(
-        pages, _CTBC_UNMATCHED_ROW_POLICY, consumed
-    )
-    return items, unmatched
+    unmatched = scanner.unmatched_count()
+    return ExtractedTransactionRows.from_rows(items, unmatched_row_count=unmatched)
 
 
 def _parse_roc_transaction(

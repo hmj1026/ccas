@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Sequence
 from datetime import date
 from typing import TYPE_CHECKING
 
@@ -18,7 +17,8 @@ from ccas.parser.bill_summary import (
     RE_ROC_BILLING_MONTH,
     ExtractedTransactionRows,
     SummaryLayout,
-    SummarySource,
+    TransactionLayout,
+    TransactionPeriod,
     amount,
     parse_statement,
     roc_billing_month,
@@ -32,7 +32,7 @@ from ccas.parser.dates import (
     parse_labelled_closing_date,
     parse_slash_date,
 )
-from ccas.parser.pages import StatementPage, StatementPages
+from ccas.parser.pages import StatementPages
 from ccas.parser.refund_utils import (
     is_refund_merchant,
     parse_amount_cell,
@@ -44,15 +44,11 @@ from ccas.parser.transaction_rows import (
     UNREADABLE_MERCHANT_PLACEHOLDER,
     RowLayout,
     TableRowColumns,
-    extract_legacy_text_transactions,
-    extract_transactions_table,
     parse_integer_amount,
 )
 from ccas.parser.unmatched_transaction_rows import (
-    ConsumedStatementLines,
+    StatementLineScanner,
     UnmatchedRowPolicy,
-    count_unmatched_transaction_lines,
-    iter_statement_page_lines,
 )
 
 if TYPE_CHECKING:
@@ -320,67 +316,24 @@ class TaishinV1Parser(BankParser):
             return False
 
     def parse(self, pages: StatementPages) -> ParseResult:
-        source = SummarySource.from_pages(pages)
         return parse_statement(
             self.bank_code,
-            source,
+            pages,
             _SUMMARY_LAYOUT,
-            lambda year, month, closing: self._extract_transactions(
-                pages, year, month, closing_date=closing
-            ),
+            TransactionLayout(_ROW_LAYOUT, _extract_transactions_real, logger),
         )
 
     def _identify(self, text: str) -> bool:
         """Check if first-page text contains Taishin statement markers."""
         return all(kw in text for kw in _TAISHIN_KEYWORDS)
 
-    def _extract_transactions(
-        self,
-        pages: Sequence[StatementPage],
-        billing_year: int,
-        billing_month_num: int = 0,
-        *,
-        closing_date: date | None = None,
-    ) -> ExtractedTransactionRows:
-        """Extract transaction items from all pages.
-
-        Tries table extraction first, then text line parsing.
-        """
-        items = extract_transactions_table(
-            pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
-        )
-        if items:
-            return ExtractedTransactionRows.from_rows(items)
-
-        items, unmatched = _extract_transactions_real(
-            pages, billing_year, closing_date=closing_date
-        )
-        if items:
-            return ExtractedTransactionRows.from_rows(
-                items, unmatched_row_count=unmatched
-            )
-
-        return ExtractedTransactionRows.from_rows(
-            extract_legacy_text_transactions(
-                pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
-            ),
-            unmatched_row_count=None,
-        )
-
 
 # -- Real TAISHIN text extraction (ROC year, text-based layout) --
 
 
-def _taishin_page_line_split(text: str) -> list[str]:
-    return text.split("\n")
-
-
 def _extract_transactions_real(
-    pages: Sequence[StatementPage],
-    billing_year: int,
-    *,
-    closing_date: date | None = None,
-) -> tuple[list[TransactionItem], int]:
+    pages: StatementPages, period: TransactionPeriod
+) -> ExtractedTransactionRows:
     """Extract transactions from real TAISHIN PDF text format.
 
     Processes each page line by line so we can track the currently-active
@@ -394,26 +347,20 @@ def _extract_transactions_real(
     belongs to the next row. Uses :data:`_RE_TAISHIN_TXN_REAL`, which tolerates
     FX trailers and country codes after the NT amount.
     """
+    closing_date = period.closing_date
     items: list[TransactionItem] = []
     seen_interest = False
-    consumed = ConsumedStatementLines()
-    line_splitter = _taishin_page_line_split
-    page_lines = {
-        page_index: [
-            raw_line.strip() for raw_line in _taishin_page_line_split(page.text() or "")
-        ]
-        for page_index, page in enumerate(pages)
-    }
+    scanner = StatementLineScanner(pages, _TAISHIN_UNMATCHED_ROW_POLICY)
     current_card: str | None = None
     last_page_index = -1
-    for line_ctx in iter_statement_page_lines(pages, line_splitter=line_splitter):
+    for line_ctx in scanner.lines():
         page_index = line_ctx.page_index
         if page_index != last_page_index:
             current_card = None
             last_page_index = page_index
         line_index = line_ctx.line_index
         line = line_ctx.stripped
-        lines = page_lines[page_index]
+        lines = scanner.page_lines(page_index)
 
         card_match = _RE_TAISHIN_CARD_LAST4.search(line)
         if card_match:
@@ -442,7 +389,7 @@ def _extract_transactions_real(
                         card_last4=current_card,
                     )
                 )
-                consumed.consume(page_index, line_index)
+                scanner.consume(page_index, line_index)
                 seen_interest = True
             continue
 
@@ -459,15 +406,15 @@ def _extract_transactions_real(
         merchant_override: str | None = None
         merchant_line_indices: list[int] = []
         if not (match.group(3) or "").strip():
-            previous_line = lines[line_index - 1] if line_index > 0 else ""
+            previous_line = lines[line_index - 1].strip() if line_index > 0 else ""
             if _is_taishin_merchant_name_candidate(previous_line):
                 merchant_override = previous_line
                 merchant_line_indices.append(line_index - 1)
                 following_line = (
-                    lines[line_index + 1] if line_index + 1 < len(lines) else ""
+                    lines[line_index + 1].strip() if line_index + 1 < len(lines) else ""
                 )
                 following_match = (
-                    _RE_TAISHIN_TXN_REAL.match(lines[line_index + 2])
+                    _RE_TAISHIN_TXN_REAL.match(lines[line_index + 2].strip())
                     if line_index + 2 < len(lines)
                     else None
                 )
@@ -498,17 +445,12 @@ def _extract_transactions_real(
             line_index=line_index,
         )
         if item is not None:
-            consumed.consume(page_index, line_index)
+            scanner.consume(page_index, line_index)
             for consumed_index in merchant_line_indices:
-                consumed.consume(page_index, consumed_index)
+                scanner.consume(page_index, consumed_index)
             items.append(item)
-    unmatched = count_unmatched_transaction_lines(
-        pages,
-        _TAISHIN_UNMATCHED_ROW_POLICY,
-        consumed,
-        line_splitter=line_splitter,
-    )
-    return items, unmatched
+    unmatched = scanner.unmatched_count()
+    return ExtractedTransactionRows.from_rows(items, unmatched_row_count=unmatched)
 
 
 def _parse_taishin_real_transaction(
