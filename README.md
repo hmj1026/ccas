@@ -137,6 +137,7 @@ ccas/
 | Gmail OAuth setup | [`docs/gmail-setup.md`](docs/gmail-setup.md) |
 | Bank code reference | [`docs/bank-codes.md`](docs/bank-codes.md) |
 | Contributing | [`docs/CONTRIBUTING.md`](docs/CONTRIBUTING.md) |
+| Changelog | [`CHANGELOG.md`](CHANGELOG.md) |
 | Domain context | [`GLOSSARY.md`](GLOSSARY.md) |
 | MCP installation | [`docs/mcp-installation.md`](docs/mcp-installation.md) |
 
