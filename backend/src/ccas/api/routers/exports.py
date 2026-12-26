@@ -77,7 +77,7 @@ def _build_query(
     end: date | None,
     bank: str | None,
     category: str | None,
-) -> Select[Any]:
+) -> Select[Transaction, str, str]:
     """Build the SELECT statement applying filter params."""
     stmt = (
         select(Transaction, Bill.bank_code, Bill.billing_month)
@@ -129,7 +129,7 @@ def _row_values(
 
 async def _csv_streaming(
     session: AsyncSession,
-    stmt: Select[Any],
+    stmt: Select[Transaction, str, str],
     *,
     include_user_fields: bool,
 ) -> AsyncIterator[bytes]:
@@ -162,7 +162,7 @@ async def _csv_streaming(
 
 async def _xlsx_response(
     session: AsyncSession,
-    stmt: Select[Any],
+    stmt: Select[Transaction, str, str],
     *,
     include_user_fields: bool,
 ) -> StreamingResponse:
