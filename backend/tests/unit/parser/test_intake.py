@@ -1,12 +1,4 @@
-"""Seam tests for ``ccas.parser.intake.ParserIntake`` using fake ports.
-
-Covers process_one branch handling (missing path, path escape, no parser,
-timeout, zero-balance skip, all-fail, dedupe skip, force re-parse, fresh
-create, active-version-first ordering) and run() batch orchestration (empty
-batch, item-exception rollback+continue, reporter-guard swallow, and the
-"persistence failure on 2nd item preserves 1st item" semantics) — all against
-in-memory fakes, no real DB.
-"""
+"""Parser intake with SQLite and synthetic statements."""
 
 from __future__ import annotations
 
@@ -14,13 +6,14 @@ import logging
 import threading
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
-from typing import Any, NamedTuple
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fpdf import FPDF
+from sqlalchemy import event, select, text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 import ccas.parser.intake as intake_module
 from ccas.parser.base import BankParser, ParseError, PdfInput
@@ -32,41 +25,20 @@ from ccas.parser.result import (
     ParseResult,
     QualityFinding,
     StatementBalance,
-    StatementWriteOutcome,
     TransactionItem,
 )
-from ccas.storage.models import StagedAttachmentStatus
+from ccas.parser.zero_balance import ZeroBalanceStatement
+from ccas.storage.models import (
+    BankConfig,
+    Bill,
+    StagedAttachment,
+    StagedAttachmentStatus,
+    Transaction,
+)
 from ccas.storage.paths import resolve_staged_path
 from ccas.storage.secrets import MasterKeyManager, MasterKeyMismatchError
 
 from .conftest import make_mock_page, make_statement_pages
-
-TEST_STAGING_DIR = "/tmp/test-staging-intake"
-
-
-@pytest.fixture(autouse=True)
-def _provide_statement_pages_for_fixture_bytes(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Use the real adapter for valid PDFs and fixture pages for fake bytes."""
-    real_open = intake_module.open_statement_pages
-
-    @contextmanager
-    def open_test_pages(pdf: PdfInput):
-        opened = False
-        try:
-            with real_open(pdf) as pages:
-                opened = True
-                yield pages
-        except Exception:
-            if opened:
-                raise
-            source_name = getattr(pdf, "name", Path(str(pdf)).name)
-            yield make_statement_pages(
-                make_mock_page("test parser fixture"), source_name=source_name
-            )
-
-    monkeypatch.setattr(intake_module, "open_statement_pages", open_test_pages)
 
 
 class FakeParser(BankParser):
@@ -120,7 +92,6 @@ class FakeZeroBalanceParser(BankParser):
         return True
 
     def parse(self, pages: StatementPages) -> ParseResult:
-        from ccas.parser.zero_balance import ZeroBalanceStatement
 
         raise ZeroBalanceStatement(
             "zero-balance historical bill", reason="測試零結帳單略過"
@@ -228,109 +199,60 @@ class FakeLlmReference:
 
 
 def _make_attachment(
+    db_session: AsyncSession,
     *,
-    bank_code: str = "CTBC",
+    bank_code="CTBC",
     staged_path: str | None = "CTBC/bill.pdf",
-    original_filename: str = "bill.pdf",
-) -> MagicMock:
-    return MagicMock(
+    original_filename="bill.pdf",
+) -> StagedAttachment:
+    row = StagedAttachment(
         bank_code=bank_code,
         staged_path=staged_path,
         original_filename=original_filename,
+        gmail_message_id=original_filename,
+        gmail_attachment_id=original_filename,
+        message_date=datetime(2026, 3, 10),
+        status=StagedAttachmentStatus.DECRYPTED,
     )
+    db_session.add(row)
+    return row
 
 
-class InMemoryBankConfigPort:
-    """記憶體內的 BankConfigPort 假件。"""
-
-    def __init__(self, versions: dict[str, str | None] | None = None) -> None:
-        self.versions = versions or {}
-
-    async def get_active_version(self, session: Any, bank_code: str) -> str | None:
-        return self.versions.get(bank_code)
+async def _bill(session: AsyncSession) -> Bill:
+    return (await session.scalars(select(Bill))).one()
 
 
-class StatementWrite(NamedTuple):
-    result: ParseResult
-    file_path: str | None
-    force: bool
+@pytest.fixture
+def make_intake(tmp_path: Path):
+    pdf = FPDF()
+    pdf.add_page()
+    folder = tmp_path / "CTBC"
+    folder.mkdir()
+    for name in ("bill", "staged", "a", "b", "c"):
+        (folder / f"{name}.pdf").write_bytes(bytes(pdf.output()))
 
+    def build(
+        registry=None,
+        timeout=30.0,
+        ocr_fallback=None,
+        llm_reference=None,
+        llm_enabled=False,
+    ):
+        return ParserIntake(
+            registry=registry or _ParserRegistry(),
+            staging_root=str(tmp_path),
+            master_key_manager=MasterKeyManager(tmp_path / "master.key"),
+            timeout=timeout,
+            ocr_fallback=ocr_fallback or FakeOcrFallback(None, []),
+            llm_reference=llm_reference,
+            llm_enabled=llm_enabled,
+        )
 
-class InMemoryParsePersistencePort:
-    """記憶體內的 ParsePersistencePort 假件。
-
-    帳單寫入規則（查重、略過、強制重建）由 ``staging.write_parsed_statement``
-    負責並以 SQLite 測試；這裡只回傳預先指定的寫入結果，讓 intake 測試專注
-    於「寫入結果 → 統計與日誌」的對應。
-    """
-
-    def __init__(
-        self,
-        attachments: list | None = None,
-        *,
-        outcome: StatementWriteOutcome = StatementWriteOutcome.CREATED,
-    ) -> None:
-        self.attachments = list(attachments or [])
-        self.outcome = outcome
-        self.writes: list[StatementWrite] = []
-        self.status_calls: list[tuple[Any, StagedAttachmentStatus, str | None]] = []
-
-    async def fetch_parseable(self, session: Any, options: Any = None) -> list:
-        return self.attachments
-
-    async def write_statement(
-        self,
-        session: Any,
-        attachment: Any,
-        result: ParseResult,
-        *,
-        file_path: str | None,
-        force: bool,
-    ) -> StatementWriteOutcome:
-        self.writes.append(StatementWrite(result, file_path, force))
-        return self.outcome
-
-    async def set_status(
-        self,
-        session: Any,
-        attachment: Any,
-        *,
-        status: StagedAttachmentStatus,
-        error_reason: str | None = None,
-    ) -> None:
-        self.status_calls.append((attachment, status, error_reason))
-
-
-def _make_intake(
-    registry: _ParserRegistry | None = None,
-    config: InMemoryBankConfigPort | None = None,
-    persistence: InMemoryParsePersistencePort | None = None,
-    timeout: float = 30.0,
-    ocr_fallback=None,
-    llm_reference=None,
-    llm_enabled: bool = False,
-) -> tuple[ParserIntake, InMemoryBankConfigPort, InMemoryParsePersistencePort]:
-    reg = registry if registry is not None else _ParserRegistry()
-    cfg = config if config is not None else InMemoryBankConfigPort()
-    persist = persistence if persistence is not None else InMemoryParsePersistencePort()
-    intake = ParserIntake(
-        registry=reg,
-        config=cfg,
-        persistence=persist,
-        timeout_provider=lambda: timeout,
-        staging_root_provider=lambda: TEST_STAGING_DIR,
-        master_key_manager_provider=lambda: MasterKeyManager(
-            Path("/tmp/test-master.key")
-        ),
-        statement_pdf_reader=lambda _path, _manager: b"%PDF-test fixture",
-        ocr_fallback=ocr_fallback,
-        llm_reference=llm_reference,
-        llm_enabled_provider=lambda: llm_enabled,
-    )
-    return intake, cfg, persist
+    return build
 
 
 async def test_legacy_and_encrypted_staged_pdfs_parse_to_the_same_result(
+    db_session: AsyncSession,
     tmp_path: Path,
 ) -> None:
     """The parser sees identical in-memory PDF bytes, including during force parse."""
@@ -363,27 +285,28 @@ async def test_legacy_and_encrypted_staged_pdfs_parse_to_the_same_result(
     parser = ContentParser()
     registry = _ParserRegistry()
     registry.register(parser)
-    persistence = InMemoryParsePersistencePort()
     intake = ParserIntake(
         registry=registry,
-        config=InMemoryBankConfigPort(),
-        persistence=persistence,
-        timeout_provider=lambda: 30.0,
-        staging_root_provider=lambda: str(staging_root),
-        master_key_manager_provider=lambda: manager,
+        timeout=30.0,
+        staging_root=str(staging_root),
+        master_key_manager=manager,
     )
     summary = ParseSummary()
 
     await intake.process_one(
-        AsyncMock(),
-        _make_attachment(staged_path="CTBC/legacy.pdf", original_filename="legacy.pdf"),
+        db_session,
+        _make_attachment(
+            db_session, staged_path="CTBC/legacy.pdf", original_filename="legacy.pdf"
+        ),
         summary,
         None,
     )
     await intake.process_one(
-        AsyncMock(),
+        db_session,
         _make_attachment(
-            staged_path="CTBC/encrypted.pdf", original_filename="encrypted.pdf"
+            db_session,
+            staged_path="CTBC/encrypted.pdf",
+            original_filename="encrypted.pdf",
         ),
         summary,
         None,
@@ -395,13 +318,12 @@ async def test_legacy_and_encrypted_staged_pdfs_parse_to_the_same_result(
     assert len(parser.parsed_text) == 2
     assert parser.parsed_text[0] == parser.parsed_text[1]
     assert "Synthetic statement layout" in parser.parsed_text[0]
-    assert persistence.writes[0].result == persistence.writes[1].result
-    assert [write.force for write in persistence.writes] == [False, True]
+    assert (await _bill(db_session)).total_amount == 5000
 
 
 @pytest.mark.parametrize("initialize_wrong_key", [False, True])
 async def test_parse_missing_or_wrong_master_key_reports_explicit_mismatch(
-    initialize_wrong_key: bool, tmp_path: Path
+    db_session: AsyncSession, initialize_wrong_key: bool, tmp_path: Path
 ) -> None:
     staging_root = tmp_path / "staging"
     bank_dir = staging_root / "CTBC"
@@ -414,149 +336,197 @@ async def test_parse_missing_or_wrong_master_key_reports_explicit_mismatch(
         wrong_manager.get_fernet()
     registry = _ParserRegistry()
     registry.register(FakeParser("CTBC", "v1", _make_parse_result()))
-    persistence = InMemoryParsePersistencePort()
     intake = ParserIntake(
         registry=registry,
-        config=InMemoryBankConfigPort(),
-        persistence=persistence,
-        timeout_provider=lambda: 30.0,
-        staging_root_provider=lambda: str(staging_root),
-        master_key_manager_provider=lambda: wrong_manager,
+        timeout=30.0,
+        staging_root=str(staging_root),
+        master_key_manager=wrong_manager,
     )
     summary = ParseSummary()
 
-    await intake.process_one(AsyncMock(), _make_attachment(), summary, None, force=True)
+    attachment = _make_attachment(db_session)
+    await intake.process_one(db_session, attachment, summary, None, force=True)
 
     assert summary.failed_count == 1
     assert summary.parsed_count == 0
     assert "master.key" in summary.errors[0]
     assert "不匹配" in summary.errors[0]
-    assert persistence.status_calls[-1][1] == StagedAttachmentStatus.PARSE_FAILED
-    assert "master.key" in (persistence.status_calls[-1][2] or "")
+    assert attachment.status == StagedAttachmentStatus.PARSE_FAILED
+    assert "master.key" in (attachment.error_reason or "")
 
 
 # -- process_one: early-exit failure branches --
 
 
 class TestProcessOneFailures:
-    async def test_missing_staged_path_marks_failed(self) -> None:
-        intake, _cfg, persist = _make_intake()
-        attachment = _make_attachment(staged_path=None)
+    async def test_missing_staged_path_marks_failed(
+        self,
+        db_session: AsyncSession,
+        make_intake,
+    ) -> None:
+        intake = make_intake()
+        attachment = _make_attachment(db_session, staged_path=None)
         summary = ParseSummary()
 
-        await intake.process_one(AsyncMock(), attachment, summary, None)
+        await intake.process_one(db_session, attachment, summary, None)
 
         assert summary.failed_count == 1
         assert any("缺少 staged_path" in e for e in summary.errors)
-        assert persist.status_calls[-1][1] == StagedAttachmentStatus.PARSE_FAILED
+        assert attachment.status == StagedAttachmentStatus.PARSE_FAILED
 
-    async def test_path_escape_marks_failed(self) -> None:
-        intake, _cfg, persist = _make_intake()
-        attachment = _make_attachment(staged_path="../../etc/passwd")
+    async def test_path_escape_marks_failed(
+        self,
+        db_session: AsyncSession,
+        make_intake,
+    ) -> None:
+        intake = make_intake()
+        attachment = _make_attachment(db_session, staged_path="../../etc/passwd")
         summary = ParseSummary()
 
-        await intake.process_one(AsyncMock(), attachment, summary, None)
+        await intake.process_one(db_session, attachment, summary, None)
 
         assert summary.failed_count == 1
         assert any("逃逸" in e for e in summary.errors)
-        assert persist.status_calls[-1][1] == StagedAttachmentStatus.PARSE_FAILED
+        assert attachment.status == StagedAttachmentStatus.PARSE_FAILED
 
-    async def test_no_parser_registered_marks_failed(self) -> None:
-        intake, _cfg, persist = _make_intake()
+    async def test_no_parser_registered_marks_failed(
+        self,
+        db_session: AsyncSession,
+        make_intake,
+    ) -> None:
+        intake = make_intake()
         attachment = _make_attachment(
-            bank_code="UNKNOWN", staged_path="UNKNOWN/bill.pdf"
+            db_session, bank_code="UNKNOWN", staged_path="UNKNOWN/bill.pdf"
         )
         summary = ParseSummary()
 
-        await intake.process_one(AsyncMock(), attachment, summary, None)
+        await intake.process_one(db_session, attachment, summary, None)
 
         assert summary.failed_count == 1
         assert any("找不到 parser" in e for e in summary.errors)
-        assert persist.status_calls[-1][1] == StagedAttachmentStatus.PARSE_FAILED
+        assert attachment.status == StagedAttachmentStatus.PARSE_FAILED
 
-    async def test_parse_timeout_marks_failed(self) -> None:
+    async def test_parse_timeout_marks_failed(
+        self,
+        db_session: AsyncSession,
+        make_intake,
+    ) -> None:
         registry = _ParserRegistry()
         release = threading.Event()
         registry.register(SlowParser("CTBC", "v1", release))
-        intake, _cfg, persist = _make_intake(registry=registry, timeout=0.05)
-        attachment = _make_attachment()
+        intake = make_intake(registry=registry, timeout=0.05)
+        attachment = _make_attachment(db_session)
         summary = ParseSummary()
 
         try:
-            await intake.process_one(AsyncMock(), attachment, summary, None)
+            await intake.process_one(db_session, attachment, summary, None)
         finally:
             release.set()  # let the leaked background thread finish
 
         assert summary.failed_count == 1
         assert any("逾時" in e for e in summary.errors)
-        assert persist.status_calls[-1][1] == StagedAttachmentStatus.PARSE_FAILED
+        assert attachment.status == StagedAttachmentStatus.PARSE_FAILED
 
-    async def test_active_version_forwarded_to_registry_resolve(self) -> None:
+    async def test_active_version_forwarded_to_registry_resolve(
+        self,
+        db_session: AsyncSession,
+        make_intake,
+    ) -> None:
         registry = _ParserRegistry()
         registry.register(FakeParser("CTBC", "v1", _make_parse_result()))
-        registry.register(FakeParser("CTBC", "v2", _make_parse_result()))
-        intake, _cfg, persist = _make_intake(registry=registry)
-        attachment = _make_attachment()
-        summary = ParseSummary()
-
-        await intake.process_one(AsyncMock(), attachment, summary, "v2")
-
+        registry.register(
+            FakeParser("CTBC", "v2", _make_parse_result(billing_month="2026-02"))
+        )
+        db_session.add(
+            BankConfig(
+                bank_code="CTBC",
+                bank_name="中國信託",
+                gmail_filter="from:ctbc",
+                active_parser_version="v1",
+            )
+        )
+        _make_attachment(db_session)
+        summary = await make_intake(registry).run(db_session)
         assert summary.parsed_count == 1
-        assert persist.writes[-1].result.bank_code == "CTBC"
-
-
-# -- process_one: parse-result branches --
+        assert (await _bill(db_session)).billing_month == "2026-03"
 
 
 class TestProcessOneParseOutcomes:
-    async def test_zero_balance_is_skipped_not_failed(self) -> None:
+    async def test_zero_balance_is_skipped_not_failed(
+        self,
+        db_session: AsyncSession,
+        make_intake,
+    ) -> None:
         registry = _ParserRegistry()
         registry.register(FakeZeroBalanceParser("CTBC", "v1"))
-        intake, _cfg, persist = _make_intake(registry=registry)
-        attachment = _make_attachment()
+        calls: list[str] = []
+        intake = make_intake(
+            registry=registry,
+            ocr_fallback=FakeOcrFallback(None, calls),
+            llm_reference=FakeLlmReference(None, calls),
+            llm_enabled=True,
+        )
+        attachment = _make_attachment(db_session)
         summary = ParseSummary()
 
-        await intake.process_one(AsyncMock(), attachment, summary, None)
+        await intake.process_one(db_session, attachment, summary, None)
 
         assert summary.skipped_count == 1
         assert summary.failed_count == 0
-        assert persist.status_calls[-1][1] == StagedAttachmentStatus.PARSE_SKIPPED
+        assert calls == []
+        await db_session.refresh(attachment)
+        assert attachment.status == StagedAttachmentStatus.PARSE_SKIPPED
 
-    async def test_all_parsers_fail_marks_failed(self) -> None:
+    async def test_all_parsers_fail_marks_failed(
+        self,
+        db_session: AsyncSession,
+        make_intake,
+    ) -> None:
         registry = _ParserRegistry()
         registry.register(FakeCannotParseParser("CTBC", "v1"))
-        intake, _cfg, persist = _make_intake(registry=registry)
-        attachment = _make_attachment()
+        intake = make_intake(registry=registry)
+        attachment = _make_attachment(db_session)
         summary = ParseSummary()
 
-        await intake.process_one(AsyncMock(), attachment, summary, None)
+        await intake.process_one(db_session, attachment, summary, None)
 
         assert summary.failed_count == 1
         assert any("所有 parser 皆失敗" in e for e in summary.errors)
-        assert persist.status_calls[-1][1] == StagedAttachmentStatus.PARSE_FAILED
+        assert attachment.status == StagedAttachmentStatus.PARSE_FAILED
 
-    async def test_rules_statement_balance_passes_with_full_confidence(self) -> None:
+    async def test_rules_statement_balance_passes_with_full_confidence(
+        self,
+        db_session: AsyncSession,
+        make_intake,
+    ) -> None:
         registry = _ParserRegistry()
         registry.register(FakeParser("CTBC", "v1", _make_parse_result()))
         calls: list[str] = []
-        intake, _cfg, persist = _make_intake(
+        intake = make_intake(
             registry=registry,
             ocr_fallback=FakeOcrFallback(None, calls),
             llm_reference=FakeLlmReference(None, calls),
             llm_enabled=True,
         )
 
-        await intake.process_one(AsyncMock(), _make_attachment(), ParseSummary(), None)
+        await intake.process_one(
+            db_session,
+            _make_attachment(db_session),
+            ParseSummary(),
+            None,
+        )
 
         assert calls == []
-        assert persist.writes
-        saved = persist.writes[-1].result
+        saved = await _bill(db_session)
         assert saved.parse_method == "rules"
         assert saved.parse_confidence == 1.0
-        assert saved.statement_balance == StatementBalance(4850, 150)
-        assert saved.review_reasons == ()
+        assert saved.review_reasons == []
 
-    async def test_rules_statement_balance_mismatch_reaches_ocr(self) -> None:
+    async def test_rules_statement_balance_mismatch_reaches_ocr(
+        self,
+        db_session: AsyncSession,
+        make_intake,
+    ) -> None:
         raw_result = replace(
             _make_parse_result(),
             statement_balance=StatementBalance(carried_balance=0, new_charges=151),
@@ -564,18 +534,25 @@ class TestProcessOneParseOutcomes:
         registry = _ParserRegistry()
         registry.register(FakeParser("CTBC", "v1", raw_result))
         calls: list[str] = []
-        intake, _cfg, persist = _make_intake(
+        intake = make_intake(
             registry=registry,
             ocr_fallback=FakeOcrFallback(_make_parse_result(), calls),
         )
 
-        await intake.process_one(AsyncMock(), _make_attachment(), ParseSummary(), None)
+        await intake.process_one(
+            db_session,
+            _make_attachment(db_session),
+            ParseSummary(),
+            None,
+        )
 
         assert calls == ["ocr"]
-        assert persist.writes[-1].result.parse_method == "ocr"
+        assert (await _bill(db_session)).parse_method == "ocr"
 
     async def test_rules_without_summary_and_empty_nonzero_result_reaches_ocr(
         self,
+        db_session: AsyncSession,
+        make_intake,
     ) -> None:
         raw_result = replace(
             _make_parse_result(), transactions=(), statement_balance=None
@@ -583,38 +560,53 @@ class TestProcessOneParseOutcomes:
         registry = _ParserRegistry()
         registry.register(FakeParser("CTBC", "v1", raw_result))
         calls: list[str] = []
-        intake, _cfg, persist = _make_intake(
+        intake = make_intake(
             registry=registry,
             ocr_fallback=FakeOcrFallback(_make_parse_result(), calls),
         )
 
-        await intake.process_one(AsyncMock(), _make_attachment(), ParseSummary(), None)
+        await intake.process_one(
+            db_session,
+            _make_attachment(db_session),
+            ParseSummary(),
+            None,
+        )
 
         assert calls == ["ocr"]
-        assert persist.writes[-1].result.parse_method == "ocr"
+        assert (await _bill(db_session)).parse_method == "ocr"
 
     async def test_rules_without_summary_and_transactions_is_persisted_for_review(
         self,
+        db_session: AsyncSession,
+        make_intake,
     ) -> None:
         raw_result = replace(_make_parse_result(), statement_balance=None)
         registry = _ParserRegistry()
         registry.register(FakeParser("CTBC", "v1", raw_result))
         calls: list[str] = []
-        intake, _cfg, persist = _make_intake(
+        intake = make_intake(
             registry=registry, ocr_fallback=FakeOcrFallback(None, calls)
         )
 
-        await intake.process_one(AsyncMock(), _make_attachment(), ParseSummary(), None)
+        await intake.process_one(
+            db_session,
+            _make_attachment(db_session),
+            ParseSummary(),
+            None,
+        )
 
-        saved = persist.writes[-1].result
+        saved = await _bill(db_session)
         assert calls == []
         assert saved.parse_method == "rules"
         assert saved.parse_confidence == 1.0
         assert saved.needs_review is True
-        assert saved.review_reasons == ("讀不到帳單摘要，未執行摘要勾稽",)
-        assert not any(f.blocking for f in saved.findings)
+        assert saved.review_reasons == ["讀不到帳單摘要，未執行摘要勾稽"]
 
-    async def test_rules_transaction_after_due_date_reaches_ocr(self) -> None:
+    async def test_rules_transaction_after_due_date_reaches_ocr(
+        self,
+        db_session: AsyncSession,
+        make_intake,
+    ) -> None:
         raw_result = _make_parse_result()
         future_transaction = replace(
             raw_result.transactions[0], trans_date=date(2026, 4, 16)
@@ -623,17 +615,26 @@ class TestProcessOneParseOutcomes:
         registry = _ParserRegistry()
         registry.register(FakeParser("CTBC", "v1", raw_result))
         calls: list[str] = []
-        intake, _cfg, persist = _make_intake(
+        intake = make_intake(
             registry=registry,
             ocr_fallback=FakeOcrFallback(_make_parse_result(), calls),
         )
 
-        await intake.process_one(AsyncMock(), _make_attachment(), ParseSummary(), None)
+        await intake.process_one(
+            db_session,
+            _make_attachment(db_session),
+            ParseSummary(),
+            None,
+        )
 
         assert calls == ["ocr"]
-        assert persist.writes[-1].result.parse_method == "ocr"
+        assert (await _bill(db_session)).parse_method == "ocr"
 
-    async def test_reviewable_rules_result_is_persisted_without_ocr(self) -> None:
+    async def test_reviewable_rules_result_is_persisted_without_ocr(
+        self,
+        db_session: AsyncSession,
+        make_intake,
+    ) -> None:
         base = _make_parse_result()
         reason = "CTBC 有 1 筆交易的商家名稱無法辨識"
         finding = QualityFinding(reason, blocking=False)
@@ -646,22 +647,27 @@ class TestProcessOneParseOutcomes:
         registry = _ParserRegistry()
         registry.register(FakeParser("CTBC", "v1", result, quality_findings=(finding,)))
         calls: list[str] = []
-        intake, _cfg, persist = _make_intake(
+        intake = make_intake(
             registry=registry, ocr_fallback=FakeOcrFallback(None, calls)
         )
         summary = ParseSummary()
 
-        await intake.process_one(AsyncMock(), _make_attachment(), summary, None)
+        attachment = _make_attachment(db_session)
+        await intake.process_one(db_session, attachment, summary, None)
 
         assert calls == []
         assert summary.parsed_count == 1
-        assert persist.writes[-1].result.needs_review is True
-        assert persist.writes[-1].result.parse_method == "rules"
-        assert persist.writes[-1].result.parse_confidence == 1.0
-        assert persist.writes[-1].result.review_reasons == (reason,)
-        assert persist.writes[-1].result.findings[0].blocking is False
+        saved = await _bill(db_session)
+        assert saved.needs_review is True
+        assert saved.parse_method == "rules"
+        assert saved.parse_confidence == 1.0
+        assert saved.review_reasons == [reason]
 
-    async def test_invalid_billing_month_rules_result_reaches_ocr(self) -> None:
+    async def test_invalid_billing_month_rules_result_reaches_ocr(
+        self,
+        db_session: AsyncSession,
+        make_intake,
+    ) -> None:
         invalid = replace(_make_parse_result(), billing_month="2026-13")
         high = _make_parse_result()
         reason = "CTBC 有 1 筆交易的商家名稱無法辨識"
@@ -675,18 +681,27 @@ class TestProcessOneParseOutcomes:
             )
         )
         calls: list[str] = []
-        intake, _cfg, persist = _make_intake(
+        intake = make_intake(
             registry=registry, ocr_fallback=FakeOcrFallback(high, calls)
         )
 
-        await intake.process_one(AsyncMock(), _make_attachment(), ParseSummary(), None)
+        await intake.process_one(
+            db_session,
+            _make_attachment(db_session),
+            ParseSummary(),
+            None,
+        )
 
         assert calls == ["ocr"]
-        assert persist.writes[-1].result.parse_method == "ocr"
-        assert persist.writes[-1].result.review_reasons == (reason,)
-        assert persist.writes[-1].result.findings[0].blocking is False
+        saved = await _bill(db_session)
+        assert saved.parse_method == "ocr"
+        assert saved.review_reasons == [reason]
 
-    async def test_low_confidence_ocr_reaches_llm_only_when_enabled(self) -> None:
+    async def test_low_confidence_ocr_reaches_llm_only_when_enabled(
+        self,
+        db_session: AsyncSession,
+        make_intake,
+    ) -> None:
         low = _make_parse_result()
         low = low.__class__(
             **{
@@ -708,21 +723,30 @@ class TestProcessOneParseOutcomes:
             )
         )
         calls: list[str] = []
-        intake, _cfg, persist = _make_intake(
+        intake = make_intake(
             registry=registry,
             ocr_fallback=FakeOcrFallback(low, calls),
             llm_reference=FakeLlmReference(llm_result, calls),
             llm_enabled=True,
         )
 
-        await intake.process_one(AsyncMock(), _make_attachment(), ParseSummary(), None)
+        await intake.process_one(
+            db_session,
+            _make_attachment(db_session),
+            ParseSummary(),
+            None,
+        )
 
         assert calls == ["ocr", "llm"]
-        assert persist.writes[-1].result.parse_method == "llm"
-        assert persist.writes[-1].result.review_reasons == (reason,)
-        assert persist.writes[-1].result.findings[0].blocking is False
+        saved = await _bill(db_session)
+        assert saved.parse_method == "llm"
+        assert saved.review_reasons == [reason]
 
-    async def test_llm_off_stops_after_low_confidence_ocr(self) -> None:
+    async def test_llm_off_stops_after_low_confidence_ocr(
+        self,
+        db_session: AsyncSession,
+        make_intake,
+    ) -> None:
         low = _make_parse_result()
         low = low.__class__(
             **{
@@ -735,7 +759,7 @@ class TestProcessOneParseOutcomes:
         registry = _ParserRegistry()
         registry.register(FakeCannotParseParser("CTBC", "v1"))
         calls: list[str] = []
-        intake, _cfg, persist = _make_intake(
+        intake = make_intake(
             registry=registry,
             ocr_fallback=FakeOcrFallback(low, calls),
             llm_reference=FakeLlmReference(_make_parse_result(), calls),
@@ -743,15 +767,18 @@ class TestProcessOneParseOutcomes:
         )
         summary = ParseSummary()
 
-        await intake.process_one(AsyncMock(), _make_attachment(), summary, None)
+        attachment = _make_attachment(db_session)
+        await intake.process_one(db_session, attachment, summary, None)
 
         assert calls == ["ocr"]
         assert summary.failed_count == 1
-        assert persist.writes == []
-        assert persist.status_calls[-1][1] == StagedAttachmentStatus.PARSE_FAILED
+        assert await db_session.scalar(select(Bill)) is None
+        assert attachment.status == StagedAttachmentStatus.PARSE_FAILED
 
     async def test_cathay_zero_transactions_with_no_fallback_is_parse_failed(
         self,
+        db_session: AsyncSession,
+        make_intake,
     ) -> None:
         reason = "CATHAY 帳單總額非零但未擷取到交易明細"
         cathay_result = ParseResult(
@@ -771,7 +798,7 @@ class TestProcessOneParseOutcomes:
             )
         )
         calls: list[str] = []
-        intake, _cfg, persist = _make_intake(
+        intake = make_intake(
             registry=registry,
             ocr_fallback=FakeOcrFallback(None, calls),
             llm_reference=FakeLlmReference(None, calls),
@@ -779,64 +806,51 @@ class TestProcessOneParseOutcomes:
         )
         summary = ParseSummary()
 
-        await intake.process_one(
-            AsyncMock(), _make_attachment(bank_code="CATHAY"), summary, None
-        )
-
+        attachment = _make_attachment(db_session, bank_code="CATHAY")
+        await intake.process_one(db_session, attachment, summary, None)
         assert calls == ["ocr", "llm"]
         assert summary.parsed_count == 0
         assert summary.failed_count == 1
-        assert persist.writes == []
-        assert persist.status_calls[-1][1] == StagedAttachmentStatus.PARSE_FAILED
+        assert await db_session.scalar(select(Bill)) is None
+        assert attachment.status == StagedAttachmentStatus.PARSE_FAILED
 
-    async def test_existing_bill_without_force_is_skipped(self) -> None:
+    @pytest.mark.parametrize("force", [False, True])
+    async def test_existing_bill(
+        self, db_session: AsyncSession, make_intake, force: bool
+    ) -> None:
         registry = _ParserRegistry()
         registry.register(FakeParser("CTBC", "v1", _make_parse_result()))
-        persistence = InMemoryParsePersistencePort(
-            outcome=StatementWriteOutcome.SKIPPED
-        )
-        intake, _cfg, persist = _make_intake(registry=registry, persistence=persistence)
-        attachment = _make_attachment()
+        intake = make_intake(registry)
+        _make_attachment(db_session)
+        assert (await intake.run(db_session)).parsed_count == 1
+        existing = await _bill(db_session)
+        existing.total_amount = 123
+        await db_session.commit()
+        attachment = _make_attachment(db_session, original_filename="second.pdf")
         summary = ParseSummary()
+        await intake.process_one(db_session, attachment, summary, None, force=force)
+        assert summary.parsed_count == int(force)
+        assert summary.skipped_count == int(not force)
+        assert attachment.status == StagedAttachmentStatus.PARSED
+        assert (await _bill(db_session)).total_amount == (5000 if force else 123)
 
-        await intake.process_one(AsyncMock(), attachment, summary, None, force=False)
-
-        assert summary.skipped_count == 1
-        assert summary.parsed_count == 0
-        assert [w.force for w in persist.writes] == [False]
-        # 附件狀態由寫入模組負責，intake 不另外改寫。
-        assert persist.status_calls == []
-
-    async def test_existing_bill_with_force_deletes_and_recreates(self) -> None:
+    async def test_new_bill_is_created_with_file_path(
+        self,
+        db_session: AsyncSession,
+        make_intake,
+        tmp_path,
+    ) -> None:
         registry = _ParserRegistry()
         registry.register(FakeParser("CTBC", "v1", _make_parse_result()))
-        persistence = InMemoryParsePersistencePort(
-            outcome=StatementWriteOutcome.REBUILT
-        )
-        intake, _cfg, persist = _make_intake(registry=registry, persistence=persistence)
-        attachment = _make_attachment()
+        intake = make_intake(registry=registry)
+        attachment = _make_attachment(db_session)
         summary = ParseSummary()
 
-        await intake.process_one(AsyncMock(), attachment, summary, None, force=True)
+        await intake.process_one(db_session, attachment, summary, None)
 
         assert summary.parsed_count == 1
-        assert summary.skipped_count == 0
-        assert [w.force for w in persist.writes] == [True]
-        assert persist.status_calls == []
-
-    async def test_new_bill_is_created_with_file_path(self) -> None:
-        registry = _ParserRegistry()
-        registry.register(FakeParser("CTBC", "v1", _make_parse_result()))
-        intake, _cfg, persist = _make_intake(registry=registry)
-        attachment = _make_attachment()
-        summary = ParseSummary()
-
-        await intake.process_one(AsyncMock(), attachment, summary, None)
-
-        assert summary.parsed_count == 1
-        assert len(persist.writes) == 1
-        assert persist.writes[-1].file_path == str(
-            resolve_staged_path(TEST_STAGING_DIR, "CTBC/bill.pdf")
+        assert (await _bill(db_session)).file_path == str(
+            resolve_staged_path(str(tmp_path), "CTBC/bill.pdf")
         )
 
 
@@ -858,153 +872,95 @@ class TestRegistryOrdering:
 
 
 class TestRun:
-    async def test_empty_batch_returns_early(self) -> None:
-        intake, _cfg, _persist = _make_intake()
-        session = AsyncMock()
-
-        summary = await intake.run(session)
-
-        assert summary == ParseSummary()
-        session.commit.assert_not_awaited()
-
-    async def test_item_exception_rolls_back_and_continues(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        registry = _ParserRegistry()
-        persistence = InMemoryParsePersistencePort(
-            attachments=[
-                _make_attachment(bank_code="CTBC", original_filename="a.pdf"),
-                _make_attachment(bank_code="CTBC", original_filename="b.pdf"),
-            ]
-        )
-        intake, _cfg, _persist = _make_intake(
-            registry=registry, persistence=persistence
-        )
-        intake.process_one = AsyncMock(side_effect=RuntimeError("boom"))
-        session = AsyncMock()
-
-        with caplog.at_level(logging.ERROR, logger="ccas.parser.intake"):
-            summary = await intake.run(session)
-
-        assert session.rollback.await_count == 2
-        assert session.commit.await_count == 2
-        assert summary.failed_count == 2
-        assert len(summary.errors) == 2
-        assert "parse item failed unexpectedly" in caplog.text
+    async def test_empty_batch_returns_early(
+        self,
+        db_session: AsyncSession,
+        make_intake,
+    ):
+        assert await make_intake().run(db_session) == ParseSummary()
 
     async def test_reporter_guard_swallows_reporter_failure(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
+        self, db_session: AsyncSession, make_intake, caplog
+    ):
         registry = _ParserRegistry()
         registry.register(FakeParser("CTBC", "v1", _make_parse_result()))
-        persistence = InMemoryParsePersistencePort(
-            attachments=[_make_attachment(bank_code="CTBC")]
-        )
-        intake, _cfg, _persist = _make_intake(
-            registry=registry, persistence=persistence
-        )
-        session = AsyncMock()
-
-        class RaisingReporter:
-            async def stage_started(self, stage: str, total: int) -> None:
-                pass
-
-            async def stage_item_done(self, stage: str, processed: int) -> None:
-                raise RuntimeError("reporter boom")
-
-            async def stage_finished(self, *args: object, **kwargs: object) -> None:
-                pass
-
-        with caplog.at_level(logging.WARNING, logger="ccas.parser.intake"):
-            summary = await intake.run(session, reporter=RaisingReporter())
-
+        attachment = _make_attachment(db_session)
+        reporter = AsyncMock()
+        reporter.stage_item_done.side_effect = RuntimeError("reporter boom")
+        summary = await make_intake(registry).run(db_session, reporter=reporter)
         assert summary.parsed_count == 1
-        assert session.commit.await_count == 1
-        session.rollback.assert_not_awaited()
+        await db_session.refresh(attachment)
+        assert attachment.status == StagedAttachmentStatus.PARSED
         assert "parse progress reporting failed" in caplog.text
 
-    async def test_persistence_failure_on_second_item_preserves_first(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """A 2nd-item persistence failure is visible without undoing item 1."""
-
-        class DistinctBillingMonthParser(BankParser):
-            """billing_month 依 pdf 檔名而異，避免第二筆命中去重複略過。"""
-
-            bank_code = "CTBC"
-            version = "v1"
-
-            def can_parse(self, pages: StatementPages) -> bool:
-                return True
-
+    async def test_persistence_failure_on_second_item_preserves_first_and_continues(
+        self, db_session: AsyncSession, make_intake, caplog
+    ):
+        class MonthlyParser(FakeParser):
             def parse(self, pages: StatementPages) -> ParseResult:
-                month = "03" if pages.source_name == "a.pdf" else "04"
+                month = {"a.pdf": "03", "b.pdf": "04", "c.pdf": "05"}[pages.source_name]
                 return _make_parse_result(billing_month=f"2026-{month}")
 
         registry = _ParserRegistry()
-        registry.register(DistinctBillingMonthParser())
-        persistence = InMemoryParsePersistencePort(
-            attachments=[
-                _make_attachment(
-                    bank_code="CTBC",
-                    staged_path="CTBC/a.pdf",
-                    original_filename="a.pdf",
-                ),
-                _make_attachment(
-                    bank_code="CTBC",
-                    staged_path="CTBC/b.pdf",
-                    original_filename="b.pdf",
-                ),
-            ]
+        registry.register(MonthlyParser("CTBC", "v1"))
+        for name in ("a.pdf", "b.pdf", "c.pdf"):
+            _make_attachment(
+                db_session, staged_path=f"CTBC/{name}", original_filename=name
+            )
+        await db_session.execute(
+            text("""
+            CREATE TRIGGER fail_second BEFORE UPDATE ON staged_attachments
+            WHEN NEW.original_filename = 'b.pdf' AND NEW.status = 'parsed'
+            BEGIN SELECT RAISE(ABORT, 'persistence boom'); END
+        """)
         )
-        intake, _cfg, persist = _make_intake(registry=registry, persistence=persistence)
-        session = AsyncMock()
-
-        call_count = 0
-        original_write = persist.write_statement
-
-        async def flaky_write_statement(session, attachment, result, **kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 2:
-                raise RuntimeError("persistence boom")
-            return await original_write(session, attachment, result, **kwargs)
-
-        persist.write_statement = flaky_write_statement  # type: ignore[method-assign]
-
-        with caplog.at_level(logging.ERROR, logger="ccas.parser.intake"):
-            summary = await intake.run(session)
-
-        # 1st item preserved: parsed_count bumped once, one bill created.
-        assert summary.parsed_count == 1
-        assert len(persist.writes) == 1
+        await db_session.commit()
+        summary = await make_intake(registry).run(db_session)
+        assert summary.parsed_count == 2
         assert summary.failed_count == 1
-        assert any("persistence boom" in error for error in summary.errors)
-        assert persist.status_calls[-1][1] == StagedAttachmentStatus.PARSE_FAILED
-        # First item + durable failure status for the second item.
-        assert session.commit.await_count == 2
-        assert session.rollback.await_count == 1
+        assert "persistence boom" in summary.errors[0]
         assert "parse item failed unexpectedly" in caplog.text
+        db_session.expire_all()
+        rows = (
+            await db_session.scalars(
+                select(StagedAttachment).order_by(StagedAttachment.original_filename)
+            )
+        ).all()
+        assert [row.status for row in rows] == ["parsed", "parse_failed", "parsed"]
+        assert "persistence boom" in (rows[1].error_reason or "")
+        assert set(await db_session.scalars(select(Bill.billing_month))) == {
+            "2026-03",
+            "2026-05",
+        }
+        assert len((await db_session.scalars(select(Transaction))).all()) == 2
 
-    async def test_commit_failure_reclassifies_item_from_parsed_to_failed(self) -> None:
+    async def test_commit_failure_reclassifies_item_from_parsed_to_failed(
+        self,
+        db_session: AsyncSession,
+        make_intake,
+    ):
         registry = _ParserRegistry()
         registry.register(FakeParser("CTBC", "v1", _make_parse_result()))
-        attachment = _make_attachment(bank_code="CTBC")
-        persistence = InMemoryParsePersistencePort(attachments=[attachment])
-        intake, _cfg, persist = _make_intake(registry=registry, persistence=persistence)
-        session = AsyncMock()
-        session.commit.side_effect = [RuntimeError("commit boom"), None]
+        attachment = _make_attachment(db_session)
+        await db_session.commit()
 
-        summary = await intake.run(session)
+        @event.listens_for(db_session.sync_session, "before_commit", once=True)
+        def fail_commit(session):
+            raise RuntimeError("commit boom")
 
+        summary = await make_intake(registry).run(db_session)
         assert summary.parsed_count == 0
         assert summary.failed_count == 1
-        assert any("commit boom" in error for error in summary.errors)
-        assert persist.status_calls[-1][1] == StagedAttachmentStatus.PARSE_FAILED
+        assert "commit boom" in summary.errors[0]
+        await db_session.refresh(attachment)
+        assert attachment.status == StagedAttachmentStatus.PARSE_FAILED
+        assert await db_session.scalar(select(Bill)) is None
 
 
 @pytest.mark.parametrize("method", ["rules", "ocr", "llm"])
-async def test_bill_candidate_bank_finding_is_score_neutral(method: str) -> None:
+async def test_bill_candidate_bank_finding_is_score_neutral(
+    db_session: AsyncSession, make_intake, method: str
+) -> None:
     raw = replace(_make_parse_result(), parse_confidence=0.91)
     invalid = replace(raw, billing_month="")
     registry = _ParserRegistry()
@@ -1018,22 +974,29 @@ async def test_bill_candidate_bank_finding_is_score_neutral(method: str) -> None
         )
     )
     calls: list[str] = []
-    intake, _, persist = _make_intake(
+    intake = make_intake(
         registry=registry,
         ocr_fallback=FakeOcrFallback(raw if method == "ocr" else None, calls),
         llm_reference=FakeLlmReference(raw, calls),
         llm_enabled=True,
     )
-    await intake.process_one(AsyncMock(), _make_attachment(), ParseSummary(), None)
-    saved = persist.writes[-1].result
+    await intake.process_one(
+        db_session,
+        _make_attachment(db_session),
+        ParseSummary(),
+        None,
+    )
+    saved = await _bill(db_session)
     assert saved.parse_method == method
     assert saved.parse_confidence == 1.0
-    assert saved.review_reasons == (finding.reason,)
+    assert saved.review_reasons == [finding.reason]
 
 
 # Patches internals because acceptability is idempotent: deciding once vs twice
 # has no observable outcome difference, so only the call count can pin it.
 async def test_llm_bill_candidate_is_decided_once(
+    db_session: AsyncSession,
+    make_intake,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from unittest.mock import Mock
@@ -1060,14 +1023,19 @@ async def test_llm_bill_candidate_is_decided_once(
     registry.register(
         FakeParser("CTBC", "v1", replace(_make_parse_result(), billing_month=""))
     )
-    intake, _, persist = _make_intake(
+    intake = make_intake(
         registry=registry,
         ocr_fallback=FakeOcrFallback(None, []),
         llm_reference=adapter,
         llm_enabled=True,
     )
-    await intake.process_one(AsyncMock(), _make_attachment(), ParseSummary(), None)
-    assert persist.writes[-1].result.parse_method == "llm"
+    await intake.process_one(
+        db_session,
+        _make_attachment(db_session),
+        ParseSummary(),
+        None,
+    )
+    assert (await _bill(db_session)).parse_method == "llm"
     assert [c.kwargs["method"] for c in decide.call_args_list] == ["rules", "llm"]
 
 
@@ -1075,15 +1043,21 @@ async def test_llm_bill_candidate_is_decided_once(
     "error", [MasterKeyMismatchError("wrong key"), OSError("read failed")]
 )
 async def test_statement_read_failure_logs_traceback(
-    error: Exception, caplog: pytest.LogCaptureFixture
+    db_session: AsyncSession,
+    make_intake,
+    monkeypatch,
+    error: Exception,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     registry = _ParserRegistry()
     registry.register(FakeParser("CTBC", "v1", _make_parse_result()))
-    intake, _, _ = _make_intake(registry=registry)
-    intake.statement_pdf_reader = MagicMock(side_effect=error)
+    intake = make_intake(registry=registry)
+    monkeypatch.setattr(
+        intake_module, "read_statement_pdf", MagicMock(side_effect=error)
+    )
     await intake.process_one(
-        AsyncMock(),
-        _make_attachment(staged_path="CTBC/staged.pdf"),
+        db_session,
+        _make_attachment(db_session, staged_path="CTBC/staged.pdf"),
         ParseSummary(),
         None,
     )
@@ -1096,7 +1070,10 @@ async def test_statement_read_failure_logs_traceback(
         assert "pdf=bill.pdf" in record.message
 
 
-async def test_rejected_ocr_candidate_text_is_llm_source_text() -> None:
+async def test_rejected_ocr_candidate_text_is_llm_source_text(
+    db_session: AsyncSession,
+    make_intake,
+) -> None:
     class RecordingLlm(FakeLlmReference):
         source_texts: list[str] = []
 
@@ -1111,21 +1088,28 @@ async def test_rejected_ocr_candidate_text_is_llm_source_text() -> None:
     registry.register(FakeCannotParseParser("CTBC", "v1"))
     calls: list[str] = []
     llm = RecordingLlm(_make_parse_result(), calls)
-    intake, _, _ = _make_intake(
+    intake = make_intake(
         registry=registry,
         ocr_fallback=FakeOcrFallback(low, calls),
         llm_reference=llm,
         llm_enabled=True,
     )
 
-    await intake.process_one(AsyncMock(), _make_attachment(), ParseSummary(), None)
+    await intake.process_one(
+        db_session,
+        _make_attachment(db_session),
+        ParseSummary(),
+        None,
+    )
 
     assert calls == ["ocr", "llm"]
     assert llm.source_texts == ["ocr text"]
 
 
 @pytest.mark.parametrize("method", ["ocr", "llm"])
-async def test_fallback_bank_check_error_propagates(method: str) -> None:
+async def test_fallback_bank_check_error_propagates(
+    db_session: AsyncSession, make_intake, method: str
+) -> None:
     class BrokenChecks(FakeCannotParseParser):
         def quality_checks(self, result: ParseResult) -> tuple[QualityFinding, ...]:
             raise RuntimeError(f"broken {result.parse_method} check")
@@ -1133,7 +1117,7 @@ async def test_fallback_bank_check_error_propagates(method: str) -> None:
     registry = _ParserRegistry()
     registry.register(BrokenChecks("CTBC", "v1"))
     calls: list[str] = []
-    intake, _, _ = _make_intake(
+    intake = make_intake(
         registry=registry,
         ocr_fallback=FakeOcrFallback(
             _make_parse_result() if method == "ocr" else None, calls
@@ -1143,15 +1127,18 @@ async def test_fallback_bank_check_error_propagates(method: str) -> None:
     )
     with pytest.raises(RuntimeError, match=f"broken {method} check"):
         await intake.process_one(
-            AsyncMock(),
-            _make_attachment(staged_path="CTBC/staged.pdf"),
+            db_session,
+            _make_attachment(db_session, staged_path="CTBC/staged.pdf"),
             ParseSummary(),
             None,
         )
     assert calls == (["ocr"] if method == "ocr" else ["ocr", "llm"])
 
 
-async def test_rejected_matching_rules_with_zero_balance_text_reaches_ocr() -> None:
+async def test_rejected_matching_rules_with_zero_balance_text_reaches_ocr(
+    db_session: AsyncSession,
+    make_intake,
+) -> None:
     registry = _ParserRegistry()
     raw = replace(
         _make_parse_result(),
@@ -1160,29 +1147,34 @@ async def test_rejected_matching_rules_with_zero_balance_text_reaches_ocr() -> N
     )
     registry.register(FakeParser("CTBC", "v1", raw))
     calls: list[str] = []
-    intake, _, persist = _make_intake(
+    intake = make_intake(
         registry=registry, ocr_fallback=FakeOcrFallback(_make_parse_result(), calls)
     )
     summary = ParseSummary()
     await intake.process_one(
-        AsyncMock(), _make_attachment(staged_path="CTBC/staged.pdf"), summary, None
+        db_session,
+        _make_attachment(db_session, staged_path="CTBC/staged.pdf"),
+        summary,
+        None,
     )
     assert calls == ["ocr"]
     assert summary.skipped_count == 0
-    assert persist.writes[0].result.parse_method == "ocr"
+    assert (await _bill(db_session)).parse_method == "ocr"
 
 
 async def test_ocr_exception_logs_pdf_and_error_type(
+    db_session: AsyncSession,
+    make_intake,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     registry = _ParserRegistry()
     registry.register(FakeCannotParseParser("CTBC", "v1"))
     ocr = AsyncMock()
     ocr.parse.side_effect = RuntimeError("OCR unavailable")
-    intake, _, _ = _make_intake(registry=registry, ocr_fallback=ocr)
+    intake = make_intake(registry=registry, ocr_fallback=ocr)
     await intake.process_one(
-        AsyncMock(),
-        _make_attachment(staged_path="CTBC/staged.pdf"),
+        db_session,
+        _make_attachment(db_session, staged_path="CTBC/staged.pdf"),
         ParseSummary(),
         None,
     )
@@ -1193,7 +1185,11 @@ async def test_ocr_exception_logs_pdf_and_error_type(
 
 @pytest.mark.parametrize("low_score", [True, False])
 async def test_llm_rejection_preserves_request_audit(
-    low_score: bool, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    db_session: AsyncSession,
+    make_intake,
+    low_score: bool,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from ccas.parser.llm_reference import BillLlmReference
     from ccas.parser.result_schema import BillParseResultSchema, TransactionItemSchema
@@ -1221,7 +1217,7 @@ async def test_llm_rejection_preserves_request_audit(
     monkeypatch.setattr(
         adapter, "_request", AsyncMock(return_value=response.model_dump_json())
     )
-    intake, _, _ = _make_intake(
+    intake = make_intake(
         registry=registry,
         ocr_fallback=FakeOcrFallback(None, []),
         llm_reference=adapter,
@@ -1229,8 +1225,8 @@ async def test_llm_rejection_preserves_request_audit(
     )
     with caplog.at_level(logging.INFO):
         await intake.process_one(
-            AsyncMock(),
-            _make_attachment(staged_path="CTBC/staged.pdf"),
+            db_session,
+            _make_attachment(db_session, staged_path="CTBC/staged.pdf"),
             ParseSummary(),
             None,
         )
@@ -1254,3 +1250,82 @@ async def test_llm_rejection_preserves_request_audit(
         for r in caplog.records
         if "候選未通過解析 gate" in r.message
     )
+
+
+@pytest.mark.asyncio
+async def test_rejected_with_zero_balance_substring_still_reaches_ocr(
+    db_session: AsyncSession, make_intake
+) -> None:
+    registry = _ParserRegistry()
+
+    class LegacyZeroBalanceParseErrorParser(BankParser):
+        bank_code = "CTBC"
+        version = "legacy"
+
+        def can_parse(self, pages: StatementPages) -> bool:
+            return True
+
+        def parse(self, pages: StatementPages) -> ParseResult:
+            raise ParseError("zero-balance historical bill", reason="legacy tag")
+
+    registry.register(LegacyZeroBalanceParseErrorParser())
+    registry.register(FakeCannotParseParser("CTBC", "v1"))
+    calls: list[str] = []
+    intake = make_intake(
+        registry=registry, ocr_fallback=FakeOcrFallback(_make_parse_result(), calls)
+    )
+    summary = ParseSummary()
+    await intake.process_one(
+        db_session,
+        _make_attachment(db_session, staged_path="CTBC/staged.pdf"),
+        summary,
+        None,
+    )
+    assert calls == ["ocr"]
+    assert summary.skipped_count == 0
+    assert (await _bill(db_session)).parse_method == "ocr"
+
+
+@pytest.mark.asyncio
+async def test_mixed_zero_balance_statement_and_parse_error_reaches_ocr(
+    db_session: AsyncSession, make_intake
+) -> None:
+    registry = _ParserRegistry()
+
+    class OtherParseErrorParser(BankParser):
+        bank_code = "CTBC"
+        version = "v2"
+
+        def can_parse(self, pages: StatementPages) -> bool:
+            return True
+
+        def parse(self, pages: StatementPages) -> ParseResult:
+            raise ParseError("帳單摘要缺失", reason="找不到帳單月份")
+
+    class ZeroBalanceParser(BankParser):
+        bank_code = "CTBC"
+        version = "v1"
+
+        def can_parse(self, pages: StatementPages) -> bool:
+            return True
+
+        def parse(self, pages: StatementPages) -> ParseResult:
+            raise ZeroBalanceStatement("zero-balance historical bill", reason="略過")
+
+    registry.register(ZeroBalanceParser())
+    registry.register(OtherParseErrorParser())
+    registry.register(FakeCannotParseParser("CTBC", "v3"))
+    calls: list[str] = []
+    intake = make_intake(
+        registry=registry, ocr_fallback=FakeOcrFallback(_make_parse_result(), calls)
+    )
+    summary = ParseSummary()
+    await intake.process_one(
+        db_session,
+        _make_attachment(db_session, staged_path="CTBC/staged.pdf"),
+        summary,
+        None,
+    )
+    assert calls == ["ocr"]
+    assert summary.skipped_count == 0
+    assert (await _bill(db_session)).parse_method == "ocr"
