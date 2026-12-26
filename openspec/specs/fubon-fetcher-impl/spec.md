@@ -123,11 +123,11 @@ SPA 自動下載路徑：從郵件 HTML 抽出 serialKey、開啟 SPA session、
 - **WHEN** `fetch_pdf()` 被呼叫
 - **THEN** SHALL 進入 manual staging 路徑並成功回傳，不拋 `FetchError`
 
-### Requirement: FubonFetcher 自動註冊至 FetcherRegistry
+### Requirement: FubonFetcher 透過 build_fetcher_registry 註冊
 
-`fubon` 模組載入時 SHALL 自動將 `FubonFetcher` 實例註冊至 `FetcherRegistry`。
+`build_fetcher_registry()` SHALL 顯式註冊 `FubonFetcher` 實例，避免 import-time 對全域單例產生副作用。
 
-#### Scenario: import 後 registry 包含 FUBON fetcher
-- **WHEN** `ccas.ingestor.fetcher.banks.fubon` 模組被 import
-- **THEN** `fetcher_registry.get("FUBON")` SHALL 回傳 `FubonFetcher` 實例
+#### Scenario: build_fetcher_registry 包含 FUBON fetcher
+- **WHEN** 呼叫 `build_fetcher_registry()`
+- **THEN** `registry.get("FUBON")` SHALL 回傳 `FubonFetcher` 實例
 
