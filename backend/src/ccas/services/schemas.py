@@ -21,6 +21,7 @@ from pydantic import (
 )
 
 from ccas.services.query_errors import AgentQueryError, QueryErrorKind
+from ccas.storage.paths import normalize_bank_code
 
 
 def validate_billing_month(value: str) -> str:
@@ -369,7 +370,7 @@ class BudgetStatusInput(BaseModel):
 # --- Opt-in Operational Tool DTOs ---
 
 PipelineStageName = Literal["ingest", "decrypt", "parse", "classify", "notify"]
-BANK_CODE_PATTERN = re.compile(r"^[A-Z0-9_-]{1,32}$")
+_BANK_CODE_MAX_LENGTH = 32
 
 
 class GmailAuthStatus(AgentModel):
@@ -451,9 +452,4 @@ class TriggerBankPipelineInput(BaseModel):
     @field_validator("bank_code", mode="after")
     @classmethod
     def _normalize_bank_code(cls, value: str) -> str:
-        normalized = value.strip().upper()
-        if not BANK_CODE_PATTERN.fullmatch(normalized):
-            raise ValueError(
-                "bank_code must match ^[A-Z0-9_-]{1,32}$ for a single bank"
-            )
-        return normalized
+        return normalize_bank_code(value, max_length=_BANK_CODE_MAX_LENGTH)

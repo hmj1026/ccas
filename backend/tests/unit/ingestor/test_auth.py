@@ -317,6 +317,27 @@ class TestAuthStatusSidecar:
     def test_read_missing_sidecar_returns_none(self, tmp_path: Path) -> None:
         assert read_gmail_auth_error(tmp_path / "missing-token.json") == (None, None)
 
+    def test_read_unknown_error_code_logs_warning_and_returns_none(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        token_path = tmp_path / "token.json"
+        sidecar = auth_status_path(token_path)
+        sidecar.write_text(
+            json.dumps(
+                {
+                    "last_auth_error": "tampered_secret_1//leak",
+                    "last_auth_error_at": "2026-04-10T12:30:00+00:00",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with caplog.at_level("WARNING"):
+            assert read_gmail_auth_error(token_path) == (None, None)
+
+        assert caplog.records
+        assert "tampered_secret_1//leak" not in caplog.text
+
 
 class TestVerifyCredentials:
     """verify_credentials() 主動刷新檢查。"""

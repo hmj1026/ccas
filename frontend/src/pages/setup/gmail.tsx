@@ -115,8 +115,9 @@ function GmailSetupPage() {
 
   const verifyMutation = useMutation({
     mutationFn: () =>
-      apiGet<ApiResponse<GmailConnectionStatus>>(
-        '/api/setup/gmail/status?verify=true',
+      apiPost<ApiResponse<GmailConnectionStatus>>(
+        '/api/setup/gmail/verify',
+        {},
       ),
     onSuccess: (response) => {
       setVerifyError('')

@@ -607,7 +607,8 @@ class PipelineRun(Base):
     - ``id``: UUID PK，由 router 端產生（不依賴 DB autoincrement）
     - ``job_id``: RQ enqueue 後的 job id，與 ``id`` 一對一
     - ``status``: 狀態 enum，初始 queued、worker 開始 running、終態 succeeded/failed
-    - ``triggered_by``: ``"api"`` / ``"cli"`` / ``"scheduler"`` 等字面值（D2.1）
+    - ``triggered_by``: ``"api"`` / ``"cli"`` / ``"mcp"`` / ``"scheduler"``
+      等字面值（D2.1）
     - ``params``: trigger 時的 PipelineOptions JSON（force / bank_code / year /
       month / from_stage / to_stage）
     - ``current_stage``: 當前正在執行的階段名稱（ingest/decrypt/parse/classify/notify）

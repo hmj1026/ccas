@@ -240,7 +240,7 @@ async def test_pdf_password_extra_candidate_precedes_env_when_no_primary_db(
 
     statuses = await bc.list_pdf_password_status(session, settings)
     by_code = {s.bank_code: s for s in statuses}
-    assert by_code["ESUN"].has_db is True
+    assert by_code["ESUN"].has_db is False
     assert by_code["ESUN"].has_env is True
     assert by_code["ESUN"].effective_source == "db"
 
@@ -257,7 +257,7 @@ async def test_pdf_password_extra_only_bank_included_in_status_and_resolve_all(
     statuses = await bc.list_pdf_password_status(session, settings)
     by_code = {s.bank_code: s for s in statuses}
     assert set(by_code) == {"BROKER", "CTBC", "UBOT"}
-    assert by_code["BROKER"].has_db is True
+    assert by_code["BROKER"].has_db is False
     assert by_code["BROKER"].has_env is False
     assert by_code["BROKER"].effective_source == "db"
 
@@ -297,6 +297,23 @@ async def test_pdf_password_candidate_rejects_invalid_bank_code(
         await bc.add_pdf_password_candidate(session, settings, code, "pw")
     with pytest.raises(bc.InvalidBankCodeError):
         await bc.delete_pdf_password_candidate(session, code, 1)
+
+
+async def test_delete_primary_pdf_password_stays_db_when_candidate_exists(
+    session: AsyncSession, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    settings = _settings(monkeypatch, tmp_path, PDF_PASSWORD_CTBC="env-pw")
+    await bc.store_pdf_password(session, settings, "CTBC", "primary-pw")
+    await bc.add_pdf_password_candidate(
+        session, settings, "CTBC", "backup-pw", label="備用"
+    )
+
+    assert await bc.delete_pdf_password(session, settings, "CTBC") == ("CTBC", "db")
+    statuses = await bc.list_pdf_password_status(session, settings)
+    by_code = {s.bank_code: s for s in statuses}
+    assert by_code["CTBC"].has_db is False
+    assert by_code["CTBC"].has_env is True
+    assert by_code["CTBC"].effective_source == "db"
 
 
 # --- Login credentials -----------------------------------------------------

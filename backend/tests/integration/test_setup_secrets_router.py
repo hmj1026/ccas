@@ -356,7 +356,7 @@ class TestSecretCandidates:
         list_resp = await client.get("/api/setup/secrets", headers=auth_headers())
         assert list_resp.status_code == 200, list_resp.text
         item = next(i for i in list_resp.json()["data"] if i["bank_code"] == "SINOPAC")
-        assert item["has_db_secret"] is True
+        assert item["has_db_secret"] is False
         assert item["effective_source"] == "db"
         assert item["extra_candidates"] == [
             {
@@ -408,3 +408,66 @@ class TestSecretCandidates:
             headers=auth_headers(),
         )
         assert delete_resp.status_code == 422
+
+    async def test_delete_primary_keeps_db_effective_source_when_extra_exists(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        secrets_env: Path,
+    ) -> None:
+        db_session.add(_make_config("SINOPAC"))
+        await db_session.commit()
+
+        put_resp = await client.put(
+            "/api/setup/secrets/SINOPAC",
+            json={"password": "primary-password"},
+            headers=auth_headers(),
+        )
+        assert put_resp.status_code == 200, put_resp.text
+        cand_resp = await client.post(
+            "/api/setup/secrets/SINOPAC/candidates",
+            json={"password": "extra-password", "label": "證券"},
+            headers=auth_headers(),
+        )
+        assert cand_resp.status_code == 200, cand_resp.text
+
+        del_resp = await client.delete(
+            "/api/setup/secrets/SINOPAC", headers=auth_headers()
+        )
+        assert del_resp.status_code == 200, del_resp.text
+        assert del_resp.json()["data"] == {
+            "bank_code": "SINOPAC",
+            "effective_source": "db",
+        }
+
+        list_resp = await client.get("/api/setup/secrets", headers=auth_headers())
+        assert list_resp.status_code == 200, list_resp.text
+        item = next(i for i in list_resp.json()["data"] if i["bank_code"] == "SINOPAC")
+        assert item["has_db_secret"] is False
+        assert item["effective_source"] == "db"
+
+    async def test_env_primary_with_extra_candidate_reports_env_and_no_primary_db(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        secrets_env: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        db_session.add(_make_config("ESUN"))
+        await db_session.commit()
+        monkeypatch.setenv("PDF_PASSWORD_ESUN", "env-secret-pw")
+        get_settings.cache_clear()
+
+        cand_resp = await client.post(
+            "/api/setup/secrets/ESUN/candidates",
+            json={"password": "extra-secret-pw", "label": "備用"},
+            headers=auth_headers(),
+        )
+        assert cand_resp.status_code == 200, cand_resp.text
+
+        list_resp = await client.get("/api/setup/secrets", headers=auth_headers())
+        assert list_resp.status_code == 200, list_resp.text
+        item = next(i for i in list_resp.json()["data"] if i["bank_code"] == "ESUN")
+        assert item["has_env_secret"] is True
+        assert item["has_db_secret"] is False
+        assert item["effective_source"] == "db"

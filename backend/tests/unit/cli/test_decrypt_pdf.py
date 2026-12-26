@@ -57,7 +57,7 @@ def _configure_env(
 ) -> Settings:
     get_settings.cache_clear()
     monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{db_path}")
-    monkeypatch.setenv("MASTER_KEY_PATH", str(tmp_path / "master.key"))
+    monkeypatch.setenv("MASTER_KEY_PATH", str(tmp_path / "secrets" / "master.key"))
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "123")
     monkeypatch.setenv("API_TOKEN", "test")
@@ -223,7 +223,7 @@ class TestDecryptPdfCli:
             with pikepdf.open(pdf_path):
                 pass
         assert sorted(p.name for p in tmp_path.iterdir()) == sorted(
-            ["broker.pdf", "ccas.db", "master.key"]
+            ["broker.pdf", "ccas.db", "secrets"]
         )
         assert primary_pw not in result.output
         assert broker_pw not in result.output
@@ -298,7 +298,7 @@ class TestDecryptPdfCli:
         assert not is_plaintext_statement_pdf(raw_output)
         assert not raw_output.startswith(b"%PDF-")
         decrypted_bytes = read_statement_pdf(
-            output_path, MasterKeyManager(tmp_path / "master.key")
+            output_path, MasterKeyManager(tmp_path / "secrets" / "master.key")
         )
         assert decrypted_bytes.startswith(b"%PDF-")
         with pikepdf.open(BytesIO(decrypted_bytes)) as doc:
@@ -360,4 +360,160 @@ class TestDecryptPdfCli:
         assert result.exit_code == 2
         payload = json.loads(result.stdout)
         assert payload["code"] == "file_not_found"
+        _reset_db_caches()
+
+    def test_text_redacts_pan_and_credentials(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        pw = "REDACT-PW-12"
+        db_path = tmp_path / "ccas.db"
+        settings = _configure_env(monkeypatch, tmp_path, db_path)
+        asyncio.run(_seed_db(db_path, settings, primaries={"CTBC": pw}))
+        pdf_path = _write_pdf(
+            tmp_path / "pan.pdf",
+            text="Card 4111-1111-1111-1111 password=topsecret",
+            password=pw,
+        )
+
+        result = CliRunner().invoke(
+            cli,
+            ["decrypt-pdf", str(pdf_path), "--bank-code", "CTBC", "--text"],
+        )
+
+        assert result.exit_code == 0, result.output
+        payload = json.loads(result.stdout)
+        assert "4111-1111-1111-1111" not in payload["text"]
+        assert "topsecret" not in payload["text"]
+        assert "[REDACTED_PAN]" in payload["text"]
+        assert "[REDACTED_CREDENTIAL]" in payload["text"]
+        _reset_db_caches()
+
+    def test_output_refuses_overwrite_without_flag_and_allows_with_flag(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        pw = "OVERWRITE-PW-13"
+        db_path = tmp_path / "ccas.db"
+        settings = _configure_env(monkeypatch, tmp_path, db_path)
+        asyncio.run(_seed_db(db_path, settings, primaries={"CTBC": pw}))
+        pdf_path = _write_pdf(tmp_path / "src.pdf", text="Fresh", password=pw)
+        output_path = tmp_path / "existing.pdf.enc"
+        output_path.write_bytes(b"original-bytes")
+
+        refused = CliRunner().invoke(
+            cli,
+            [
+                "decrypt-pdf",
+                str(pdf_path),
+                "--bank-code",
+                "CTBC",
+                "--output",
+                str(output_path),
+            ],
+        )
+        assert refused.exit_code == 2
+        assert json.loads(refused.stdout)["code"] == "output_exists"
+        assert output_path.read_bytes() == b"original-bytes"
+
+        allowed = CliRunner().invoke(
+            cli,
+            [
+                "decrypt-pdf",
+                str(pdf_path),
+                "--bank-code",
+                "CTBC",
+                "--output",
+                str(output_path),
+                "--overwrite",
+            ],
+        )
+        assert allowed.exit_code == 0, allowed.output
+        assert output_path.read_bytes() != b"original-bytes"
+        decrypted_bytes = read_statement_pdf(
+            output_path, MasterKeyManager(tmp_path / "secrets" / "master.key")
+        )
+        assert decrypted_bytes.startswith(b"%PDF-")
+        _reset_db_caches()
+
+    def test_output_refuses_master_key_directory_and_protected_files(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        pw = "PROTECT-PW-14"
+        secrets_dir = tmp_path / "secrets"
+        secrets_dir.mkdir()
+        db_path = tmp_path / "ccas.db"
+        token_path = tmp_path / "token.json"
+        creds_path = tmp_path / "credentials.json"
+        get_settings.cache_clear()
+        monkeypatch.setenv("MASTER_KEY_PATH", str(secrets_dir / "master.key"))
+        monkeypatch.setenv("GMAIL_TOKEN_PATH", str(token_path))
+        monkeypatch.setenv("GMAIL_CREDENTIALS_PATH", str(creds_path))
+        monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{db_path}")
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test")
+        monkeypatch.setenv("TELEGRAM_CHAT_ID", "123")
+        monkeypatch.setenv("API_TOKEN", "test")
+        get_settings.cache_clear()
+        settings = get_settings()
+        asyncio.run(_seed_db(db_path, settings, primaries={"CTBC": pw}))
+        pdf_path = _write_pdf(tmp_path / "src.pdf", password=pw)
+
+        for target in (
+            secrets_dir / "sneaky.enc",
+            secrets_dir / "master.key",
+            token_path,
+            creds_path,
+            db_path,
+        ):
+            res = CliRunner().invoke(
+                cli,
+                [
+                    "decrypt-pdf",
+                    str(pdf_path),
+                    "--bank-code",
+                    "CTBC",
+                    "--output",
+                    str(target),
+                    "--overwrite",
+                ],
+            )
+            assert res.exit_code == 2, f"Expected refusal for {target}: {res.output}"
+            assert json.loads(res.stdout)["code"] == "invalid_output_path"
+        assert not (secrets_dir / "sneaky.enc").exists()
+        _reset_db_caches()
+
+    def test_omits_sensitive_password_rule_hint_with_warning(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        db_path = tmp_path / "ccas.db"
+        settings = _configure_env(monkeypatch, tmp_path, db_path)
+        asyncio.run(
+            _seed_db(
+                db_path,
+                settings,
+                primaries={"TAISHIN": "wrong-pw"},
+                rules={"TAISHIN": "password=do-not-leak-hint"},
+            )
+        )
+        pdf_path = _write_pdf(tmp_path / "taishin.pdf", password="actual-pw")
+
+        with caplog.at_level(logging.WARNING):
+            result = CliRunner().invoke(
+                cli,
+                ["decrypt-pdf", str(pdf_path), "--bank-code", "TAISHIN"],
+            )
+
+        assert result.exit_code == 1
+        payload = json.loads(result.stdout)
+        assert "password_rule_hint" not in payload
+        assert "do-not-leak-hint" not in result.output
+        assert "do-not-leak-hint" not in caplog.text
+        assert any("password_rule_hint" in rec.message for rec in caplog.records)
         _reset_db_caches()

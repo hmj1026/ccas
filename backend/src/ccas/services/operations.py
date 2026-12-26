@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import logging
+import asyncio
 from datetime import timedelta
 from pathlib import Path
 from typing import Protocol
-from uuid import uuid4
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.config import Settings, get_settings
@@ -19,13 +19,12 @@ from ccas.ingestor.gmail_connection import (
 )
 from ccas.pipeline.lifecycle import (
     AsyncSessionFactory,
-    DbLifecycleStore,
-    LifecycleResult,
     RunLifecycle,
+    run_tracked_pipeline,
 )
 from ccas.pipeline.options import PipelineOptions
 from ccas.pipeline.orchestrator import STAGE_ORDER, NotifyJob, run_pipeline
-from ccas.pipeline.progress import DbProgressReporter, ProgressReporter
+from ccas.pipeline.progress import ProgressReporter
 from ccas.pipeline.summary import PipelineSummary
 from ccas.services.pipeline import (
     _derive_pipeline_error_message,
@@ -33,7 +32,6 @@ from ccas.services.pipeline import (
 )
 from ccas.services.query_errors import AgentQueryError, QueryErrorKind
 from ccas.services.schemas import (
-    BANK_CODE_PATTERN,
     GmailAuthStatus,
     GmailAuthStatusResult,
     PipelineStageName,
@@ -43,16 +41,17 @@ from ccas.services.schemas import (
     TriggerBankPipelineStage,
 )
 from ccas.storage.models import (
+    BankConfig,
     PipelineRun,
     PipelineRunStatus,
-    PipelineRunTerminalReason,
 )
-
-logger = logging.getLogger(__name__)
+from ccas.storage.paths import normalize_bank_code
 
 _GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"  # noqa: S105
 _STATE_TTL_MINUTES = 10
 _CALLBACK_PATH = "/setup/gmail/callback"
+_BANK_CODE_MAX_LENGTH = 32
+_PIPELINE_TRIGGER_LOCK = asyncio.Lock()
 
 
 class PipelineRunner(Protocol):
@@ -128,13 +127,6 @@ async def get_gmail_auth_status(
     return ServiceProjection(payload=GmailAuthStatusResult(data=payload))
 
 
-def _validate_bank_code(bank_code: str) -> str:
-    normalized = bank_code.strip().upper()
-    if not BANK_CODE_PATTERN.fullmatch(normalized):
-        raise AgentQueryError(QueryErrorKind.INVALID_ARGUMENT)
-    return normalized
-
-
 def _validate_stage_order(
     from_stage: str | None,
     to_stage: str | None,
@@ -169,7 +161,12 @@ async def trigger_bank_pipeline(
     Mirrors the CLI lifecycle (#309) with ``triggered_by="mcp"`` while keeping
     the returned DTO strictly redacted and secret-free.
     """
-    normalized_bank = _validate_bank_code(bank_code)
+    try:
+        normalized_bank = normalize_bank_code(
+            bank_code, max_length=_BANK_CODE_MAX_LENGTH
+        )
+    except ValueError as exc:
+        raise AgentQueryError(QueryErrorKind.INVALID_ARGUMENT) from exc
     if confirm is not True:
         raise AgentQueryError(QueryErrorKind.PIPELINE_CONFIRMATION_REQUIRED)
     _validate_stage_order(from_stage, to_stage)
@@ -196,52 +193,32 @@ async def trigger_bank_pipeline(
     else:
         resolved_notify_job = notify_job
 
-    run_id = str(uuid4())
-    store = DbLifecycleStore(session_factory)
-    async with session_factory() as session:
-        session.add(
-            PipelineRun(
-                id=run_id,
-                job_id=run_id,
-                status=PipelineRunStatus.QUEUED,
-                triggered_by="mcp",
-                params=options.to_dict(),
-                stage_summary=[],
-            )
+    async def _before_start(session: AsyncSession) -> None:
+        known_bank = await session.scalar(
+            select(BankConfig.bank_code).where(BankConfig.bank_code == normalized_bank)
         )
-        await session.commit()
+        if known_bank is None:
+            raise AgentQueryError(QueryErrorKind.INVALID_ARGUMENT)
+        running_id = await session.scalar(
+            select(PipelineRun.id)
+            .where(PipelineRun.status == PipelineRunStatus.RUNNING)
+            .limit(1)
+        )
+        if running_id is not None:
+            raise AgentQueryError(QueryErrorKind.PIPELINE_ALREADY_RUNNING)
 
-    await store.persist_progress(run_id)
-    reporter = DbProgressReporter(run_id, session_factory)
-    try:
-        async with session_factory() as session:
-            summary = await runner(
-                session,
-                options,
-                progress_reporter=reporter,
-                notify_job=resolved_notify_job,
-            )
-    except BaseException as exc:
-        # Deliberately catch BaseException (including CancelledError /
-        # KeyboardInterrupt) so the run never leaks in RUNNING state.
-        try:
-            await store.persist_terminal(
-                run_id,
-                LifecycleResult.failed(
-                    f"{type(exc).__name__}: {exc}",
-                    terminal_reason=PipelineRunTerminalReason.WORKER_EXCEPTION,
-                ),
-            )
-        except Exception:
-            logger.error(
-                "Failed to mark MCP pipeline run %s as failed",
-                run_id,
-                exc_info=True,
-            )
-        raise
-
-    lifecycle_result = RunLifecycle.classify(summary)
-    await store.persist_terminal(run_id, lifecycle_result)
+    tracked = await run_tracked_pipeline(
+        session_factory,
+        options,
+        triggered_by="mcp",
+        notify_job=resolved_notify_job,
+        pipeline_runner=runner,
+        before_start=_before_start,
+        start_lock=_PIPELINE_TRIGGER_LOCK,
+    )
+    run_id = tracked.run_id
+    summary = tracked.summary
+    lifecycle_result = tracked.lifecycle
 
     status_val = lifecycle_result.status.value
     term_val = (

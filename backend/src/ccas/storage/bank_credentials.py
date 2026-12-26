@@ -264,6 +264,10 @@ async def resolve_pdf_passwords(
             ),
         )
 
+    if primary_row is None:
+        # Preserve fallback for Settings doubles that stub only get_pdf_password.
+        _append_unique(candidates, settings.get_pdf_password(code))
+
     for value in settings.get_pdf_passwords(code):
         _append_unique(candidates, value)
     return tuple(candidates)
@@ -378,14 +382,17 @@ async def list_pdf_password_status(
     statuses: list[PdfPasswordStatus] = []
     for code in sorted(config_codes | db_codes | env_codes | set(extra_by_code)):
         extras = tuple(extra_by_code.get(code, ()))
-        has_db = (code in db_codes) or bool(extras)
+        has_db = code in db_codes
         has_env = code in env_codes
         statuses.append(
             PdfPasswordStatus(
                 bank_code=code,
                 has_db=has_db,
                 has_env=has_env,
-                effective_source=_source(has_db=has_db, has_env=has_env),
+                effective_source=_source(
+                    has_db=has_db or bool(extras),
+                    has_env=has_env,
+                ),
                 extra_candidates=extras,
             )
         )
@@ -421,8 +428,15 @@ async def delete_pdf_password(
     """
     code = _normalize_pdf_bank_code(bank_code)
     await _delete_row(session, BankSecret, code)
+    has_extra_candidates = (
+        await session.scalar(
+            select(BankSecretCandidate.id)
+            .where(BankSecretCandidate.bank_code == code)
+            .limit(1)
+        )
+    ) is not None
     has_env = settings.get_pdf_password(code) is not None
-    return code, _source(has_db=False, has_env=has_env)
+    return code, _source(has_db=has_extra_candidates, has_env=has_env)
 
 
 async def import_pdf_passwords_from_env(

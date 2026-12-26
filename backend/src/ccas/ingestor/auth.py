@@ -144,6 +144,11 @@ def read_gmail_auth_error(
         logger.warning("Gmail auth status sidecar 缺少有效錯誤代碼；視為無錯誤")
         return None, None
 
+    normalized_code = error_code.strip().lower()
+    if normalized_code not in _KNOWN_AUTH_ERROR_CODES:
+        logger.warning("Gmail auth status sidecar 包含未知錯誤代碼；視為無錯誤")
+        return None, None
+
     error_at: datetime | None = None
     error_at_raw = data.get("last_auth_error_at")
     if isinstance(error_at_raw, str):
@@ -157,7 +162,7 @@ def read_gmail_auth_error(
                 if parsed.tzinfo is None
                 else parsed.astimezone(UTC)
             )
-    return error_code.strip(), error_at
+    return normalized_code, error_at
 
 
 def _save_refreshed_credentials(

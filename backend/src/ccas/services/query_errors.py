@@ -50,6 +50,10 @@ class QueryErrorKind(Enum):
         "invalid_argument",
         "Invalid pipeline stage range: from_stage must not follow to_stage.",
     )
+    PIPELINE_ALREADY_RUNNING = (
+        "invalid_argument",
+        "A pipeline run is already in progress; retry after it finishes.",
+    )
     # needs_human: malformed stored data
     MALFORMED_BILLING_MONTH = (
         "needs_human",

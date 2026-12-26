@@ -10,10 +10,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from uuid import uuid4
 
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,8 +28,37 @@ from ccas.storage.models import (
     PipelineRunTerminalReason,
 )
 
+if TYPE_CHECKING:
+    from ccas.pipeline.options import PipelineOptions
+    from ccas.pipeline.orchestrator import NotifyJob
+    from ccas.shared.progress import ProgressReporter
+
+logger = logging.getLogger(__name__)
+
 #: Type alias for any callable that returns an :class:`AsyncSession` instance.
 AsyncSessionFactory = Callable[[], AsyncSession]
+
+
+class TrackedPipelineRunner(Protocol):
+    """Callable shape matching ``ccas.pipeline.orchestrator.run_pipeline``."""
+
+    async def __call__(
+        self,
+        session: AsyncSession,
+        options: PipelineOptions | None = None,
+        progress_reporter: ProgressReporter | None = None,
+        *,
+        notify_job: NotifyJob,
+    ) -> PipelineSummary: ...
+
+
+@dataclass(frozen=True)
+class TrackedPipelineResult:
+    """Outcome of running a tracked synchronous pipeline execution."""
+
+    run_id: str
+    summary: PipelineSummary
+    lifecycle: LifecycleResult
 
 
 @dataclass(frozen=True)
@@ -249,3 +281,87 @@ class DbLifecycleStore:
             update(PipelineRun).where(PipelineRun.id == run_id).values(**values)
         )
         await session.commit()
+
+
+async def run_tracked_pipeline(
+    session_factory: AsyncSessionFactory,
+    options: PipelineOptions,
+    *,
+    triggered_by: str,
+    notify_job: NotifyJob,
+    pipeline_runner: TrackedPipelineRunner | None = None,
+    before_start: Callable[[AsyncSession], Awaitable[None]] | None = None,
+    start_lock: asyncio.Lock | None = None,
+) -> TrackedPipelineResult:
+    """Create a ``PipelineRun``, mark it RUNNING, execute, and persist its outcome.
+
+    Holds *start_lock* (when provided) only across pre-flight checks, ``QUEUED``
+    insertion, and the ``RUNNING`` transition so concurrent callers fail fast
+    against the persisted ``RUNNING`` row instead of queueing behind execution.
+    """
+    from ccas.pipeline.progress import DbProgressReporter
+
+    if pipeline_runner is None:
+        from ccas.pipeline.orchestrator import run_pipeline
+
+        runner: TrackedPipelineRunner = run_pipeline
+    else:
+        runner = pipeline_runner
+
+    run_id = str(uuid4())
+    store = DbLifecycleStore(session_factory)
+
+    async def _create_and_start() -> None:
+        async with session_factory() as session:
+            if before_start is not None:
+                await before_start(session)
+            session.add(
+                PipelineRun(
+                    id=run_id,
+                    job_id=run_id,
+                    status=PipelineRunStatus.QUEUED,
+                    triggered_by=triggered_by,
+                    params=options.to_dict(),
+                    stage_summary=[],
+                )
+            )
+            await session.commit()
+        await store.persist_progress(run_id)
+
+    if start_lock is not None:
+        async with start_lock:
+            await _create_and_start()
+    else:
+        await _create_and_start()
+
+    reporter = DbProgressReporter(run_id, session_factory)
+    try:
+        async with session_factory() as session:
+            summary = await runner(
+                session,
+                options,
+                progress_reporter=reporter,
+                notify_job=notify_job,
+            )
+    except BaseException as exc:
+        # Deliberately catch BaseException (including KeyboardInterrupt /
+        # CancelledError) so the run never leaks in RUNNING state.
+        try:
+            await store.persist_terminal(
+                run_id,
+                LifecycleResult.failed(
+                    f"{type(exc).__name__}: {exc}",
+                    terminal_reason=PipelineRunTerminalReason.WORKER_EXCEPTION,
+                ),
+            )
+        except Exception:
+            logger.error(
+                "Failed to mark pipeline run %s as failed",
+                run_id,
+                exc_info=True,
+            )
+        raise
+
+    lifecycle = RunLifecycle.classify(summary)
+    await store.persist_terminal(run_id, lifecycle)
+    return TrackedPipelineResult(run_id=run_id, summary=summary, lifecycle=lifecycle)

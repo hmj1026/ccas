@@ -166,7 +166,7 @@ _OPERATION_TOOL_SPECS: tuple[_ToolSpec, ...] = (
         "tokens. Pass verify=true to actively probe refresh.",
         GmailAuthStatusInput,
         GmailAuthStatusResult,
-        _READ_ONLY_ANNOTATIONS,
+        _OPERATION_ANNOTATIONS,
     ),
     _ToolSpec(
         "trigger_bank_pipeline",

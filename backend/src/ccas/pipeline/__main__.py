@@ -7,25 +7,16 @@
 import argparse
 import asyncio
 import json
-import logging
 import sys
-from uuid import uuid4
 
 from ccas.bot.job import run_notify_job
 from ccas.log import configure_logging
-from ccas.pipeline.lifecycle import DbLifecycleStore, LifecycleResult, RunLifecycle
+from ccas.pipeline.lifecycle import RunLifecycle, run_tracked_pipeline
 from ccas.pipeline.options import PipelineOptions
 from ccas.pipeline.orchestrator import STAGE_ORDER, run_pipeline
-from ccas.pipeline.progress import DbProgressReporter
 from ccas.pipeline.summary import PipelineSummary
 from ccas.storage.database import get_engine, get_session_factory
-from ccas.storage.models import (
-    PipelineRun,
-    PipelineRunStatus,
-    PipelineRunTerminalReason,
-)
-
-logger = logging.getLogger(__name__)
+from ccas.storage.models import PipelineRunStatus
 
 
 def _summary_to_dict(summary: PipelineSummary) -> dict:
@@ -108,53 +99,15 @@ def _parse_args(argv: list[str] | None = None) -> PipelineOptions:
 
 async def _main(options: PipelineOptions) -> PipelineSummary:
     session_factory = get_session_factory()
-    run_id = str(uuid4())
-    store = DbLifecycleStore(session_factory)
     try:
-        async with session_factory() as session:
-            session.add(
-                PipelineRun(
-                    id=run_id,
-                    job_id=run_id,
-                    status=PipelineRunStatus.QUEUED,
-                    triggered_by="cli",
-                    params=options.to_dict(),
-                    stage_summary=[],
-                )
-            )
-            await session.commit()
-
-        await store.persist_progress(run_id)
-        reporter = DbProgressReporter(run_id, session_factory)
-        try:
-            async with session_factory() as session:
-                summary = await run_pipeline(
-                    session,
-                    options,
-                    progress_reporter=reporter,
-                    notify_job=run_notify_job,
-                )
-        except BaseException as exc:
-            # Deliberately catch BaseException (including KeyboardInterrupt /
-            # CancelledError) so the run never leaks in RUNNING state.
-            try:
-                await store.persist_terminal(
-                    run_id,
-                    LifecycleResult.failed(
-                        f"{type(exc).__name__}: {exc}",
-                        terminal_reason=PipelineRunTerminalReason.WORKER_EXCEPTION,
-                    ),
-                )
-            except Exception:
-                logger.error(
-                    "Failed to mark pipeline run %s as failed",
-                    run_id,
-                    exc_info=True,
-                )
-            raise
-
-        await store.persist_terminal(run_id, RunLifecycle.classify(summary))
-        return summary
+        tracked = await run_tracked_pipeline(
+            session_factory,
+            options,
+            triggered_by="cli",
+            notify_job=run_notify_job,
+            pipeline_runner=run_pipeline,
+        )
+        return tracked.summary
     finally:
         await get_engine().dispose()
 

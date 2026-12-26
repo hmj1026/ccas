@@ -48,18 +48,18 @@ HTTP 只聽 loopback，**不是**遠端公開 MCP。Streamable HTTP
 
 僅在本機明確設定 `MCP_ENABLE_OPERATIONS=true` 時，`tools/list` 才會額外暴露兩個受控工具：
 
-1. **`gmail_auth_status`**（`readOnlyHint=true`、`destructiveHint=false`、`idempotentHint=true`）
-   - 參數：`verify: bool = false`（預設只讀本機加密 token 與 auth status sidecar，不連 Google；設為 `true` 時才透過 `GmailConnectionService.verify_status()` 主動驗證 refresh token）。
+1. **`gmail_auth_status`**（`readOnlyHint=false`、`destructiveHint=false`、`idempotentHint=false`）
+   - 參數：`verify: bool = false`（預設只讀本機加密 token 與 auth status sidecar，不連 Google；設為 `true` 時會透過 `GmailConnectionService.verify_status()` 主動驗證 refresh token 並更新本機 status sidecar，因此標記為非唯讀／非冪等）。
    - 回傳：`data` 包含 `connected`、`credential_valid`、`email`、`granted_scopes`、`last_auth_error`、`last_auth_error_at`（UTC RFC3339 `Z`）。
    - 安全邊界：永不回傳 access token、refresh token、`client_secret` 或原始 Google 錯誤內容。
 
 2. **`trigger_bank_pipeline`**（`readOnlyHint=false`、`destructiveHint=false`、`idempotentHint=false`）
    - 參數：
-     - `bank_code`（必填）：單一銀行代碼，自動去除前後空白並轉大寫，須符合 `^[A-Z0-9_-]{1,32}$`（不允許全銀行批次執行）。
+     - `bank_code`（必填）：單一銀行代碼，自動去除前後空白並轉大寫，須符合 `^[A-Z0-9_-]{1,32}$` 且存在於 `bank_configs`（不允許全銀行批次或未知銀行代碼）。`bank_code` 會限縮 `ingest` / `decrypt` / `parse` 階段；若階段範圍包含 `classify` / `notify`，兩者仍會對全庫待處理項目執行。
      - `from_stage` / `to_stage`（選填）：`ingest`、`decrypt`、`parse`、`classify`、`notify`，順序不可反轉。
      - `force`（選填，預設 `false`）、`year`（`2000..2099`）、`month`（`1..12`）。
      - `confirm`（預設 `false`）：**必須明確傳入 `confirm=true`**，否則回傳 `invalid_argument` 並拒絕執行、不寫入 `pipeline_runs`。
-   - 行為：與 CLI (`python -m ccas.pipeline`) 共用相同的 `DbLifecycleStore`、`DbProgressReporter` 與 `RunLifecycle.classify` 生命週期，同步執行並寫入 `PipelineRun(triggered_by="mcp")`，回傳遮罩後的 `data`（`run_id`、`bank_code`、`status`、`terminal_reason`、`total_seconds`、`stages`、`error_message`）。
+   - 行為：與 CLI (`python -m ccas.pipeline`) 共用 `ccas.pipeline.lifecycle.run_tracked_pipeline`，同步執行並寫入 `PipelineRun(triggered_by="mcp")`（若已有 `running` run 會回傳 `invalid_argument` 拒絕並發執行），回傳遮罩後的 `data`（`run_id`、`bank_code`、`status`、`terminal_reason`、`total_seconds`、`stages`、`error_message`）。
 
 HTTP adapter（`ccas-mcp-http`）維持 loopback-only 且預設唯讀；僅在明確設定 `MCP_ENABLE_OPERATIONS=true` 時才會在本機 loopback 暴露這兩個工具。依 [`ADR-0002`](adr/0002-remote-mcp-exposure.md) 決策 4，遠端暴露不得預設開啟維運工具或放寬 secrets 邊界。
 

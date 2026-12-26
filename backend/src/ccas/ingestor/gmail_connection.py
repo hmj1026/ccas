@@ -386,8 +386,8 @@ class GmailConnectionService:
 
         try:
             await asyncio.to_thread(self._credential_verifier)
-        except GmailAuthError as exc:
-            logger.warning("Gmail 憑證主動驗證失敗: %s", exc.message)
+        except GmailAuthError:
+            logger.warning("Gmail OAuth 憑證驗證失敗")
         except MasterKeyMismatchError:
             logger.warning("Gmail token.json 無法以目前 master.key 解密；回報未連線")
             return ConnectionStatus(

@@ -1,9 +1,10 @@
 """PDF secrets management router (oauth-onboarding-ui §5).
 
 Thin HTTP adapter over ``ccas.storage.bank_credentials``, which owns the
-Fernet storage, ``bank_secrets`` (DB) > env ``PDF_PASSWORD_<CODE>`` > none
+Fernet storage, ``bank_secrets`` (primary DB) > ``bank_secret_candidates``
+(extra DB candidates, ``id ASC``) > env ``PDF_PASSWORD_<CODE>`` > none
 precedence, delete-with-fallback and import-from-env rules. Plaintext
-**never** appears in any GET / PUT response (ADR-0001).
+**never** appears in any GET / PUT / POST response (ADR-0001).
 
 The bank-code path param is attacker-controllable by any valid-token holder;
 invalid codes are rejected with HTTP 422 before anything is written.

@@ -582,13 +582,49 @@ class TestStatus:
         assert data["last_auth_error"] == "invalid_grant"
         assert data["last_auth_error_at"] is not None
 
-    async def test_status_verify_true_records_invalid_grant_and_returns_200(
+    async def test_status_never_refreshes_even_with_verify_query_param(
         self,
         client: AsyncClient,
         gmail_paths: tuple[Path, Path],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """?verify=true 執行主動刷新，RefreshError(invalid_grant) 回 200 且標記失效。"""
+        """GET /status 一律純讀本機狀態，傳入 ?verify=true 亦不會觸發 refresh。"""
+        _, token_path = gmail_paths
+        token_path.write_text(
+            json.dumps(
+                {
+                    "token": "ya29.fake",
+                    "refresh_token": "1//fake",
+                    "token_uri": "https://oauth2.googleapis.com/token",
+                    "client_id": "abc",
+                    "client_secret": "xyz",
+                    "scopes": ["https://www.googleapis.com/auth/gmail.readonly"],
+                }
+            )
+        )
+
+        def fail_if_called(self, request):
+            raise AssertionError("GET /status must not call Credentials.refresh")
+
+        monkeypatch.setattr(
+            "google.oauth2.credentials.Credentials.refresh", fail_if_called
+        )
+
+        resp = await client.get(
+            "/api/setup/gmail/status",
+            params={"verify": "true"},
+            headers=auth_headers(),
+        )
+        assert resp.status_code == 200
+        assert resp.json()["data"]["connected"] is True
+
+    async def test_verify_post_records_invalid_grant_and_returns_200(
+        self,
+        client: AsyncClient,
+        gmail_paths: tuple[Path, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """POST /verify 執行主動刷新，RefreshError(invalid_grant) 回 200 且標記失效。"""
         from google.auth.exceptions import RefreshError
 
         _, token_path = gmail_paths
@@ -612,9 +648,8 @@ class TestStatus:
             "google.oauth2.credentials.Credentials.refresh", fail_refresh
         )
 
-        resp = await client.get(
-            "/api/setup/gmail/status",
-            params={"verify": "true"},
+        resp = await client.post(
+            "/api/setup/gmail/verify",
             headers=auth_headers(),
         )
         assert resp.status_code == 200
@@ -624,13 +659,13 @@ class TestStatus:
         assert data["last_auth_error"] == "invalid_grant"
         assert data["last_auth_error_at"] is not None
 
-    async def test_status_verify_true_clears_prior_error_on_success(
+    async def test_verify_post_clears_prior_error_on_success(
         self,
         client: AsyncClient,
         gmail_paths: tuple[Path, Path],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """?verify=true 刷新成功時清除 sidecar 並回傳 credential_valid=True。"""
+        """POST /verify 刷新成功時清除 sidecar 並回傳 credential_valid=True。"""
         from ccas.ingestor.auth import auth_status_path, record_gmail_auth_error
 
         _, token_path = gmail_paths
@@ -654,9 +689,8 @@ class TestStatus:
 
         monkeypatch.setattr("google.oauth2.credentials.Credentials.refresh", ok_refresh)
 
-        resp = await client.get(
-            "/api/setup/gmail/status",
-            params={"verify": "true"},
+        resp = await client.post(
+            "/api/setup/gmail/verify",
             headers=auth_headers(),
         )
         assert resp.status_code == 200

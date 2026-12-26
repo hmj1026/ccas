@@ -131,33 +131,32 @@ describe('GmailSetupPage', () => {
 
   it('calls verify endpoint when clicking verify button while connected', async () => {
     const user = userEvent.setup()
-    mockApiGet
-      .mockResolvedValueOnce({
-        success: true,
-        data: {
-          connected: true,
-          email: 'paul@example.com',
-          granted_scopes: ['https://www.googleapis.com/auth/gmail.readonly'],
-          redirect_uri: 'http://localhost:8080/setup/gmail/callback',
-          credential_valid: true,
-          last_auth_error: null,
-          last_auth_error_at: null,
-        },
-        message: '',
-      })
-      .mockResolvedValueOnce({
-        success: true,
-        data: {
-          connected: true,
-          email: 'paul@example.com',
-          granted_scopes: ['https://www.googleapis.com/auth/gmail.readonly'],
-          redirect_uri: 'http://localhost:8080/setup/gmail/callback',
-          credential_valid: false,
-          last_auth_error: 'invalid_grant',
-          last_auth_error_at: '2026-04-10T09:15:00Z',
-        },
-        message: '',
-      })
+    mockApiGet.mockResolvedValueOnce({
+      success: true,
+      data: {
+        connected: true,
+        email: 'paul@example.com',
+        granted_scopes: ['https://www.googleapis.com/auth/gmail.readonly'],
+        redirect_uri: 'http://localhost:8080/setup/gmail/callback',
+        credential_valid: true,
+        last_auth_error: null,
+        last_auth_error_at: null,
+      },
+      message: '',
+    })
+    mockApiPost.mockResolvedValueOnce({
+      success: true,
+      data: {
+        connected: true,
+        email: 'paul@example.com',
+        granted_scopes: ['https://www.googleapis.com/auth/gmail.readonly'],
+        redirect_uri: 'http://localhost:8080/setup/gmail/callback',
+        credential_valid: false,
+        last_auth_error: 'invalid_grant',
+        last_auth_error_at: '2026-04-10T09:15:00Z',
+      },
+      message: '',
+    })
 
     renderWithProviders(<GmailSetupPage />, { initialEntries: ['/setup/gmail'] })
 
@@ -170,9 +169,7 @@ describe('GmailSetupPage', () => {
     await user.click(screen.getByRole('button', { name: '驗證授權' }))
 
     await waitFor(() =>
-      expect(mockApiGet).toHaveBeenCalledWith(
-        '/api/setup/gmail/status?verify=true',
-      ),
+      expect(mockApiPost).toHaveBeenCalledWith('/api/setup/gmail/verify', {}),
     )
     await waitFor(() =>
       expect(
@@ -188,21 +185,6 @@ describe('GmailSetupPage', () => {
       if (path === '/api/setup/gmail/authorize') {
         return Promise.reject(new Error('credentials.json 不存在'))
       }
-      if (path === '/api/setup/gmail/status?verify=true') {
-        return Promise.resolve({
-          success: true,
-          data: {
-            connected: true,
-            email: 'paul@example.com',
-            granted_scopes: ['https://www.googleapis.com/auth/gmail.readonly'],
-            redirect_uri: 'http://localhost:8080/setup/gmail/callback',
-            credential_valid: true,
-            last_auth_error: null,
-            last_auth_error_at: null,
-          },
-          message: '',
-        })
-      }
       return Promise.resolve({
         success: true,
         data: {
@@ -217,6 +199,19 @@ describe('GmailSetupPage', () => {
         message: '',
       })
     }) as typeof apiGet)
+    mockApiPost.mockResolvedValueOnce({
+      success: true,
+      data: {
+        connected: true,
+        email: 'paul@example.com',
+        granted_scopes: ['https://www.googleapis.com/auth/gmail.readonly'],
+        redirect_uri: 'http://localhost:8080/setup/gmail/callback',
+        credential_valid: true,
+        last_auth_error: null,
+        last_auth_error_at: null,
+      },
+      message: '',
+    })
 
     renderWithProviders(<GmailSetupPage />, { initialEntries: ['/setup/gmail'] })
 

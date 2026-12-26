@@ -39,6 +39,10 @@ PINNED: dict[QueryErrorKind, tuple[str, str]] = {
         "invalid_argument",
         "Invalid pipeline stage range: from_stage must not follow to_stage.",
     ),
+    K.PIPELINE_ALREADY_RUNNING: (
+        "invalid_argument",
+        "A pipeline run is already in progress; retry after it finishes.",
+    ),
     K.MALFORMED_BILLING_MONTH: (
         "needs_human",
         "Database contains malformed billing month; human review required.",

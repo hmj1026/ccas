@@ -43,8 +43,25 @@ def upgrade() -> None:
     existing_indexes = {idx["name"] for idx in inspector.get_indexes(_TABLE_NAME)}
     if _INDEX_NAME not in existing_indexes:
         op.create_index(_INDEX_NAME, _TABLE_NAME, ["bank_code"], unique=False)
+    # Outside the table guard: SQLite DDL is not transactional, so a rerun
+    # after interruption must still create the updated_at trigger.
+    op.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS bank_secret_candidates_updated_at_trigger
+        AFTER UPDATE ON bank_secret_candidates
+        FOR EACH ROW
+        WHEN NEW.updated_at = OLD.updated_at
+        BEGIN
+          UPDATE bank_secret_candidates
+            SET updated_at = CURRENT_TIMESTAMP
+            WHERE id = NEW.id;
+        END;
+        """
+    )
 
 
 def downgrade() -> None:
+    # Downgrade discards all stored backup PDF passwords; re-upgrading starts empty.
+    op.execute("DROP TRIGGER IF EXISTS bank_secret_candidates_updated_at_trigger")
     op.execute(f"DROP INDEX IF EXISTS {_INDEX_NAME}")
     op.execute(f"DROP TABLE IF EXISTS {_TABLE_NAME}")

@@ -174,7 +174,7 @@ cp config/banks.example.yaml config/banks.yaml
    ```bash
    PDF_PASSWORD_TAISHIN_LEGACY_1=舊密碼
    ```
-   系統會依序嘗試主密碼 → legacy_1 → legacy_2 ...（最多 5 組），任一成功即完成解密。此機制適用於所有銀行，只需設定對應的 `PDF_PASSWORD_<BANK_CODE>_LEGACY_N` 環境變數。
+   系統會依序嘗試 DB 主密碼（`bank_secrets`）→ DB 備用候選密碼（`bank_secret_candidates`，依建立順序）→ `.env` 主密碼 → legacy_1 → legacy_2 ...（最多 5 組），任一成功即完成解密。此機制適用於所有銀行，只需在 `/setup/secrets` 設定密碼，或設定對應的 `PDF_PASSWORD_<BANK_CODE>_LEGACY_N` 環境變數。
 4. Gmail filter 會自動匹配寄件者 `webmaster@bhurecv.taishinbank.com.tw` 且主旨格式為「台新信用卡電子帳單 YYYY年M月」的郵件
 
 ### 新增台北富邦銀行設定

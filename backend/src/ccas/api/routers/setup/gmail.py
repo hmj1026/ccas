@@ -291,12 +291,24 @@ def _status_response(
     response_model=ApiResponse[GmailConnectionStatus],
 )
 async def status(
-    verify: bool = False,
     settings: Settings = Depends(get_settings),
 ) -> ApiResponse[GmailConnectionStatus]:
-    """Return Gmail connection status; pass ``verify=true`` to probe refresh."""
+    """Return local Gmail connection status without calling Google."""
     service = _build_service(settings)
-    result = await service.verify_status() if verify else service.get_status()
+    result = service.get_status()
+    return _status_response(result, settings)
+
+
+@router.post(
+    "/verify",
+    response_model=ApiResponse[GmailConnectionStatus],
+)
+async def verify(
+    settings: Settings = Depends(get_settings),
+) -> ApiResponse[GmailConnectionStatus]:
+    """Actively probe refresh token validity and update the auth status sidecar."""
+    service = _build_service(settings)
+    result = await service.verify_status()
     return _status_response(result, settings)
 
 

@@ -281,18 +281,14 @@ describe('GmailSetupPage authorize errors', () => {
 describe('GmailSetupPage verify error and invalid-state edge cases', () => {
   it('shows an error message when manual verify fails', async () => {
     const user = userEvent.setup()
-    mockApiGet.mockImplementation(((path: string) => {
-      if (path === '/api/setup/gmail/status?verify=true') {
-        return Promise.reject(new Error('驗證連線逾時'))
-      }
-      return Promise.resolve(
-        statusResponse({
-          connected: true,
-          email: 'paul@example.com',
-          credential_valid: true,
-        }),
-      )
-    }) as typeof apiGet)
+    mockApiGet.mockResolvedValue(
+      statusResponse({
+        connected: true,
+        email: 'paul@example.com',
+        credential_valid: true,
+      }),
+    )
+    mockApiPost.mockRejectedValueOnce(new Error('驗證連線逾時'))
 
     renderWithProviders(<GmailSetupPage />, { initialEntries: ['/setup/gmail'] })
 
