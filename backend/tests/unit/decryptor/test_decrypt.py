@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 import pikepdf
 import pytest
 
-from ccas.decryptor.decrypt import DecryptionError, DecryptResult, decrypt_pdf
+from ccas.decryptor.decrypt import DecryptionError, DecryptResult, decrypt_pdf_multi
 from ccas.storage.secrets import MasterKeyManager
 
 
@@ -57,7 +57,11 @@ class TestDecryptPdfUnencrypted:
         mock_pikepdf.open.side_effect = fake_open
         manager = MasterKeyManager(tmp_path / "secrets" / "master.key")
 
-        result = decrypt_pdf(pdf_path, password=password, master_key_manager=manager)
+        result = decrypt_pdf_multi(
+            pdf_path,
+            passwords=(password,) if password else (),
+            master_key_manager=manager,
+        )
 
         assert result == DecryptResult(needed_decryption=needed_decryption)
         ciphertext = pdf_path.read_bytes()
@@ -86,8 +90,8 @@ class TestDecryptPdfUnencrypted:
         mock_pikepdf.open.return_value.__enter__ = MagicMock(return_value=mock_pdf)
         mock_pikepdf.open.return_value.__exit__ = MagicMock(return_value=False)
 
-        result = decrypt_pdf(
-            pdf_path, password=None, master_key_manager=master_key_manager
+        result = decrypt_pdf_multi(
+            pdf_path, passwords=(), master_key_manager=master_key_manager
         )
 
         assert result == DecryptResult(needed_decryption=False)
@@ -113,8 +117,8 @@ class TestDecryptPdfUnencrypted:
         mock_pikepdf.open.return_value.__enter__ = MagicMock(return_value=mock_pdf)
         mock_pikepdf.open.return_value.__exit__ = MagicMock(return_value=False)
 
-        result = decrypt_pdf(
-            pdf_path, password="unused", master_key_manager=master_key_manager
+        result = decrypt_pdf_multi(
+            pdf_path, passwords=("unused",), master_key_manager=master_key_manager
         )
 
         assert result == DecryptResult(needed_decryption=False)
@@ -151,8 +155,8 @@ class TestDecryptPdfEncrypted:
 
         mock_pikepdf.open.side_effect = fake_open
 
-        result = decrypt_pdf(
-            pdf_path, password="correct", master_key_manager=master_key_manager
+        result = decrypt_pdf_multi(
+            pdf_path, passwords=("correct",), master_key_manager=master_key_manager
         )
 
         assert result == DecryptResult(needed_decryption=True)
@@ -175,8 +179,8 @@ class TestDecryptPdfEncrypted:
         mock_pikepdf.open.side_effect = fake_open
 
         with pytest.raises(DecryptionError, match="Invalid password"):
-            decrypt_pdf(
-                pdf_path, password="wrong", master_key_manager=master_key_manager
+            decrypt_pdf_multi(
+                pdf_path, passwords=("wrong",), master_key_manager=master_key_manager
             )
         assert _no_dec_tmp_residue(tmp_path)
 
@@ -195,7 +199,9 @@ class TestDecryptPdfEncrypted:
         mock_pikepdf.open.side_effect = fake_open
 
         with pytest.raises(DecryptionError, match="Password not found in settings"):
-            decrypt_pdf(pdf_path, password=None, master_key_manager=master_key_manager)
+            decrypt_pdf_multi(
+                pdf_path, passwords=(), master_key_manager=master_key_manager
+            )
         assert _no_dec_tmp_residue(tmp_path)
 
 
@@ -231,7 +237,9 @@ class TestDecryptPdfSaveFailureIsAtomic:
         mock_pikepdf.open.return_value.__exit__ = MagicMock(return_value=False)
 
         with pytest.raises(OSError, match="disk full"):
-            decrypt_pdf(pdf_path, password=None, master_key_manager=master_key_manager)
+            decrypt_pdf_multi(
+                pdf_path, passwords=(), master_key_manager=master_key_manager
+            )
 
         # The exception must NOT be silently swallowed (asserted by pytest.raises),
         # the original PDF must be intact, and no .dec.tmp residue may remain.

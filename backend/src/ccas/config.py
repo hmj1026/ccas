@@ -4,6 +4,7 @@
 """
 
 import os
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -20,6 +21,8 @@ _APP_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_ENV_FILES = (_APP_ROOT / ".env", _APP_ROOT.parent / ".env")
 _SQLITE_ASYNC_PREFIX = "sqlite+aiosqlite:///"
 _MAX_LEGACY_PDF_PASSWORDS = 5
+_PDF_PASSWORD_ENV_KEY = re.compile(r"PDF_PASSWORD_([A-Z][A-Z0-9_]*)")
+_LEGACY_SUFFIX = re.compile(r"_LEGACY_\d+$")
 
 
 class Settings(BaseSettings):
@@ -245,6 +248,20 @@ class Settings(BaseSettings):
             if legacy:
                 candidates.append(legacy)
         return tuple(candidates)
+
+    def pdf_password_env_bank_codes(self) -> frozenset[str]:
+        """列舉有設定（非空）主 PDF 密碼 env ``PDF_PASSWORD_{CODE}`` 的銀行代碼。
+
+        ``PDF_PASSWORD_{CODE}_LEGACY_{n}`` 屬於同一銀行的 legacy 鏈，不另列為銀行。
+        """
+        codes: set[str] = set()
+        for key, value in self._env_map.items():
+            if not value:
+                continue
+            match = _PDF_PASSWORD_ENV_KEY.fullmatch(key)
+            if match and not _LEGACY_SUFFIX.search(match.group(1)):
+                codes.add(match.group(1))
+        return frozenset(codes)
 
     def get_bank_credential(self, bank_code: str, key: str) -> str | None:
         """取得指定銀行的額外憑證。
