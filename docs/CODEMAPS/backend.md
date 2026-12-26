@@ -86,6 +86,8 @@ Merchant corrections (merchant_corrections.py, ADR-0006):
   DELETE /api/merchant-corrections/{id}    (revert rows to parsed text, then delete)
          Sync recomputes kind and category (manual overrides kept) in the same commit;
          422 for blank/unchanged/sensitive text, the unreadable placeholder or a duplicate.
+         Thin adapter: rules, queries and the transaction live in services/merchant_corrections.py,
+         whose typed errors map to 404 (not found) and 422 (rejected/duplicate).
 
 Reminders (reminders_settings.py):
   GET    /api/reminders/settings
@@ -180,7 +182,7 @@ source tree and the central as-built document for exact current boundaries.
 | `api` | `app.py`, `deps.py`, `routers/`, `schemas/` | FastAPI composition, auth, business and setup endpoints |
 | `ingestor` | `job.py`, `lifecycle.py`, `gmail_client.py`, `gmail_connection.py`, `fetcher/` | Gmail ingestion, durable per-item staging, FUBON web-fetch and captcha flow |
 | `decryptor` | `job.py`, `decrypt.py` | Resolve bank secrets and decrypt staged PDFs |
-| `parser` | `intake.py`, `registry.py`, `banks/`, `ocr.py`, `staging.py`, `merchant_corrections.py` | Discover bank/version parser, extract PDF data and persist bills/transactions, applying stored merchant corrections at write time |
+| `parser` | `intake.py`, `registry.py`, `banks/`, `ocr.py`, `staging.py` | Discover bank/version parser, extract PDF data and persist bills/transactions, applying stored merchant corrections at write time (via `services/merchant_corrections.py`) |
 | `classifier` | `job.py`, `engine.py`, `rules.py` | Manual override, user rules, keyword fallback and batch persistence |
 | `pipeline` | `orchestrator.py`, `options.py`, `progress.py`, `worker.py`, `submission.py` | Stage orchestration, shared submission lifecycle/RQ adapter, CLI entry point and run progress |
 | `bot` | `job.py`, `handlers.py` | Notify stage (new bills, parse failures) and bot commands |
@@ -189,7 +191,7 @@ source tree and the central as-built document for exact current boundaries.
 | `storage` | `models.py`, `database.py`, `bank_directory.py`, `queries.py`, `secrets.py` | ORM models, async sessions, queries and encrypted secrets |
 | `shared` | `payment_rows.py` | One exact bank/merchant table, Python predicate and SQL exclusion condition for recognized payment rows; imported by parser and spending queries |
 | `budget_assessment` | `budget_assessment.py` | 帳單月份批次預算評估、顯示百分比、精確整數閾值判斷；由查詢與排程共用 |
-| `services` | `schemas.py`, `bills.py`, `transactions.py`, `budgets.py`, `pipeline.py` | Read-only agent projections shared by REST, CLI and MCP; UTC datetime, shared safe errors/month validation, requested billing-month budget assessment using current settings; `merchant_corrections.py` rewrites existing rows when a merchant correction changes (the only write path here) |
+| `services` | `schemas.py`, `bills.py`, `transactions.py`, `budgets.py`, `pipeline.py` | Read-only agent projections shared by REST, CLI and MCP; UTC datetime, shared safe errors/month validation, requested billing-month budget assessment using current settings; `merchant_corrections.py` owns every Merchant Correction rule: parse-time lookup, validation, create/update/delete with same-commit row sync, and the grouped queries (the only write path here) |
 | `mcp` | `server.py`, `http.py`, `__main__.py` | Official SDK stdio and loopback Streamable HTTP (`/mcp` on 127.0.0.1:8001) adapters sharing `create_server()`; six read-only tools; HTTP is a separate uvicorn app, not mounted on REST `create_app()` |
 | `cli.py` | `cli.py` | Read-only agent CLI surface |
 | `tools` | `bank_configs.py`, `gmail_auth.py`, maintenance scripts | Bank configuration, Gmail helpers and operational utilities |

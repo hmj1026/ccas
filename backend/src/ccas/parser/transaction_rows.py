@@ -18,14 +18,15 @@ from ccas.parser.dates import parse_mmdd, parse_slash_date
 from ccas.parser.pages import StatementPage
 from ccas.parser.refund_utils import is_refund_merchant, parse_amount_cell
 from ccas.parser.result import TransactionItem
+from ccas.shared.merchants import (
+    UNREADABLE_MERCHANT_PLACEHOLDER as UNREADABLE_MERCHANT_PLACEHOLDER,
+)
 
 AmountParser = Callable[[str], int]
 RefundPredicate = Callable[[str, str, int], bool]
 MerchantTransform = Callable[[str], str]
 SpecialRowMatcher = Callable[[list[str]], bool]
 SpecialRowParser = Callable[[list[str], int, int], TransactionItem | None]
-
-UNREADABLE_MERCHANT_PLACEHOLDER = "商家名稱無法辨識"
 
 
 def _parse_refund_merchant(_raw_line: str, merchant: str, _amount: int) -> bool:
