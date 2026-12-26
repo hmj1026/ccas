@@ -146,7 +146,7 @@ bill_id (FK), reminder_type, sent_at, delivery_claimed_at? | **UQ** (bill_id, re
 | **UQ** | (bank_code, parsed_text) | `uq_merchant_corrections_bank_parsed_text` |
 | **CK** | parsed_text <> corrected_text | `ck_merchant_corrections_changes_text` |
 
-解析寫入交易時套用（`parser/merchant_corrections.py`）；建立、修改、刪除更正時以 `services/merchant_corrections.sync_transactions` 比對 `COALESCE(parsed_merchant, merchant)` 改寫既有交易，所以更正不會接續。
+解析寫入交易時套用（`services/merchant_corrections.correct_merchant`）；建立、修改、刪除更正時以 `services/merchant_corrections.sync_transactions` 比對 `COALESCE(parsed_merchant, merchant)` 改寫既有交易，所以更正不會接續。
 
 ### budgets
 | Column | Type | Notes |

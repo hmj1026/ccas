@@ -26,7 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from ccas.messaging import render_due_reminder
-from ccas.parser.result import ForeignCurrencyBalance
+from ccas.shared.currency import ForeignCurrencyBalance
 from ccas.storage.models import Bill, ReminderBanner, ReminderChannel, ReminderSetting
 
 logger = logging.getLogger(__name__)

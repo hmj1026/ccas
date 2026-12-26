@@ -14,8 +14,12 @@ from sqlalchemy import delete as sa_delete
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ccas.parser.merchant_corrections import correct_merchant, load_corrections
 from ccas.parser.result import ParseResult, StatementWriteOutcome
+from ccas.services.merchant_corrections import (
+    correct_merchant,
+    load_corrections,
+    parsed_text_of,
+)
 from ccas.shared.filters import apply_pipeline_filters
 from ccas.shared.payment_rows import classify_transaction
 from ccas.shared.pipeline_types import PipelineOptions
@@ -364,7 +368,7 @@ class _BillRebuildSnapshot:
 
 
 def _parsed_text(txn: Transaction) -> str:
-    return txn.parsed_merchant if txn.parsed_merchant is not None else txn.merchant
+    return parsed_text_of(txn.merchant, txn.parsed_merchant)
 
 
 def _edits_of(txn: Transaction) -> _ManualEdits | None:
