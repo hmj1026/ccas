@@ -47,7 +47,6 @@ if TYPE_CHECKING:
 
 SecretSource = Literal["db", "env", "none"]
 
-_BANK_CODE_MAX_LENGTH = 32  # BankSecret.bank_code is String(32)
 _CANDIDATE_LABEL_MAX_LENGTH = 64  # BankSecretCandidate.label is String(64)
 _KEY_MISMATCH_REASON = "master.key 與密文不匹配，請確認資料目錄完整還原"
 
@@ -174,7 +173,7 @@ async def _delete_row(session: AsyncSession, model: type[Any], key: Any) -> None
 
 def _normalize_pdf_bank_code(bank_code: str) -> str:
     try:
-        return normalize_bank_code(bank_code, max_length=_BANK_CODE_MAX_LENGTH)
+        return normalize_bank_code(bank_code)
     except ValueError as exc:
         raise InvalidBankCodeError("bank code 格式無效，僅允許 A-Z、0-9、_、-") from exc
 

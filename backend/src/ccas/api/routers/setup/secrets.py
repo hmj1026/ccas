@@ -30,6 +30,7 @@ from ccas.api.schemas import (
 from ccas.config import Settings, get_settings
 from ccas.storage import bank_credentials
 from ccas.storage.database import get_db_session
+from ccas.storage.paths import normalize_bank_code
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +111,7 @@ async def delete_secret_candidate(
         raise HTTPException(status_code=404, detail="找不到指定的備用密碼")
     return ApiResponse(
         data=BankSecretCandidateDeleteResult(
-            bank_code=code.strip().upper(),
+            bank_code=normalize_bank_code(code),
             deleted_id=candidate_id,
         )
     )

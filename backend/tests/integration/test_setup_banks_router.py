@@ -167,6 +167,17 @@ class TestUpdateSetupBank:
         row = await db_session.get(BankSettings, "CTBC")
         assert row is not None and row.enabled is False
 
+    async def test_rejects_invalid_and_overlong_bank_codes(
+        self, client: AsyncClient
+    ) -> None:
+        for bad_code in ("bad!code", "中信", "A" * 33):
+            resp = await client.put(
+                f"/api/setup/banks/{bad_code}",
+                json={"enabled": False},
+                headers=auth_headers(),
+            )
+            assert resp.status_code == 422, f"{bad_code}: {resp.text}"
+
     async def test_requires_auth(self, client: AsyncClient) -> None:
         resp = await client.put("/api/setup/banks/CTBC", json={"enabled": False})
         assert resp.status_code == 401
