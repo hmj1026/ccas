@@ -12,6 +12,7 @@ import secrets
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
+from functools import partial
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlencode
@@ -19,6 +20,7 @@ from urllib.parse import urlencode
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ccas.config import Settings
 from ccas.ingestor.auth import (
     GmailAuthError,
     clear_gmail_auth_error,
@@ -154,6 +156,79 @@ class ConnectionStatus:
 # ---------------------------------------------------------------------------
 
 
+def _read_token(token_path: Path, manager: MasterKeyManager) -> dict[str, Any] | None:
+    try:
+        return read_token_payload(token_path, manager)
+    except FileNotFoundError:
+        return None
+    except json.JSONDecodeError, MasterKeyMismatchError:
+        logger.warning("Gmail token.json unreadable; reporting disconnected")
+        return None
+
+
+class GmailStatusService:
+    """Read local connection state or explicitly verify the stored credentials."""
+
+    def __init__(
+        self,
+        token_path: Path,
+        manager: MasterKeyManager,
+        credential_verifier: Callable[[], bool],
+    ) -> None:
+        self._token_path = token_path
+        self._manager = manager
+        self._credential_verifier = credential_verifier
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> GmailStatusService:
+        return cls(
+            token_path=Path(settings.gmail_token_path),
+            manager=settings.master_key_manager,
+            credential_verifier=partial(
+                verify_credentials,
+                settings.gmail_credentials_path,
+                settings.gmail_token_path,
+                manager=settings.master_key_manager,
+            ),
+        )
+
+    def get_status(self) -> ConnectionStatus:
+        """Return token status, granted scopes, and any recorded auth error."""
+        token_data = _read_token(self._token_path, self._manager)
+        if token_data is None:
+            return ConnectionStatus(connected=False)
+
+        scopes = token_data.get("scopes")
+        if not isinstance(scopes, list):
+            scopes = []
+        email = token_data.get("email")
+        if not isinstance(email, str) or not email:
+            email = None
+        last_auth_error, last_auth_error_at = read_gmail_auth_error(self._token_path)
+        return ConnectionStatus(
+            connected=True,
+            email=email,
+            granted_scopes=list(scopes),
+            credential_valid=last_auth_error is None,
+            last_auth_error=last_auth_error,
+            last_auth_error_at=last_auth_error_at,
+        )
+
+    async def verify_status(self) -> ConnectionStatus:
+        """Actively probe the stored refresh token in a worker thread."""
+        if _read_token(self._token_path, self._manager) is None:
+            return ConnectionStatus(connected=False)
+
+        try:
+            await asyncio.to_thread(self._credential_verifier)
+        except GmailAuthError:
+            logger.warning("Gmail OAuth 憑證驗證失敗")
+        except MasterKeyMismatchError:
+            logger.warning("Gmail token.json 無法以目前 master.key 解密；回報未連線")
+            return ConnectionStatus(connected=False)
+        return self.get_status()
+
+
 class GmailConnectionService:
     def __init__(
         self,
@@ -163,7 +238,6 @@ class GmailConnectionService:
         google: GoogleOAuthPort,
         config: GmailOAuthConfig,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
-        credential_verifier: Callable[[], bool] | None = None,
     ) -> None:
         self._credentials_path = credentials_path
         self._token_path = token_path
@@ -171,30 +245,12 @@ class GmailConnectionService:
         self._google = google
         self._config = config
         self._now = now
-        self._credential_verifier = (
-            credential_verifier
-            if credential_verifier is not None
-            else lambda: verify_credentials(
-                str(self._credentials_path),
-                str(self._token_path),
-                manager=self._manager,
-            )
-        )
 
     # -- upload ---------------------------------------------------------
 
     def _save(self, path: Path, payload: dict[str, Any]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         write_encrypted_token_file(path, json.dumps(payload, indent=2), self._manager)
-
-    def _read_token(self) -> dict[str, Any] | None:
-        try:
-            return read_token_payload(self._token_path, self._manager)
-        except FileNotFoundError:
-            return None
-        except json.JSONDecodeError, MasterKeyMismatchError:
-            logger.warning("Gmail token.json unreadable; reporting disconnected")
-            return None
 
     def prepare_upload(self, raw: bytes) -> UploadResult | UploadError:
         """Validate an uploaded ``credentials.json`` and persist it."""
@@ -345,63 +401,12 @@ class GmailConnectionService:
         clear_gmail_auth_error(self._token_path)
         return CallbackOutcome(kind=CallbackKind.CONNECTED, email=email)
 
-    # -- status / revoke ------------------------------------------------
-
-    def get_status(self) -> ConnectionStatus:
-        """Return token status, granted scopes, and any recorded auth error."""
-        token_data = self._read_token()
-        if token_data is None:
-            return ConnectionStatus(
-                connected=False,
-                credential_valid=False,
-                last_auth_error=None,
-                last_auth_error_at=None,
-            )
-
-        scopes = token_data.get("scopes")
-        if not isinstance(scopes, list):
-            scopes = []
-        email = token_data.get("email")
-        if not isinstance(email, str) or not email:
-            email = None
-        last_auth_error, last_auth_error_at = read_gmail_auth_error(self._token_path)
-        return ConnectionStatus(
-            connected=True,
-            email=email,
-            granted_scopes=list(scopes),
-            credential_valid=last_auth_error is None,
-            last_auth_error=last_auth_error,
-            last_auth_error_at=last_auth_error_at,
-        )
-
-    async def verify_status(self) -> ConnectionStatus:
-        """Actively probe the stored refresh token in a worker thread."""
-        if self._read_token() is None:
-            return ConnectionStatus(
-                connected=False,
-                credential_valid=False,
-                last_auth_error=None,
-                last_auth_error_at=None,
-            )
-
-        try:
-            await asyncio.to_thread(self._credential_verifier)
-        except GmailAuthError:
-            logger.warning("Gmail OAuth 憑證驗證失敗")
-        except MasterKeyMismatchError:
-            logger.warning("Gmail token.json 無法以目前 master.key 解密；回報未連線")
-            return ConnectionStatus(
-                connected=False,
-                credential_valid=False,
-                last_auth_error=None,
-                last_auth_error_at=None,
-            )
-        return self.get_status()
+    # -- revoke ---------------------------------------------------------
 
     async def revoke(self) -> ConnectionStatus:
         """Delete local token.json and best-effort revoke it with Google."""
         if self._token_path.exists():
-            token_data = self._read_token()
+            token_data = _read_token(self._token_path, self._manager)
             if token_data is not None:
                 access_or_refresh = token_data.get("token") or token_data.get(
                     "refresh_token"
@@ -415,12 +420,7 @@ class GmailConnectionService:
             self._token_path.unlink(missing_ok=True)
         clear_gmail_auth_error(self._token_path)
 
-        return ConnectionStatus(
-            connected=False,
-            credential_valid=False,
-            last_auth_error=None,
-            last_auth_error_at=None,
-        )
+        return ConnectionStatus(connected=False)
 
 
 # ---------------------------------------------------------------------------
@@ -465,6 +465,7 @@ __all__ = [
     "ConnectionStatus",
     "GmailConnectionService",
     "GmailOAuthConfig",
+    "GmailStatusService",
     "GoogleOAuthPort",
     "TokenExchange",
     "UploadError",

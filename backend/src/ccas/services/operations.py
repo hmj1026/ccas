@@ -3,20 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta
-from pathlib import Path
 from typing import Protocol
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.config import Settings, get_settings
-from ccas.ingestor.auth import GMAIL_SCOPES
-from ccas.ingestor.gmail_connection import (
-    GmailConnectionService,
-    GmailOAuthConfig,
-    TokenExchange,
-)
+from ccas.ingestor.gmail_connection import GmailStatusService
 from ccas.pipeline.lifecycle import (
     AsyncSessionFactory,
     RunLifecycle,
@@ -47,9 +40,6 @@ from ccas.storage.models import (
 )
 from ccas.storage.paths import normalize_bank_code
 
-_GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"  # noqa: S105
-_STATE_TTL_MINUTES = 10
-_CALLBACK_PATH = "/setup/gmail/callback"
 _BANK_CODE_MAX_LENGTH = 32
 _PIPELINE_TRIGGER_LOCK = asyncio.Lock()
 
@@ -67,53 +57,17 @@ class PipelineRunner(Protocol):
     ) -> PipelineSummary: ...
 
 
-class _NoopGoogleOAuth:
-    """Fail-closed OAuth port: MCP status checks must never mutate OAuth state."""
-
-    async def exchange_code(
-        self,
-        code: str,
-        client_id: str,
-        client_secret: str,
-        verifier: str,
-        redirect_uri: str,
-    ) -> TokenExchange:
-        raise RuntimeError("OAuth code exchange is unavailable in MCP operations")
-
-    async def fetch_email(self, access_token: str) -> str | None:
-        raise RuntimeError("OAuth profile fetch is unavailable in MCP operations")
-
-    async def revoke(self, token: str) -> None:
-        raise RuntimeError("OAuth revoke is unavailable in MCP operations")
-
-
-def _build_gmail_connection_service(settings: Settings) -> GmailConnectionService:
-    config = GmailOAuthConfig(
-        redirect_uri=f"{settings.get_public_base_url()}{_CALLBACK_PATH}",
-        scopes=GMAIL_SCOPES,
-        state_ttl=timedelta(minutes=_STATE_TTL_MINUTES),
-        token_uri=_GOOGLE_TOKEN_URL,
-    )
-    return GmailConnectionService(
-        credentials_path=Path(settings.gmail_credentials_path),
-        token_path=Path(settings.gmail_token_path),
-        manager=settings.master_key_manager,
-        google=_NoopGoogleOAuth(),
-        config=config,
-    )
-
-
 async def get_gmail_auth_status(
     *,
     verify: bool = False,
     settings: Settings | None = None,
-    gmail_service: GmailConnectionService | None = None,
+    gmail_service: GmailStatusService | None = None,
 ) -> ServiceProjection[GmailAuthStatusResult]:
     """Return safe Gmail OAuth connection and validity status without secrets."""
     service = (
         gmail_service
         if gmail_service is not None
-        else _build_gmail_connection_service(settings or get_settings())
+        else GmailStatusService.from_settings(settings or get_settings())
     )
     status = await service.verify_status() if verify else service.get_status()
     payload = GmailAuthStatus(
