@@ -19,6 +19,12 @@ from ccas.bot.handlers import (
 )
 
 
+@pytest.fixture(autouse=True)
+def bank_names():
+    with patch("ccas.bot.handlers.fetch_bank_names", return_value=BANK_NAMES):
+        yield
+
+
 def _make_update() -> MagicMock:
     """建立 mock Update，含 message.reply_text AsyncMock。"""
     update = MagicMock()
@@ -73,7 +79,6 @@ class TestHandleStatus:
         update = _make_update()
         ctx = _make_context(None)
         session = AsyncMock()
-        mock_queries.fetch_bank_names = AsyncMock(return_value=BANK_NAMES)
         mock_queries.fetch_bills_by_month = AsyncMock(return_value=[])
         mock_fmt.format_status.return_value = "status text"
 
@@ -90,7 +95,6 @@ class TestHandleStatus:
         update = _make_update()
         ctx = _make_context(["paid"])
         session = AsyncMock()
-        mock_queries.fetch_bank_names = AsyncMock(return_value=BANK_NAMES)
         mock_queries.fetch_bills_by_month = AsyncMock(return_value=[])
         mock_fmt.format_status.return_value = "paid text"
 
@@ -105,7 +109,6 @@ class TestHandleStatus:
         update = _make_update()
         ctx = _make_context(["unpaid"])
         session = AsyncMock()
-        mock_queries.fetch_bank_names = AsyncMock(return_value=BANK_NAMES)
         mock_queries.fetch_bills_by_month = AsyncMock(return_value=[])
         mock_fmt.format_status.return_value = "unpaid text"
 
@@ -128,7 +131,6 @@ class TestHandleUpcoming:
         update = _make_update()
         ctx = _make_context()
         session = AsyncMock()
-        mock_queries.fetch_bank_names = AsyncMock(return_value=BANK_NAMES)
         mock_queries.fetch_upcoming_bills = AsyncMock(return_value=[])
         mock_fmt.format_upcoming.return_value = "upcoming text"
 
@@ -181,7 +183,6 @@ class TestHandleSummary:
         update = _make_update()
         ctx = _make_context(["2026-03"])
         session = AsyncMock()
-        mock_queries.fetch_bank_names = AsyncMock(return_value=BANK_NAMES)
         mock_queries.fetch_bills_by_month = AsyncMock(return_value=[])
         mock_fmt.format_summary.return_value = "summary text"
 
@@ -280,7 +281,6 @@ class TestHandlePaid:
         session = AsyncMock()
         bill = _make_bill(is_paid=True)
         mock_queries.fetch_bill_by_id = AsyncMock(return_value=bill)
-        mock_queries.fetch_bank_names = AsyncMock(return_value=BANK_NAMES)
         mock_fmt.format_paid_already.return_value = "already paid"
 
         await handle_paid(update, ctx, session)
@@ -297,7 +297,6 @@ class TestHandlePaid:
         session = AsyncMock()
         bill = _make_bill(is_paid=False)
         mock_queries.fetch_bill_by_id = AsyncMock(return_value=bill)
-        mock_queries.fetch_bank_names = AsyncMock(return_value=BANK_NAMES)
         mock_fmt.format_paid_success.return_value = "marked paid"
 
         await handle_paid(update, ctx, session)

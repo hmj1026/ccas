@@ -103,11 +103,13 @@ class TestHandlePaidReplyFailure:
         bill.is_paid = False
 
         with (
+            patch(
+                "ccas.bot.handlers.fetch_bank_names", return_value={"CTBC": "中國信託"}
+            ),
             patch("ccas.bot.handlers.queries") as mock_queries,
             patch("ccas.bot.handlers.formatting") as mock_fmt,
         ):
             mock_queries.fetch_bill_by_id = AsyncMock(return_value=bill)
-            mock_queries.fetch_bank_names = AsyncMock(return_value={"CTBC": "中國信託"})
             mock_fmt.format_paid_success.return_value = "marked paid"
 
             with caplog.at_level("WARNING"):

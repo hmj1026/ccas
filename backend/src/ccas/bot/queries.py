@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from ccas.services.category_spending import category_totals
-from ccas.storage.models import BankConfig, Bill
+from ccas.storage.models import Bill
 
 
 async def fetch_bills_by_month(
@@ -111,16 +111,3 @@ async def fetch_category_summary(
         ``(category, total_amount)`` tuple 清單，依金額降冪排列，同額依類別名稱。
     """
     return await category_totals(session, month=billing_month)
-
-
-async def fetch_bank_names(
-    session: AsyncSession,
-) -> dict[str, str]:
-    """查詢所有銀行代碼與名稱的對照。
-
-    Returns:
-        ``{bank_code: bank_name}`` dict。
-    """
-    stmt = select(BankConfig.bank_code, BankConfig.bank_name)
-    result = await session.execute(stmt)
-    return {row[0]: row[1] for row in result.all()}

@@ -2,7 +2,7 @@
 
 聚焦既有測試未涵蓋的區塊：
 
-* ``_fetch_active_banks`` / ``_apply_bank_settings_filter`` 的 DB 過濾鏈。
+* ``_fetch_active_banks`` 的 DB 過濾鏈。
 * ``_build_gmail_query`` 的日期子句組合。
 * ``lifecycle.cleanup_staged_file`` 的逃逸防護與刪檔。
 * ``_process_attachment`` 的黑名單跳過。
@@ -26,7 +26,6 @@ from sqlalchemy.ext.asyncio import (
 from ccas.ingestor.fetcher.base import BankFetcher
 from ccas.ingestor.gmail_client import GmailAttachmentMeta, GmailMessage
 from ccas.ingestor.job import (
-    _apply_bank_settings_filter,
     _build_gmail_query,
     _fetch_active_banks,
     _process_attachment,
@@ -91,11 +90,11 @@ async def _make_db():
 
 
 # --------------------------------------------------------------------------- #
-# _fetch_active_banks / _apply_bank_settings_filter
+# _fetch_active_banks
 # --------------------------------------------------------------------------- #
 class TestFetchActiveBanks:
     async def test_filters_inactive_empty_filter_and_disabled(self) -> None:
-        """只回傳 is_active=True、gmail_filter 非空、且未被 settings 停用的銀行。"""
+        """只回傳實際啟用且 gmail_filter 非空的銀行。"""
         engine, factory = await _make_db()
         async with factory() as session:
             session.add_all(
@@ -163,11 +162,10 @@ class TestFetchActiveBanks:
             assert [b.bank_code for b in banks] == ["ESUN"]
         await engine.dispose()
 
-    async def test_empty_configs_short_circuits(self) -> None:
-        """無符合的 config 時 ``_apply_bank_settings_filter`` 直接回傳空列表。"""
+    async def test_empty_directory(self) -> None:
         engine, factory = await _make_db()
         async with factory() as session:
-            result = await _apply_bank_settings_filter(session, [])
+            result = await _fetch_active_banks(session)
             assert result == []
         await engine.dispose()
 

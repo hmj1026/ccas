@@ -209,16 +209,10 @@ class TestApplyBankSettingsFilter:
     ) -> None:
         from ccas.ingestor.job import _fetch_active_banks
 
-        # Ingestor base query already filters is_active=True, so even if
-        # bank_settings says enabled=true, an inactive config row will not
-        # surface — that's the documented behavior (DB seeds bank_configs).
-        # This test verifies the fallback layer is the only override path.
         db_session.add(_make_config("CTBC", "中國信託", is_active=False))
         db_session.add(BankSettings(code="CTBC", enabled=True))
         await db_session.commit()
 
         result = await _fetch_active_banks(db_session)
 
-        # Inactive bank_configs.is_active=False is filtered upstream by base
-        # SQL query; bank_settings.enabled=true cannot resurrect it.
-        assert all(b.bank_code != "CTBC" for b in result)
+        assert [b.bank_code for b in result] == ["CTBC"]
