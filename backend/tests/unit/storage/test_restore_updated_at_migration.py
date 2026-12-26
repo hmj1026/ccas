@@ -11,18 +11,6 @@ from alembic import command
 
 _BACKEND_ROOT = Path(__file__).resolve().parents[3]
 _OLD_HEAD = "c4f7a2e9d1b3"
-_EXPECTED = {
-    ("bank_login_credentials_updated_at_trigger", "bank_login_credentials"),
-    ("bank_secret_candidates_updated_at_trigger", "bank_secret_candidates"),
-    ("bank_secrets_updated_at_trigger", "bank_secrets"),
-    ("bank_settings_updated_at_trigger", "bank_settings"),
-    ("budgets_updated_at_trigger", "budgets"),
-    ("classification_rules_updated_at_trigger", "classification_rules"),
-    ("merchant_corrections_updated_at_trigger", "merchant_corrections"),
-    ("pipeline_runs_updated_at_trigger", "pipeline_runs"),
-    ("reminder_settings_updated_at_trigger", "reminder_settings"),
-    ("transactions_updated_at_trigger", "transactions"),
-}
 
 
 @pytest.fixture
@@ -50,28 +38,83 @@ def _query(db_path: Path, sql: str) -> list[tuple[object, ...]]:
         engine.dispose()
 
 
-def test_head_has_all_expected_triggers(alembic_scratch: tuple[Config, Path]) -> None:
-    config, db_path = alembic_scratch
-    command.upgrade(config, "head")
-    actual = set(
-        _query(
+def _tables_with_updated_at(db_path: Path) -> set[str]:
+    tables = [
+        str(row[0])
+        for row in _query(
+            db_path,
+            "SELECT name FROM sqlite_master "
+            "WHERE type = 'table' AND name NOT LIKE 'sqlite_%' "
+            "AND name != 'alembic_version'",
+        )
+    ]
+    result: set[str] = set()
+    for table in tables:
+        columns = {
+            str(row[1]) for row in _query(db_path, f'PRAGMA table_info("{table}")')
+        }
+        if "updated_at" in columns:
+            result.add(table)
+    return result
+
+
+def _find_updated_at_trigger_gaps(
+    db_path: Path,
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]], list[str]]:
+    expected = {
+        (f"{table}_updated_at_trigger", table)
+        for table in _tables_with_updated_at(db_path)
+    }
+    actual = {
+        (str(name), str(tbl))
+        for name, tbl in _query(
             db_path, "SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger'"
         )
-    )
-    assert actual == _EXPECTED, (
-        "a migration rebuilt a table without recreating its trigger — "
-        "recreate it in that migration"
-    )
-    # Every one is an updated_at trigger; without this guard clause it would
-    # overwrite a timestamp the ORM set itself.
+    }
     unguarded = [
-        name
+        str(name)
         for name, sql in _query(
             db_path, "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
         )
         if "WHEN NEW.updated_at = OLD.updated_at" not in str(sql)
     ]
+    return sorted(expected - actual), sorted(actual - expected), sorted(unguarded)
+
+
+def test_head_has_all_expected_triggers(alembic_scratch: tuple[Config, Path]) -> None:
+    config, db_path = alembic_scratch
+    command.upgrade(config, "head")
+    assert _tables_with_updated_at(db_path), (
+        "expected at least one table with an updated_at column"
+    )
+    missing, unexpected, unguarded = _find_updated_at_trigger_gaps(db_path)
+    assert not missing and not unexpected, (
+        "every SQLite table with an updated_at column must have a guarded "
+        "<table>_updated_at_trigger at Alembic head (add "
+        "CREATE TRIGGER IF NOT EXISTS <table>_updated_at_trigger ... "
+        "WHEN NEW.updated_at = OLD.updated_at in the migration that adds or "
+        f"rebuilds the table); missing={missing}, unexpected={unexpected}"
+    )
+    # Every one is an updated_at trigger; without this guard clause it would
+    # overwrite a timestamp the ORM set itself.
     assert unguarded == []
+
+
+def test_detects_new_table_with_updated_at_missing_trigger(
+    alembic_scratch: tuple[Config, Path],
+) -> None:
+    """Reproduce past mistake (88dd3e0): new table with updated_at omits trigger."""
+    config, db_path = alembic_scratch
+    command.upgrade(config, "head")
+    _query(
+        db_path,
+        "CREATE TABLE example_new_table ("
+        "id INTEGER PRIMARY KEY, bank_code VARCHAR(32) NOT NULL, "
+        "updated_at DATETIME NOT NULL)",
+    )
+    missing, unexpected, _ = _find_updated_at_trigger_gaps(db_path)
+    assert missing == [("example_new_table_updated_at_trigger", "example_new_table")]
+    assert unexpected == []
 
 
 def test_restored_triggers_refresh_timestamps_and_round_trip(

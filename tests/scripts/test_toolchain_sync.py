@@ -9,6 +9,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 TRACKED = (
     "backend/pyproject.toml",
+    "backend/.python-version",
     "backend/Dockerfile",
     "frontend/package.json",
     "frontend/Dockerfile",
@@ -109,6 +110,24 @@ class ToolchainSyncTests(unittest.TestCase):
         self.assertEqual(len(errors), 2)
         self.assertTrue(any("node-version" in e and "frontend/Dockerfile" in e for e in errors))
         self.assertTrue(any("@types/node" in e and "frontend/Dockerfile" in e for e in errors))
+
+
+    def test_past_mistake_missing_python_version_file_fails(self):
+        # Real past mistake: fresh worktrees ran `uv run` / `uv sync` without
+        # backend/.python-version and picked host Python 3.15, which lacks
+        # onnxruntime==1.32.0 wheels.
+        (self.root / "backend/.python-version").unlink()
+        errors = checker.check(self.root)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("backend/.python-version", errors[0])
+        self.assertIn("missing", errors[0])
+
+    def test_python_version_file_drift_fails(self):
+        (self.root / "backend/.python-version").write_text("3.15\n", encoding="utf-8")
+        errors = checker.check(self.root)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("backend/.python-version", errors[0])
+        self.assertIn("3.14", errors[0])
 
 
 if __name__ == "__main__":
