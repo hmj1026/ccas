@@ -606,7 +606,6 @@ def _extract_transactions_text(
     skip the simple-format fallback on later pages and silently drop rows.
     """
     billing_year, billing_month_num = period.year, period.month
-    items: list[TransactionItem] = []
     scanner = StatementLineScanner(
         pages,
         _CATHAY_UNMATCHED_ROW_POLICY,
@@ -629,11 +628,8 @@ def _extract_transactions_text(
         item = _parse_short_date_text_transaction(
             match, billing_year, billing_month_num
         )
-        if item is not None:
-            scanner.consume(line_ctx.page_index, line_ctx.line_index)
-            items.append(item)
-    unmatched = scanner.unmatched_count()
-    return ExtractedTransactionRows.from_rows(items, unmatched_row_count=unmatched)
+        scanner.add(item, line_ctx)
+    return scanner.finish()
 
 
 def _parse_short_date_text_transaction(

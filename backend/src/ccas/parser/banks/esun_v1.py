@@ -55,6 +55,7 @@ from ccas.parser.transaction_rows import (
 )
 from ccas.parser.unmatched_transaction_rows import (
     StatementLineScanner,
+    StatementSpan,
     UnmatchedRowPolicy,
 )
 
@@ -466,7 +467,6 @@ def _extract_transactions_text(
     """
     latest_date = period.latest_date
     assert latest_date is not None
-    items: list[TransactionItem] = []
     skipped_foreign_counts: dict[str, int] = {}
     scanner = StatementLineScanner(
         pages,
@@ -478,9 +478,7 @@ def _extract_transactions_text(
         page_spans: list[tuple[int, int]] = []
         for match in _RE_ESUN_TXN_LINE.finditer(text):
             item = _parse_esun_real_transaction(match, latest_date)
-            if item is not None:
-                scanner.consume_text_span(page_index, *match.span())
-                items.append(item)
+            if scanner.add(item, StatementSpan(page_index, *match.span())):
                 page_spans.append(match.span())
         # Single-date rows (refunds, payments) — skip text already captured
         # by the two-date pattern to avoid double-counting.
@@ -488,27 +486,19 @@ def _extract_transactions_text(
             if any(s <= match.start() < e for s, e in page_spans):
                 continue
             item = _parse_esun_single_date_transaction(match, latest_date)
-            if item is not None:
-                scanner.consume_text_span(page_index, *match.span())
-                items.append(item)
+            if scanner.add(item, StatementSpan(page_index, *match.span())):
                 page_spans.append(match.span())
         for match in _RE_ESUN_FOREIGN_TXN_LINE.finditer(text):
             if any(s <= match.start() < e for s, e in page_spans):
                 continue
-            scanner.consume_text_span(page_index, *match.span())
+            scanner.skip(StatementSpan(page_index, *match.span()), foreign=True)
             currency = match.group(1)
             skipped_foreign_counts[currency] = (
                 skipped_foreign_counts.get(currency, 0) + 1
             )
     for currency, count in skipped_foreign_counts.items():
         logger.warning("略過外幣 (%s) 交易明細區塊，共 %d 筆", currency, count)
-    foreign_txn_count = sum(skipped_foreign_counts.values())
-    unmatched = scanner.unmatched_count()
-    return ExtractedTransactionRows.from_rows(
-        items,
-        unmatched_row_count=unmatched,
-        skipped_foreign_txn_count=foreign_txn_count,
-    )
+    return scanner.finish()
 
 
 def _parse_esun_real_transaction(
