@@ -38,8 +38,7 @@ HTTP 只聽 loopback，**不是**遠端公開 MCP。Streamable HTTP
 | 依賴 | Python 3.12+、uv；`backend/pyproject.toml` 宣告 `mcp>=2.2.0,<3` |
 | 時間欄位 | Agent DTO 的 datetime 以 UTC RFC3339 `Z` suffix 輸出；既有 SQLite naive value 視為 UTC |
 
-需要了解資料欄位與安全邊界時，先讀 [`current-implementation.md`](CODEMAPS/current-implementation.md)
-與 [`0001-agent-notion-trust-boundary.md`](adr/0001-agent-notion-trust-boundary.md)。
+需要了解安全邊界時，先讀 [`0001-agent-notion-trust-boundary.md`](adr/0001-agent-notion-trust-boundary.md)。
 
 ## 方式 A：人員手動安裝（本機開發）
 

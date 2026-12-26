@@ -1,6 +1,6 @@
 # CCAS 領域上下文
 
-CCAS 管理信用卡帳單從取得、整理到通知的完整生命週期。這份文件只定義領域語言；技術實作、檔案位置與部署方式請參閱 `docs/CODEMAPS/current-implementation.md`。
+CCAS 管理信用卡帳單從取得、整理到通知的完整生命週期。這份文件只定義領域語言；技術實作以原始碼為準，部署方式請參閱 `docs/deployment-guide.md`。
 
 ## 帳單與交易
 

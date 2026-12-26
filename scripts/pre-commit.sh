@@ -21,8 +21,7 @@ if command -v gitleaks >/dev/null 2>&1; then
             --source "$REPO_ROOT" --no-banner; then
         echo "[ERROR] gitleaks found leaked secrets/PII in staged changes." >&2
         echo "Review above findings. If any is a false positive, add it to" >&2
-        echo ".gitleaks.toml allowlist. Bypass only in emergencies via" >&2
-        echo "git commit --no-verify." >&2
+        echo ".gitleaks.toml allowlist." >&2
         exit 1
     fi
 else

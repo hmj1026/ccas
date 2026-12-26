@@ -5,7 +5,7 @@
 開始貢獻前請先閱讀：
 
 - [開發者指南](developer-guide.md) — 環境設定、架構總覽、測試流程
-- [AGENTS.md](../AGENTS.md) — 專案 SSOT：技術棧、指令、OpenSpec 工作流（`CLAUDE.md` 為指向它的 symlink）
+- [AGENTS.md](../AGENTS.md) — Agent 指示的唯一來源（`CLAUDE.md` 為指向它的 symlink）
 
 ## 分支策略
 
@@ -25,8 +25,10 @@
 ```
 <type>: <description>
 
-<optional body>
+<body：說明為什麼需要這個變更>
 ```
+
+Pre-push hook 會拒絕標題格式不符或沒有 body 的新 commit、非 kebab-case 的新分支，以及從 `master` 起始的分支。
 
 | Type | 用途 |
 |------|------|
