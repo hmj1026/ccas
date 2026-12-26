@@ -200,6 +200,8 @@ class TestRunPipelineSyncExecution:
         with _patched_pipeline_env(result=summary) as env:
             result = run_pipeline_sync(None)
 
+        env.run_pipeline.assert_awaited_once()
+        assert env.run_pipeline.await_args.kwargs["progress_reporter"] is None
         env.running.assert_not_awaited()
         env.succeeded.assert_not_awaited()
         env.failed.assert_not_awaited()

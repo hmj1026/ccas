@@ -11,7 +11,7 @@ import sys
 
 from ccas.bot.job import run_notify_job
 from ccas.log import configure_logging
-from ccas.pipeline.lifecycle import RunLifecycle, run_tracked_pipeline
+from ccas.pipeline.lifecycle import TrackedPipelineResult, run_tracked_pipeline
 from ccas.pipeline.options import PipelineOptions
 from ccas.pipeline.orchestrator import STAGE_ORDER, run_pipeline
 from ccas.pipeline.summary import PipelineSummary
@@ -97,17 +97,16 @@ def _parse_args(argv: list[str] | None = None) -> PipelineOptions:
     )
 
 
-async def _main(options: PipelineOptions) -> PipelineSummary:
+async def _main(options: PipelineOptions) -> TrackedPipelineResult:
     session_factory = get_session_factory()
     try:
-        tracked = await run_tracked_pipeline(
+        return await run_tracked_pipeline(
             session_factory,
             options,
             triggered_by="cli",
             notify_job=run_notify_job,
             pipeline_runner=run_pipeline,
         )
-        return tracked.summary
     finally:
         await get_engine().dispose()
 
@@ -116,10 +115,9 @@ def main() -> None:
     """CLI 入口：同步執行 pipeline 並輸出 JSON 摘要。"""
     configure_logging()
     options = _parse_args()
-    summary = asyncio.run(_main(options))
-    print(json.dumps(_summary_to_dict(summary), ensure_ascii=False, indent=2))
-    # Non-zero exit if the run's lifecycle classification is FAILED
-    if RunLifecycle.classify(summary).status == PipelineRunStatus.FAILED:
+    tracked = asyncio.run(_main(options))
+    print(json.dumps(_summary_to_dict(tracked.summary), ensure_ascii=False, indent=2))
+    if tracked.lifecycle.status == PipelineRunStatus.FAILED:
         sys.exit(1)
 
 

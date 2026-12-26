@@ -8,14 +8,14 @@ import logging
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 import ccas.pipeline.__main__ as pipeline_main
-from ccas.pipeline.lifecycle import DbLifecycleStore
+from ccas.pipeline.lifecycle import DbLifecycleStore, RunLifecycle
 from ccas.pipeline.options import PipelineOptions
 from ccas.pipeline.progress import DbProgressReporter
 from ccas.pipeline.summary import FailedItem, PipelineSummary, StageSummary
@@ -158,9 +158,9 @@ class TestCliPipelineRunTracking:
 
         monkeypatch.setattr(pipeline_main, "run_pipeline", fake_run_pipeline)
 
-        summary = asyncio.run(pipeline_main._main(options))
+        tracked = asyncio.run(pipeline_main._main(options))
 
-        assert summary.total_seconds == 0.12
+        assert tracked.summary.total_seconds == 0.12
         assert observed["status_during_run"] == PipelineRunStatus.RUNNING
         assert observed["started_at_during_run"] is not None
         assert observed["completed_at_during_run"] is None
@@ -169,6 +169,8 @@ class TestCliPipelineRunTracking:
         cli_runs = [run for run in runs if run.triggered_by == "cli"]
         assert len(cli_runs) == 1
         cli_run = cli_runs[0]
+        assert tracked.run_id == cli_run.id
+        assert tracked.lifecycle.status == cli_run.status
         assert cli_run.job_id == cli_run.id
         assert cli_run.status == PipelineRunStatus.SUCCEEDED
         assert cli_run.terminal_reason == PipelineRunTerminalReason.SUCCEEDED
@@ -233,9 +235,15 @@ class TestCliPipelineRunTracking:
         monkeypatch.setattr(pipeline_main, "run_pipeline", fake_run_pipeline)
         monkeypatch.setattr(sys, "argv", ["python -m ccas.pipeline", "--bank", "CTBC"])
 
-        with pytest.raises(SystemExit) as exc_info:
+        with (
+            patch.object(
+                RunLifecycle, "classify", wraps=RunLifecycle.classify
+            ) as classify,
+            pytest.raises(SystemExit) as exc_info,
+        ):
             pipeline_main.main()
 
+        classify.assert_called_once()
         assert exc_info.value.code == 1
         payload = json.loads(capsys.readouterr().out)
         assert payload["stages"][0]["stage"] == "parse"

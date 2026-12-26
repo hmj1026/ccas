@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Protocol
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,12 +12,11 @@ from ccas.ingestor.gmail_connection import GmailStatusService
 from ccas.pipeline.lifecycle import (
     AsyncSessionFactory,
     RunLifecycle,
+    TrackedPipelineRunner,
     run_tracked_pipeline,
 )
 from ccas.pipeline.options import PipelineOptions
 from ccas.pipeline.orchestrator import STAGE_ORDER, NotifyJob, run_pipeline
-from ccas.pipeline.progress import ProgressReporter
-from ccas.pipeline.summary import PipelineSummary
 from ccas.services.pipeline import (
     _derive_pipeline_error_message,
     _sanitize_stage_errors,
@@ -42,19 +40,6 @@ from ccas.storage.paths import normalize_bank_code
 
 _BANK_CODE_MAX_LENGTH = 32
 _PIPELINE_TRIGGER_LOCK = asyncio.Lock()
-
-
-class PipelineRunner(Protocol):
-    """Callable shape matching ``ccas.pipeline.orchestrator.run_pipeline``."""
-
-    async def __call__(
-        self,
-        session: AsyncSession,
-        options: PipelineOptions | None = None,
-        progress_reporter: ProgressReporter | None = None,
-        *,
-        notify_job: NotifyJob,
-    ) -> PipelineSummary: ...
 
 
 async def get_gmail_auth_status(
@@ -107,7 +92,7 @@ async def trigger_bank_pipeline(
     year: int | None = None,
     month: int | None = None,
     confirm: bool = False,
-    pipeline_runner: PipelineRunner | None = None,
+    pipeline_runner: TrackedPipelineRunner | None = None,
     notify_job: NotifyJob | None = None,
 ) -> ServiceProjection[TriggerBankPipelineResult]:
     """Run one single-bank pipeline synchronously and record it in ``pipeline_runs``.
@@ -137,9 +122,6 @@ async def trigger_bank_pipeline(
     except ValueError as exc:
         raise AgentQueryError(QueryErrorKind.INVALID_ARGUMENT) from exc
 
-    runner: PipelineRunner = (
-        pipeline_runner if pipeline_runner is not None else run_pipeline
-    )
     if notify_job is None:
         from ccas.bot.job import run_notify_job
 
@@ -166,7 +148,9 @@ async def trigger_bank_pipeline(
         options,
         triggered_by="mcp",
         notify_job=resolved_notify_job,
-        pipeline_runner=runner,
+        pipeline_runner=pipeline_runner
+        if pipeline_runner is not None
+        else run_pipeline,
         before_start=_before_start,
         start_lock=_PIPELINE_TRIGGER_LOCK,
     )

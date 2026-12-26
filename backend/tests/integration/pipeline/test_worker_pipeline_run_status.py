@@ -9,9 +9,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from rq.job import Job
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from ccas.pipeline.lifecycle import DbLifecycleStore
 from ccas.pipeline.summary import PipelineSummary, StageSummary
 from ccas.pipeline.worker import (
     mark_manual_review,
@@ -173,26 +173,30 @@ class TestRunPipelineSyncFailurePath:
 
         assert run.terminal_reason is None
 
+    @pytest.mark.parametrize(
+        "exc", [RuntimeError("pipeline exploded"), asyncio.CancelledError("cancelled")]
+    )
     def test_marks_run_failed_when_run_pipeline_raises(
         self,
         worker_db,
         monkeypatch: pytest.MonkeyPatch,
+        exc: BaseException,
     ):
         """run_pipeline 拋例外時 PipelineRun 必須是 FAILED 而非 RUNNING。"""
         asyncio.run(_insert_run(worker_db))
 
         async def boom(session, options, progress_reporter=None, *, notify_job):
-            raise RuntimeError("pipeline exploded")
+            raise exc
 
         monkeypatch.setattr("ccas.pipeline.orchestrator.run_pipeline", boom)
 
-        with pytest.raises(RuntimeError, match="pipeline exploded"):
+        with pytest.raises(type(exc)) as caught:
             run_pipeline_sync({}, run_id="run-1")
 
+        assert caught.value is exc
         run = asyncio.run(_get_run(worker_db))
         assert run.status == PipelineRunStatus.FAILED
-        assert run.error_message is not None
-        assert "RuntimeError" in run.error_message
+        assert run.error_message == f"{type(exc).__name__}: {exc}"
         assert (
             run.terminal_reason
             == storage_models.PipelineRunTerminalReason.WORKER_EXCEPTION
@@ -201,6 +205,7 @@ class TestRunPipelineSyncFailurePath:
     def test_retry_start_clears_previous_terminal_outcome(
         self,
         worker_db,
+        monkeypatch: pytest.MonkeyPatch,
     ):
         asyncio.run(
             _insert_run(
@@ -213,13 +218,22 @@ class TestRunPipelineSyncFailurePath:
             )
         )
 
-        asyncio.run(DbLifecycleStore(worker_db).persist_progress("retry-run"))
+        async def retry(session, options, progress_reporter=None, *, notify_job):
+            run = (await session.scalars(select(PipelineRun))).one()
+            assert run.id == "retry-run"
+            assert run.job_id == "job-1"
+            assert run.status == PipelineRunStatus.RUNNING
+            assert run.terminal_reason is None
+            assert run.error_message is None
+            assert run.completed_at is None
+            return PipelineSummary(stages=(), total_seconds=0.1)
+
+        monkeypatch.setattr("ccas.pipeline.orchestrator.run_pipeline", retry)
+        run_pipeline_sync({}, run_id="retry-run")
 
         run = asyncio.run(_get_run(worker_db, "retry-run"))
-        assert run.status == PipelineRunStatus.RUNNING
-        assert run.terminal_reason is None
-        assert run.error_message is None
-        assert run.completed_at is None
+        assert run.status == PipelineRunStatus.SUCCEEDED
+        assert run.terminal_reason == storage_models.PipelineRunTerminalReason.SUCCEEDED
 
     def test_marks_run_failed_when_classify_batch_commit_fails(
         self,
