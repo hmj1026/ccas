@@ -35,6 +35,13 @@ from pathlib import Path
 with Path(os.environ["CHECK_DOCS_LOG"]).open("a") as log:
     log.write("documentation checks started\n")
 PY
+# Its rules have their own test (test_check_pushed_commits.py).
+cat > scripts/check_pushed_commits.py <<'PY'
+import os
+import sys
+
+sys.exit(int(os.environ.get("COMMIT_CHECK_EXIT", "0")))
+PY
 for script in check-env-sync.sh check-csp-sync.sh sync-docker-image-assets.sh; do
     printf '#!/usr/bin/env bash\nexit 0\n' > "scripts/$script"
     chmod +x "scripts/$script"
@@ -150,6 +157,11 @@ mv "$TMP/backend-venv" backend/.venv
 expect_missing_dependency 'missing frontend dependencies' 0 1 \
     "refs/heads/master $LOCAL refs/heads/master $PUSHED"
 expect_frontend_disabled_without_dependencies
+
+if COMMIT_CHECK_EXIT=1 run_hook "refs/heads/master $LOCAL refs/heads/master $PUSHED"; then
+    echo 'FAIL: a rejected branch or commit message must stop the push' >&2
+    cat "$TMP/output" >&2; exit 1
+fi
 
 expect_suite_call() {
     local label="$1" expected="$2"; shift 2

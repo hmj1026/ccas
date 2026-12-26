@@ -81,6 +81,9 @@ if [ "$MISSING_DEPENDENCIES" = "1" ]; then
     exit 1
 fi
 
+echo "=== Branch & Commit Message Checks ==="
+python3 "$REPO_ROOT/scripts/check_pushed_commits.py" "$PUSHED_REFS"
+
 echo "=== Documentation & Workflow Tool Checks ==="
 python3 "$REPO_ROOT/scripts/check_docs.py" --root "$REPO_ROOT"
 python3 "$REPO_ROOT/tests/scripts/run_python_tests.py" standalone
