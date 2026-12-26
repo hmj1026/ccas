@@ -21,6 +21,11 @@ from pydantic import (
 )
 
 from ccas.services.query_errors import AgentQueryError, QueryErrorKind
+from ccas.shared.schema_literals import (
+    BudgetScopeLiteral,
+    PipelineRunStatusLiteral,
+    PipelineStageLiteral,
+)
 from ccas.shared.validation import NormalizedBankCode
 
 
@@ -206,7 +211,7 @@ class BudgetStatus(AgentModel):
     model_config = ConfigDict(extra="forbid")
 
     id: int
-    scope: Literal["monthly_total", "monthly_category", "monthly_bank"]
+    scope: BudgetScopeLiteral
     scope_ref: str | None
     amount: Money
     alert_threshold_percent: int = Field(ge=1, le=100)
@@ -237,7 +242,7 @@ class PipelineStatus(AgentModel):
 
     id: str
     job_id: str
-    status: Literal["queued", "running", "succeeded", "failed", "cancelled"]
+    status: PipelineRunStatusLiteral
     triggered_by: str
     params: dict[str, Any]
     current_stage: str | None
@@ -362,14 +367,14 @@ class BudgetStatusInput(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    scope: Literal["monthly_total", "monthly_category", "monthly_bank"] | None = None
+    scope: BudgetScopeLiteral | None = None
     include_current_period: bool = False
     month: BillingMonth | None = None
 
 
 # --- Opt-in Operational Tool DTOs ---
 
-PipelineStageName = Literal["ingest", "decrypt", "parse", "classify", "notify"]
+PipelineStageName = PipelineStageLiteral
 
 
 class GmailAuthStatus(AgentModel):
@@ -420,7 +425,7 @@ class TriggerBankPipelineOutcome(AgentModel):
 
     run_id: str
     bank_code: str
-    status: Literal["queued", "running", "succeeded", "failed", "cancelled"]
+    status: PipelineRunStatusLiteral
     terminal_reason: str | None
     total_seconds: float = Field(ge=0)
     stages: list[TriggerBankPipelineStage]
