@@ -364,3 +364,96 @@ class BudgetStatusInput(BaseModel):
     scope: Literal["monthly_total", "monthly_category", "monthly_bank"] | None = None
     include_current_period: bool = False
     month: BillingMonth | None = None
+
+
+# --- Opt-in Operational Tool DTOs ---
+
+PipelineStageName = Literal["ingest", "decrypt", "parse", "classify", "notify"]
+BANK_CODE_PATTERN = re.compile(r"^[A-Z0-9_-]{1,32}$")
+
+
+class GmailAuthStatus(AgentModel):
+    """Safe, non-secret Gmail OAuth connection and validity status."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    connected: bool
+    credential_valid: bool
+    email: str | None = None
+    granted_scopes: list[str] = Field(default_factory=list)
+    last_auth_error: str | None = None
+    last_auth_error_at: datetime | None = None
+
+
+class GmailAuthStatusResult(AgentModel):
+    """Envelope for gmail_auth_status tool result."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    data: GmailAuthStatus
+
+
+class GmailAuthStatusInput(BaseModel):
+    """Input parameters for gmail_auth_status."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    verify: bool = False
+
+
+class TriggerBankPipelineStage(AgentModel):
+    """Sanitized per-stage summary for a triggered bank pipeline run."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    stage: str
+    ok: int = Field(ge=0)
+    fail: int = Field(ge=0)
+    counts: dict[str, Annotated[int, Field(ge=0)]]
+    errors: list[str]
+
+
+class TriggerBankPipelineOutcome(AgentModel):
+    """Safe structured result of a synchronous single-bank pipeline run."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    bank_code: str
+    status: Literal["queued", "running", "succeeded", "failed", "cancelled"]
+    terminal_reason: str | None
+    total_seconds: float = Field(ge=0)
+    stages: list[TriggerBankPipelineStage]
+    error_message: str | None
+
+
+class TriggerBankPipelineResult(AgentModel):
+    """Envelope for trigger_bank_pipeline tool result."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    data: TriggerBankPipelineOutcome
+
+
+class TriggerBankPipelineInput(BaseModel):
+    """Input parameters for trigger_bank_pipeline (single bank, confirm required)."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    bank_code: str
+    from_stage: PipelineStageName | None = None
+    to_stage: PipelineStageName | None = None
+    force: bool = False
+    year: int | None = Field(default=None, ge=2000, le=2099)
+    month: int | None = Field(default=None, ge=1, le=12)
+    confirm: bool = False
+
+    @field_validator("bank_code", mode="after")
+    @classmethod
+    def _normalize_bank_code(cls, value: str) -> str:
+        normalized = value.strip().upper()
+        if not BANK_CODE_PATTERN.fullmatch(normalized):
+            raise ValueError(
+                "bank_code must match ^[A-Z0-9_-]{1,32}$ for a single bank"
+            )
+        return normalized

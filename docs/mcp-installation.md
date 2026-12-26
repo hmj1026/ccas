@@ -1,16 +1,17 @@
 # CCAS MCP 安裝與使用
 
 本文件是 CCAS MCP 的安裝 SSOT。CCAS 提供兩個本機 adapter，共用
-`create_server()` 與同一組唯讀能力（六個 tool，加上 resources／prompts／completions）：
+`create_server()` 與同一組預設唯讀能力（六個 tool，加上 resources／prompts／completions）：
 
 1. **loopback Streamable HTTP**（Grok／Cursor 家族 host 首選）：常駐行程聽
    `http://127.0.0.1:8001/mcp`。
 2. **stdio**（仍由 host spawn 子行程的 client 後援）：`ccas-mcp`／
    `python -m ccas.mcp`。
 
-兩者只讀取 CCAS 的安全資料投影，不開放寫入工具，也不回傳密碼、OAuth token、
-完整卡號或其他 secrets。除了 tools 之外，也提供唯讀的 resources、prompts 與
-argument completions（見下方契約表）。
+兩者預設只讀取 CCAS 的安全資料投影，不開放寫入工具，也不回傳密碼、OAuth token、
+完整卡號或其他 secrets。若需啟用受控的 Gmail 授權查詢與單銀行 pipeline 觸發工具，
+須明確設定 `MCP_ENABLE_OPERATIONS=true`（預設 `false`，詳見下方「選用維運工具」）。
+除了 tools 之外，也提供唯讀的 resources、prompts 與 argument completions（見下方契約表）。
 
 HTTP 只聽 loopback，**不是**遠端公開 MCP。Streamable HTTP
 的 GET 可能用 SSE framing 推事件，那是現行 spec 的一部分，**不是**已 deprecated
@@ -30,15 +31,37 @@ HTTP 只聽 loopback，**不是**遠端公開 MCP。Streamable HTTP
 | 常駐 | supervisord capability `mcp-http`（比照 `api`）。systemd／launchd **不支援** |
 | Release metadata | 與 `backend/src/ccas/__init__.py` 的 package metadata 同步；目前為 v0.19.0 |
 | Transport | stdio（stdout 僅 MCP JSON）或官方 SDK Streamable HTTP；禁止 deprecated HTTP+SSE |
-| Tools | `list_bills`、`get_bill`、`query_transactions`、`get_payment_due`、`budget_status`、`pipeline_status` |
+| Tools | 預設 6 個唯讀工具：`list_bills`、`get_bill`、`query_transactions`、`get_payment_due`、`budget_status`、`pipeline_status`；設 `MCP_ENABLE_OPERATIONS=true` 才額外暴露 `gmail_auth_status` 與 `trigger_bank_pipeline` |
 | Resources | `ccas://pipeline/status`、`ccas://payment-due`；template `ccas://bill/{bill_id}`（皆為 `application/json`） |
 | Prompts | `reconcile_with_notion`、`monthly_budget_review`（參數 `month`，內文帶 ADR-0001 邊界） |
 | Completions | 只補全 prompt 的 `month` 與 template 的 `bill_id`；MCP 的 `completion/complete` 不接受 tool reference，故 tool 參數無法補全 |
-| 寫入 | 未提供；`AGENT_WRITE_ENABLED` 不會把目前 server 變成寫入介面 |
+| 寫入 / 維運 | `AGENT_WRITE_ENABLED` 仍不會開放寫入工具。維運工具改由獨立的 `MCP_ENABLE_OPERATIONS` 控制（預設 `false`）：關閉時僅暴露 6 個唯讀工具，呼叫未啟用工具回傳 JSON-RPC `-32601`（`Tool not found`）且零副作用 |
 | 依賴 | Python 3.14+、uv；`backend/pyproject.toml` 宣告 `mcp>=2.2.0,<3` |
 | 時間欄位 | Agent DTO 的 datetime 以 UTC RFC3339 `Z` suffix 輸出；既有 SQLite naive value 視為 UTC |
 
 需要了解安全邊界時，先讀 [`0001-agent-notion-trust-boundary.md`](adr/0001-agent-notion-trust-boundary.md)。
+
+## 選用維運工具（`MCP_ENABLE_OPERATIONS`）
+
+預設維持 `MCP_ENABLE_OPERATIONS=false`，MCP server 只暴露 6 個唯讀查詢工具；
+`AGENT_WRITE_ENABLED` 語意不變，仍不會開放任何寫入工具。
+
+僅在本機明確設定 `MCP_ENABLE_OPERATIONS=true` 時，`tools/list` 才會額外暴露兩個受控工具：
+
+1. **`gmail_auth_status`**（`readOnlyHint=true`、`destructiveHint=false`、`idempotentHint=true`）
+   - 參數：`verify: bool = false`（預設只讀本機加密 token 與 auth status sidecar，不連 Google；設為 `true` 時才透過 `GmailConnectionService.verify_status()` 主動驗證 refresh token）。
+   - 回傳：`data` 包含 `connected`、`credential_valid`、`email`、`granted_scopes`、`last_auth_error`、`last_auth_error_at`（UTC RFC3339 `Z`）。
+   - 安全邊界：永不回傳 access token、refresh token、`client_secret` 或原始 Google 錯誤內容。
+
+2. **`trigger_bank_pipeline`**（`readOnlyHint=false`、`destructiveHint=false`、`idempotentHint=false`）
+   - 參數：
+     - `bank_code`（必填）：單一銀行代碼，自動去除前後空白並轉大寫，須符合 `^[A-Z0-9_-]{1,32}$`（不允許全銀行批次執行）。
+     - `from_stage` / `to_stage`（選填）：`ingest`、`decrypt`、`parse`、`classify`、`notify`，順序不可反轉。
+     - `force`（選填，預設 `false`）、`year`（`2000..2099`）、`month`（`1..12`）。
+     - `confirm`（預設 `false`）：**必須明確傳入 `confirm=true`**，否則回傳 `invalid_argument` 並拒絕執行、不寫入 `pipeline_runs`。
+   - 行為：與 CLI (`python -m ccas.pipeline`) 共用相同的 `DbLifecycleStore`、`DbProgressReporter` 與 `RunLifecycle.classify` 生命週期，同步執行並寫入 `PipelineRun(triggered_by="mcp")`，回傳遮罩後的 `data`（`run_id`、`bank_code`、`status`、`terminal_reason`、`total_seconds`、`stages`、`error_message`）。
+
+HTTP adapter（`ccas-mcp-http`）維持 loopback-only 且預設唯讀；僅在明確設定 `MCP_ENABLE_OPERATIONS=true` 時才會在本機 loopback 暴露這兩個工具。依 [`ADR-0002`](adr/0002-remote-mcp-exposure.md) 決策 4，遠端暴露不得預設開啟維運工具或放寬 secrets 邊界。
 
 ## 方式 A：人員手動安裝（本機開發）
 

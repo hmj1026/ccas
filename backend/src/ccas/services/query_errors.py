@@ -41,6 +41,15 @@ class QueryErrorKind(Enum):
     NO_PIPELINE_RUNS = ("resource_not_found", "No pipeline runs found.")
     # invalid_argument
     INVALID_ARGUMENT = ("invalid_argument", "Invalid argument provided.")
+    PIPELINE_CONFIRMATION_REQUIRED = (
+        "invalid_argument",
+        "Explicit caller confirmation (confirm=true) is required "
+        "to trigger a bank pipeline.",
+    )
+    INVALID_STAGE_RANGE = (
+        "invalid_argument",
+        "Invalid pipeline stage range: from_stage must not follow to_stage.",
+    )
     # needs_human: malformed stored data
     MALFORMED_BILLING_MONTH = (
         "needs_human",

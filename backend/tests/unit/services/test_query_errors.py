@@ -30,6 +30,15 @@ PINNED: dict[QueryErrorKind, tuple[str, str]] = {
         "invalid_argument",
         "Invalid argument provided.",
     ),
+    K.PIPELINE_CONFIRMATION_REQUIRED: (
+        "invalid_argument",
+        "Explicit caller confirmation (confirm=true) is required "
+        "to trigger a bank pipeline.",
+    ),
+    K.INVALID_STAGE_RANGE: (
+        "invalid_argument",
+        "Invalid pipeline stage range: from_stage must not follow to_stage.",
+    ),
     K.MALFORMED_BILLING_MONTH: (
         "needs_human",
         "Database contains malformed billing month; human review required.",
