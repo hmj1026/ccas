@@ -70,6 +70,11 @@ class PlanTests(unittest.TestCase):
         self.commit()
         self.assertTrue(self.plan()["docs_only"])
 
+    def test_changelog_alone_uses_light_lane(self):
+        (self.root / "CHANGELOG.md").write_text("# Changelog\n")
+        self.commit()
+        self.assertTrue(self.plan()["docs_only"])
+
     def test_code_config_unknown_and_symlink_fail_closed(self):
         for filename in ["app.py", ".github/workflows/ci.yaml", "unknown.md"]:
             with self.subTest(filename=filename):

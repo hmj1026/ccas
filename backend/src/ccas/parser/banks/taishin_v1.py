@@ -470,7 +470,7 @@ def _parse_taishin_real_transaction(
             merchant_text or ""
         ).strip() or UNREADABLE_MERCHANT_PLACEHOLDER
         amount = int(match.group(4).replace(",", ""))
-    except (ValueError, IndexError):
+    except ValueError, IndexError:
         logger.warning(
             "跳過無法解析的台新交易列 (page=%d, line=%d)",
             page_index,

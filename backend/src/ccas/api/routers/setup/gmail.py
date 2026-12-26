@@ -107,7 +107,7 @@ class _HttpxGoogleOAuth:
             return None
         try:
             email = resp.json().get("emailAddress")
-        except (ValueError, UnicodeDecodeError):
+        except ValueError, UnicodeDecodeError:
             # Malformed/odd-encoding body — advisory only, never block the callback.
             logger.warning("Gmail getProfile returned non-JSON body")
             return None

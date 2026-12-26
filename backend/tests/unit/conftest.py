@@ -14,7 +14,7 @@ from ccas.storage.models import Base
 
 
 @pytest.fixture(autouse=True)
-def _settings_env(monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, None]:
+def _settings_env(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     """Provide required Settings env vars for all unit tests.
 
     Prevents ValidationError when Settings fields telegram_bot_token,

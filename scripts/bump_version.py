@@ -2,7 +2,8 @@
 """Rewrite every release version pin to X.Y.Z, then refresh the backend venv.
 
 The pin list lives in ``release_tag.PINS`` (the same list CI verifies before
-tagging). Writing the ``docs/upgrade-guide.md`` release section stays manual.
+tagging). Writing the ``CHANGELOG.md`` and ``docs/upgrade-guide.md`` release
+sections stays manual.
 The ccas package's version is dynamic (hatch reads ``__init__.py``), so the
 editable install's metadata goes stale after a bump; ``uv sync
 --reinstall-package ccas`` refreshes it unless ``--no-sync`` is given.
@@ -58,7 +59,7 @@ def main(argv=None):
         subprocess.run(["uv", "sync", "-q", "--reinstall-package", "ccas"],
                        cwd=args.root / "backend", check=True)
     print(f"bump_version: pins set to {version}; add the v{version} section to "
-          "docs/upgrade-guide.md", file=sys.stderr)
+          "CHANGELOG.md and docs/upgrade-guide.md", file=sys.stderr)
     return 0
 
 

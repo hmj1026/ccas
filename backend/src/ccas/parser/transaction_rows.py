@@ -150,7 +150,7 @@ def parse_table_row(
                 posting_date=posting_date,
                 card_last4=card_last4,
             )
-    except (ValueError, IndexError):
+    except ValueError, IndexError:
         logger.warning(layout.table_unparseable_warning, row)
         return None
 
@@ -203,7 +203,7 @@ def parse_text_transaction(
             amount=amount,
             posting_date=posting_date,
         )
-    except (ValueError, IndexError):
+    except ValueError, IndexError:
         logger.warning(layout.text_unparseable_warning, match.group(0))
         return None
 
@@ -225,7 +225,7 @@ def parse_simple_text_transaction(
         if layout.refund_predicate(match.group(0), merchant, amount):
             amount = -abs(amount)
         return TransactionItem(trans_date=trans_date, merchant=merchant, amount=amount)
-    except (ValueError, IndexError):
+    except ValueError, IndexError:
         logger.warning(layout.text_unparseable_warning, match.group(0))
         return None
 

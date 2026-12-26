@@ -20,7 +20,7 @@ _REVISION = "c7e2a9d4b6f1"
 @pytest.fixture
 def alembic_scratch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> Generator[tuple[Config, Path], None, None]:
+) -> Generator[tuple[Config, Path]]:
     db_path = tmp_path / "reminder-banners.sqlite3"
     monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{db_path}")
     from ccas.config import get_settings

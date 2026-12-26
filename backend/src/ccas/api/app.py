@@ -178,7 +178,7 @@ def create_app() -> FastAPI:
         db_ok = True
         try:
             await session.execute(text("SELECT 1"))
-        except (SQLAlchemyError, OSError):
+        except SQLAlchemyError, OSError:
             logger.exception("Readiness probe: database check failed")
             db_ok = False
 
@@ -188,7 +188,7 @@ def create_app() -> FastAPI:
             # redis-py types ping() as ResponseT (Awaitable | raw) — narrow it
             # for the async client.
             await cast("Awaitable[object]", redis_client.ping())
-        except (RedisError, OSError):
+        except RedisError, OSError:
             logger.exception("Readiness probe: redis check failed")
             redis_ok = False
         finally:

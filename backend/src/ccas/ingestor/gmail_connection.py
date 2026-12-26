@@ -172,7 +172,7 @@ class GmailConnectionService:
             return read_token_payload(self._token_path, self._manager)
         except FileNotFoundError:
             return None
-        except (json.JSONDecodeError, MasterKeyMismatchError):
+        except json.JSONDecodeError, MasterKeyMismatchError:
             logger.warning("Gmail token.json unreadable; reporting disconnected")
             return None
 
@@ -318,7 +318,7 @@ class GmailConnectionService:
 
         try:
             self._save(self._token_path, token_record)
-        except (MasterKeyMismatchError, OSError):
+        except MasterKeyMismatchError, OSError:
             logger.error("寫入 Gmail token 檔失敗", exc_info=True)
             return CallbackOutcome(kind=CallbackKind.EXCHANGE_FAILED)
 

@@ -25,7 +25,7 @@ os.environ.setdefault("API_TOKEN", "test-token")
 
 
 @pytest.fixture
-async def db_session() -> AsyncGenerator[AsyncSession, None]:
+async def db_session() -> AsyncGenerator[AsyncSession]:
     """提供 in-memory SQLite 的 AsyncSession，測試後清除所有資料表。"""
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as conn:

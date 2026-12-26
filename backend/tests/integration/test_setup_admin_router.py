@@ -23,7 +23,7 @@ from tests.integration.conftest import auth_headers
 @pytest.fixture
 async def admin_env(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> AsyncGenerator[Path, None]:
+) -> AsyncGenerator[Path]:
     """Isolated api-token / api-token-version files per test.
 
     Pre-seeds both files with a known token + version=1 so a fresh integration

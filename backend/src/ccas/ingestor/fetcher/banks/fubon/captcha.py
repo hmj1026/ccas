@@ -150,7 +150,7 @@ def _classify(ocr: ddddocr.DdddOcr, image_bytes: bytes) -> CaptchaResult | None:
     text = str(raw_text)
     try:
         confidence = float(raw_conf)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         logger.debug("fubon_captcha_invalid_conf: %r", raw_conf)
         return None
 

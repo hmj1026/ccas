@@ -20,7 +20,7 @@ _REVISION = "d4e7f2a1b9c3"
 @pytest.fixture
 def alembic_scratch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> Generator[tuple[Config, Path], None, None]:
+) -> Generator[tuple[Config, Path]]:
     db_path = tmp_path / "bill-parse-metadata.sqlite3"
     monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{db_path}")
     from ccas.config import get_settings

@@ -594,7 +594,7 @@ class ClassificationRuleCreateRequest(BaseModel):
     enabled: bool = Field(default=True)
 
     @model_validator(mode="after")
-    def _validate_no_redos(self) -> "ClassificationRuleCreateRequest":
+    def _validate_no_redos(self) -> ClassificationRuleCreateRequest:
         _reject_redos_regex(self.pattern, self.pattern_type)
         return self
 
@@ -611,7 +611,7 @@ class ClassificationRuleUpdateRequest(BaseModel):
     enabled: bool | None = None
 
     @model_validator(mode="after")
-    def _validate_no_redos(self) -> "ClassificationRuleUpdateRequest":
+    def _validate_no_redos(self) -> ClassificationRuleUpdateRequest:
         # 部分更新只帶 pattern 而省略 pattern_type 時，schema 層無從得知 DB 既有
         # 型別；保守起見視為 regex 套用啟發式（對 keyword 規則略為過嚴，但
         # ReDoS 風險 > 誤拒成本，且 load 期 burn-in 為最終防線）。
@@ -628,7 +628,7 @@ class ClassificationRuleTestRequest(BaseModel):
     sample_text: str = Field(max_length=_MAX_SAMPLE_TEXT_LENGTH)
 
     @model_validator(mode="after")
-    def _validate_no_redos(self) -> "ClassificationRuleTestRequest":
+    def _validate_no_redos(self) -> ClassificationRuleTestRequest:
         _reject_redos_regex(self.pattern, self.pattern_type)
         return self
 

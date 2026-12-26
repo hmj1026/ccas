@@ -414,7 +414,7 @@ def _parse_ubot_real_transaction(
         posting_date = parse_mmdd_loose(match.group(2), billing_year, billing_month_num)
         merchant = match.group(3).strip()
         amount = int(match.group(4).replace(",", ""))
-    except (ValueError, IndexError):
+    except ValueError, IndexError:
         logger.warning("Skipping unparseable UBOT transaction line: %s", match.group(0))
         return None
 

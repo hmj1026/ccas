@@ -38,7 +38,7 @@ Pipeline 各階段以狀態機推進：`staged → decrypted → parsed`，遇�
 
 | 層級 | 技術 |
 |---|---|
-| **後端** | Python 3.12、FastAPI、SQLAlchemy (async) + aiosqlite、Alembic、RQ + Redis、APScheduler |
+| **後端** | Python 3.14、FastAPI、SQLAlchemy (async) + aiosqlite、Alembic、RQ + Redis、APScheduler |
 | **前端** | React、Vite、TypeScript、Tailwind CSS、TanStack Query、React Router、Recharts（版本以 `frontend/package.json` 為準） |
 | **PDF / OCR** | pdfplumber、pikepdf、tabula-py、pytesseract、ddddocr（富邦 captcha） |
 | **測試** | pytest（asyncio_mode=auto、cov ≥ 80%）、Vitest、Playwright |
@@ -77,7 +77,7 @@ Agent／MCP 整合安裝（含人工與委託 AI 方式）：[`docs/mcp-installa
 
 ## 本地開發
 
-不使用 Docker —— 需要 Python 3.12+、Node.js 22+、`uv`、`pnpm`。
+不使用 Docker —— 需要 Python 3.14+、Node.js 22+、`uv`、`pnpm`。
 
 ```bash
 cp .env.example .env
@@ -129,6 +129,7 @@ ccas/
 | Gmail OAuth 設定 | [`docs/gmail-setup.md`](docs/gmail-setup.md) |
 | 銀行代碼對照 | [`docs/bank-codes.md`](docs/bank-codes.md) |
 | 貢獻指南 | [`docs/CONTRIBUTING.md`](docs/CONTRIBUTING.md) |
+| 變更紀錄 | [`CHANGELOG.md`](CHANGELOG.md) |
 | 領域上下文 | [`GLOSSARY.md`](GLOSSARY.md) |
 | MCP 安裝與使用 | [`docs/mcp-installation.md`](docs/mcp-installation.md) |
 

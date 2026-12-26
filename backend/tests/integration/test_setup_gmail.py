@@ -24,7 +24,7 @@ from tests.integration.conftest import auth_headers
 @pytest.fixture
 async def gmail_paths(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> AsyncGenerator[tuple[Path, Path], None]:
+) -> AsyncGenerator[tuple[Path, Path]]:
     """Redirect Gmail credentials/token paths to a temp dir for the test.
 
     Clears ``get_settings`` lru_cache both before AND after env mutation so

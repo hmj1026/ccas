@@ -16,7 +16,7 @@ scheduler 或 Redis；`install mcp-http` 也會跳過 Redis。client 設定與�
 
 ### 1. 準備 Python 與 backend
 
-需求是 Python 3.12+ 與 [uv](https://docs.astral.sh/uv/)。在主機上執行：
+需求是 Python 3.14+ 與 [uv](https://docs.astral.sh/uv/)。在主機上執行：
 
 ```bash
 git clone https://github.com/hmj1026/ccas.git
