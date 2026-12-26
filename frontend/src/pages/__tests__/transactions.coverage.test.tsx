@@ -15,6 +15,7 @@ vi.mock('@/lib/api-client', () => ({
 }))
 
 import { apiFetchBlob, apiGet } from '@/lib/api-client'
+import * as downloadModule from '@/lib/download'
 
 const mockApiGet = vi.mocked(apiGet)
 const mockApiFetchBlob = vi.mocked(apiFetchBlob)
@@ -74,25 +75,16 @@ function setupMocks(txResponse: PaginatedResponse<TransactionItem> = MOCK_RESPON
   })
 }
 
-// jsdom does not implement object-URL helpers; the export path calls both.
-let anchorDownloads: string[]
-let anchorClickSpy: ReturnType<typeof vi.spyOn>
+let downloadSpy: ReturnType<typeof vi.spyOn>
 
 beforeEach(() => {
   vi.clearAllMocks()
   setupMocks()
-  URL.createObjectURL = vi.fn(() => 'blob:mock-url')
-  URL.revokeObjectURL = vi.fn()
-  anchorDownloads = []
-  anchorClickSpy = vi
-    .spyOn(HTMLAnchorElement.prototype, 'click')
-    .mockImplementation(function (this: HTMLAnchorElement) {
-      anchorDownloads.push(this.download)
-    })
+  downloadSpy = vi.spyOn(downloadModule, 'downloadBlob').mockImplementation(() => {})
 })
 
 afterEach(() => {
-  anchorClickSpy.mockRestore()
+  downloadSpy.mockRestore()
 })
 
 describe('TransactionsPage CSV export', () => {
@@ -117,9 +109,9 @@ describe('TransactionsPage CSV export', () => {
         expect.any(Object),
       )
     })
-    await waitFor(() => expect(anchorDownloads).toContain(expected))
-    expect(URL.createObjectURL).toHaveBeenCalledTimes(1)
-    expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:mock-url')
+    await waitFor(() =>
+      expect(downloadSpy).toHaveBeenCalledWith(expect.any(Blob), expected),
+    )
   })
 
   it('shows export error message when the blob fetch throws an Error', async () => {

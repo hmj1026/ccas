@@ -8,6 +8,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Download } from 'lucide-react'
 import { useState } from 'react'
 import { apiFetchBlob, apiGet } from '@/lib/api-client'
+import { downloadBlob } from '@/lib/download'
 import type {
   ApiResponse,
   BankConfigItem,
@@ -22,17 +23,6 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-
-function downloadBlob(blob: Blob, filename: string) {
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  URL.revokeObjectURL(url)
-}
 
 export function ExportDialog({
   isOpen,

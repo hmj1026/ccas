@@ -23,3 +23,4 @@ Gmail PDF → decrypt → parse → classify → REST API / Telegram notificatio
 | Rule | Enforced by |
 |---|---|
 | Python, Node, and pnpm versions stay aligned across config, Dockerfiles, and CI | `scripts/check_toolchain_sync.py` (pre-push, CI `scripts-checks`, `tests/scripts/test_toolchain_sync.py`) |
+| Frontend Blob downloads go through `downloadBlob` in `frontend/src/lib/download.ts`; tests never polyfill `URL.createObjectURL` | `frontend/eslint.config.js` (`no-restricted-properties`), `frontend/src/test-setup.ts`, `frontend/src/lib/__tests__/download.test.ts` |
