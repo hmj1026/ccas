@@ -77,7 +77,7 @@ Agent／MCP 整合安裝（含人工與委託 AI 方式）：[`docs/mcp-installa
 
 ## 本地開發
 
-不使用 Docker —— 需要 Python 3.14+、Node.js 22+、`uv`、`pnpm`。
+不使用 Docker —— 需要 Python 3.14+、Node.js 26+、`uv`、`pnpm`。
 
 ```bash
 cp .env.example .env

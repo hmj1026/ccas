@@ -81,7 +81,7 @@ Non-Docker worker/scheduler: [docs/non-docker-host-services.md](docs/non-docker-
 
 ## Local Development
 
-Without Docker — requires Python 3.14+, Node.js 22+, `uv`, and `pnpm`.
+Without Docker — requires Python 3.14+, Node.js 26+, `uv`, and `pnpm`.
 
 ```bash
 cp .env.example .env
