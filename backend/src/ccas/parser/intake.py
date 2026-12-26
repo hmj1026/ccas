@@ -1,19 +1,12 @@
-"""批次 PDF 解析核心邏輯（ParserIntake）。
-
-從 ``ccas.parser.job`` 抽出可測試核心：以 Protocol ports 取代直接呼叫
-``ccas.parser.staging`` 模組層函式與全域 ``registry``，讓單元測試得以注入
-fake ports、無需真實 DB 即可覆蓋批次流程的各分支。``job.py`` 僅保留薄殼
-委派給 :func:`build_parser_intake` 建立的 production 實例。
-"""
+"""批次解析附件，逐筆儲存帳單與解析狀態。"""
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Protocol, assert_never
+from typing import assert_never
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,8 +26,8 @@ from ccas.parser.candidate_gate import (
 )
 from ccas.parser.ocr import extract_text_from_pdf
 from ccas.parser.pages import open_statement_pages
-from ccas.parser.registry import ParserNotFoundError, registry
-from ccas.parser.result import ParseResult, StatementWriteOutcome
+from ccas.parser.registry import ParserNotFoundError, _ParserRegistry, registry
+from ccas.parser.result import StatementWriteOutcome
 from ccas.shared.attachment_persistence import persist_attachment_batch
 from ccas.shared.pipeline_types import PipelineOptions
 from ccas.shared.progress import NoopProgressReporter, ProgressReporter
@@ -81,71 +74,44 @@ class _DefaultOcrFallback:
         return OcrFallbackResult(None, text=text, error="OCR 文字無法形成帳單候選")
 
 
-class RegistryPort(Protocol):
-    """Parser registry 的抽象介面（同步）。"""
-
-    def resolve(
-        self, bank_code: str, active_version: str | None = None
-    ) -> list[BankParser]: ...
-
-
-class BankConfigPort(Protocol):
-    """銀行設定查詢的抽象介面。"""
-
-    async def get_active_version(
-        self, session: AsyncSession, bank_code: str
-    ) -> str | None: ...
-
-
-class ParsePersistencePort(Protocol):
-    """Parse 流程的資料存取抽象介面。"""
-
-    async def fetch_parseable(
-        self, session: AsyncSession, options: PipelineOptions | None = None
-    ) -> Sequence[StagedAttachment]: ...
-
-    async def write_statement(
-        self,
-        session: AsyncSession,
-        attachment: StagedAttachment,
-        result: ParseResult,
-        *,
-        file_path: str | None,
-        force: bool,
-    ) -> StatementWriteOutcome:
-        """寫入解析完成的帳單（查重、略過或強制重建）並將附件標為已解析。"""
-        ...
-
-    async def set_status(
-        self,
-        session: AsyncSession,
-        attachment: StagedAttachment,
-        *,
-        status: StagedAttachmentStatus,
-        error_reason: str | None = None,
-    ) -> None: ...
-
-
 @dataclass
 class ParserIntake:
-    """批次解析核心：以注入的 ports 取代模組層直接呼叫。"""
-
-    registry: RegistryPort
-    config: BankConfigPort
-    persistence: ParsePersistencePort
-    timeout_provider: Callable[[], float]
-    staging_root_provider: Callable[[], str]
-    master_key_manager_provider: Callable[[], MasterKeyManager] = lambda: (
-        get_settings().master_key_manager
-    )
-    statement_pdf_reader: Callable[[Path, MasterKeyManager], bytes] = read_statement_pdf
-    ocr_fallback: OcrFallbackPort | None = None
+    staging_root: str
+    master_key_manager: MasterKeyManager
+    timeout: float
+    registry: _ParserRegistry = field(default_factory=lambda: registry)
+    ocr_fallback: OcrFallbackPort = field(default_factory=_DefaultOcrFallback)
     llm_reference: LlmReferencePort | None = None
-    llm_enabled_provider: Callable[[], bool] = lambda: False
+    llm_enabled: bool = False
 
-    def __post_init__(self) -> None:
-        if self.ocr_fallback is None:
-            self.ocr_fallback = _DefaultOcrFallback()
+    async def _evaluate_pdf(
+        self,
+        pdf: InMemoryPdf,
+        pdf_filename: str,
+        bank_code: str,
+        candidates: Sequence[BankParser],
+    ) -> Accepted | Rejected | ZeroBalance:
+        # 逾時後批次可繼續，背景 thread 仍須等 pdfplumber 自行返回。
+        rules = await asyncio.wait_for(
+            asyncio.to_thread(
+                parse_rules,
+                candidates,
+                pdf,
+                open_pages=open_statement_pages,
+                pdf_filename=pdf_filename,
+            ),
+            timeout=self.timeout,
+        )
+        return await select_candidate(
+            rules,
+            pdf=pdf,
+            pdf_filename=pdf_filename,
+            bank_code=bank_code,
+            candidates=candidates,
+            ocr=self.ocr_fallback,
+            llm=self.llm_reference,
+            llm_enabled=lambda: self.llm_enabled,
+        )
 
     async def process_one(
         self,
@@ -188,7 +154,7 @@ class ParserIntake:
                     "error_detail": detail,
                 },
             )
-            await self.persistence.set_status(
+            await staging.update_attachment_status(
                 session,
                 attachment,
                 status=StagedAttachmentStatus.PARSE_FAILED,
@@ -198,7 +164,7 @@ class ParserIntake:
         if raw_path is None:
             return await fail(f"缺少 staged_path，無法解析：bank_code={bank_code}")
         try:
-            staged_path = resolve_staged_path(self.staging_root_provider(), raw_path)
+            staged_path = resolve_staged_path(self.staging_root, raw_path)
         except ValueError:
             return await fail(
                 f"staged_path 逃逸 staging 根目錄："
@@ -209,15 +175,11 @@ class ParserIntake:
         except ParserNotFoundError:
             return await fail(f"找不到 parser：bank_code={bank_code}")
 
-        # 在 thread 中執行同步 parse 邏輯，並以逾時隔離毒藥 PDF（單筆無限阻塞時，
-        # event loop 不會被卡住）。注意：wait_for 逾時後背景 thread 仍會跑到
-        # pdfplumber 自然返回（Python thread 無法強制中止），thread 會短暫洩漏，
-        # 但 worker 可立即繼續處理下一筆——已達隔離目的。
         try:
             pdf_bytes = await asyncio.to_thread(
-                self.statement_pdf_reader,
+                read_statement_pdf,
                 staged_path,
-                self.master_key_manager_provider(),
+                self.master_key_manager,
             )
         except MasterKeyMismatchError as exc:
             return await fail(str(exc), cause=exc)
@@ -228,51 +190,19 @@ class ParserIntake:
             )
 
         try:
-            rules = await asyncio.wait_for(
-                asyncio.to_thread(
-                    parse_rules,
-                    candidates,
-                    InMemoryPdf(pdf_bytes, staged_path.name),
-                    open_pages=open_statement_pages,
-                    pdf_filename=pdf_filename,
-                ),
-                timeout=self.timeout_provider(),
+            verdict = await self._evaluate_pdf(
+                InMemoryPdf(pdf_bytes, staged_path.name),
+                pdf_filename,
+                bank_code,
+                candidates,
             )
         except TimeoutError:
             return await fail(
-                f"PDF 解析逾時 (>{self.timeout_provider():.0f}s)，"
+                f"PDF 解析逾時 (>{self.timeout:.0f}s)，"
                 f"疑似毒藥 PDF: {bank_code}/{pdf_filename}",
                 error_type="ParseTimeout",
             )
 
-        if isinstance(rules, ZeroBalance):
-            error_detail = rules.reason
-            summary.skipped_count += 1
-            logger.info(
-                "略過零額歷史帳單: bank_code=%s pdf=%s detail=%s",
-                bank_code,
-                pdf_filename,
-                error_detail,
-            )
-            await self.persistence.set_status(
-                session,
-                attachment,
-                status=StagedAttachmentStatus.PARSE_SKIPPED,
-                error_reason=error_detail,
-            )
-            return
-
-        assert self.ocr_fallback is not None
-        verdict = await select_candidate(
-            rules,
-            pdf=InMemoryPdf(pdf_bytes, staged_path.name),
-            pdf_filename=pdf_filename,
-            bank_code=bank_code,
-            candidates=candidates,
-            ocr=self.ocr_fallback,
-            llm=self.llm_reference,
-            llm_enabled=self.llm_enabled_provider,
-        )
         if isinstance(verdict, ZeroBalance):
             error_detail = verdict.reason
             summary.skipped_count += 1
@@ -282,7 +212,7 @@ class ParserIntake:
                 pdf_filename,
                 error_detail,
             )
-            await self.persistence.set_status(
+            await staging.update_attachment_status(
                 session,
                 attachment,
                 status=StagedAttachmentStatus.PARSE_SKIPPED,
@@ -300,7 +230,7 @@ class ParserIntake:
             parse_result = verdict.candidate
         else:
             assert_never(verdict)
-        outcome = await self.persistence.write_statement(
+        outcome = await staging.write_parsed_statement(
             session,
             attachment,
             parse_result,
@@ -357,7 +287,7 @@ class ParserIntake:
         summary = ParseSummary()
         force = options.force if options else False
 
-        attachments = await self.persistence.fetch_parseable(session, options)
+        attachments = await staging.fetch_parseable_attachments(session, options)
         await reporter.stage_started("parse", total=len(attachments))
         if not attachments:
             logger.info("沒有待解析的附件，跳過 parsing")
@@ -367,8 +297,9 @@ class ParserIntake:
         # ONCE instead of querying bank_configs per attachment.
         active_version_cache: dict[str, str | None] = {}
         for bank_code in {a.bank_code for a in attachments}:
-            active_version_cache[bank_code] = await self.config.get_active_version(
-                session, bank_code
+            config = await staging.get_bank_config(session, bank_code)
+            active_version_cache[bank_code] = (
+                config.active_parser_version if config else None
             )
 
         async def process(attachment: StagedAttachment) -> ParseSummary:
@@ -383,7 +314,7 @@ class ParserIntake:
             return item
 
         async def record_failure(attachment: StagedAttachment, message: str) -> None:
-            await self.persistence.set_status(
+            await staging.update_attachment_status(
                 session,
                 attachment,
                 status=StagedAttachmentStatus.PARSE_FAILED,
@@ -418,62 +349,34 @@ class ParserIntake:
         return summary
 
 
-class _DbBankConfigPort:
-    """Production ``BankConfigPort``：以 ``ccas.parser.staging`` 查詢 DB。"""
-
-    async def get_active_version(
-        self, session: AsyncSession, bank_code: str
-    ) -> str | None:
-        bank_config = await staging.get_bank_config(session, bank_code)
-        return bank_config.active_parser_version if bank_config else None
-
-
-class _DbParsePersistencePort:
-    """Production ``ParsePersistencePort``：委派至 ``ccas.parser.staging``。"""
-
-    async def fetch_parseable(
-        self, session: AsyncSession, options: PipelineOptions | None = None
-    ) -> Sequence[StagedAttachment]:
-        return await staging.fetch_parseable_attachments(session, options)
-
-    async def write_statement(
-        self,
-        session: AsyncSession,
-        attachment: StagedAttachment,
-        result: ParseResult,
-        *,
-        file_path: str | None,
-        force: bool,
-    ) -> StatementWriteOutcome:
-        return await staging.write_parsed_statement(
-            session, attachment, result, file_path=file_path, force=force
-        )
-
-    async def set_status(
-        self,
-        session: AsyncSession,
-        attachment: StagedAttachment,
-        *,
-        status: StagedAttachmentStatus,
-        error_reason: str | None = None,
-    ) -> None:
-        await staging.update_attachment_status(
-            session, attachment, status=status, error_reason=error_reason
-        )
-
-
 def build_parser_intake() -> ParserIntake:
-    """建立 production ``ParserIntake``（真實 DB ports、真實 registry）。"""
+    """建立 production ``ParserIntake``。"""
     from ccas.parser import banks
     from ccas.parser.llm_reference import build_bill_llm_reference
 
     banks.ensure_discovered()
+    settings = get_settings()
     return ParserIntake(
-        registry=registry,
-        config=_DbBankConfigPort(),
-        persistence=_DbParsePersistencePort(),
-        timeout_provider=lambda: get_settings().pdf_parse_timeout_seconds,
-        staging_root_provider=lambda: get_settings().staging_dir,
+        staging_root=settings.staging_dir,
+        master_key_manager=settings.master_key_manager,
+        timeout=settings.pdf_parse_timeout_seconds,
         llm_reference=build_bill_llm_reference(),
-        llm_enabled_provider=lambda: get_settings().bill_parse_llm_reference_enabled,
+        llm_enabled=settings.bill_parse_llm_reference_enabled,
     )
+
+
+async def run_parse_job(
+    session: AsyncSession,
+    options: PipelineOptions | None = None,
+    reporter: ProgressReporter | None = None,
+) -> ParseSummary:
+    """執行單次批次 PDF 解析。
+
+    Args:
+        session: 非同步 DB Session（由呼叫端注入）。
+        options: Pipeline 執行參數（可選）。
+
+    Returns:
+        ParseSummary 統計摘要。
+    """
+    return await build_parser_intake().run(session, options=options, reporter=reporter)

@@ -1,19 +1,4 @@
-"""Framework-free Gmail OAuth connection service (deepen-codebase-architecture).
-
-Extracted from ``ccas.api.routers.setup.gmail`` so the OAuth business logic
-(upload validation, PKCE/state handling, token exchange orchestration, status
-derivation, revoke) can be unit-tested without FastAPI, httpx, or a real DB
-session. The router becomes a thin translator: it builds the production
-adapters (DB session, filesystem, httpx) and maps :class:`GmailConnectionService`
-outcomes onto HTTP responses.
-
-This module MUST NOT import FastAPI, httpx, or SQLAlchemy — it only depends on
-``typing.Protocol``-based ports so tests can supply in-memory fakes.
-
-Outcome dataclasses are intentionally secret-safe: they never carry access
-tokens, refresh tokens, client secrets, or ciphertext. Callers needing the
-actual credentials must go through the ports directly.
-"""
+"""Gmail OAuth 流程、加密檔案與一次性 PKCE state。"""
 
 from __future__ import annotations
 
@@ -26,89 +11,20 @@ import secrets
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
+from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlencode
 
-from ccas.storage.secrets import MasterKeyMismatchError
+from sqlalchemy import delete
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ccas.storage.models import GmailOAuthState
+from ccas.storage.oauth_secrets import read_token_payload, write_encrypted_token_file
+from ccas.storage.secrets import MasterKeyManager, MasterKeyMismatchError
 
 logger = logging.getLogger(__name__)
 
 _GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
-
-
-# ---------------------------------------------------------------------------
-# Ports
-# ---------------------------------------------------------------------------
-
-
-class CredentialFilePort(Protocol):
-    """Access to the encrypted ``credentials.json`` file."""
-
-    def exists(self) -> bool:
-        """Return True if a credentials file has been uploaded."""
-        ...
-
-    def load(self) -> dict[str, Any]:
-        """Load (decrypt) the credentials payload.
-
-        Raises:
-            json.JSONDecodeError: content is not valid JSON.
-        """
-        ...
-
-    def save(self, payload: dict[str, Any]) -> str:
-        """Persist *payload* (encrypted); return the saved path as a string."""
-        ...
-
-
-class TokenStorePort(Protocol):
-    """Access to the encrypted ``token.json`` file."""
-
-    def exists(self) -> bool:
-        """Return True if a token file is present on disk."""
-        ...
-
-    def read(self) -> dict[str, Any] | None:
-        """Read the token payload.
-
-        Unreadable/undecryptable content is the adapter's responsibility to
-        translate into ``None`` (advisory "not connected" semantics) rather
-        than raising here.
-        """
-        ...
-
-    def write(self, payload: dict[str, Any]) -> None:
-        """Persist *payload* (encrypted, 0600)."""
-        ...
-
-    def delete(self) -> None:
-        """Remove the token file if present (idempotent)."""
-        ...
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class OAuthStateRecord:
-    """A persisted PKCE state row."""
-
-    state: str
-    code_verifier: str
-    created_at: datetime
-
-
-class OAuthStateStorePort(Protocol):
-    """Access to the ``gmail_oauth_state`` persistence."""
-
-    async def add(self, record: OAuthStateRecord) -> None:
-        """Persist a new state row."""
-        ...
-
-    async def get(self, state: str) -> OAuthStateRecord | None:
-        """Fetch a state row by its token, or None if unknown."""
-        ...
-
-    async def delete(self, state: str) -> None:
-        """Remove a state row (idempotent)."""
-        ...
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -229,31 +145,36 @@ class ConnectionStatus:
 
 
 class GmailConnectionService:
-    """Gmail OAuth Web flow business logic, decoupled from FastAPI/httpx/DB.
-
-    All I/O is delegated to the port protocols supplied at construction time;
-    this class contains only the decision logic (validation, PKCE/state
-    handling, TTL checks, translation of raw payloads into outcome
-    dataclasses).
-    """
-
     def __init__(
         self,
-        credentials: CredentialFilePort,
-        tokens: TokenStorePort,
-        states: OAuthStateStorePort,
+        credentials_path: Path,
+        token_path: Path,
+        manager: MasterKeyManager,
         google: GoogleOAuthPort,
         config: GmailOAuthConfig,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
-        self._credentials = credentials
-        self._tokens = tokens
-        self._states = states
+        self._credentials_path = credentials_path
+        self._token_path = token_path
+        self._manager = manager
         self._google = google
         self._config = config
         self._now = now
 
     # -- upload ---------------------------------------------------------
+
+    def _save(self, path: Path, payload: dict[str, Any]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_encrypted_token_file(path, json.dumps(payload, indent=2), self._manager)
+
+    def _read_token(self) -> dict[str, Any] | None:
+        try:
+            return read_token_payload(self._token_path, self._manager)
+        except FileNotFoundError:
+            return None
+        except (json.JSONDecodeError, MasterKeyMismatchError):
+            logger.warning("Gmail token.json unreadable; reporting disconnected")
+            return None
 
     def prepare_upload(self, raw: bytes) -> UploadResult | UploadError:
         """Validate an uploaded ``credentials.json`` and persist it."""
@@ -272,17 +193,21 @@ class GmailConnectionService:
         if client_id is None or client_secret is None:
             return UploadError.MISSING_CLIENT
 
-        saved_path = self._credentials.save(payload)
-        return UploadResult(saved_path=saved_path, client_id_last8=client_id[-8:])
+        self._save(self._credentials_path, payload)
+        return UploadResult(
+            saved_path=str(self._credentials_path), client_id_last8=client_id[-8:]
+        )
 
     # -- authorize --------------------------------------------------------
 
-    async def authorize(self) -> AuthorizeResult | AuthorizeError:
+    async def authorize(
+        self, session: AsyncSession
+    ) -> AuthorizeResult | AuthorizeError:
         """Generate PKCE + state, persist verifier, return the authorize URL."""
-        if not self._credentials.exists():
+        if not self._credentials_path.exists():
             return AuthorizeError.NO_CREDENTIALS
         try:
-            payload = self._credentials.load()
+            payload = read_token_payload(self._credentials_path, self._manager)
         except json.JSONDecodeError:
             return AuthorizeError.INVALID_CREDENTIALS
         extracted = _extract_oauth_client(payload)
@@ -292,13 +217,15 @@ class GmailConnectionService:
 
         verifier, challenge = _gen_pkce()
         state_token = secrets.token_urlsafe(32)
-        await self._states.add(
-            OAuthStateRecord(
+        session.add(
+            GmailOAuthState(
                 state=state_token,
                 code_verifier=verifier,
                 created_at=self._now(),
             )
         )
+
+        await session.commit()
 
         params = {
             "response_type": "code",
@@ -318,6 +245,7 @@ class GmailConnectionService:
 
     async def handle_callback(
         self,
+        session: AsyncSession,
         code: str | None,
         state: str | None,
         error: str | None,
@@ -330,38 +258,30 @@ class GmailConnectionService:
         if not code or not state:
             return CallbackOutcome(kind=CallbackKind.MISSING_CODE)
 
-        record = await self._states.get(state)
+        # Atomically consume the verifier before contacting Google.
+        result = await session.execute(
+            delete(GmailOAuthState)
+            .where(GmailOAuthState.state == state)
+            .returning(GmailOAuthState.code_verifier, GmailOAuthState.created_at)
+        )
+        record = result.one_or_none()
+        await session.commit()
         if record is None:
             return CallbackOutcome(kind=CallbackKind.UNKNOWN_STATE)
-
-        created_at = record.created_at
+        verifier, created_at = record
         if created_at.tzinfo is None:
             created_at = created_at.replace(tzinfo=UTC)
         if self._now() - created_at > self._config.state_ttl:
-            await self._states.delete(state)
             return CallbackOutcome(kind=CallbackKind.EXPIRED_STATE)
 
-        verifier = record.code_verifier
-        # NOTE: an unreadable/invalid credentials.json at this point is an
-        # untested edge case (the happy path only reaches here after a prior
-        # successful ``authorize()``); it is folded into EXCHANGE_FAILED
-        # rather than a dedicated 422 to keep CallbackKind to the six
-        # documented variants.
         try:
-            payload = self._credentials.load()
+            payload = read_token_payload(self._credentials_path, self._manager)
             extracted = _extract_oauth_client(payload)
         except json.JSONDecodeError:
             extracted = None
         client_id, client_secret = extracted if extracted else (None, None)
         if client_id is None or client_secret is None:
-            await self._states.delete(state)
             return CallbackOutcome(kind=CallbackKind.EXCHANGE_FAILED)
-
-        # Consume the state before the (slow) network exchange so it cannot be
-        # replayed concurrently while the token exchange is in flight. PKCE
-        # (code_verifier) remains the primary protection; a failed exchange
-        # then requires the user to restart authorization.
-        await self._states.delete(state)
 
         exchange = await self._google.exchange_code(
             code=code,
@@ -397,7 +317,7 @@ class GmailConnectionService:
             token_record["email"] = email
 
         try:
-            self._tokens.write(token_record)
+            self._save(self._token_path, token_record)
         except (MasterKeyMismatchError, OSError):
             logger.error("寫入 Gmail token 檔失敗", exc_info=True)
             return CallbackOutcome(kind=CallbackKind.EXCHANGE_FAILED)
@@ -408,7 +328,7 @@ class GmailConnectionService:
 
     def get_status(self) -> ConnectionStatus:
         """Return whether token.json exists and which scopes were granted."""
-        token_data = self._tokens.read()
+        token_data = self._read_token()
         if token_data is None:
             return ConnectionStatus(connected=False)
 
@@ -424,8 +344,8 @@ class GmailConnectionService:
 
     async def revoke(self) -> ConnectionStatus:
         """Delete local token.json and best-effort revoke it with Google."""
-        if self._tokens.exists():
-            token_data = self._tokens.read()
+        if self._token_path.exists():
+            token_data = self._read_token()
             if token_data is not None:
                 access_or_refresh = token_data.get("token") or token_data.get(
                     "refresh_token"
@@ -436,7 +356,7 @@ class GmailConnectionService:
             # undecryptable token file must not silently persist as if the
             # account were still connected — "stop using it" wins even when
             # the best-effort Google revoke above could not run.
-            self._tokens.delete()
+            self._token_path.unlink(missing_ok=True)
 
         return ConnectionStatus(connected=False)
 
@@ -481,14 +401,10 @@ __all__ = [
     "CallbackKind",
     "CallbackOutcome",
     "ConnectionStatus",
-    "CredentialFilePort",
     "GmailConnectionService",
     "GmailOAuthConfig",
     "GoogleOAuthPort",
-    "OAuthStateRecord",
-    "OAuthStateStorePort",
     "TokenExchange",
-    "TokenStorePort",
     "UploadError",
     "UploadResult",
 ]
