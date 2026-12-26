@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Check local Markdown link destinations across tracked documentation.
+"""Check local Markdown link destinations and retired commands across tracked docs.
 
 Checks file existence, including image/reference links; remote URLs and heading
 anchors are outside this offline check. Fenced examples are not live links.
+Also rejects retired ``/opsx:*`` OpenSpec slash commands in live docs (dated
+records such as ``CHANGELOG.md``, ``docs/handover-*.md``, and
+``openspec/changes/archive/**`` are exempt).
 """
 
 import argparse
@@ -10,6 +13,20 @@ from pathlib import Path
 import re
 import subprocess
 from urllib.parse import unquote, urlsplit
+
+_DATED_DOC_PREFIXES = ("openspec/changes/archive/", "docs/handover-")
+_DATED_DOC_FILES = frozenset({"CHANGELOG.md"})
+_RETIRED_COMMAND_RE = re.compile(r"/opsx:[a-z0-9-]+")
+
+
+def is_dated_record(relative):
+    return relative in _DATED_DOC_FILES or relative.startswith(_DATED_DOC_PREFIXES)
+
+
+def retired_commands(text):
+    for number, line in enumerate(text.splitlines(), 1):
+        for match in _RETIRED_COMMAND_RE.finditer(line):
+            yield number, match.group(0)
 
 
 def link_target(value):
@@ -86,7 +103,8 @@ def check(root):
             continue
         if not source.is_file():
             continue
-        for line, target in destinations(source.read_text()):
+        content = source.read_text(encoding="utf-8")
+        for line, target in destinations(content):
             url = urlsplit(target)
             if url.scheme or url.netloc or not url.path:
                 continue
@@ -95,6 +113,11 @@ def check(root):
             destination = (root / path.lstrip("/")) if path.startswith("/") else (source.parent / path)
             if not destination.exists():
                 errors.append(f"{relative}:{line}: missing link destination: {target}")
+        if not is_dated_record(relative):
+            for line, cmd in retired_commands(content):
+                errors.append(
+                    f"{relative}:{line}: retired command {cmd}; use /openspec-* instead"
+                )
     return errors
 
 

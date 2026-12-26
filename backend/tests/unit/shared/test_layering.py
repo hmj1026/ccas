@@ -1,11 +1,15 @@
-"""P3-1 層界守門：shared 不得向上依賴 pipeline；pipeline 維持 re-export 相容。
+"""Package layering guards — prevent upward and cross-layer import cycles.
 
-這組測試固化「stage→pipeline 解耦」的結構不變量：
+這組測試固化跨套件依賴方向不變量：
 
-1. ``ccas.shared.*`` 不得 import ``ccas.pipeline``（依賴方向僅 shared→storage）。
-2. 既有 ``ccas.pipeline.{options,progress,filters}`` 的公開符號必須與
+1. ``ccas.shared.*``（動態掃描全部檔案）不得向上依賴 ``pipeline``、``parser``、
+   ``services``、``api``、``ingestor``、``decryptor``、``classifier``、``bot``、
+   ``scheduler``、``mcp``（只可依賴標準函式庫／第三方與 ``storage`` / ``shared``）。
+2. ``ccas.services.*``、``ccas.classifier.*``、``ccas.api.*``（動態掃描全部檔案）
+   不得 import ``ccas.parser``；需要跨層共用的領域值／常數須放在 ``ccas.shared``。
+3. 既有 ``ccas.pipeline.{options,progress,filters}`` 的公開符號必須與
    ``ccas.shared.*`` 指向同一物件（re-export，外部呼叫端零破壞）。
-3. stage 模組（ingestor/parser/decryptor/classifier/bot）不得再 import
+4. stage 模組（ingestor/parser/decryptor/classifier/bot）不得再 import
    已解耦的 ``ccas.pipeline.{options,progress,filters}``。
 
 匯入偵測一律走 AST（``import`` / ``from ... import``），避免 docstring 內
@@ -15,18 +19,28 @@
 from __future__ import annotations
 
 import ast
-import importlib.util
 from pathlib import Path
-
-import pytest
 
 SRC_ROOT = Path(__file__).resolve().parents[3] / "src" / "ccas"
 
-SHARED_MODULES = [
-    "ccas.shared.pipeline_types",
-    "ccas.shared.progress",
-    "ccas.shared.filters",
-]
+_FORBIDDEN_FOR_SHARED_PREFIXES = (
+    "ccas.pipeline",
+    "ccas.parser",
+    "ccas.services",
+    "ccas.api",
+    "ccas.ingestor",
+    "ccas.decryptor",
+    "ccas.classifier",
+    "ccas.bot",
+    "ccas.scheduler",
+    "ccas.mcp",
+)
+
+_PACKAGES_FORBIDDEN_FROM_PARSER = (
+    "services",
+    "classifier",
+    "api",
+)
 
 STAGE_MODULE_FILES = [
     "ingestor/job.py",
@@ -48,9 +62,9 @@ DECOUPLED_PIPELINE_MODULES = {
 }
 
 
-def _imported_modules(source_path: Path) -> set[str]:
-    """回傳檔案中所有被 import 的完整模組名（含 ``from X import`` 的 X）。"""
-    tree = ast.parse(source_path.read_text(encoding="utf-8"))
+def _imported_modules_from_source(source: str) -> set[str]:
+    """回傳原始碼中所有被 import 的完整模組名（含 ``from X import`` 的 X）。"""
+    tree = ast.parse(source)
     modules: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -60,18 +74,54 @@ def _imported_modules(source_path: Path) -> set[str]:
     return modules
 
 
-def _module_source_path(module_name: str) -> Path:
-    spec = importlib.util.find_spec(module_name)
-    assert spec is not None and spec.origin is not None, f"找不到模組 {module_name}"
-    return Path(spec.origin)
+def _imported_modules(source_path: Path) -> set[str]:
+    return _imported_modules_from_source(source_path.read_text(encoding="utf-8"))
 
 
-@pytest.mark.parametrize("module_name", SHARED_MODULES)
-def test_shared_does_not_import_pipeline(module_name: str) -> None:
-    """shared 層不得向上依賴 pipeline 協調層。"""
-    imported = _imported_modules(_module_source_path(module_name))
-    offenders = {m for m in imported if m.startswith("ccas.pipeline")}
-    assert not offenders, f"{module_name} 不得 import pipeline：{offenders}"
+def _matches_prefix(module: str, prefix: str) -> bool:
+    return module == prefix or module.startswith(f"{prefix}.")
+
+
+def find_forbidden_parser_imports(source: str) -> list[str]:
+    """Return any ``ccas.parser`` imports found in *source*."""
+    return sorted(
+        m
+        for m in _imported_modules_from_source(source)
+        if _matches_prefix(m, "ccas.parser")
+    )
+
+
+def test_shared_package_does_not_import_higher_layers() -> None:
+    """Every module under ccas.shared must stay free of upward dependencies."""
+    offenders: list[str] = []
+    for path in sorted((SRC_ROOT / "shared").rglob("*.py")):
+        rel = path.relative_to(SRC_ROOT)
+        for module in sorted(_imported_modules(path)):
+            if any(_matches_prefix(module, p) for p in _FORBIDDEN_FOR_SHARED_PREFIXES):
+                offenders.append(f"{rel} -> {module}")
+    assert not offenders, (
+        "ccas.shared modules must not import higher layers: " + ", ".join(offenders)
+    )
+
+
+def test_services_classifier_and_api_do_not_import_parser() -> None:
+    """services, classifier, and api must not import ccas.parser.
+
+    Put cross-layer value types or constants in ``ccas.shared`` instead so
+    parser internals cannot create package import cycles.
+    """
+    offenders: list[str] = []
+    for pkg in _PACKAGES_FORBIDDEN_FROM_PARSER:
+        for path in sorted((SRC_ROOT / pkg).rglob("*.py")):
+            rel = path.relative_to(SRC_ROOT)
+            for module in find_forbidden_parser_imports(
+                path.read_text(encoding="utf-8")
+            ):
+                offenders.append(f"{rel} -> {module}")
+    assert not offenders, (
+        "Move shared domain types/constants to ccas.shared instead of importing "
+        "ccas.parser from services/classifier/api: " + ", ".join(offenders)
+    )
 
 
 def test_shared_pipeline_types_exposes_pipeline_options() -> None:

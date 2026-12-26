@@ -162,6 +162,19 @@ class PlanTests(unittest.TestCase):
         self.commit()
         self.assertEqual(load("check_docs").check(self.root), [])
 
+    def test_retired_opsx_command_rejected_in_live_docs_only(self):
+        (self.root / "docs").mkdir()
+        (self.root / "docs" / "guide.md").write_text("Run `/opsx:archive` when done.\n")
+        (self.root / "CHANGELOG.md").write_text("Old note mentioning `/opsx:archive`.\n")
+        archive = self.root / "openspec" / "changes" / "archive" / "old"
+        archive.mkdir(parents=True)
+        (archive / "tasks.md").write_text("Used `/opsx:apply`.\n")
+        self.commit()
+        errors = load("check_docs").check(self.root)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("docs/guide.md:1", errors[0])
+        self.assertIn("/openspec-*", errors[0])
+
 
 class GateTests(unittest.TestCase):
     def test_gate_requires_all_expected_results(self):
