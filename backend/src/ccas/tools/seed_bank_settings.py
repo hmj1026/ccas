@@ -16,7 +16,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
-import os
 from pathlib import Path
 
 import yaml
@@ -25,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from ccas.storage.database import get_engine, get_session_factory
 from ccas.storage.models import BankSettings
+from ccas.tools.bank_configs import default_bank_config_path
 
 logger = logging.getLogger(__name__)
 
@@ -94,11 +94,7 @@ async def seed_bank_settings_from_yaml(
 
 
 def _resolve_default_yaml_path() -> Path:
-    """Mirror the resolution used by ``ccas.tools.bank_configs``."""
-    env_dir = os.environ.get("BANK_CONFIG_DIR")
-    if env_dir:
-        return Path(env_dir.rstrip("/")) / "banks.yaml"
-    return Path("../config/banks.yaml")
+    return Path(default_bank_config_path())
 
 
 async def _run_cli(yaml_path: Path, database_url: str | None) -> int:

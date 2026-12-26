@@ -17,7 +17,6 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from ccas.bot.queries import (
-    fetch_bank_names,
     fetch_bill_by_id,
     fetch_bills_by_month,
     fetch_category_summary,
@@ -25,6 +24,7 @@ from ccas.bot.queries import (
 )
 from ccas.constants import DEFAULT_CATEGORY
 from ccas.storage.models import BankConfig, Base, Bill, Transaction
+from ccas.storage.queries import fetch_bank_names
 
 
 @pytest.fixture

@@ -3,7 +3,12 @@
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ccas.storage.models import BankConfig, Category, UserClassificationRule
+from ccas.storage.models import (
+    BankConfig,
+    BankSettings,
+    Category,
+    UserClassificationRule,
+)
 from tests.integration.conftest import auth_headers, make_ctbc_bank_config
 
 # -- Banks --
@@ -27,6 +32,46 @@ async def test_list_banks(client: AsyncClient, db_session: AsyncSession):
     assert data[0]["bank_code"] == "CTBC"
     # 不應包含 pdf_password_rule
     assert "pdf_password_rule" not in data[0]
+
+
+async def test_bank_settings_override_name_only(
+    client: AsyncClient, db_session: AsyncSession
+):
+    db_session.add_all(
+        [
+            BankSettings(code="CTBC", enabled=False, display_name=" 中信 "),
+            BankSettings(code="ESUN", enabled=True, display_name="玉山"),
+        ]
+    )
+    await db_session.commit()
+
+    url = "/api/settings/banks"
+    created = await client.post(
+        url,
+        json={
+            "bank_code": "CTBC",
+            "bank_name": "中國信託",
+            "gmail_filter": "from:ctbc",
+        },
+        headers=auth_headers(),
+    )
+    assert created.status_code == 201
+    bank = created.json()["data"]
+
+    listed = await client.get(url, headers=auth_headers())
+    assert listed.status_code == 200
+    (item,) = listed.json()["data"]
+
+    updated = await client.patch(
+        f"{url}/{bank['id']}",
+        json={"active_parser_version": "v2"},
+        headers=auth_headers(),
+    )
+    assert updated.status_code == 200
+    for result in (bank, item, updated.json()["data"]):
+        assert result["bank_code"] == "CTBC"
+        assert result["bank_name"] == "中信"
+        assert result["is_active"] is True
 
 
 async def test_create_bank(client: AsyncClient, db_session: AsyncSession):

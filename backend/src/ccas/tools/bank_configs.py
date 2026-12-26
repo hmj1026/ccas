@@ -293,7 +293,7 @@ def resolve_default_config_path(filename: str, fallback_rel: str) -> str:
     return fallback_rel
 
 
-def _default_config_path() -> str:
+def default_bank_config_path() -> str:
     return resolve_default_config_path("banks.yaml", _FALLBACK_CONFIG_PATH)
 
 
@@ -309,7 +309,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--config",
-        default=_default_config_path(),
+        default=default_bank_config_path(),
         help=(
             "banks.yaml 路徑。優先序：此 flag > `BANK_CONFIG_DIR` 環境變數 > "
             "`../config/banks.yaml` 預設值。"
