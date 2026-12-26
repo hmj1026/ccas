@@ -52,6 +52,7 @@ Each rule is paired with what fails when it is broken. A rule with no enforcer d
 | One parser's failure never stops later parsers in the rules gate, and each attempt keeps its log level | `backend/tests/unit/parser/test_rules_gate_isolation.py` |
 | Gate and parser decisions read typed values, not message text | Types: `RulesAttempt.can_parse`, `ZeroBalance`, `QualityFinding.blocking`, `DueDateNotFoundError` in `ccas.parser.candidate_gate` / `ccas.parser.result` / `ccas.parser.base`; `backend/tests/unit/parser/test_no_message_text_decisions.py` fails on any `.message` read in `ccas.parser` |
 | A migration that rebuilds a table recreates its triggers; a new trigger is added to the pinned list | `backend/tests/unit/storage/test_restore_updated_at_migration.py` fails when the trigger names and tables at head differ from its list, or a trigger lacks the `updated_at` guard clause |
+| Every new column on `Bill`/`Transaction` and every child table referencing `bills`/`transactions` is explicitly classified for force re-parse | `backend/tests/unit/parser/test_reparse_schema_contract.py` fails on any unclassified column or FK child table and names `ccas.parser.staging` |
 | A push needs `backend/.venv` and `frontend/node_modules` | `scripts/pre-push.sh` refuses and names `scripts/bootstrap-worktree.sh` |
 
 ## Skills & External Deps
