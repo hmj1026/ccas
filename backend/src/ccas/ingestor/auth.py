@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -34,30 +33,6 @@ _AUTH_STATUS_FILE_MODE = 0o600
 _KNOWN_AUTH_ERROR_CODES = frozenset(
     {"invalid_grant", "token_invalid", "refresh_failed"}
 )
-
-
-def write_private_token_file(path: Path, content: str) -> None:
-    """以 0600 權限原子建檔寫入 token，避免 write→chmod 之間的 race window。
-
-    對照 ``storage.secrets.MasterKeyManager``：直接用 ``os.open`` 帶
-    ``0o600`` mode 建檔，讓檔案從一開始就是 owner-only，而非先以預設
-    umask 落地再 chmod（後者有短暫世界可讀的時間窗,可能洩漏 OAuth token）。
-    """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    fd = os.open(path, flags, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
-    except OSError, UnicodeEncodeError:
-        # fdopen / write 失敗時 fd 可能尚未被接管，需手動關閉避免洩漏。
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        raise
-    # 防禦性 chmod：對抗少數系統下 umask 仍影響 os.open mode 的情況。
-    os.chmod(path, 0o600)
 
 
 class GmailAuthError(IngestError):

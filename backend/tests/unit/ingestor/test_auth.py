@@ -17,7 +17,6 @@ from ccas.ingestor.auth import (
     read_gmail_auth_error,
     record_gmail_auth_error,
     verify_credentials,
-    write_private_token_file,
 )
 from ccas.storage.oauth_secrets import write_encrypted_token_file
 from ccas.storage.secrets import MasterKeyManager
@@ -38,26 +37,6 @@ _TOKEN_JSON = json.dumps(
 def key_manager(tmp_path: Path) -> MasterKeyManager:
     """A MasterKeyManager backed by a fresh per-test master.key."""
     return MasterKeyManager(tmp_path / "secrets" / "master.key")
-
-
-class TestWritePrivateTokenFile:
-    """R15：token 檔須一落地即為 owner-only（0600），無 race window。"""
-
-    def test_writes_content_with_owner_only_mode(self, tmp_path: Path) -> None:
-        target = tmp_path / "nested" / "token.json"
-        write_private_token_file(target, '{"token": "abc"}')
-
-        assert target.read_text(encoding="utf-8") == '{"token": "abc"}'
-        mode = stat.S_IMODE(target.stat().st_mode)
-        assert mode == 0o600, f"預期 0600，實得 {oct(mode)}"
-
-    def test_overwrites_existing_token_and_keeps_mode(self, tmp_path: Path) -> None:
-        target = tmp_path / "token.json"
-        write_private_token_file(target, "old")
-        write_private_token_file(target, "new")
-
-        assert target.read_text(encoding="utf-8") == "new"
-        assert stat.S_IMODE(target.stat().st_mode) == 0o600
 
 
 class TestLoadCredentials:

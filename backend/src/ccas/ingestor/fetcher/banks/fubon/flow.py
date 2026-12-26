@@ -28,6 +28,7 @@ from ccas.ingestor.fetcher.base import (
     FetchError,
     FetchLinkExpiredError,
 )
+from ccas.storage.atomic import atomic_write_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -194,7 +195,6 @@ def _archive_captcha(jpeg: bytes, answer: str) -> None:
         return
     try:
         dest = Path(archive_dir)
-        dest.mkdir(parents=True, exist_ok=True)
-        (dest / f"{answer}.jpg").write_bytes(jpeg)
+        atomic_write_bytes(dest / f"{answer}.jpg", jpeg)
     except Exception:  # noqa: BLE001
         logger.debug("captcha_archive_failed", exc_info=True)
