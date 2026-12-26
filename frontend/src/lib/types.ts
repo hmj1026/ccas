@@ -546,6 +546,9 @@ export interface GmailConnectionStatus {
   readonly email: string | null
   readonly granted_scopes: readonly string[]
   readonly redirect_uri: string
+  readonly credential_valid: boolean
+  readonly last_auth_error: string | null
+  readonly last_auth_error_at: string | null
 }
 
 /** Gmail credentials 上傳結果。 */

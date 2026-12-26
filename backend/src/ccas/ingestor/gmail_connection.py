@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import dataclasses
 import hashlib
@@ -18,6 +19,12 @@ from urllib.parse import urlencode
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ccas.ingestor.auth import (
+    GmailAuthError,
+    clear_gmail_auth_error,
+    read_gmail_auth_error,
+    verify_credentials,
+)
 from ccas.storage.models import GmailOAuthState
 from ccas.storage.oauth_secrets import read_token_payload, write_encrypted_token_file
 from ccas.storage.secrets import MasterKeyManager, MasterKeyMismatchError
@@ -132,11 +139,14 @@ class CallbackOutcome:
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class ConnectionStatus:
-    """Result of ``get_status`` / ``revoke``."""
+    """Result of ``get_status`` / ``verify_status`` / ``revoke``."""
 
     connected: bool
     email: str | None = None
     granted_scopes: list[str] = dataclasses.field(default_factory=list)
+    credential_valid: bool = False
+    last_auth_error: str | None = None
+    last_auth_error_at: datetime | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -153,6 +163,7 @@ class GmailConnectionService:
         google: GoogleOAuthPort,
         config: GmailOAuthConfig,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
+        credential_verifier: Callable[[], bool] | None = None,
     ) -> None:
         self._credentials_path = credentials_path
         self._token_path = token_path
@@ -160,6 +171,15 @@ class GmailConnectionService:
         self._google = google
         self._config = config
         self._now = now
+        self._credential_verifier = (
+            credential_verifier
+            if credential_verifier is not None
+            else lambda: verify_credentials(
+                str(self._credentials_path),
+                str(self._token_path),
+                manager=self._manager,
+            )
+        )
 
     # -- upload ---------------------------------------------------------
 
@@ -322,15 +342,21 @@ class GmailConnectionService:
             logger.error("寫入 Gmail token 檔失敗", exc_info=True)
             return CallbackOutcome(kind=CallbackKind.EXCHANGE_FAILED)
 
+        clear_gmail_auth_error(self._token_path)
         return CallbackOutcome(kind=CallbackKind.CONNECTED, email=email)
 
     # -- status / revoke ------------------------------------------------
 
     def get_status(self) -> ConnectionStatus:
-        """Return whether token.json exists and which scopes were granted."""
+        """Return token status, granted scopes, and any recorded auth error."""
         token_data = self._read_token()
         if token_data is None:
-            return ConnectionStatus(connected=False)
+            return ConnectionStatus(
+                connected=False,
+                credential_valid=False,
+                last_auth_error=None,
+                last_auth_error_at=None,
+            )
 
         scopes = token_data.get("scopes")
         if not isinstance(scopes, list):
@@ -338,9 +364,39 @@ class GmailConnectionService:
         email = token_data.get("email")
         if not isinstance(email, str) or not email:
             email = None
+        last_auth_error, last_auth_error_at = read_gmail_auth_error(self._token_path)
         return ConnectionStatus(
-            connected=True, email=email, granted_scopes=list(scopes)
+            connected=True,
+            email=email,
+            granted_scopes=list(scopes),
+            credential_valid=last_auth_error is None,
+            last_auth_error=last_auth_error,
+            last_auth_error_at=last_auth_error_at,
         )
+
+    async def verify_status(self) -> ConnectionStatus:
+        """Actively probe the stored refresh token in a worker thread."""
+        if self._read_token() is None:
+            return ConnectionStatus(
+                connected=False,
+                credential_valid=False,
+                last_auth_error=None,
+                last_auth_error_at=None,
+            )
+
+        try:
+            await asyncio.to_thread(self._credential_verifier)
+        except GmailAuthError as exc:
+            logger.warning("Gmail 憑證主動驗證失敗: %s", exc.message)
+        except MasterKeyMismatchError:
+            logger.warning("Gmail token.json 無法以目前 master.key 解密；回報未連線")
+            return ConnectionStatus(
+                connected=False,
+                credential_valid=False,
+                last_auth_error=None,
+                last_auth_error_at=None,
+            )
+        return self.get_status()
 
     async def revoke(self) -> ConnectionStatus:
         """Delete local token.json and best-effort revoke it with Google."""
@@ -357,8 +413,14 @@ class GmailConnectionService:
             # account were still connected — "stop using it" wins even when
             # the best-effort Google revoke above could not run.
             self._token_path.unlink(missing_ok=True)
+        clear_gmail_auth_error(self._token_path)
 
-        return ConnectionStatus(connected=False)
+        return ConnectionStatus(
+            connected=False,
+            credential_valid=False,
+            last_auth_error=None,
+            last_auth_error_at=None,
+        )
 
 
 # ---------------------------------------------------------------------------

@@ -14,7 +14,14 @@
  *   停止輪詢避免噪音。
  */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { CheckCircle2, ExternalLink, Loader2, Upload } from 'lucide-react'
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ExternalLink,
+  Loader2,
+  RefreshCw,
+  Upload,
+} from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router'
 import { apiGet, apiPost } from '@/lib/api-client'
@@ -45,6 +52,7 @@ function GmailSetupPage() {
   const [credentialsUploaded, setCredentialsUploaded] = useState(false)
   const [uploadError, setUploadError] = useState('')
   const [authorizeError, setAuthorizeError] = useState('')
+  const [verifyError, setVerifyError] = useState('')
 
   const statusQuery = useQuery({
     queryKey: STATUS_QUERY_KEY,
@@ -105,6 +113,20 @@ function GmailSetupPage() {
     },
   })
 
+  const verifyMutation = useMutation({
+    mutationFn: () =>
+      apiGet<ApiResponse<GmailConnectionStatus>>(
+        '/api/setup/gmail/status?verify=true',
+      ),
+    onSuccess: (response) => {
+      setVerifyError('')
+      queryClient.setQueryData(STATUS_QUERY_KEY, response)
+    },
+    onError: (error: Error) => {
+      setVerifyError(error.message)
+    },
+  })
+
   const revokeMutation = useMutation({
     mutationFn: () =>
       apiPost<ApiResponse<GmailConnectionStatus>>(
@@ -113,6 +135,8 @@ function GmailSetupPage() {
       ),
     onSuccess: () => {
       setCredentialsUploaded(false)
+      setAuthorizeError('')
+      setVerifyError('')
       void queryClient.invalidateQueries({ queryKey: STATUS_QUERY_KEY })
     },
   })
@@ -128,12 +152,24 @@ function GmailSetupPage() {
   const grantedScopes = statusQuery.data?.data.granted_scopes ?? []
   const email = statusQuery.data?.data.email ?? null
   const redirectUri = statusQuery.data?.data.redirect_uri ?? ''
+  const credentialValid = statusQuery.data?.data.credential_valid ?? true
+  const lastAuthError = statusQuery.data?.data.last_auth_error ?? null
+  const lastAuthErrorAt = statusQuery.data?.data.last_auth_error_at ?? null
 
   if (connected) {
     return (
       <ConnectedView
         email={email}
         scopes={grantedScopes}
+        credentialValid={credentialValid}
+        lastAuthError={lastAuthError}
+        lastAuthErrorAt={lastAuthErrorAt}
+        onVerify={() => verifyMutation.mutate()}
+        verifying={verifyMutation.isPending}
+        verifyError={verifyError}
+        onReauthorize={() => authorizeMutation.mutate()}
+        reauthorizing={authorizeMutation.isPending}
+        authorizeError={authorizeError}
         onRevoke={() => revokeMutation.mutate()}
         revoking={revokeMutation.isPending}
       />
@@ -292,23 +328,86 @@ function CredentialsUpload({
   )
 }
 
+function formatAuthErrorTime(value: string): string | null {
+  const parsed = new Date(value)
+  if (Number.isNaN(parsed.getTime())) return null
+  return parsed.toLocaleString('zh-TW')
+}
+
 function ConnectedView({
   email,
   scopes,
+  credentialValid,
+  lastAuthError,
+  lastAuthErrorAt,
+  onVerify,
+  verifying,
+  verifyError,
+  onReauthorize,
+  reauthorizing,
+  authorizeError,
   onRevoke,
   revoking,
 }: {
   readonly email: string | null
   readonly scopes: readonly string[]
+  readonly credentialValid: boolean
+  readonly lastAuthError: string | null
+  readonly lastAuthErrorAt: string | null
+  readonly onVerify: () => void
+  readonly verifying: boolean
+  readonly verifyError: string
+  readonly onReauthorize: () => void
+  readonly reauthorizing: boolean
+  readonly authorizeError: string
   readonly onRevoke: () => void
   readonly revoking: boolean
 }) {
+  const formattedErrorAt = lastAuthErrorAt
+    ? formatAuthErrorTime(lastAuthErrorAt)
+    : null
+  const verifyLabel = credentialValid ? '驗證授權' : '立即驗證'
+
   return (
-    <section className="space-y-4 rounded-lg border border-border bg-card p-4">
+    <section
+      className={`space-y-4 rounded-lg border bg-card p-4 ${
+        credentialValid ? 'border-border' : 'border-amber-500/40'
+      }`}
+    >
       <header className="flex items-center gap-2">
-        <CheckCircle2 className="size-5 text-emerald-500" />
-        <h2 className="text-base font-semibold">Gmail 已連線</h2>
+        {credentialValid ? (
+          <>
+            <CheckCircle2 className="size-5 text-emerald-500" />
+            <h2 className="text-base font-semibold">Gmail 已連線</h2>
+          </>
+        ) : (
+          <>
+            <AlertTriangle className="size-5 text-amber-600 dark:text-amber-400" />
+            <h2 className="text-base font-semibold text-amber-800 dark:text-amber-200">
+              Gmail 授權已失效，請重新授權
+            </h2>
+          </>
+        )}
       </header>
+      {!credentialValid ? (
+        <div
+          role="alert"
+          className="space-y-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-800 dark:text-amber-200"
+        >
+          <p>
+            最近一次授權檢查失敗，系統可能無法自動拉取 Gmail 帳單附件。
+          </p>
+          {lastAuthError ? (
+            <p className="text-xs">
+              錯誤代碼：
+              <code className="rounded bg-amber-500/20 px-1.5 py-0.5">
+                {lastAuthError}
+              </code>
+              {formattedErrorAt ? `（${formattedErrorAt}）` : null}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
       <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-sm">
         <dt className="text-muted-foreground">帳號</dt>
         <dd>{email ?? '（未取得使用者資訊）'}</dd>
@@ -328,47 +427,84 @@ function ConnectedView({
           )}
         </dd>
       </dl>
-      <Dialog>
-        <DialogTrigger
-          render={
-            <Button variant="outline" size="sm" aria-label="解除 Gmail 連線">
-              解除連線
-            </Button>
-          }
-        />
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>確認解除 Gmail 連線？</DialogTitle>
-            <DialogDescription>
-              解除後 CCAS 將無法繼續從 Gmail 拉取信用卡帳單；本機 token.json
-              會被刪除，並通知 Google 撤銷授權。下次使用前需重新上傳
-              credentials.json 並完成授權流程。
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <DialogClose
-              render={
-                <Button variant="outline" size="sm">
-                  取消
-                </Button>
-              }
-            />
-            <DialogClose
-              render={
-                <Button
-                  variant="destructive"
-                  size="sm"
-                  onClick={onRevoke}
-                  disabled={revoking}
-                  aria-label="確認解除連線"
-                >
-                  {revoking ? '解除中...' : '確認解除'}
-                </Button>
-              }
-            />
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <div className="flex flex-wrap items-center gap-2">
+        {!credentialValid ? (
+          <Button
+            size="sm"
+            onClick={onReauthorize}
+            disabled={reauthorizing}
+            aria-label="重新授權"
+          >
+            {reauthorizing ? (
+              <Loader2 className="size-4 animate-spin" data-icon="inline-start" />
+            ) : (
+              <ExternalLink className="size-4" data-icon="inline-start" />
+            )}
+            重新授權
+          </Button>
+        ) : null}
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={onVerify}
+          disabled={verifying}
+          aria-label={verifyLabel}
+        >
+          {verifying ? (
+            <Loader2 className="size-4 animate-spin" data-icon="inline-start" />
+          ) : (
+            <RefreshCw className="size-4" data-icon="inline-start" />
+          )}
+          {verifyLabel}
+        </Button>
+        <Dialog>
+          <DialogTrigger
+            render={
+              <Button variant="outline" size="sm" aria-label="解除 Gmail 連線">
+                解除連線
+              </Button>
+            }
+          />
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>確認解除 Gmail 連線？</DialogTitle>
+              <DialogDescription>
+                解除後 CCAS 將無法繼續從 Gmail 拉取信用卡帳單；本機 token.json
+                會被刪除，並通知 Google 撤銷授權。下次使用前需重新上傳
+                credentials.json 並完成授權流程。
+              </DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <DialogClose
+                render={
+                  <Button variant="outline" size="sm">
+                    取消
+                  </Button>
+                }
+              />
+              <DialogClose
+                render={
+                  <Button
+                    variant="destructive"
+                    size="sm"
+                    onClick={onRevoke}
+                    disabled={revoking}
+                    aria-label="確認解除連線"
+                  >
+                    {revoking ? '解除中...' : '確認解除'}
+                  </Button>
+                }
+              />
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      </div>
+      {authorizeError && !credentialValid ? (
+        <p className="text-sm text-destructive">{authorizeError}</p>
+      ) : null}
+      {verifyError ? (
+        <p className="text-sm text-destructive">{verifyError}</p>
+      ) : null}
     </section>
   )
 }

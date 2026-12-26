@@ -412,6 +412,9 @@ class GmailConnectionStatus(BaseModel):
     email: str | None = None
     granted_scopes: list[str] = []
     redirect_uri: str
+    credential_valid: bool = False
+    last_auth_error: str | None = None
+    last_auth_error_at: datetime | None = None
 
 
 # -- Setup: Bank management UI --

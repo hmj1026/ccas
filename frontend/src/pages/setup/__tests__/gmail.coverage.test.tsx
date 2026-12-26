@@ -35,6 +35,9 @@ function statusResponse(
       email: null,
       granted_scopes: [],
       redirect_uri: 'http://localhost:8080/setup/gmail/callback',
+      credential_valid: false,
+      last_auth_error: null,
+      last_auth_error_at: null,
       ...overrides,
     },
   }
@@ -87,7 +90,11 @@ describe('GmailSetupPage status query states', () => {
 describe('GmailSetupPage connected callback + view', () => {
   it('invalidates status when returning with ?status=connected', async () => {
     mockApiGet.mockResolvedValue(
-      statusResponse({ connected: true, email: 'paul@example.com' }),
+      statusResponse({
+        connected: true,
+        email: 'paul@example.com',
+        credential_valid: true,
+      }),
     )
 
     renderWithProviders(<GmailSetupPage />, {
@@ -103,6 +110,7 @@ describe('GmailSetupPage connected callback + view', () => {
         connected: true,
         email: null,
         granted_scopes: ['https://www.googleapis.com/auth/gmail.readonly'],
+        credential_valid: true,
       }),
     )
 
@@ -211,7 +219,11 @@ describe('GmailSetupPage status polling', () => {
       mockApiGet
         .mockResolvedValueOnce(statusResponse({ connected: false }))
         .mockResolvedValueOnce(
-          statusResponse({ connected: true, email: 'paul@example.com' }),
+          statusResponse({
+            connected: true,
+            email: 'paul@example.com',
+            credential_valid: true,
+          }),
         )
 
       renderWithProviders(<GmailSetupPage />, { initialEntries: ['/setup/gmail'] })
@@ -263,5 +275,49 @@ describe('GmailSetupPage authorize errors', () => {
     )
     // revoke 不應在此流程被觸發
     expect(mockApiPost).not.toHaveBeenCalled()
+  })
+})
+
+describe('GmailSetupPage verify error and invalid-state edge cases', () => {
+  it('shows an error message when manual verify fails', async () => {
+    const user = userEvent.setup()
+    mockApiGet.mockImplementation(((path: string) => {
+      if (path === '/api/setup/gmail/status?verify=true') {
+        return Promise.reject(new Error('驗證連線逾時'))
+      }
+      return Promise.resolve(
+        statusResponse({
+          connected: true,
+          email: 'paul@example.com',
+          credential_valid: true,
+        }),
+      )
+    }) as typeof apiGet)
+
+    renderWithProviders(<GmailSetupPage />, { initialEntries: ['/setup/gmail'] })
+
+    const verifyButton = await screen.findByRole('button', { name: '驗證授權' })
+    await user.click(verifyButton)
+
+    expect(await screen.findByText('驗證連線逾時')).toBeInTheDocument()
+  })
+
+  it('handles missing error timestamp without crashing when credential is invalid', async () => {
+    mockApiGet.mockResolvedValue(
+      statusResponse({
+        connected: true,
+        email: 'paul@example.com',
+        credential_valid: false,
+        last_auth_error: 'token_invalid',
+        last_auth_error_at: null,
+      }),
+    )
+
+    renderWithProviders(<GmailSetupPage />, { initialEntries: ['/setup/gmail'] })
+
+    expect(
+      await screen.findByText('Gmail 授權已失效，請重新授權'),
+    ).toBeInTheDocument()
+    expect(screen.getByRole('alert')).toHaveTextContent('token_invalid')
   })
 })

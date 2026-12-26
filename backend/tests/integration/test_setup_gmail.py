@@ -464,6 +464,9 @@ class TestStatus:
         data = resp.json()["data"]
         assert data["connected"] is False
         assert data["email"] is None
+        assert data["credential_valid"] is False
+        assert data["last_auth_error"] is None
+        assert data["last_auth_error_at"] is None
 
     async def test_status_returns_connected_when_token_present(
         self,
@@ -545,6 +548,125 @@ class TestStatus:
         )
         assert resp.status_code == 200
         assert resp.json()["data"]["connected"] is True
+
+    async def test_status_surfaces_recorded_auth_error_without_network(
+        self,
+        client: AsyncClient,
+        gmail_paths: tuple[Path, Path],
+    ) -> None:
+        """預設 GET /status 會讀取 sidecar 錯誤狀態且不呼叫 Google token 端點。"""
+        from ccas.ingestor.auth import record_gmail_auth_error
+
+        _, token_path = gmail_paths
+        token_path.write_text(
+            json.dumps(
+                {
+                    "token": "ya29.fake",
+                    "refresh_token": "1//fake",
+                    "scopes": ["https://www.googleapis.com/auth/gmail.readonly"],
+                    "email": "alice@example.com",
+                }
+            )
+        )
+        error_at = datetime(2026, 4, 10, 9, 15, 0, tzinfo=UTC)
+        record_gmail_auth_error(token_path, "invalid_grant", now=error_at)
+
+        resp = await client.get(
+            "/api/setup/gmail/status",
+            headers=auth_headers(),
+        )
+        assert resp.status_code == 200
+        data = resp.json()["data"]
+        assert data["connected"] is True
+        assert data["credential_valid"] is False
+        assert data["last_auth_error"] == "invalid_grant"
+        assert data["last_auth_error_at"] is not None
+
+    async def test_status_verify_true_records_invalid_grant_and_returns_200(
+        self,
+        client: AsyncClient,
+        gmail_paths: tuple[Path, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """?verify=true 執行主動刷新，RefreshError(invalid_grant) 回 200 且標記失效。"""
+        from google.auth.exceptions import RefreshError
+
+        _, token_path = gmail_paths
+        token_path.write_text(
+            json.dumps(
+                {
+                    "token": "ya29.fake",
+                    "refresh_token": "1//fake",
+                    "token_uri": "https://oauth2.googleapis.com/token",
+                    "client_id": "abc",
+                    "client_secret": "xyz",
+                    "scopes": ["https://www.googleapis.com/auth/gmail.readonly"],
+                }
+            )
+        )
+
+        def fail_refresh(self, request):
+            raise RefreshError("invalid_grant: Token has been expired or revoked.")
+
+        monkeypatch.setattr(
+            "google.oauth2.credentials.Credentials.refresh", fail_refresh
+        )
+
+        resp = await client.get(
+            "/api/setup/gmail/status",
+            params={"verify": "true"},
+            headers=auth_headers(),
+        )
+        assert resp.status_code == 200
+        data = resp.json()["data"]
+        assert data["connected"] is True
+        assert data["credential_valid"] is False
+        assert data["last_auth_error"] == "invalid_grant"
+        assert data["last_auth_error_at"] is not None
+
+    async def test_status_verify_true_clears_prior_error_on_success(
+        self,
+        client: AsyncClient,
+        gmail_paths: tuple[Path, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """?verify=true 刷新成功時清除 sidecar 並回傳 credential_valid=True。"""
+        from ccas.ingestor.auth import auth_status_path, record_gmail_auth_error
+
+        _, token_path = gmail_paths
+        token_path.write_text(
+            json.dumps(
+                {
+                    "token": "ya29.old",
+                    "refresh_token": "1//fake",
+                    "token_uri": "https://oauth2.googleapis.com/token",
+                    "client_id": "abc",
+                    "client_secret": "xyz",
+                    "scopes": ["https://www.googleapis.com/auth/gmail.readonly"],
+                    "email": "alice@example.com",
+                }
+            )
+        )
+        record_gmail_auth_error(token_path, "invalid_grant")
+
+        def ok_refresh(self, request):
+            self.token = "ya29.new"
+
+        monkeypatch.setattr("google.oauth2.credentials.Credentials.refresh", ok_refresh)
+
+        resp = await client.get(
+            "/api/setup/gmail/status",
+            params={"verify": "true"},
+            headers=auth_headers(),
+        )
+        assert resp.status_code == 200
+        data = resp.json()["data"]
+        assert data["connected"] is True
+        assert data["credential_valid"] is True
+        assert data["last_auth_error"] is None
+        assert data["last_auth_error_at"] is None
+        assert data["email"] == "alice@example.com"
+        assert not auth_status_path(token_path).exists()
 
 
 class TestRevoke:
