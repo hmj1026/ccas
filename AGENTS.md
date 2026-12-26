@@ -54,6 +54,7 @@ Each rule is paired with what fails when it is broken. A rule with no enforcer d
 | A migration that rebuilds a table recreates its triggers; a new trigger is added to the pinned list | `backend/tests/unit/storage/test_restore_updated_at_migration.py` fails when the trigger names and tables at head differ from its list, or a trigger lacks the `updated_at` guard clause |
 | Every new column on `Bill`/`Transaction` and every child table referencing `bills`/`transactions` is explicitly classified for force re-parse | `backend/tests/unit/parser/test_reparse_schema_contract.py` fails on any unclassified column or FK child table and names `ccas.parser.staging` |
 | `ccas.shared` never imports higher packages, and `ccas.{services,classifier,api}` never import `ccas.parser` | `backend/tests/unit/shared/test_layering.py` scans every file in those packages and directs shared domain types to `ccas.shared` |
+| Live docs never reference retired `/opsx:*` slash commands (use `/openspec-*`) | `scripts/check_docs.py` (pre-push and CI `docs-check`) rejects retired commands outside dated records |
 | A push needs `backend/.venv` and `frontend/node_modules` | `scripts/pre-push.sh` refuses and names `scripts/bootstrap-worktree.sh` |
 
 ## Skills & External Deps
