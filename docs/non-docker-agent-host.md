@@ -219,11 +219,12 @@ uv run python -m ccas.pipeline --year YYYY --month MM
 
 ## Frontend 的 Node、pnpm 與 Corepack
 
-只有要在同一台 host 開發或提供 frontend 時才需要這一節。專案以 Node.js 22+
-為標準；CI 與 Dockerfile 都使用 Node 22，Node 20 不在本專案支援範圍內。
+只有要在同一台 host 開發或提供 frontend 時才需要這一節。專案以 Node.js 26+
+為標準；CI 與 Dockerfile 都使用 Node 26，Node 20 不在本專案支援範圍內。
 
 ```bash
-node --version       # v22 或更新
+node --version       # v26 或更新
+npm install -g corepack   # Node 26 不再內建 Corepack
 corepack --version
 cd frontend
 corepack enable --install-directory "$HOME/.local/bin"

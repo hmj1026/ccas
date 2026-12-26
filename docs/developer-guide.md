@@ -6,7 +6,7 @@
 
 - Docker Engine 24+ 和 Docker Compose v2（推薦）
 - Python 3.14+、[uv](https://docs.astral.sh/uv/)（本地開發用）
-- Node.js 22+ 和 pnpm（前端開發用；CI 與 Dockerfile 使用 Node 22）
+- Node.js 26+ 和 pnpm（前端開發用；CI 與 Dockerfile 使用 Node 26）
 - Git
 
 ## 1. 取得專案
