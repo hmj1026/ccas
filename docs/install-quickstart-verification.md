@@ -250,7 +250,7 @@ docker run --rm $(docker images -q "ghcr.io/${REPO_OWNER}/ccas-frontend:${CCAS_V
 2. **§7.3** GHCR package settings 切換為 public（首次 release 後 manual）
 3. **§7.4** 在 §6.1–§6.15 裡釘 `CCAS_VERSION=v0.1.0-rc.1` 重跑一輪
 4. **§7.5** 推 `v0.1.0` 正式 tag、release-docker workflow 自動建立 release page；README 連結指向 release asset URL
-5. **§7.6** 執行 `/opsx:archive compose-pull-deploy` 將 delta spec 同步至 `openspec/specs/`
+5. **§7.6** 執行 `/openspec-archive-change compose-pull-deploy` 將 delta spec 同步至 `openspec/specs/`
 
 ---
 

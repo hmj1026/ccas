@@ -8,7 +8,11 @@ import pytest
 
 from ccas.ingestor.fetcher.banks.fubon import captcha, flow
 from ccas.ingestor.fetcher.banks.fubon.errors import FubonLoginError
-from ccas.ingestor.fetcher.base import FetchError
+from ccas.ingestor.fetcher.base import (
+    FetchCredentialError,
+    FetchError,
+    FetchLinkExpiredError,
+)
 
 MAIN_INFO = {
     "billPeriod": "11504",
@@ -106,7 +110,7 @@ async def test_download_no_retry_on_record_not_found() -> None:
     c = _fake_client()
     c.do_login = AsyncMock(
         side_effect=FubonLoginError(
-            "record_not_found", raw_code=None, message="登入失敗, 查無資料"
+            "record_not_found", raw_code=None, message="回覆文字已變更"
         )
     )
     good = captcha.CaptchaResult(text="4707", confidence=0.98)
@@ -121,8 +125,7 @@ async def test_download_no_retry_on_record_not_found() -> None:
                 birthday="0850101",
                 max_retries=7,
             )
-    assert "record_not_found" in str(exc_info.value)
-    assert "credentials_wrong" not in str(exc_info.value)
+    assert isinstance(exc_info.value, FetchLinkExpiredError)
     assert c.get_captcha.await_count == 1
     assert c.do_login.await_count == 1
 
@@ -143,7 +146,7 @@ async def test_download_no_retry_on_id_wrong() -> None:
                 birthday="0850101",
                 max_retries=7,
             )
-    assert "credentials_wrong" in str(exc_info.value)
+    assert isinstance(exc_info.value, FetchCredentialError)
     assert c.get_captcha.await_count == 1
     assert c.do_login.await_count == 1
 

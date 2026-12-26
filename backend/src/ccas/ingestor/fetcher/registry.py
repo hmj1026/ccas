@@ -1,8 +1,4 @@
-"""FetcherRegistry -- 銀行 web-fetcher 註冊與查找。
-
-提供全域 registry 讓各 bank fetcher 模組自行註冊，
-並依 bank_code 查找對應的 fetcher 實例。
-"""
+"""依銀行代碼註冊與查找 fetcher。"""
 
 from __future__ import annotations
 
@@ -46,7 +42,3 @@ class _FetcherRegistry:
     def clear(self) -> None:
         """清除所有已註冊 fetcher（主要供測試使用）。"""
         self._fetchers.clear()
-
-
-# 全域 registry 單例
-fetcher_registry = _FetcherRegistry()

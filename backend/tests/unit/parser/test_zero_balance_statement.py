@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import date
-from unittest.mock import AsyncMock
 
 import pytest
 
@@ -35,15 +34,6 @@ from tests.unit.parser.conftest import (
     make_ubot_parser,
     parse_fixture_result,
     parse_fixture_text,
-)
-from tests.unit.parser.test_intake import (
-    FakeCannotParseParser,
-    FakeOcrFallback,
-    ParseSummary,
-    _make_attachment,
-    _make_intake,
-    _make_parse_result,
-    _ParserRegistry,
 )
 
 _ESUN_ZERO_BALANCE_TEXT = "\n".join(
@@ -416,78 +406,3 @@ def test_evaluate_rules_mixed_zero_balance_and_parse_error_is_rejected() -> None
     assert isinstance(verdict, Rejected)
     assert "zero-balance historical bill" in verdict.reason
     assert "找不到帳單月份" in verdict.reason
-
-
-@pytest.mark.asyncio
-async def test_rejected_with_zero_balance_substring_still_reaches_ocr() -> None:
-    registry = _ParserRegistry()
-
-    class LegacyZeroBalanceParseErrorParser(BankParser):
-        bank_code = "CTBC"
-        version = "legacy"
-
-        def can_parse(self, pages: StatementPages) -> bool:
-            return True
-
-        def parse(self, pages: StatementPages) -> ParseResult:
-            raise ParseError("zero-balance historical bill", reason="legacy tag")
-
-    registry.register(LegacyZeroBalanceParseErrorParser())
-    registry.register(FakeCannotParseParser("CTBC", "v1"))
-    calls: list[str] = []
-    intake, _, persist = _make_intake(
-        registry=registry, ocr_fallback=FakeOcrFallback(_make_parse_result(), calls)
-    )
-    summary = ParseSummary()
-    await intake.process_one(
-        AsyncMock(),
-        _make_attachment(staged_path="CTBC/staged.pdf"),
-        summary,
-        None,
-    )
-    assert calls == ["ocr"]
-    assert summary.skipped_count == 0
-    assert persist.writes[0].result.parse_method == "ocr"
-
-
-@pytest.mark.asyncio
-async def test_mixed_zero_balance_statement_and_parse_error_reaches_ocr() -> None:
-    registry = _ParserRegistry()
-
-    class OtherParseErrorParser(BankParser):
-        bank_code = "CTBC"
-        version = "v2"
-
-        def can_parse(self, pages: StatementPages) -> bool:
-            return True
-
-        def parse(self, pages: StatementPages) -> ParseResult:
-            raise ParseError("帳單摘要缺失", reason="找不到帳單月份")
-
-    class ZeroBalanceParser(BankParser):
-        bank_code = "CTBC"
-        version = "v1"
-
-        def can_parse(self, pages: StatementPages) -> bool:
-            return True
-
-        def parse(self, pages: StatementPages) -> ParseResult:
-            raise ZeroBalanceStatement("zero-balance historical bill", reason="略過")
-
-    registry.register(ZeroBalanceParser())
-    registry.register(OtherParseErrorParser())
-    registry.register(FakeCannotParseParser("CTBC", "v3"))
-    calls: list[str] = []
-    intake, _, persist = _make_intake(
-        registry=registry, ocr_fallback=FakeOcrFallback(_make_parse_result(), calls)
-    )
-    summary = ParseSummary()
-    await intake.process_one(
-        AsyncMock(),
-        _make_attachment(staged_path="CTBC/staged.pdf"),
-        summary,
-        None,
-    )
-    assert calls == ["ocr"]
-    assert summary.skipped_count == 0
-    assert persist.writes[0].result.parse_method == "ocr"

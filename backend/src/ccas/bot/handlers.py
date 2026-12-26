@@ -13,6 +13,7 @@ from telegram import Update
 from telegram.ext import ContextTypes
 
 from ccas.bot import formatting, queries
+from ccas.storage.queries import fetch_bank_names
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +39,7 @@ async def handle_status(
 
     today = date.today()
     billing_month = today.strftime("%Y-%m")
-    bank_names = await queries.fetch_bank_names(session)
+    bank_names = await fetch_bank_names(session)
     bills = await queries.fetch_bills_by_month(
         session, billing_month, paid_filter=filter_value
     )
@@ -54,7 +55,7 @@ async def handle_upcoming(
     session: AsyncSession,
 ) -> None:
     """處理 /upcoming 指令。"""
-    bank_names = await queries.fetch_bank_names(session)
+    bank_names = await fetch_bank_names(session)
     bills = await queries.fetch_upcoming_bills(session)
     text = formatting.format_upcoming(bills, bank_names)
     await update.message.reply_text(text)  # type: ignore[union-attr]
@@ -80,7 +81,7 @@ async def handle_summary(
         )
         return
 
-    bank_names = await queries.fetch_bank_names(session)
+    bank_names = await fetch_bank_names(session)
     bills = await queries.fetch_bills_by_month(session, billing_month)
     text = formatting.format_summary(bills, bank_names, billing_month)
     await update.message.reply_text(text)  # type: ignore[union-attr]
@@ -140,7 +141,7 @@ async def handle_paid(
         )
         return
 
-    bank_names = await queries.fetch_bank_names(session)
+    bank_names = await fetch_bank_names(session)
 
     if bill.is_paid:
         text = formatting.format_paid_already(bill, bank_names)

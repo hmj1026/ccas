@@ -10,28 +10,24 @@ TBD - created by archiving change add-fubon-bank-support. Update Purpose after a
 #### Scenario: BankFetcher 定義 can_fetch 與 fetch_pdf 方法
 - **WHEN** 檢查 `BankFetcher` 抽象介面
 - **THEN** SHALL 定義 `bank_code: str` 屬性
+- **AND** SHALL 定義 `required_credential_keys: tuple[str, ...]` 屬性（預設為空 tuple）
 - **AND** SHALL 定義 `can_fetch(html_body: str) -> bool` 抽象方法
 - **AND** SHALL 定義 `fetch_pdf(html_body: str, credentials: dict[str, str]) -> bytes` 抽象方法
 
-#### Scenario: FetchError 錯誤類別
-- **WHEN** web-fetch 過程中發生錯誤（URL 提取失敗、表單提交失敗、CAPTCHA 辨識失敗）
-- **THEN** SHALL 拋出 `FetchError`，繼承自 `CcasError`，包含 bank_code 與錯誤描述
+#### Scenario: 型別化抓取錯誤階層
+- **WHEN** web-fetch 過程中發生錯誤（URL 提取失敗、表單提交失敗、CAPTCHA 辨識失敗、連結過期或憑證錯誤）
+- **THEN** SHALL 拋出 `FetchError`（繼承自 `CcasError`，包含 bank_code 與錯誤描述）或其型別化子類（`FetchLinkExpiredError`、`FetchCredentialError`、`CredentialsNotConfiguredError`），呼叫端依例外型別分流而非比對錯誤訊息字串
 
 ### Requirement: FetcherRegistry 管理 BankFetcher 實例
 
-系統 SHALL 提供 `FetcherRegistry` 單例，管理 `BankFetcher` 的註冊與查找。
+系統 SHALL 提供 `build_fetcher_registry()` 工廠函式建立獨立的 fetcher registry，管理 `BankFetcher` 的註冊與查找，並讓 `run_ingestion_job()` 接受可注入的 `fetcher_lookup`（未提供時以 `build_fetcher_registry().get` 為預設），不依賴全域單例或 import-time 副作用。
 
-#### Scenario: 註冊 fetcher
-- **WHEN** 呼叫 `fetcher_registry.register(fetcher_instance)`
-- **THEN** registry SHALL 以 `fetcher.bank_code` 為 key 儲存該實例
-
-#### Scenario: 查找 fetcher
-- **WHEN** 呼叫 `fetcher_registry.get("FUBON")`
-- **AND** FUBON fetcher 已註冊
-- **THEN** SHALL 回傳 `FubonFetcher` 實例
+#### Scenario: 註冊與查找 fetcher
+- **WHEN** 建立 registry 並註冊 `fetcher_instance`，或透過 `build_fetcher_registry()` 取得預設 registry 並呼叫 `registry.get("FUBON")`
+- **THEN** SHALL 以 `fetcher.bank_code` 為 key 儲存並回傳對應的 `FubonFetcher` 實例
 
 #### Scenario: 未註冊的銀行回傳 None
-- **WHEN** 呼叫 `fetcher_registry.get("CTBC")`
+- **WHEN** 呼叫 `registry.get("CTBC")`
 - **AND** CTBC 無註冊 fetcher
 - **THEN** SHALL 回傳 `None`
 

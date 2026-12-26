@@ -24,30 +24,19 @@ from urllib.parse import urlparse
 from bs4 import BeautifulSoup
 
 from ccas.config import get_settings
+from ccas.ingestor.credentials import BANK_LOGIN_CREDENTIAL_KEYS
 from ccas.ingestor.fetcher.banks.fubon import flow
 from ccas.ingestor.fetcher.base import (
     BankFetcher,
     CredentialsNotConfiguredError,
+    FetchCredentialError,
     FetchError,
+    FetchLinkExpiredError,
 )
-from ccas.ingestor.fetcher.registry import fetcher_registry
 
 _ID_RE = re.compile(r"^[A-Z][12]\d{8}$")
 _BIRTHDAY_RE = re.compile(r"^\d{7}$")
 _BILLING_MONTH_RE = re.compile(r"(\d{4})\s*年\s*(\d{1,2})\s*月")
-# Credential error prefixes — FetchError messages starting with these
-# must NOT fall through to manual-staging (surface to operator instead).
-_CREDENTIAL_ERROR_PREFIXES = (
-    "credentials_missing:",
-    "credentials_wrong:",
-)
-# Expired / stale download-link error prefixes — FetchError messages
-# carrying these are permanent soft-skips (one-time serial_key consumed
-# or link aged out). They must also bypass manual-staging fallback so
-# the ingest job can mark staged_attachments.status='fetch_expired'
-# instead of masking as 'manual_staging_empty'.
-_EXPIRED_LINK_ERROR_PREFIXES = ("record_not_found:",)
-
 logger = logging.getLogger(__name__)
 
 # Strict HTTPS domain allowlist for FUBON-owned hosts. ``can_fetch`` uses
@@ -84,6 +73,8 @@ class FubonFetcher(BankFetcher):
     PDF bytes. When the SPA path fails, falls back to a manual-staging
     directory where the user can place a pre-downloaded PDF.
     """
+
+    required_credential_keys = BANK_LOGIN_CREDENTIAL_KEYS["FUBON"]
 
     @property
     def bank_code(self) -> str:
@@ -202,18 +193,18 @@ class FubonFetcher(BankFetcher):
         national_id = national_id.strip()
         roc_birthday = roc_birthday.strip()
         if not national_id or not roc_birthday:
-            raise FetchError(
+            raise FetchCredentialError(
                 self.bank_code,
                 "credentials_wrong: Set both FUBON_NATIONAL_ID and "
                 "FUBON_ROC_BIRTHDAY together",
             )
         if not _ID_RE.match(national_id):
-            raise FetchError(
+            raise FetchCredentialError(
                 self.bank_code,
                 "credentials_wrong: FUBON_NATIONAL_ID must match ^[A-Z][12]\\d{8}$",
             )
         if not _BIRTHDAY_RE.match(roc_birthday):
-            raise FetchError(
+            raise FetchCredentialError(
                 self.bank_code,
                 "credentials_wrong: FUBON_ROC_BIRTHDAY must be 7 digits (ROC YYYMMDD)",
             )
@@ -232,18 +223,10 @@ class FubonFetcher(BankFetcher):
                     llm_api_key=api_key or None,
                 )
             )
+        except (FetchCredentialError, FetchLinkExpiredError):
+            raise
         except FetchError as exc:
-            msg = str(exc)
-            if any(p in msg for p in _CREDENTIAL_ERROR_PREFIXES):
-                raise
-            if any(p in msg for p in _EXPIRED_LINK_ERROR_PREFIXES):
-                # One-time serial_key expired or already consumed.
-                # Surface as-is so ingest job can set fetch_expired.
-                raise
             logger.info("SPA fetch 失敗，嘗試 manual-staging fallback: %s", exc)
             billing_month = _extract_billing_month(html_body)
             path = self._try_manual_staging(billing_month)
             return path.read_bytes()
-
-
-fetcher_registry.register(FubonFetcher())

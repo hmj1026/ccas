@@ -14,6 +14,7 @@ from ccas.api.schemas import (
     CategoryKeywordItem,
     CategoryKeywordUpdateRequest,
 )
+from ccas.storage import bank_directory
 from ccas.storage.database import get_db_session
 from ccas.storage.models import BankConfig, Category
 
@@ -27,10 +28,10 @@ async def list_banks(
     session: AsyncSession = Depends(get_db_session),
 ):
     """取得所有銀行設定（不含 pdf_password_rule）。"""
-    stmt = select(BankConfig).order_by(BankConfig.bank_code)
-    result = await session.execute(stmt)
-    banks = result.scalars().all()
-    data = [_to_bank_item(b) for b in banks]
+    banks = await bank_directory.list_banks(session)
+    data = [
+        _to_bank_item(b.config, b.display_name) for b in banks if b.config is not None
+    ]
     return ApiResponse(data=data)
 
 
@@ -54,7 +55,8 @@ async def create_bank(
         await session.rollback()
         raise HTTPException(status_code=409, detail=f"銀行代碼 {body.bank_code} 已存在")
     await session.refresh(bank)
-    return ApiResponse(data=_to_bank_item(bank))
+    (entry,) = await bank_directory.list_banks(session, bank.bank_code)
+    return ApiResponse(data=_to_bank_item(bank, entry.display_name))
 
 
 @router.patch("/banks/{bank_id}", response_model=ApiResponse[BankConfigItem])
@@ -73,7 +75,8 @@ async def update_bank(
 
     await session.commit()
     await session.refresh(bank)
-    return ApiResponse(data=_to_bank_item(bank))
+    (entry,) = await bank_directory.list_banks(session, bank.bank_code)
+    return ApiResponse(data=_to_bank_item(bank, entry.display_name))
 
 
 # -- Categories --
@@ -162,11 +165,11 @@ async def delete_category(
 # -- Helpers --
 
 
-def _to_bank_item(bank: BankConfig) -> BankConfigItem:
+def _to_bank_item(bank: BankConfig, display_name: str | None) -> BankConfigItem:
     return BankConfigItem(
         id=bank.id,
         bank_code=bank.bank_code,
-        bank_name=bank.bank_name,
+        bank_name=display_name or bank.bank_name,
         gmail_filter=bank.gmail_filter,
         active_parser_version=bank.active_parser_version,
         is_active=bank.is_active,

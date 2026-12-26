@@ -168,7 +168,8 @@ def parse_ocr_text(text: str, bank_code: str) -> ParseResult | None:
     Bank-specific parsers remain the source of truth for detailed rows. This
     small adapter intentionally extracts only stable summary labels, allowing
     the ordered intake route to hand a scanned document to the next gate while
-    leaving unsupported layouts for LLM or manual review.
+    leaving unsupported layouts for LLM or manual review. Returns ``None``
+    unless billing month, amount due and due date are all present.
     """
     month = _first_match(
         text,
@@ -193,16 +194,29 @@ def parse_ocr_text(text: str, bank_code: str) -> ParseResult | None:
     total_match = re.search(
         r"(?:本期應繳(?:總額|總金額|金額)|應繳總額)[^\d-]*([\d,]+)", text
     )
-    total_amount = int(total_match.group(1).replace(",", "")) if total_match else -1
+    total_amount = int(total_match.group(1).replace(",", "")) if total_match else None
 
-    if not billing_month and due_date is None and total_amount < 0:
+    # A candidate needs every summary field. A missing amount must never read
+    # as a credit balance, and OCR may not omit the due date (ADR-0005); the
+    # raw OCR text still reaches the LLM reference without a candidate.
+    if not billing_month or due_date is None or total_amount is None:
+        missing = [
+            name
+            for name, value in (
+                ("billing_month", billing_month),
+                ("due_date", due_date),
+                ("total_amount", total_amount),
+            )
+            if value is None or value == ""
+        ]
+        logger.debug("OCR candidate missing summary fields: %s", ", ".join(missing))
         return None
 
     return ParseResult(
         bank_code=bank_code if bank_code.strip() else "",
         billing_month=billing_month,
         total_amount=total_amount,
-        due_date=due_date or date.min,
+        due_date=due_date,
         transactions=(),
     )
 

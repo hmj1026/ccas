@@ -1,14 +1,13 @@
-"""Unit tests for ``ccas.ingestor.gmail_connection`` (framework-free)。
-
-Uses in-memory port implementations so the OAuth business logic is tested
-without FastAPI, httpx, or a real DB session.
-"""
+"""Gmail OAuth against encrypted files and SQLite."""
 
 from __future__ import annotations
 
 import json
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
+
+import pytest
 
 from ccas.ingestor.gmail_connection import (
     AuthorizeError,
@@ -16,11 +15,13 @@ from ccas.ingestor.gmail_connection import (
     CallbackKind,
     GmailConnectionService,
     GmailOAuthConfig,
-    OAuthStateRecord,
     TokenExchange,
     UploadError,
     UploadResult,
 )
+from ccas.storage.models import GmailOAuthState
+from ccas.storage.oauth_secrets import read_token_payload
+from ccas.storage.secrets import MasterKeyManager
 
 _CLIENT_ID = "1234567890-abc.apps.googleusercontent.com"
 _CLIENT_SECRET = "GOCSPX-test-secret"  # noqa: S105
@@ -34,74 +35,6 @@ def _valid_credentials_payload() -> dict[str, Any]:
             "redirect_uris": ["http://localhost:8080/setup/gmail/callback"],
         }
     }
-
-
-class InMemoryCredentialFile:
-    """In-memory ``CredentialFilePort``."""
-
-    def __init__(self, payload: dict[str, Any] | None = None) -> None:
-        self._payload = payload
-        self.raise_on_load: Exception | None = None
-
-    def exists(self) -> bool:
-        return self._payload is not None
-
-    def load(self) -> dict[str, Any]:
-        if self.raise_on_load is not None:
-            raise self.raise_on_load
-        assert self._payload is not None
-        return self._payload
-
-    def save(self, payload: dict[str, Any]) -> str:
-        self._payload = payload
-        return "/data/credentials.json"
-
-
-class InMemoryTokenStore:
-    """In-memory ``TokenStorePort``."""
-
-    def __init__(self) -> None:
-        self._payload: dict[str, Any] | None = None
-        self.write_raises: Exception | None = None
-        # Simulates a token file present on disk but undecryptable/corrupt:
-        # exists() -> True while read() -> None (adapter-level "not connected"
-        # translation), distinct from "no file at all".
-        self.corrupt = False
-        self.delete_calls = 0
-
-    def exists(self) -> bool:
-        return self._payload is not None or self.corrupt
-
-    def read(self) -> dict[str, Any] | None:
-        if self.corrupt:
-            return None
-        return self._payload
-
-    def write(self, payload: dict[str, Any]) -> None:
-        if self.write_raises is not None:
-            raise self.write_raises
-        self._payload = payload
-
-    def delete(self) -> None:
-        self.delete_calls += 1
-        self._payload = None
-        self.corrupt = False
-
-
-class InMemoryStateStore:
-    """In-memory ``OAuthStateStorePort``."""
-
-    def __init__(self) -> None:
-        self._rows: dict[str, OAuthStateRecord] = {}
-
-    async def add(self, record: OAuthStateRecord) -> None:
-        self._rows[record.state] = record
-
-    async def get(self, state: str) -> OAuthStateRecord | None:
-        return self._rows.get(state)
-
-    async def delete(self, state: str) -> None:
-        self._rows.pop(state, None)
 
 
 class FakeGoogleOAuth:
@@ -127,6 +60,7 @@ class FakeGoogleOAuth:
         verifier: str,
         redirect_uri: str,
     ) -> TokenExchange:
+        self.verifier = verifier
         return self.exchange_result
 
     async def fetch_email(self, access_token: str) -> str | None:
@@ -136,336 +70,165 @@ class FakeGoogleOAuth:
         self.revoked_tokens.append(token)
 
 
-def _make_service(
-    *,
-    credentials: InMemoryCredentialFile | None = None,
-    tokens: InMemoryTokenStore | None = None,
-    states: InMemoryStateStore | None = None,
-    google: FakeGoogleOAuth | None = None,
-    now: datetime | None = None,
-) -> tuple[
-    GmailConnectionService,
-    InMemoryCredentialFile,
-    InMemoryTokenStore,
-    InMemoryStateStore,
-    FakeGoogleOAuth,
-]:
-    credentials = credentials if credentials is not None else InMemoryCredentialFile()
-    tokens = tokens if tokens is not None else InMemoryTokenStore()
-    states = states if states is not None else InMemoryStateStore()
-    google = google if google is not None else FakeGoogleOAuth()
-    config = GmailOAuthConfig(
-        redirect_uri="http://localhost:8080/setup/gmail/callback",
-        scopes=("https://www.googleapis.com/auth/gmail.readonly",),
-        state_ttl=timedelta(minutes=10),
-        token_uri="https://oauth2.googleapis.com/token",
-    )
-    clock = now if now is not None else datetime.now(UTC)
-    service = GmailConnectionService(
-        credentials=credentials,
-        tokens=tokens,
-        states=states,
+@pytest.fixture
+def google() -> FakeGoogleOAuth:
+    return FakeGoogleOAuth()
+
+
+@pytest.fixture
+def manager(tmp_path: Path) -> MasterKeyManager:
+    return MasterKeyManager(tmp_path / "master.key")
+
+
+@pytest.fixture
+def service(tmp_path: Path, manager, google) -> GmailConnectionService:
+    return GmailConnectionService(
+        credentials_path=tmp_path / "credentials.json",
+        token_path=tmp_path / "token.json",
+        manager=manager,
         google=google,
-        config=config,
-        now=lambda: clock,
+        config=GmailOAuthConfig(
+            redirect_uri="http://localhost:8080/setup/gmail/callback",
+            scopes=("https://www.googleapis.com/auth/gmail.readonly",),
+            state_ttl=timedelta(minutes=10),
+            token_uri="https://oauth2.googleapis.com/token",
+        ),
     )
-    return service, credentials, tokens, states, google
 
 
-# ---------------------------------------------------------------------------
-# prepare_upload
-# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("raw", "error"),
+    [
+        (b"x" * 1_000_001, UploadError.OVERSIZED),
+        (b"not json", UploadError.NOT_JSON),
+        (b"[]", UploadError.NOT_OBJECT),
+        (b"{}", UploadError.MISSING_BLOCK),
+        (b'{"web":{"client_id":"abc"}}', UploadError.MISSING_CLIENT),
+    ],
+)
+def test_invalid_upload(service, tmp_path, raw, error):
+    assert service.prepare_upload(raw) is error
+    assert not (tmp_path / "credentials.json").exists()
 
 
-class TestPrepareUpload:
-    def test_valid_payload_saves_and_returns_client_id_last8(self) -> None:
-        service, credentials, *_ = _make_service()
-        result = service.prepare_upload(
-            json.dumps(_valid_credentials_payload()).encode()
-        )
-        assert isinstance(result, UploadResult)
-        assert result.saved_path == "/data/credentials.json"
-        assert result.client_id_last8 == _CLIENT_ID[-8:]
-        assert credentials.exists()
-
-    def test_oversized_rejected(self) -> None:
-        service, *_ = _make_service()
-        result = service.prepare_upload(b"x" * 1_000_001)
-        assert result is UploadError.OVERSIZED
-
-    def test_not_json_rejected(self) -> None:
-        service, *_ = _make_service()
-        result = service.prepare_upload(b"not json")
-        assert result is UploadError.NOT_JSON
-
-    def test_not_object_rejected(self) -> None:
-        service, *_ = _make_service()
-        result = service.prepare_upload(b"[1, 2, 3]")
-        assert result is UploadError.NOT_OBJECT
-
-    def test_missing_block_rejected(self) -> None:
-        service, *_ = _make_service()
-        result = service.prepare_upload(json.dumps({"foo": "bar"}).encode())
-        assert result is UploadError.MISSING_BLOCK
-
-    def test_missing_client_secret_rejected(self) -> None:
-        service, *_ = _make_service()
-        payload = {"web": {"client_id": "abc.apps.googleusercontent.com"}}
-        result = service.prepare_upload(json.dumps(payload).encode())
-        assert result is UploadError.MISSING_CLIENT
+def test_upload(service, tmp_path, manager):
+    payload = _valid_credentials_payload()
+    result = service.prepare_upload(json.dumps(payload).encode())
+    path = tmp_path / "credentials.json"
+    assert result == UploadResult(str(path), _CLIENT_ID[-8:])
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert _CLIENT_SECRET not in path.read_text()
+    assert _CLIENT_SECRET not in repr(result)
+    assert read_token_payload(path, manager) == payload
 
 
-# ---------------------------------------------------------------------------
-# authorize
-# ---------------------------------------------------------------------------
+async def test_authorize_requires_valid_credentials(service, db_session, tmp_path):
+    assert await service.authorize(db_session) is AuthorizeError.NO_CREDENTIALS
+    (tmp_path / "credentials.json").write_text("{}")
+    assert await service.authorize(db_session) is AuthorizeError.INVALID_CREDENTIALS
 
 
-class TestAuthorize:
-    async def test_ok_returns_url_and_persists_state(self) -> None:
-        credentials = InMemoryCredentialFile(_valid_credentials_payload())
-        service, _creds, _tokens, states, _google = _make_service(
-            credentials=credentials
-        )
-        result = await service.authorize()
-        assert isinstance(result, AuthorizeResult)
-        assert result.authorize_url.startswith(
-            "https://accounts.google.com/o/oauth2/v2/auth?"
-        )
-        assert "code_challenge=" in result.authorize_url
-        assert "code_challenge_method=S256" in result.authorize_url
-        stored = await states.get(result.state)
-        assert stored is not None
-        assert stored.code_verifier
-
-    async def test_no_credentials_returns_error(self) -> None:
-        service, *_ = _make_service()
-        result = await service.authorize()
-        assert result is AuthorizeError.NO_CREDENTIALS
-
-    async def test_invalid_credentials_returns_error(self) -> None:
-        credentials = InMemoryCredentialFile({"foo": "bar"})
-        service, *_ = _make_service(credentials=credentials)
-        result = await service.authorize()
-        assert result is AuthorizeError.INVALID_CREDENTIALS
+@pytest.fixture
+async def authorization(service, db_session) -> AuthorizeResult:
+    service.prepare_upload(json.dumps(_valid_credentials_payload()).encode())
+    result = await service.authorize(db_session)
+    assert isinstance(result, AuthorizeResult)
+    return result
 
 
-# ---------------------------------------------------------------------------
-# handle_callback
-# ---------------------------------------------------------------------------
+async def test_connect_and_revoke(
+    service, authorization, db_session, tmp_path, manager, google
+):
+    assert authorization.authorize_url.startswith(
+        "https://accounts.google.com/o/oauth2/v2/auth?"
+    )
+    assert "code_challenge=" in authorization.authorize_url
+    assert "code_challenge_method=S256" in authorization.authorize_url
+    assert _CLIENT_SECRET not in repr(authorization)
+    state = authorization.state
+    stored = await db_session.get(GmailOAuthState, state)
+    assert stored and stored.code_verifier
+    verifier = stored.code_verifier
+    outcome = await service.handle_callback(db_session, "code", state, None)
+    assert outcome.kind is CallbackKind.CONNECTED
+    assert google.verifier == verifier
+    assert outcome.email == "alice@example.com"
+    assert await db_session.get(GmailOAuthState, state) is None
+    replay = await service.handle_callback(db_session, "code", state, None)
+    assert replay.kind is CallbackKind.UNKNOWN_STATE
+
+    path = tmp_path / "token.json"
+    assert path.stat().st_mode & 0o777 == 0o600
+    data = read_token_payload(path, manager)
+    assert data["token"] == "ya29.fake-access"  # noqa: S105
+    assert data["refresh_token"] == "1//fake-refresh"  # noqa: S105
+    assert data["email"] == outcome.email
+    status = service.get_status()
+    assert status.connected and status.email == outcome.email
+    assert status.granted_scopes == ["https://www.googleapis.com/auth/gmail.readonly"]
+    for secret in (data["token"], data["refresh_token"], _CLIENT_SECRET):
+        assert secret not in path.read_text()
+        assert secret not in repr((outcome, status))
+
+    assert not (await service.revoke()).connected
+    assert not path.exists()
+    assert not (await service.revoke()).connected
+    assert google.revoked_tokens == ["ya29.fake-access"]
+    assert not service.get_status().connected
+    assert service.get_status().email is None
 
 
-class TestHandleCallback:
-    async def test_connected_writes_token_including_email(self) -> None:
-        credentials = InMemoryCredentialFile(_valid_credentials_payload())
-        states = InMemoryStateStore()
-        now = datetime.now(UTC)
-        await states.add(
-            OAuthStateRecord(state="s1", code_verifier="v1", created_at=now)
-        )
-        service, _creds, tokens, _states, google = _make_service(
-            credentials=credentials, states=states, now=now
-        )
-        outcome = await service.handle_callback(
-            code="auth-code", state="s1", error=None
-        )
-        assert outcome.kind is CallbackKind.CONNECTED
-        assert outcome.email == "alice@example.com"
-        stored = tokens.read()
-        assert stored is not None
-        assert stored["token"] == "ya29.fake-access"  # noqa: S105
-        assert stored["refresh_token"] == "1//fake-refresh"  # noqa: S105
-        assert stored["email"] == "alice@example.com"
-        # State consumed.
-        assert await states.get("s1") is None
+@pytest.mark.parametrize(
+    ("code", "state", "error", "kind"),
+    [
+        (None, None, "access_denied", CallbackKind.OAUTH_ERROR),
+        (None, "state", None, CallbackKind.MISSING_CODE),
+        ("code", None, None, CallbackKind.MISSING_CODE),
+        ("code", "unknown", None, CallbackKind.UNKNOWN_STATE),
+    ],
+)
+async def test_invalid_callback(service, db_session, code, state, error, kind):
+    assert (await service.handle_callback(db_session, code, state, error)).kind is kind
 
-    async def test_oauth_error_short_circuits(self) -> None:
-        service, *_ = _make_service()
-        outcome = await service.handle_callback(
-            code=None, state=None, error="access_denied"
-        )
-        assert outcome.kind is CallbackKind.OAUTH_ERROR
 
-    async def test_missing_code_or_state(self) -> None:
-        service, *_ = _make_service()
-        outcome = await service.handle_callback(code=None, state="s1", error=None)
-        assert outcome.kind is CallbackKind.MISSING_CODE
-
-    async def test_unknown_state(self) -> None:
-        service, *_ = _make_service()
-        outcome = await service.handle_callback(
-            code="c", state="nonexistent", error=None
-        )
-        assert outcome.kind is CallbackKind.UNKNOWN_STATE
-
-    async def test_expired_state(self) -> None:
-        states = InMemoryStateStore()
-        old = datetime.now(UTC) - timedelta(hours=1)
-        await states.add(
-            OAuthStateRecord(state="s1", code_verifier="v1", created_at=old)
-        )
-        now = datetime.now(UTC)
-        service, *_ = _make_service(states=states, now=now)
-        outcome = await service.handle_callback(code="c", state="s1", error=None)
-        assert outcome.kind is CallbackKind.EXPIRED_STATE
-        # State deleted even on expiry.
-        assert await states.get("s1") is None
-
-    async def test_exchange_ok_false_maps_to_exchange_failed(self) -> None:
-        credentials = InMemoryCredentialFile(_valid_credentials_payload())
-        states = InMemoryStateStore()
-        now = datetime.now(UTC)
-        await states.add(
-            OAuthStateRecord(state="s1", code_verifier="v1", created_at=now)
-        )
-        google = FakeGoogleOAuth()
+@pytest.mark.parametrize("failure", ["expired", "exchange", "write", "credentials"])
+async def test_failed_callback_consumes_state(
+    service, db_session, authorization, google, tmp_path, failure
+):
+    state = authorization.state
+    expected = CallbackKind.EXCHANGE_FAILED
+    if failure == "expired":
+        row = await db_session.get(GmailOAuthState, state)
+        row.created_at = datetime.now(UTC) - timedelta(hours=1)
+        await db_session.commit()
+        expected = CallbackKind.EXPIRED_STATE
+    elif failure == "exchange":
         google.exchange_result = TokenExchange(ok=False)
-        service, *_ = _make_service(
-            credentials=credentials, states=states, google=google, now=now
-        )
-        outcome = await service.handle_callback(code="c", state="s1", error=None)
-        assert outcome.kind is CallbackKind.EXCHANGE_FAILED
-        # State still consumed (deleted before exchange attempt).
-        assert await states.get("s1") is None
-
-    async def test_token_write_raise_maps_to_exchange_failed(self) -> None:
-        credentials = InMemoryCredentialFile(_valid_credentials_payload())
-        states = InMemoryStateStore()
-        now = datetime.now(UTC)
-        await states.add(
-            OAuthStateRecord(state="s1", code_verifier="v1", created_at=now)
-        )
-        tokens = InMemoryTokenStore()
-        tokens.write_raises = OSError("disk full")
-        service, *_ = _make_service(
-            credentials=credentials, states=states, tokens=tokens, now=now
-        )
-        outcome = await service.handle_callback(code="c", state="s1", error=None)
-        assert outcome.kind is CallbackKind.EXCHANGE_FAILED
-
-    async def test_profile_fetch_failure_still_connected_without_email(self) -> None:
-        credentials = InMemoryCredentialFile(_valid_credentials_payload())
-        states = InMemoryStateStore()
-        now = datetime.now(UTC)
-        await states.add(
-            OAuthStateRecord(state="s1", code_verifier="v1", created_at=now)
-        )
-        google = FakeGoogleOAuth()
-        google.email_result = None
-        service, _creds, tokens, _states, _google = _make_service(
-            credentials=credentials, states=states, google=google, now=now
-        )
-        outcome = await service.handle_callback(code="c", state="s1", error=None)
-        assert outcome.kind is CallbackKind.CONNECTED
-        assert outcome.email is None
-        stored = tokens.read()
-        assert stored is not None
-        assert "email" not in stored
+    elif failure == "credentials":
+        (tmp_path / "credentials.json").write_text("{}")
+    else:
+        (tmp_path / "token.json").mkdir()
+    outcome = await service.handle_callback(db_session, "code", state, None)
+    assert outcome.kind is expected
+    assert await db_session.get(GmailOAuthState, state) is None
 
 
-# ---------------------------------------------------------------------------
-# get_status
-# ---------------------------------------------------------------------------
+async def test_profile_failure_still_connected(
+    service, db_session, authorization, google, tmp_path, manager
+):
+    google.email_result = None
+    outcome = await service.handle_callback(
+        db_session, "code", authorization.state, None
+    )
+    assert outcome.kind is CallbackKind.CONNECTED
+    assert outcome.email is None
+    assert "email" not in read_token_payload(tmp_path / "token.json", manager)
 
 
-class TestGetStatus:
-    def test_connected_when_token_present(self) -> None:
-        tokens = InMemoryTokenStore()
-        tokens.write(
-            {
-                "token": "ya29.fake",
-                "scopes": ["https://www.googleapis.com/auth/gmail.readonly"],
-                "email": "alice@example.com",
-            }
-        )
-        service, *_ = _make_service(tokens=tokens)
-        result = service.get_status()
-        assert result.connected is True
-        assert result.email == "alice@example.com"
-        assert result.granted_scopes == [
-            "https://www.googleapis.com/auth/gmail.readonly"
-        ]
-
-    def test_disconnected_when_token_missing(self) -> None:
-        service, *_ = _make_service()
-        result = service.get_status()
-        assert result.connected is False
-        assert result.email is None
-
-
-# ---------------------------------------------------------------------------
-# revoke
-# ---------------------------------------------------------------------------
-
-
-class TestRevoke:
-    async def test_deletes_token_and_calls_google(self) -> None:
-        tokens = InMemoryTokenStore()
-        tokens.write({"token": "ya29.fake-revoke", "refresh_token": "1//fake"})
-        google = FakeGoogleOAuth()
-        service, _creds, tokens2, _states, google2 = _make_service(
-            tokens=tokens, google=google
-        )
-        result = await service.revoke()
-        assert result.connected is False
-        assert tokens2.read() is None
-        assert google2.revoked_tokens == ["ya29.fake-revoke"]
-
-    async def test_idempotent_without_token(self) -> None:
-        service, *_ = _make_service()
-        result = await service.revoke()
-        assert result.connected is False
-
-    async def test_corrupt_token_file_still_deleted(self) -> None:
-        """exists()=True but read()=None (corrupt/undecryptable) must still
-        be deleted -- the file must never silently persist."""
-        tokens = InMemoryTokenStore()
-        tokens.corrupt = True
-        google = FakeGoogleOAuth()
-        service, _creds, tokens2, _states, google2 = _make_service(
-            tokens=tokens, google=google
-        )
-        result = await service.revoke()
-        assert result.connected is False
-        assert tokens2.delete_calls == 1
-        assert google2.revoked_tokens == []
-
-
-# ---------------------------------------------------------------------------
-# Secret-safety
-# ---------------------------------------------------------------------------
-
-
-class TestSecretSafety:
-    async def test_callback_outcome_repr_does_not_leak_secrets(self) -> None:
-        credentials = InMemoryCredentialFile(_valid_credentials_payload())
-        states = InMemoryStateStore()
-        now = datetime.now(UTC)
-        await states.add(
-            OAuthStateRecord(state="s1", code_verifier="v1", created_at=now)
-        )
-        service, *_ = _make_service(credentials=credentials, states=states, now=now)
-        outcome = await service.handle_callback(code="c", state="s1", error=None)
-        blob = repr(outcome)
-        assert "ya29.fake-access" not in blob
-        assert "1//fake-refresh" not in blob
-        assert _CLIENT_SECRET not in blob
-
-    async def test_authorize_result_repr_does_not_leak_secrets(self) -> None:
-        credentials = InMemoryCredentialFile(_valid_credentials_payload())
-        service, *_ = _make_service(credentials=credentials)
-        result = await service.authorize()
-        assert _CLIENT_SECRET not in repr(result)
-
-    def test_upload_result_repr_does_not_leak_secrets(self) -> None:
-        service, *_ = _make_service()
-        result = service.prepare_upload(
-            json.dumps(_valid_credentials_payload()).encode()
-        )
-        assert _CLIENT_SECRET not in repr(result)
-
-    def test_status_result_repr_does_not_leak_secrets(self) -> None:
-        tokens = InMemoryTokenStore()
-        tokens.write({"token": "ya29.super-secret-access-token"})
-        service, *_ = _make_service(tokens=tokens)
-        result = service.get_status()
-        assert "ya29.super-secret-access-token" not in repr(result)
+async def test_corrupt_token_still_deleted(service, google, tmp_path):
+    path = tmp_path / "token.json"
+    path.write_text("not json")
+    assert not service.get_status().connected
+    assert not (await service.revoke()).connected
+    assert not path.exists()
+    assert google.revoked_tokens == []

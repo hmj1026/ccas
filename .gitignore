@@ -126,9 +126,6 @@ backend/data/captcha-archive/
 # Working plan file (per-user CLAUDE.md convention: deleted on completion)
 IMPLEMENTATION_PLAN.md
 
-# Eval run outputs (fixtures + README tracked; results are transient)
-evals/results/
-
 # Agent clients, indexes, and installed skills (local-only; never version-controlled)
 # Keep repository instructions in AGENTS.md (CLAUDE.md is a symlink to it) instead.
 .claude/

@@ -1,6 +1,11 @@
-"""BankFetcher 框架：銀行帳單 web-fetch 抽象介面與註冊機制。"""
+"""BankFetcher 框架與正式環境的 fetcher 組裝。"""
 
-from ccas.ingestor.fetcher import banks as _banks  # noqa: F401 -- trigger registration
-from ccas.ingestor.fetcher.registry import fetcher_registry
+from ccas.ingestor.fetcher.banks.fubon import FubonFetcher
+from ccas.ingestor.fetcher.registry import _FetcherRegistry
 
-__all__ = ["fetcher_registry"]
+
+def build_fetcher_registry() -> _FetcherRegistry:
+    """Create an independent registry for one ingestion run."""
+    registry = _FetcherRegistry()
+    registry.register(FubonFetcher())
+    return registry

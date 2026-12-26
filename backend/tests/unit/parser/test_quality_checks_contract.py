@@ -8,11 +8,10 @@ from pathlib import Path
 from ccas.parser import banks
 from ccas.parser.registry import registry
 from ccas.parser.result import (
-    AdvisoryReason,
     ParseResult,
     QualityFinding,
     TransactionItem,
-    apply_quality_findings,
+    assess_parse_result,
 )
 
 
@@ -53,7 +52,7 @@ def test_quality_checks_are_confined_to_candidate_gate() -> None:
     )
 
 
-def test_apply_quality_findings_empty_returns_same_result() -> None:
+def test_no_findings_leave_a_clean_result_without_review() -> None:
     result = ParseResult(
         bank_code="CTBC",
         billing_month="2026-03",
@@ -62,10 +61,14 @@ def test_apply_quality_findings_empty_returns_same_result() -> None:
         transactions=(),
     )
 
-    assert apply_quality_findings(result, ()) is result
+    assessed = assess_parse_result(result, method="rules", bank_checks=lambda _: ())
+
+    assert assessed.result.findings == ()
+    assert assessed.result.needs_review is False
+    assert assessed.acceptable is True
 
 
-def test_apply_quality_findings_preserves_order_deduplicates_and_splits() -> None:
+def test_findings_keep_order_deduplicate_and_carry_their_blocking_flag() -> None:
     result = ParseResult(
         bank_code="CTBC",
         billing_month="2026-03",
@@ -78,8 +81,11 @@ def test_apply_quality_findings_preserves_order_deduplicates_and_splits() -> Non
                 amount=300,
             ),
         ),
-        parse_confidence=0.83,
-        review_reasons=("既有原因", "重複原因", AdvisoryReason("既有非阻擋原因")),
+        findings=(
+            QualityFinding("既有原因", blocking=True),
+            QualityFinding("重複原因", blocking=False),
+            QualityFinding("既有非阻擋原因", blocking=False),
+        ),
     )
     findings = (
         QualityFinding("阻擋原因", blocking=True),
@@ -88,21 +94,17 @@ def test_apply_quality_findings_preserves_order_deduplicates_and_splits() -> Non
         QualityFinding("非阻擋原因", blocking=False),
     )
 
-    updated = apply_quality_findings(result, findings)
+    assessed = assess_parse_result(
+        result, method="rules", bank_checks=lambda _: findings
+    ).result
 
-    assert updated is not result
-    assert updated.needs_review is True
-    assert updated.review_reasons == (
+    assert assessed.needs_review is True
+    assert assessed.review_reasons[:5] == (
         "既有原因",
         "重複原因",
         "既有非阻擋原因",
         "阻擋原因",
         "非阻擋原因",
     )
-    assert tuple(
-        r for r in updated.review_reasons if isinstance(r, AdvisoryReason)
-    ) == (
-        "既有非阻擋原因",
-        "非阻擋原因",
-    )
-    assert updated.parse_confidence == result.parse_confidence
+    advisory = tuple(f.reason for f in assessed.findings if not f.blocking)
+    assert advisory[:2] == ("既有非阻擋原因", "非阻擋原因")

@@ -9,7 +9,7 @@ from ccas.parser.banks.fubon_v1 import FubonV1Parser
 from ccas.parser.banks.sinopac_v1 import SinopacV1Parser
 from ccas.parser.banks.taishin_v1 import TaishinV1Parser
 from ccas.parser.base import BankParser
-from ccas.parser.result import ParseResult, finalize_parse_result
+from ccas.parser.result import ParseResult, assess_parse_result
 from ccas.shared.payment_rows import TransactionKind, classify_transaction
 
 from .conftest import (
@@ -73,9 +73,9 @@ def _assert_payment_row_fixture_contract(
         is TransactionKind.PAYMENT
         for transaction in reconciled.transactions
     )
-    assessed = finalize_parse_result(
+    assessed = assess_parse_result(
         replace(reconciled, statement_balance=None), method="ocr"
-    )
+    ).result
     assert assessed.needs_review is False
     assert assessed.review_reasons == ()
 
@@ -83,10 +83,10 @@ def _assert_payment_row_fixture_contract(
     mismatched_pages = _replace_page_once(
         reconciled_pages, page_index, old_purchase, new_purchase
     )
-    mismatched = finalize_parse_result(
+    mismatched = assess_parse_result(
         replace(_parse_fixture(parser, mismatched_pages), statement_balance=None),
         method="ocr",
-    )
+    ).result
     assert mismatched.needs_review is True
     assert "交易明細加總與帳單總額不一致" in mismatched.review_reasons
 

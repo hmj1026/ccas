@@ -46,7 +46,12 @@ Snapshot = tuple[str, str, dict[str, Any]]
 
 def _default(obj: object) -> object:
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-        return dataclasses.asdict(obj)
+        data = dataclasses.asdict(obj)
+        if "findings" in data and hasattr(obj, "review_reasons"):
+            # Keep the snapshot shape: findings are recorded as their text.
+            del data["findings"]
+            data["review_reasons"] = list(getattr(obj, "review_reasons"))
+        return data
     if isinstance(obj, (date, datetime)):
         return obj.isoformat()
     if isinstance(obj, Decimal):

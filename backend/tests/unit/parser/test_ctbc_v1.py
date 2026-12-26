@@ -20,10 +20,9 @@ from ccas.parser.base import ParseError
 from ccas.parser.pages import StatementPage
 from ccas.parser.refund_utils import is_refund_merchant
 from ccas.parser.result import (
-    AdvisoryReason,
     ParseResult,
     QualityFinding,
-    apply_quality_findings,
+    assess_parse_result,
 )
 
 from .conftest import (
@@ -402,9 +401,10 @@ class TestUnreadableMerchant:
         assert result.review_reasons == ()
         findings = CtbcV1Parser().quality_checks(result)
         assert all(finding.blocking is False for finding in findings)
-        assert isinstance(
-            apply_quality_findings(result, findings).review_reasons[0], AdvisoryReason
-        )
+        assessed = assess_parse_result(
+            result, method="rules", bank_checks=CtbcV1Parser().quality_checks
+        ).result
+        assert assessed.findings[0].blocking is False
         _assert_unreadable_quality_finding(result, 5)
         assert [
             record.getMessage()
@@ -451,7 +451,7 @@ class TestUnreadableMerchant:
         assert result.needs_review is False
         assert result.review_reasons == ()
         findings = CtbcV1Parser().quality_checks(result)
-        assert apply_quality_findings(result, findings).review_reasons == ()
+        assert findings == ()
         _assert_unreadable_quality_finding(result, 0)
 
     def test_ocr_recovers_missing_descriptions_and_crops_between_row_words(self):

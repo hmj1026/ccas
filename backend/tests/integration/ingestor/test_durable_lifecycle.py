@@ -12,7 +12,6 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from ccas.ingestor.fetcher.base import BankFetcher
-from ccas.ingestor.fetcher.registry import _FetcherRegistry
 from ccas.ingestor.gmail_client import GmailAttachmentMeta, GmailMessage
 from ccas.ingestor.job import run_ingestion_job
 from ccas.ingestor.lifecycle import StagingRollbackError
@@ -27,6 +26,8 @@ _MESSAGE_DATE = datetime(2026, 3, 10)
 
 
 class _TestFetcher(BankFetcher):
+    required_credential_keys = ("NATIONAL_ID", "ROC_BIRTHDAY")
+
     @property
     def bank_code(self) -> str:
         return "MOCKBANK"
@@ -147,7 +148,6 @@ def _patch_ingestion_inputs(
     staging_dir: Path,
     ingestion_settings_factory,
 ) -> None:
-    from ccas.ingestor import fetcher as fetcher_package
     from ccas.ingestor import job
 
     settings = ingestion_settings_factory(
@@ -180,11 +180,6 @@ def _patch_ingestion_inputs(
     monkeypatch.setattr(job, "download_attachment", download_attachment)
     monkeypatch.setattr(job.asyncio, "to_thread", run_in_thread)
 
-    if source == "web_fetch":
-        registry = _FetcherRegistry()
-        registry.register(_TestFetcher())
-        monkeypatch.setattr(fetcher_package, "fetcher_registry", registry)
-
 
 @pytest.mark.parametrize("source", ["attachment", "web_fetch"])
 async def test_commit_failure_preserves_previous_file_and_continues_next_item(
@@ -209,7 +204,11 @@ async def test_commit_failure_preserves_previous_file_and_continues_next_item(
 
     monkeypatch.setattr(db_session, "commit", fail_first_commit)
 
-    summary = await run_ingestion_job(db_session, options=PipelineOptions(force=True))
+    summary = await run_ingestion_job(
+        db_session,
+        options=PipelineOptions(force=True),
+        fetcher_lookup={"MOCKBANK": _TestFetcher()}.get,
+    )
 
     assert summary.staged_count == 1
     assert summary.failed_count == 1
@@ -255,7 +254,11 @@ async def test_cleanup_failure_keeps_committed_replacement(
 
     monkeypatch.setattr(lifecycle, "cleanup_staged_file", fail_cleanup)
 
-    summary = await run_ingestion_job(db_session, options=PipelineOptions(force=True))
+    summary = await run_ingestion_job(
+        db_session,
+        options=PipelineOptions(force=True),
+        fetcher_lookup={"MOCKBANK": _TestFetcher()}.get,
+    )
 
     assert summary.staged_count == 2
     assert summary.failed_count == 0
@@ -372,7 +375,9 @@ async def test_sqlalchemy_credential_error_rolls_back_and_continues(
 
     monkeypatch.setattr(job, "resolve_bank_credential", resolve_credential)
 
-    summary = await run_ingestion_job(db_session)
+    summary = await run_ingestion_job(
+        db_session, fetcher_lookup={"MOCKBANK": _TestFetcher()}.get
+    )
 
     assert summary.failed_count == 1
     assert summary.staged_count == 1

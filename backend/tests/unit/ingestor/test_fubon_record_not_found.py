@@ -16,7 +16,11 @@ import pytest
 
 from ccas.config import Settings
 from ccas.ingestor.fetcher.banks.fubon import FubonFetcher, flow
-from ccas.ingestor.fetcher.base import FetchError
+from ccas.ingestor.fetcher.base import (
+    CredentialsNotConfiguredError,
+    FetchError,
+    FetchLinkExpiredError,
+)
 
 _SPA_HTML = """
 <html><body>
@@ -60,9 +64,9 @@ class TestRecordNotFoundRaisesWithoutFallback:
         # 故意放一個 PDF，驗證 record_not_found 不會誤用 fallback
         (manual_dir / "fubon-2026-03.pdf").write_bytes(b"%PDF-1.4\nX")
 
-        err = FetchError(
+        err = FetchLinkExpiredError(
             "FUBON",
-            "record_not_found: doLogin msg='查無資料'",
+            "連結已使用",
         )
         fetcher = FubonFetcher()
 
@@ -70,7 +74,7 @@ class TestRecordNotFoundRaisesWithoutFallback:
             patch.object(flow, "download", AsyncMock(side_effect=err)),
             patch(_PATCH_SETTINGS, return_value=settings),
         ):
-            with pytest.raises(FetchError, match="record_not_found"):
+            with pytest.raises(FetchLinkExpiredError):
                 fetcher.fetch_pdf(_SPA_HTML, _VALID_CREDS)
 
     def test_credentials_missing_still_raises_without_fallback(
@@ -81,7 +85,7 @@ class TestRecordNotFoundRaisesWithoutFallback:
         settings = _make_settings(tmp_path)
         fetcher = FubonFetcher()
 
-        err = FetchError(
+        err = CredentialsNotConfiguredError(
             "FUBON",
             "credentials_missing: FUBON_NATIONAL_ID not set",
         )
@@ -103,7 +107,7 @@ class TestRecordNotFoundRaisesWithoutFallback:
 
         err = FetchError(
             "FUBON",
-            "captcha_retry_exhausted: 7 attempts failed",
+            "transport failure: record_not_found: credentials_wrong:",
         )
         fetcher = FubonFetcher()
         html = (

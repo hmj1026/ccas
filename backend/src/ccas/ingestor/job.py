@@ -9,16 +9,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.config import Settings, get_settings
 from ccas.ingestor.auth import load_credentials
 from ccas.ingestor.credentials import resolve_bank_credential
-from ccas.ingestor.fetcher.base import CredentialsNotConfiguredError
+from ccas.ingestor.fetcher import build_fetcher_registry
+from ccas.ingestor.fetcher.base import (
+    BankFetcher,
+    CredentialsNotConfiguredError,
+    FetchLinkExpiredError,
+)
 from ccas.ingestor.filters import should_skip_attachment
 from ccas.ingestor.gmail_client import (
     GmailAttachmentMeta,
@@ -38,22 +43,23 @@ from ccas.ingestor.lifecycle import (
 )
 from ccas.shared.pipeline_types import PipelineOptions
 from ccas.shared.progress import NoopProgressReporter, ProgressReporter
-from ccas.storage.models import BankConfig, BankSettings
+from ccas.storage.bank_directory import active_configs
+from ccas.storage.models import BankConfig
 
 logger = logging.getLogger(__name__)
 
-# Error message fragments that map to status=fetch_expired instead of
-# status=failed. `record_not_found` is raised by FUBON fetcher when the
-# email's one-time serial_key has been consumed or aged out.
-_EXPIRED_FETCH_MARKERS: tuple[str, ...] = ("record_not_found:",)
 _EXPIRED_FETCH_REASON = (
     "fetch_expired: 下載連結已失效（serial_key 已被使用或超過有效期）"
 )
-_MISSING_FUBON_CREDENTIALS_REASON = (
-    "fetch_credentials_missing: 請至「設定 → 登入憑證」頁面 "
-    "(/setup/login-credentials)設定 FUBON_NATIONAL_ID 與 "
-    "FUBON_ROC_BIRTHDAY；設定完成後，下一次 Ingestion 會自動重試。"
-)
+
+
+def _missing_credentials_reason(bank_code: str, keys: tuple[str, ...]) -> str:
+    names = " 與 ".join(f"{bank_code}_{key}" for key in keys)
+    return (
+        "fetch_credentials_missing: 請至「設定 → 登入憑證」頁面 "
+        f"(/setup/login-credentials)設定 {names}；"
+        "設定完成後，下一次 Ingestion 會自動重試。"
+    )
 
 
 @dataclass
@@ -77,49 +83,13 @@ class IngestionSummary:
     errors: list[str] = field(default_factory=list)
 
 
-async def _apply_bank_settings_filter(
-    session: AsyncSession, configs: list[BankConfig]
-) -> list[BankConfig]:
-    """Drop configs whose ``bank_settings.enabled`` was explicitly set to False.
-
-    DB row precedence (oauth-onboarding-ui §4.4):
-    ``bank_settings.enabled`` (if present) > ``bank_configs.is_active`` (already
-    filtered upstream by base SQL) > default True.
-
-    Implemented as a post-filter to avoid touching the existing SQL query that
-    also enforces ``gmail_filter != ""``.
-    """
-    if not configs:
-        return configs
-    codes = [c.bank_code for c in configs]
-    rows = await session.execute(
-        select(BankSettings).where(BankSettings.code.in_(codes))
-    )
-    overrides = {r.code: r.enabled for r in rows.scalars().all()}
-    return [c for c in configs if overrides.get(c.bank_code, True)]
-
-
 async def _fetch_active_banks(
     session: AsyncSession,
     options: PipelineOptions | None = None,
 ) -> list[BankConfig]:
-    """查詢所有啟用中且具有有效 gmail_filter 的銀行設定。
-
-    若 options.bank_code 有值，僅回傳該銀行。
-
-    對 ``bank_settings.enabled = false`` 的條目，於後處理層過濾掉
-    （oauth-onboarding-ui §4.4 DB 優先 fallback 鏈）。
-    """
-    stmt = select(BankConfig).where(
-        BankConfig.is_active == True,  # noqa: E712
-        BankConfig.gmail_filter != "",
-        BankConfig.gmail_filter.is_not(None),
+    return await active_configs(
+        session, (options.bank_code or None) if options else None
     )
-    if options and options.bank_code:
-        stmt = stmt.where(BankConfig.bank_code == options.bank_code)
-    result = await session.execute(stmt)
-    configs = list(result.scalars().all())
-    return await _apply_bank_settings_filter(session, configs)
 
 
 def _build_gmail_query(
@@ -190,6 +160,7 @@ async def _process_web_fetch(
     staging_dir: str,
     settings: Settings,
     *,
+    fetcher: BankFetcher | None,
     force: bool = False,
 ) -> StagingResult | None:
     """Adapt one web-fetch message to the shared statement lifecycle.
@@ -198,9 +169,6 @@ async def _process_web_fetch(
     does not accept. Credentials are resolved lazily inside the acquisition
     callback, after the lifecycle has confirmed that this item needs fetching.
     """
-    from ccas.ingestor.fetcher import fetcher_registry
-
-    fetcher = fetcher_registry.get(bank_code)
     if fetcher is None:
         return None
 
@@ -224,14 +192,11 @@ async def _process_web_fetch(
 
     async def acquire_pdf() -> bytes:
         credentials = {
-            "national_id": await resolve_bank_credential(
-                session, settings, bank_code, "NATIONAL_ID"
+            key.lower(): await resolve_bank_credential(
+                session, settings, bank_code, key
             )
-            or "",
-            "roc_birthday": await resolve_bank_credential(
-                session, settings, bank_code, "ROC_BIRTHDAY"
-            )
-            or "",
+            or ""
+            for key in fetcher.required_credential_keys
         }
         try:
             return await asyncio.to_thread(
@@ -242,15 +207,14 @@ async def _process_web_fetch(
         except CredentialsNotConfiguredError as error:
             raise FetchCredentialsMissingError(
                 str(error),
-                error_reason=_MISSING_FUBON_CREDENTIALS_REASON,
+                error_reason=_missing_credentials_reason(
+                    bank_code, fetcher.required_credential_keys
+                ),
             ) from error
-        except Exception as error:
-            if any(marker in str(error) for marker in _EXPIRED_FETCH_MARKERS):
-                raise FetchExpiredError(
-                    str(error),
-                    error_reason=_EXPIRED_FETCH_REASON,
-                ) from error
-            raise
+        except FetchLinkExpiredError as error:
+            raise FetchExpiredError(
+                str(error), error_reason=_EXPIRED_FETCH_REASON
+            ) from error
 
     return await stage_source(
         session,
@@ -281,6 +245,8 @@ async def run_ingestion_job(
     session: AsyncSession,
     options: PipelineOptions | None = None,
     reporter: ProgressReporter | None = None,
+    *,
+    fetcher_lookup: Callable[[str], BankFetcher | None] | None = None,
 ) -> IngestionSummary:
     """執行單次 Gmail ingestion batch。
 
@@ -293,6 +259,7 @@ async def run_ingestion_job(
     Args:
         session: 非同步 DB Session（由呼叫端注入）。
         options: Pipeline 執行參數（可選）。
+        fetcher_lookup: 依銀行代碼查找網銀帳單來源，預設使用正式註冊表。
         reporter: 進度回報（pipeline-operations-center §3A.1）。``None`` 時走
             NoopProgressReporter。Ingest 為三層 nested loop（bank → message
             → attachment），Gmail 搜尋發生在外層 loop 內、無法在進入前
@@ -329,6 +296,8 @@ async def run_ingestion_job(
         return summary
 
     force = options.force if options else False
+    if fetcher_lookup is None:
+        fetcher_lookup = build_fetcher_registry().get
     missing_credentials_warnings: set[str] = set()
     # Copy every ORM-backed config value before item commits/rollbacks can
     # expire BankConfig instances. Later banks must remain processable after
@@ -433,6 +402,7 @@ async def run_ingestion_job(
                         message,
                         settings.staging_dir,
                         settings,
+                        fetcher=fetcher_lookup(bank_code),
                         force=force,
                     )
                     if (

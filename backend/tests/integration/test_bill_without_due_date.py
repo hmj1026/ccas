@@ -6,27 +6,38 @@ and then read back through every surface that lists bills or reminds.
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from httpx import AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.bot.formatting import format_status
 from ccas.bot.queries import fetch_bills_by_month, fetch_upcoming_bills
 from ccas.messaging import render_new_bill_notification
 from ccas.parser.result import ParseResult, TransactionItem
-from ccas.parser.staging import create_bill_and_transactions
+from ccas.parser.staging import write_parsed_statement
 from ccas.services.bills import get_payment_due, list_bills
 from ccas.services.payment_reminders import active_banners, plan_due_reminders
-from ccas.storage.models import Bill
+from ccas.storage.models import Bill, StagedAttachment
 from tests.integration.conftest import auth_headers
 
 _BILLING_MONTH = "2026-02"
 
 
 async def _seed_bill_without_due_date(session: AsyncSession) -> Bill:
-    bill = await create_bill_and_transactions(
+    attachment = StagedAttachment(
+        bank_code="UBOT",
+        gmail_message_id="msg-ubot",
+        gmail_attachment_id="att-ubot",
+        message_date=datetime(2026, 2, 25),
+        original_filename="ubot.pdf",
+        status="decrypted",
+    )
+    session.add(attachment)
+    await write_parsed_statement(
         session,
+        attachment,
         ParseResult(
             bank_code="UBOT",
             billing_month=_BILLING_MONTH,
@@ -39,9 +50,17 @@ async def _seed_bill_without_due_date(session: AsyncSession) -> Bill:
                 ),
             ),
         ),
+        file_path=None,
+        force=False,
     )
     await session.commit()
-    return bill
+    return (
+        await session.scalars(
+            select(Bill).where(
+                Bill.bank_code == "UBOT", Bill.billing_month == _BILLING_MONTH
+            )
+        )
+    ).one()
 
 
 async def test_bills_api_lists_it_paid_with_null_due_date(

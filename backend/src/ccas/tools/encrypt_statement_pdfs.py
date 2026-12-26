@@ -26,16 +26,18 @@ from sqlalchemy.exc import OperationalError, ProgrammingError
 from ccas.config import Settings, get_settings
 from ccas.decryptor.password import resolve_password
 from ccas.ingestor.credentials import resolve_bank_credential
-from ccas.storage.atomic import atomic_write_bytes_if_unchanged
 from ccas.storage.database import get_session_factory
 from ccas.storage.models import BankLoginCredential, BankSecret
 from ccas.storage.oauth_secrets import read_token_file
 from ccas.storage.secrets import MasterKeyManager, MasterKeyMismatchError
 from ccas.storage.statement_pdfs import (
+    STATEMENT_PDF_HEADER_SIZE,
     InvalidStatementPdfError,
+    StoredStatementPdfKind,
+    classify_statement_pdf_header,
     is_plaintext_statement_pdf,
-    is_statement_pdf_ciphertext,
     read_statement_pdf,
+    write_statement_pdf,
 )
 
 logger = logging.getLogger(__name__)
@@ -43,7 +45,6 @@ logger = logging.getLogger(__name__)
 _CONVERSION_FAILURE_EXIT = 3
 _KEY_GUARD_REFUSAL_EXIT = 4
 _SKIPPED_FILES_EXIT = 5
-_MIN_FERNET_TOKEN_SIZE = 100
 _KEY_MISMATCH_GUIDANCE = (
     "master.key does not match existing encrypted data; restore the original "
     "master.key, or explicitly accept the current key with --accept-current-key "
@@ -132,23 +133,24 @@ def _classify_files(
                 continue
             snapshot = path.stat()
             with path.open("rb") as staged_pdf:
-                header = staged_pdf.read(1024)
+                header = staged_pdf.read(STATEMENT_PDF_HEADER_SIZE)
         except OSError as exc:
             _add_safe_failure(summary, f"could not inspect staged file: {exc}", path)
             continue
 
-        if is_statement_pdf_ciphertext(header):
-            if snapshot.st_size < _MIN_FERNET_TOKEN_SIZE or snapshot.st_size % 4:
-                summary.unrecognized_count += 1
-                summary.unrecognized_files.append(str(path))
-                logger.warning("Unrecognised or truncated staged PDF token: %s", path)
-                continue
+        kind = classify_statement_pdf_header(header, file_size=snapshot.st_size)
+        if kind is StoredStatementPdfKind.TRUNCATED_CIPHERTEXT:
+            summary.unrecognized_count += 1
+            summary.unrecognized_files.append(str(path))
+            logger.warning("Unrecognised or truncated staged PDF token: %s", path)
+            continue
+        if kind is StoredStatementPdfKind.CIPHERTEXT:
             summary.skipped_count += 1
             summary.already_encrypted_files.append(str(path))
             encrypted_pdfs.append(path)
             continue
 
-        if not is_plaintext_statement_pdf(header):
+        if kind is not StoredStatementPdfKind.PLAINTEXT:
             summary.unrecognized_count += 1
             summary.unrecognized_files.append(str(path))
             logger.warning("Unrecognised or corrupt staged PDF: %s", path)
@@ -380,12 +382,11 @@ def encrypt_staged_pdfs(
                     staged_pdf.path,
                 )
                 continue
-            ciphertext = master_key_manager.encrypt_bytes(content)
-            replaced = atomic_write_bytes_if_unchanged(
+            replaced = write_statement_pdf(
                 staged_pdf.path,
-                ciphertext,
+                content,
+                master_key_manager,
                 expected_stat=staged_pdf.expected_stat,
-                mode=0o600,
             )
             if not replaced:
                 summary.changed_count += 1

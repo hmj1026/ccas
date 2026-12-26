@@ -5,13 +5,14 @@
 """
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from enum import StrEnum
 from typing import Literal
 
+from ccas.shared.currency import ForeignCurrencyBalance
 from ccas.shared.payment_rows import TransactionKind, classify_transaction
 
 ParseMethod = Literal["rules", "ocr", "llm"]
@@ -19,7 +20,6 @@ PARSE_CONFIDENCE_THRESHOLD = 0.85
 _CONFIDENCE_QUANTUM = Decimal("0.01")
 _BILLING_MONTH_RE = re.compile(r"^(\d{4})-(\d{2})$")
 _CARD_LAST4_RE = re.compile(r"^\d{4}$")
-_ISO_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 
 
 @dataclass(frozen=True)
@@ -60,34 +60,13 @@ class StatementBalance:
 
 
 @dataclass(frozen=True)
-class ForeignCurrencyBalance:
-    """非臺幣幣別的帳單摘要應繳餘額。"""
-
-    currency: str
-    total_amount: Decimal
-    min_payment: Decimal | None = None
-
-    def __post_init__(self) -> None:
-        if (
-            not isinstance(self.currency, str)
-            or not _ISO_CURRENCY_RE.fullmatch(self.currency)
-            or self.currency == "TWD"
-        ):
-            raise ValueError(f"Invalid foreign currency: {self.currency!r}")
-        if (
-            not isinstance(self.total_amount, Decimal)
-            or not self.total_amount.is_finite()
-        ):
-            raise ValueError(f"Invalid foreign total_amount: {self.total_amount!r}")
-        if self.min_payment is not None and (
-            not isinstance(self.min_payment, Decimal)
-            or not self.min_payment.is_finite()
-        ):
-            raise ValueError(f"Invalid foreign min_payment: {self.min_payment!r}")
-
-
-@dataclass(frozen=True)
 class QualityFinding:
+    """One review reason and whether it blocks the candidate.
+
+    A blocking finding questions the parsed fields and sends the statement to
+    the next parser route; an advisory one only asks a person to look.
+    """
+
     reason: str
     blocking: bool
 
@@ -117,7 +96,8 @@ class ParseResult:
         parse_method: 產生此結果的路徑（rules、ocr 或 llm）。
         parse_confidence: 0.0～1.0 的可重現解析信心分數。
         needs_review: 是否需要人工審查。
-        review_reasons: 觸發人工審查的可讀原因。
+        findings: 觸發人工審查的原因，各自標明是否阻擋採用。
+            ``review_reasons`` 是其可讀文字，供持久化使用。
         statement_balance: 僅供解析品質檢查使用，不存入 Bill 或外部 schema。
     """
 
@@ -130,7 +110,7 @@ class ParseResult:
     parse_method: ParseMethod = "rules"
     parse_confidence: float = 1.0
     needs_review: bool = False
-    review_reasons: tuple[str, ...] = ()
+    findings: tuple[QualityFinding, ...] = ()
     min_payment: int | None = None
     closing_date: date | None = None
     statement_balance: StatementBalance | None = None
@@ -139,47 +119,40 @@ class ParseResult:
     unmatched_row_count: int | None = None
     no_payment_due: bool = False
 
+    @property
+    def review_reasons(self) -> tuple[str, ...]:
+        """Readable text of every finding, in order, for persistence."""
+        return tuple(finding.reason for finding in self.findings)
+
+
+BankChecks = Callable[["ParseResult"], Sequence[QualityFinding]]
+
 
 @dataclass(frozen=True)
 class ParseAssessment:
-    """解析結果的可重現品質評估。"""
+    """The one quality verdict for a rules, OCR or LLM candidate.
 
+    ``result`` is the candidate with its method, confidence and findings set;
+    ``acceptable`` is whether the global gate adopts it.
+    """
+
+    result: ParseResult
     field_score: float
     check_score: float
-    parse_confidence: float
-    needs_review: bool
-    review_reasons: tuple[str, ...]
+    acceptable: bool
+    model_rejected: bool = False
 
 
-class AdvisoryReason(str):
-    """A review reason that permits persistence, serialized as its original text."""
-
-
-def _review_reasons(
-    existing: tuple[str, ...], findings: Sequence[QualityFinding]
-) -> tuple[str, ...]:
-    reasons = {reason: reason for reason in existing}
-    for finding in findings:
-        if finding.blocking:
-            reasons[finding.reason] = str(finding.reason)
-        else:
-            reasons.setdefault(finding.reason, AdvisoryReason(finding.reason))
-    return tuple(reasons.values())
-
-
-def apply_quality_findings(
-    result: ParseResult, findings: Sequence[QualityFinding]
-) -> ParseResult:
-    """Merge bank-specific quality findings into a parse result."""
-    if not findings:
-        return result
-
-    review_reasons = _review_reasons(result.review_reasons, findings)
-    return replace(
-        result,
-        needs_review=True,
-        review_reasons=review_reasons,
-    )
+def _merge_findings(
+    existing: Sequence[QualityFinding], new: Sequence[QualityFinding]
+) -> tuple[QualityFinding, ...]:
+    """Deduplicate by reason in first-seen order; blocking wins over advisory."""
+    merged: dict[str, QualityFinding] = {}
+    for finding in (*existing, *new):
+        current = merged.get(finding.reason)
+        if current is None or (finding.blocking and not current.blocking):
+            merged[finding.reason] = finding
+    return tuple(merged.values())
 
 
 def _is_valid_billing_month(value: object) -> bool:
@@ -292,7 +265,29 @@ def statement_balance_reconciliation_confirmed(result: ParseResult) -> bool:
 _UNMATCHED_ROW_ADVISORY = "有 {count} 筆日期開頭的明細列無法符合交易格式"
 
 
-def quality_findings_for_unmatched_rows(
+_SKIPPED_FOREIGN_TXN_ADVISORY = (
+    "{bank_code} 帳單含 {count} 筆外幣交易明細，但未擷取到外幣應繳餘額"
+)
+
+
+def _skipped_foreign_findings(
+    result: ParseResult,
+) -> tuple[QualityFinding, ...]:
+    count = result.skipped_foreign_txn_count
+    if count <= 0 or result.foreign_balances:
+        return ()
+    return (
+        QualityFinding(
+            _SKIPPED_FOREIGN_TXN_ADVISORY.format(
+                bank_code=result.bank_code,
+                count=count,
+            ),
+            blocking=False,
+        ),
+    )
+
+
+def _unmatched_row_findings(
     result: ParseResult,
 ) -> tuple[QualityFinding, ...]:
     """Advisory for unmatched rows only when summary reconciliation did not pass."""
@@ -375,16 +370,32 @@ def _applicable_checks(
     return passed, total, tuple(findings)
 
 
-def assess_parse_result(result: ParseResult) -> ParseAssessment:
-    """Calculate the fixed confidence gate for a parse candidate.
+_OCR_SUMMARY_ONLY_CONFIDENCE = Decimal("0.95")
 
-    The score is ``round_half_up(0.7 * field_score + 0.3 * check_score, 2)``.
-    The function does not mutate or reinterpret the parser path; callers can
-    use :func:`finalize_parse_result` when a fallback candidate is ready.
+
+def assess_parse_result(
+    raw: ParseResult,
+    *,
+    method: ParseMethod,
+    bank_checks: BankChecks | None = None,
+) -> ParseAssessment:
+    """Assess a parse candidate once, from raw parser output to gate verdict.
+
+    Bank findings and row advisories precede required fields,
+    cross checks, and the method rules (an OCR summary without rows caps at
+    0.95; an LLM answer the model itself flagged is rejected). Confidence is
+    ``round_half_up(0.7 * field_score + 0.3 * check_score, 2)``. The candidate
+    is acceptable when confidence reaches the threshold, no finding blocks,
+    and ``needs_review`` is backed by a finding.
     """
-    fields = _field_validity(result)
+    candidate = replace(raw, parse_method=method)
+    findings = list(bank_checks(candidate)) if bank_checks is not None else []
+    findings.extend(_skipped_foreign_findings(candidate))
+    findings.extend(_unmatched_row_findings(candidate))
+
+    fields = _field_validity(candidate)
     field_score = Decimal(sum(fields)) / Decimal(4)
-    passed_checks, total_checks, checks = _applicable_checks(result)
+    passed_checks, total_checks, checks = _applicable_checks(candidate)
     check_score = (
         Decimal(passed_checks) / Decimal(total_checks) if total_checks else Decimal(1)
     )
@@ -392,7 +403,7 @@ def assess_parse_result(result: ParseResult) -> ParseAssessment:
         _CONFIDENCE_QUANTUM, rounding=ROUND_HALF_UP
     )
 
-    findings = list(checks)
+    findings.extend(checks)
     field_names = ("bank_code", "billing_month", "total_amount", "due_date")
     findings.extend(
         QualityFinding(f"必要欄位 {name} 無效", blocking=True)
@@ -406,38 +417,37 @@ def assess_parse_result(result: ParseResult) -> ParseAssessment:
                 blocking=True,
             )
         )
+    # Generic OCR extracts only a summary, without supporting transaction rows.
+    if (
+        method == "ocr"
+        and not raw.transactions
+        and raw.statement_balance is None
+        and confidence == 1
+    ):
+        confidence = _OCR_SUMMARY_ONLY_CONFIDENCE
 
-    reasons = _review_reasons(result.review_reasons, findings)
+    merged = _merge_findings(raw.findings, findings)
+    result = replace(
+        candidate,
+        parse_confidence=float(confidence),
+        needs_review=bool(merged) or raw.needs_review,
+        findings=merged,
+    )
+    model_rejected = method == "llm" and (
+        raw.parse_confidence < PARSE_CONFIDENCE_THRESHOLD or raw.needs_review
+    )
+    acceptable = (
+        not model_rejected
+        and PARSE_CONFIDENCE_THRESHOLD <= result.parse_confidence <= 1.0
+        and (not result.needs_review or bool(result.findings))
+        and not any(finding.blocking for finding in result.findings)
+    )
     return ParseAssessment(
+        result=result,
         field_score=float(field_score),
         check_score=float(check_score),
-        parse_confidence=float(confidence),
-        needs_review=bool(reasons) or result.needs_review,
-        review_reasons=reasons,
-    )
-
-
-def finalize_parse_result(
-    result: ParseResult,
-    *,
-    method: ParseMethod,
-) -> ParseResult:
-    """Attach deterministic metadata to a rules/OCR/LLM candidate."""
-    candidate = replace(result, parse_method=method)
-    assessment = assess_parse_result(candidate)
-    return replace(
-        candidate,
-        parse_confidence=assessment.parse_confidence,
-        needs_review=assessment.needs_review,
-        review_reasons=assessment.review_reasons,
-    )
-
-
-def is_parse_result_acceptable(result: ParseResult) -> bool:
-    return (
-        PARSE_CONFIDENCE_THRESHOLD <= result.parse_confidence <= 1.0
-        and (not result.needs_review or bool(result.review_reasons))
-        and all(isinstance(reason, AdvisoryReason) for reason in result.review_reasons)
+        acceptable=acceptable,
+        model_rejected=model_rejected,
     )
 
 

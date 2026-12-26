@@ -1,42 +1,10 @@
-"""Gmail OAuth Web flow router（oauth-onboarding-ui §3）。
-
-取代既有 host-side ``python -m ccas.tools.gmail_auth`` CLI；改由瀏覽器完成
-完整 OAuth dance：
-
-1. ``POST /api/setup/gmail/credentials``：multipart 上傳 ``credentials.json``
-2. ``GET /api/setup/gmail/authorize``：產 PKCE + state 並回 Google authorize URL
-3. ``GET /api/setup/gmail/callback``：以 code + verifier 換 token、寫檔、redirect
-4. ``GET /api/setup/gmail/status``：回連線狀態（不洩漏 token）
-5. ``POST /api/setup/gmail/revoke``：刪 token + 通知 Google revoke
-
-PKCE (RFC 7636) 強制啟用，避免授權 code 攔截攻擊。State 條目儲存於
-``gmail_oauth_state`` 表，TTL 10 分鐘；過期或不存在皆 reject。
-
-設計取捨：
-- 為何不用 ``google_auth_oauthlib.flow.Flow``？該 SDK 仍以 sync API 為主，
-  且其 ``fetch_token`` 使用 requests session；本實作直接以 ``httpx.AsyncClient``
-  打 Google OAuth endpoints，可獲得乾淨的 async 路徑、便於用 ``respx`` mock
-  整合測試，不需額外 ``run_in_threadpool`` 包裝。
-- credentials.json / token.json 以 master.key Fernet 加密落檔（envelope 格式，
-  見 ``ccas.storage.oauth_secrets``）。讀取時自動解密，並向後相容既有 plaintext
-  檔（legacy fallback），下一次寫入時升級為密文。client_secret / refresh_token
-  不再以明文存放於 ``data/``。
-
-架構取捨（deepen-codebase-architecture）：
-- 本檔案只負責「HTTP 轉譯」：建立 production adapters（DB session / 檔案系統 /
-  httpx）並把 ``GmailConnectionService`` 的 outcome dataclasses 映射成
-  FastAPI response（狀態碼、redirect、錯誤訊息）。所有決策邏輯（PKCE/state
-  處理、TTL 檢查、payload 驗證）都在 ``ccas.ingestor.gmail_connection`` 之中，
-  該模組framework-free、可脫離 FastAPI/httpx/DB 單元測試。
-"""
+"""Gmail OAuth Web flow 的 HTTP 路由與 Google HTTP adapter。"""
 
 from __future__ import annotations
 
-import json
 import logging
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
 
 import httpx
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
@@ -56,17 +24,10 @@ from ccas.ingestor.gmail_connection import (
     CallbackKind,
     GmailConnectionService,
     GmailOAuthConfig,
-    OAuthStateRecord,
     TokenExchange,
     UploadError,
 )
 from ccas.storage.database import get_db_session
-from ccas.storage.models import GmailOAuthState
-from ccas.storage.oauth_secrets import (
-    read_token_payload,
-    write_encrypted_token_file,
-)
-from ccas.storage.secrets import MasterKeyMismatchError
 
 logger = logging.getLogger(__name__)
 
@@ -86,97 +47,6 @@ _FRONTEND_RESULT_PATH = "/setup/gmail"
 
 def _build_gmail_redirect_uri(settings: Settings) -> str:
     return f"{settings.get_public_base_url()}{_CALLBACK_PATH}"
-
-
-# ---------------------------------------------------------------------------
-# Production adapters (ports implemented against real settings/DB/httpx)
-# ---------------------------------------------------------------------------
-
-
-class _CredentialFileAdapter:
-    """``CredentialFilePort`` backed by the on-disk encrypted credentials.json."""
-
-    def __init__(self, settings: Settings) -> None:
-        self._settings = settings
-        self._path = Path(settings.gmail_credentials_path)
-
-    def exists(self) -> bool:
-        return self._path.exists()
-
-    def load(self) -> dict[str, Any]:
-        return read_token_payload(self._path, self._settings.master_key_manager)
-
-    def save(self, payload: dict[str, Any]) -> str:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        write_encrypted_token_file(
-            self._path, json.dumps(payload, indent=2), self._settings.master_key_manager
-        )
-        return str(self._path)
-
-
-class _TokenStoreAdapter:
-    """``TokenStorePort`` backed by the on-disk encrypted token.json."""
-
-    def __init__(self, settings: Settings) -> None:
-        self._settings = settings
-        self._path = Path(settings.gmail_token_path)
-
-    def exists(self) -> bool:
-        return self._path.exists()
-
-    def read(self) -> dict[str, Any] | None:
-        if not self._path.exists():
-            return None
-        try:
-            return read_token_payload(self._path, self._settings.master_key_manager)
-        except (json.JSONDecodeError, MasterKeyMismatchError):
-            # Unreadable/undecryptable token.json is treated as "not
-            # connected" (status is advisory; the user can re-run the OAuth
-            # flow). A master.key mismatch is logged so operators can spot a
-            # botched data/ restore.
-            logger.warning("Gmail token.json unreadable; reporting disconnected")
-            return None
-
-    def write(self, payload: dict[str, Any]) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        write_encrypted_token_file(
-            self._path, json.dumps(payload, indent=2), self._settings.master_key_manager
-        )
-
-    def delete(self) -> None:
-        self._path.unlink(missing_ok=True)
-
-
-class _DbOAuthStateStore:
-    """``OAuthStateStorePort`` backed by the ``gmail_oauth_state`` table."""
-
-    def __init__(self, session: AsyncSession) -> None:
-        self._session = session
-
-    async def add(self, record: OAuthStateRecord) -> None:
-        self._session.add(
-            GmailOAuthState(
-                state=record.state,
-                code_verifier=record.code_verifier,
-                created_at=record.created_at,
-            )
-        )
-        await self._session.commit()
-
-    async def get(self, state: str) -> OAuthStateRecord | None:
-        row = await self._session.get(GmailOAuthState, state)
-        if row is None:
-            return None
-        return OAuthStateRecord(
-            state=row.state, code_verifier=row.code_verifier, created_at=row.created_at
-        )
-
-    async def delete(self, state: str) -> None:
-        row = await self._session.get(GmailOAuthState, state)
-        if row is None:
-            return
-        await self._session.delete(row)
-        await self._session.commit()
 
 
 class _HttpxGoogleOAuth:
@@ -266,34 +136,7 @@ class _HttpxGoogleOAuth:
             logger.warning("Gmail revoke remote call failed: %s", exc)
 
 
-class _NullStateStore:
-    """No-op ``OAuthStateStorePort`` for endpoints that never touch state.
-
-    ``upload_credentials`` / ``status`` / ``revoke`` don't take a DB session
-    dependency; wiring a real ``_DbOAuthStateStore`` for them would require
-    one just to satisfy the service constructor. Any accidental call is a
-    programming error, so it fails loudly rather than silently no-op'ing.
-    """
-
-    async def add(self, record: OAuthStateRecord) -> None:
-        raise NotImplementedError("state store not wired for this endpoint")
-
-    async def get(self, state: str) -> OAuthStateRecord | None:
-        raise NotImplementedError("state store not wired for this endpoint")
-
-    async def delete(self, state: str) -> None:
-        raise NotImplementedError("state store not wired for this endpoint")
-
-
-def _build_service(
-    settings: Settings, session: AsyncSession | None = None
-) -> GmailConnectionService:
-    """Build a :class:`GmailConnectionService` wired to production adapters.
-
-    *session* is required for the ``authorize``/``callback`` endpoints (which
-    read/write ``gmail_oauth_state``); the other endpoints never touch OAuth
-    state and pass ``None``, wiring a :class:`_NullStateStore` instead.
-    """
+def _build_service(settings: Settings) -> GmailConnectionService:
     redirect_uri = _build_gmail_redirect_uri(settings)
     config = GmailOAuthConfig(
         redirect_uri=redirect_uri,
@@ -301,11 +144,10 @@ def _build_service(
         state_ttl=timedelta(minutes=_STATE_TTL_MINUTES),
         token_uri=_GOOGLE_TOKEN_URL,
     )
-    states = _DbOAuthStateStore(session) if session is not None else _NullStateStore()
     return GmailConnectionService(
-        credentials=_CredentialFileAdapter(settings),
-        tokens=_TokenStoreAdapter(settings),
-        states=states,
+        credentials_path=Path(settings.gmail_credentials_path),
+        token_path=Path(settings.gmail_token_path),
+        manager=settings.master_key_manager,
         google=_HttpxGoogleOAuth(),
         config=config,
     )
@@ -363,8 +205,8 @@ async def authorize(
     session: AsyncSession = Depends(get_db_session),
 ) -> ApiResponse[GmailAuthorizeUrl]:
     """Generate PKCE + state, persist verifier, return Google authorize URL."""
-    service = _build_service(settings, session)
-    result = await service.authorize()
+    service = _build_service(settings)
+    result = await service.authorize(session)
     if result is AuthorizeError.NO_CREDENTIALS:
         raise HTTPException(
             status_code=400,
@@ -398,8 +240,10 @@ async def callback(
     ``error`` instead of ``code``) reaches this handler rather than tripping
     FastAPI's required-parameter validation (422).
     """
-    service = _build_service(settings, session)
-    outcome = await service.handle_callback(code=code, state=state, error=error)
+    service = _build_service(settings)
+    outcome = await service.handle_callback(
+        session, code=code, state=state, error=error
+    )
 
     if outcome.kind is CallbackKind.MISSING_CODE:
         raise HTTPException(

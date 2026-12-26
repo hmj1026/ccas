@@ -275,3 +275,25 @@ class TestSettingsPathFieldTypes:
             settings.scheduler_heartbeat_path
             == (_backend_root() / "data/scheduler-heartbeat").resolve()
         )
+
+
+class TestPdfPasswordEnvBankCodes:
+    """Public enumeration of env-configured PDF password bank codes."""
+
+    def test_lists_primary_codes_and_skips_legacy_and_empty(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setenv("PDF_PASSWORD_ZZTESTA", "a")
+        monkeypatch.setenv("PDF_PASSWORD_ZZTESTA_LEGACY_1", "old")
+        monkeypatch.setenv("PDF_PASSWORD_ZZTESTB", "")
+        settings = _make_settings(
+            monkeypatch,
+            tmp_path,
+            env_file_content={"PDF_PASSWORD_ZZTESTC": "c"},
+        )
+
+        codes = settings.pdf_password_env_bank_codes()
+
+        assert {"ZZTESTA", "ZZTESTC"} <= codes
+        assert "ZZTESTB" not in codes
+        assert not any(code.startswith("ZZTESTA_LEGACY") for code in codes)

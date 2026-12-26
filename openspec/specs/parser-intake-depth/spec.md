@@ -52,15 +52,15 @@ The system SHALL assemble parser discovery and registration at one explicit comp
 
 ### Requirement: Parser seams are locally testable
 
-The Parser intake module SHALL allow tests to substitute parser registration, bank configuration, and persistence adapters independently. Tests SHALL be able to exercise selection, timeout, deduplication, and failure behavior without relying on module-global registry state.
+The Parser intake module SHALL run bank configuration lookup and statement persistence directly against the local-substitutable SQLite `AsyncSession`, while allowing tests to inject a custom parser registry and external I/O adapters (`OcrFallbackPort`, `LlmReferencePort`) without relying on module-global registry state.
 
 #### Scenario: Fake parser tests selection policy
 
-- **WHEN** a test supplies fake parser implementations and an in-memory configuration adapter
+- **WHEN** a test supplies fake parser implementations in an isolated registry alongside an in-memory SQLite session
 - **THEN** it SHALL verify active-version preference and fallback order without reloading bank modules
 
 #### Scenario: Persistence failure remains visible
 
-- **WHEN** the persistence adapter fails after a parser returns a valid result
+- **WHEN** SQLite persistence or commit fails after a parser returns a valid result
 - **THEN** the intake module SHALL roll back the current item, preserve prior committed items, and expose the failure in the batch summary
 

@@ -9,17 +9,20 @@ from __future__ import annotations
 import logging
 from dataclasses import replace
 from datetime import UTC, date, datetime
+from decimal import Decimal
 
 import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from ccas.parser.result import ParseResult, TransactionItem
+from ccas.parser.result import (
+    ForeignCurrencyBalance,
+    ParseResult,
+    QualityFinding,
+    TransactionItem,
+)
 from ccas.parser.staging import (
     StatementWriteOutcome,
-    check_bill_exists,
-    create_bill_and_transactions,
-    delete_existing_bill,
     fetch_parseable_attachments,
     get_bank_config,
     update_attachment_status,
@@ -31,6 +34,7 @@ from ccas.storage.models import (
     BankConfig,
     Base,
     Bill,
+    BillForeignBalance,
     MerchantCorrection,
     PaymentReminder,
     ReminderBanner,
@@ -158,103 +162,30 @@ class TestGetBankConfig:
         assert await get_bank_config(db_session, "UNKNOWN") is None
 
 
-# -- check_bill_exists --
+async def _write(
+    session: AsyncSession,
+    result: ParseResult,
+    *,
+    force: bool = False,
+    file_path: str | None = "a.pdf",
+) -> StatementWriteOutcome:
+    attachment = (await session.execute(select(StagedAttachment))).scalar_one_or_none()
+    if attachment is None:
+        attachment = _make_attachment("decrypted")
+        attachment.bank_code = result.bank_code
+        session.add(attachment)
+        await session.flush()
+    return await write_parsed_statement(
+        session, attachment, result, file_path=file_path, force=force
+    )
 
 
-class TestCheckBillExists:
-    async def test_true_when_bill_present(self, db_session):
-        db_session.add(
-            Bill(
-                bank_code="CTBC",
-                billing_month="2026-03",
-                total_amount=100,
-                due_date=date(2026, 4, 15),
-            )
-        )
-        await db_session.flush()
-
-        assert await check_bill_exists(db_session, "CTBC", "2026-03") is True
-
-    async def test_false_when_absent(self, db_session):
-        assert await check_bill_exists(db_session, "CTBC", "2099-01") is False
-
-
-# -- delete_existing_bill --
-
-
-class TestDeleteExistingBill:
-    async def test_removes_bill_transactions_and_reminders(self, db_session):
-        bill = Bill(
-            bank_code="CTBC",
-            billing_month="2026-03",
-            total_amount=100,
-            due_date=date(2026, 4, 15),
-        )
-        db_session.add(bill)
-        await db_session.flush()
-
-        db_session.add(
-            Transaction(
-                bill_id=bill.id,
-                trans_date=date(2026, 3, 1),
-                merchant="全聯",
-                amount=350,
-            )
-        )
-        db_session.add(PaymentReminder(bill_id=bill.id, reminder_type="due_soon"))
-        await db_session.flush()
-
-        deleted = await delete_existing_bill(db_session, "CTBC", "2026-03")
-
-        assert deleted is True
-        assert (await db_session.scalar(select(func.count()).select_from(Bill))) == 0
-        assert (
-            await db_session.scalar(select(func.count()).select_from(Transaction))
-        ) == 0
-        assert (
-            await db_session.scalar(select(func.count()).select_from(PaymentReminder))
-        ) == 0
-
-    async def test_removes_reminder_settings_and_banners(self, db_session):
-        bill = Bill(
-            bank_code="CTBC",
-            billing_month="2026-03",
-            total_amount=100,
-            due_date=date(2026, 4, 15),
-        )
-        db_session.add(bill)
-        await db_session.flush()
-        db_session.add(ReminderSetting(bill_id=bill.id, days_before=[3]))
-        db_session.add(
-            ReminderBanner(
-                bill_id=bill.id,
-                kind="3day",
-                expires_at=datetime(2026, 4, 13, tzinfo=UTC),
-            )
-        )
-        await db_session.flush()
-
-        assert await delete_existing_bill(db_session, "CTBC", "2026-03") is True
-
-        for model in (Bill, ReminderSetting, ReminderBanner):
-            assert (
-                await db_session.scalar(select(func.count()).select_from(model))
-            ) == 0
-
-    async def test_returns_false_when_bill_missing(self, db_session):
-        assert await delete_existing_bill(db_session, "CTBC", "2099-12") is False
-
-
-# -- create_bill_and_transactions --
-
-
-class TestCreateBillAndTransactions:
+class TestStatementCreation:
     async def test_persists_bill_and_all_transactions(self, db_session):
         parse_result = _make_parse_result()
 
-        bill = await create_bill_and_transactions(
-            db_session, parse_result, file_path="/tmp/CTBC/bill.pdf"
-        )
+        await _write(db_session, parse_result, file_path="/tmp/CTBC/bill.pdf")
+        bill = (await db_session.scalars(select(Bill))).one()
 
         assert bill.id is not None
         assert bill.bank_code == "CTBC"
@@ -309,7 +240,8 @@ class TestCreateBillAndTransactions:
             ),
         )
 
-        bill = await create_bill_and_transactions(db_session, parse_result)
+        await _write(db_session, parse_result, file_path=None)
+        bill = (await db_session.scalars(select(Bill))).one()
         rows = (
             await db_session.execute(
                 select(Transaction)
@@ -331,7 +263,7 @@ class TestCreateBillAndTransactions:
         result = replace(
             _make_parse_result(),
             needs_review=True,
-            review_reasons=(reason,),
+            findings=(QualityFinding(reason, blocking=False),),
             transactions=(
                 TransactionItem(
                     trans_date=date(2026, 3, 1),
@@ -343,7 +275,8 @@ class TestCreateBillAndTransactions:
             ),
         )
 
-        bill = await create_bill_and_transactions(db_session, result)
+        await _write(db_session, result, file_path=None)
+        bill = (await db_session.scalars(select(Bill))).one()
         transactions = (
             (await db_session.execute(select(Transaction).order_by(Transaction.id)))
             .scalars()
@@ -358,7 +291,8 @@ class TestCreateBillAndTransactions:
     async def test_file_path_optional(self, db_session):
         parse_result = _make_parse_result()
 
-        bill = await create_bill_and_transactions(db_session, parse_result)
+        await _write(db_session, parse_result, file_path=None)
+        bill = (await db_session.scalars(select(Bill))).one()
 
         assert bill.file_path is None
 
@@ -370,15 +304,15 @@ class TestCreateBillAndTransactions:
             parse_method="ocr",
             parse_confidence=0.83,
             needs_review=True,
-            review_reasons=("OCR 信心不足",),
+            findings=(QualityFinding("OCR 信心不足", blocking=True),),
         )
         attachment = _make_attachment("decrypted")
         db_session.add(attachment)
 
-        bill = await create_bill_and_transactions(db_session, parse_result)
-        await update_attachment_status(
-            db_session, attachment, status=StagedAttachmentStatus.PARSED
+        await write_parsed_statement(
+            db_session, attachment, parse_result, file_path=None, force=False
         )
+        bill = (await db_session.scalars(select(Bill))).one()
 
         assert bill.needs_review is True
         assert bill.review_reasons == ["OCR 信心不足"]
@@ -418,6 +352,30 @@ async def _bills_and_merchants(session: AsyncSession) -> tuple[int, list[str]]:
 
 
 class TestWriteParsedStatement:
+    async def test_force_replaces_foreign_balances(self, db_session):
+        result = replace(
+            _make_parse_result(),
+            foreign_balances=(ForeignCurrencyBalance("JPY", Decimal("6000")),),
+        )
+        await _write(db_session, result)
+        assert await db_session.scalar(select(BillForeignBalance.currency)) == "JPY"
+        updated = replace(
+            result,
+            foreign_balances=(
+                ForeignCurrencyBalance("USD", Decimal("12.34"), Decimal("5.01")),
+            ),
+        )
+        assert (
+            await _write(db_session, updated, force=True)
+            is StatementWriteOutcome.REBUILT
+        )
+        bill = (await db_session.scalars(select(Bill))).one()
+        balance = (await db_session.scalars(select(BillForeignBalance))).one()
+        assert balance.bill_id == bill.id
+        assert balance.currency == "USD"
+        assert balance.total_amount == Decimal("12.34")
+        assert balance.min_payment == Decimal("5.01")
+
     async def test_creates_bill_and_marks_attachment_parsed(self, db_session):
         attachment = _make_attachment("decrypted")
         db_session.add(attachment)
@@ -580,7 +538,15 @@ class TestWriteParsedStatement:
         )
 
     async def test_force_rebuilds_existing_bill(self, db_session):
-        await _seed_existing_bill(db_session)
+        old = await _seed_existing_bill(db_session)
+        db_session.add(PaymentReminder(bill_id=old.id, reminder_type="due_soon"))
+        db_session.add(
+            ReminderBanner(
+                bill_id=old.id,
+                kind="3day",
+                expires_at=datetime(2026, 4, 13, tzinfo=UTC),
+            )
+        )
         attachment = _make_attachment("parsed")
         db_session.add(attachment)
         await db_session.flush()
@@ -596,6 +562,8 @@ class TestWriteParsedStatement:
         )
         bill = (await db_session.execute(select(Bill))).scalar_one()
         assert bill.total_amount == 12345
+        assert await db_session.scalar(select(ReminderBanner)) is None
+        assert await db_session.scalar(select(PaymentReminder)) is None
         assert attachment.status == StagedAttachmentStatus.PARSED
 
     async def test_force_reparse_persists_metadata_for_existing_bill(self, db_session):
@@ -772,7 +740,8 @@ class TestBillWithoutDueDate:
         assert bill.is_paid is True
 
     async def test_bill_with_due_date_is_still_created_unpaid(self, db_session):
-        bill = await create_bill_and_transactions(db_session, _make_parse_result())
+        await _write(db_session, _make_parse_result(), file_path=None)
+        bill = (await db_session.scalars(select(Bill))).one()
 
         assert bill.is_paid is False
 
@@ -816,16 +785,14 @@ class TestMerchantCorrectionsAtParseTime:
         )
         await db_session.flush()
 
-        await create_bill_and_transactions(
-            db_session, _one_merchant_result("測試殘字店")
-        )
+        await _write(db_session, _one_merchant_result("測試殘字店"))
 
         assert await _stored_rows(db_session) == [
             ("測試商店", "測試殘字店", TransactionKind.SPENDING)
         ]
 
     async def test_text_without_correction_is_stored_as_parsed(self, db_session):
-        await create_bill_and_transactions(db_session, _one_merchant_result("另一家店"))
+        await _write(db_session, _one_merchant_result("另一家店"))
 
         assert await _stored_rows(db_session) == [
             ("另一家店", None, TransactionKind.SPENDING)
@@ -839,9 +806,7 @@ class TestMerchantCorrectionsAtParseTime:
         )
         await db_session.flush()
 
-        await create_bill_and_transactions(
-            db_session, _one_merchant_result("測試殘字店")
-        )
+        await _write(db_session, _one_merchant_result("測試殘字店"))
 
         assert await _stored_rows(db_session) == [
             ("測試殘字店", None, TransactionKind.SPENDING)
@@ -859,9 +824,7 @@ class TestMerchantCorrectionsAtParseTime:
         )
         await db_session.flush()
 
-        await create_bill_and_transactions(
-            db_session, _one_merchant_result("商家名稱無法辨識")
-        )
+        await _write(db_session, _one_merchant_result("商家名稱無法辨識"))
 
         assert await _stored_rows(db_session) == [
             ("商家名稱無法辨識", None, TransactionKind.SPENDING)
@@ -877,7 +840,7 @@ class TestMerchantCorrectionsAtParseTime:
         )
         await db_session.flush()
 
-        await create_bill_and_transactions(
+        await _write(
             db_session,
             _one_merchant_result("本行自勤扣繳", bank_code="CATHAY", amount=-30),
         )
@@ -924,19 +887,6 @@ def _result_with(*items: TransactionItem) -> ParseResult:
 def _item(merchant: str, amount: int, day: int = 4) -> TransactionItem:
     return TransactionItem(
         trans_date=date(2026, 3, day), merchant=merchant, amount=amount
-    )
-
-
-async def _write(
-    session: AsyncSession, result: ParseResult, *, force: bool
-) -> StatementWriteOutcome:
-    attachment = (await session.execute(select(StagedAttachment))).scalar_one_or_none()
-    if attachment is None:
-        attachment = _make_attachment("decrypted")
-        session.add(attachment)
-        await session.flush()
-    return await write_parsed_statement(
-        session, attachment, result, file_path="a.pdf", force=force
     )
 
 
@@ -1052,7 +1002,7 @@ class TestManualEditsSurviveForcedReparse:
         rows[1].note = "對不上"
         await db_session.flush()
 
-        with caplog.at_level(logging.WARNING, logger="ccas.parser.staging"):
+        with caplog.at_level(logging.WARNING, logger="ccas.parser.manual_edits"):
             outcome = await _write(
                 db_session,
                 _result_with(_item("甲店", 100), _item("乙店", 999)),
@@ -1063,6 +1013,7 @@ class TestManualEditsSurviveForcedReparse:
         assert [t.note for t in await _transactions(db_session)] == ["留得住", None]
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert len(warnings) == 1
+        assert warnings[0].name == "ccas.parser.manual_edits"
         assert warnings[0].args == ("CTBC", "2026-03", 1, 2)
 
     async def test_ambiguous_rows_are_not_guessed(self, db_session, caplog):
@@ -1075,7 +1026,7 @@ class TestManualEditsSurviveForcedReparse:
         rows[1].note = "第二筆"
         await db_session.flush()
 
-        with caplog.at_level(logging.WARNING, logger="ccas.parser.staging"):
+        with caplog.at_level(logging.WARNING, logger="ccas.parser.manual_edits"):
             await _write(
                 db_session,
                 _result_with(_item("新一", 35), _item("新二", 35), _item("新三", 35)),
@@ -1086,6 +1037,50 @@ class TestManualEditsSurviveForcedReparse:
         assert [r.args for r in caplog.records if r.levelno == logging.WARNING] == [
             ("CTBC", "2026-03", 1, 1)
         ]
+
+    async def test_edit_follows_a_row_whose_year_was_corrected(
+        self, db_session, caplog
+    ):
+        """#286: a parser fix moves the row to another year, same MM/DD."""
+        wrong_year = replace(_item("甲店", 100), trans_date=date(2025, 3, 4))
+        await _write(
+            db_session, _result_with(wrong_year, _item("乙店", 100, 5)), force=False
+        )
+        rows = await _transactions(db_session)
+        rows[0].note = "年份修正"
+        rows[1].note = "日期沒變"
+        await db_session.flush()
+
+        with caplog.at_level(logging.WARNING, logger="ccas.parser.manual_edits"):
+            await _write(
+                db_session,
+                _result_with(_item("甲店", 100), _item("乙店", 100, 5)),
+                force=True,
+            )
+
+        assert [t.note for t in await _transactions(db_session)] == [
+            "年份修正",
+            "日期沒變",
+        ]
+        assert not [r for r in caplog.records if r.levelno == logging.WARNING]
+
+    async def test_exact_date_wins_over_the_same_day_of_another_year(self, db_session):
+        last_year = replace(_item("分期", 100), trans_date=date(2025, 3, 4))
+        await _write(
+            db_session, _result_with(last_year, _item("分期", 100)), force=False
+        )
+        rows = await _transactions(db_session)
+        rows[0].note = "去年"
+        rows[1].note = "今年"
+        await db_session.flush()
+
+        await _write(
+            db_session, _result_with(_item("分期", 100), last_year), force=True
+        )
+
+        assert [
+            (t.trans_date.year, t.note) for t in await _transactions(db_session)
+        ] == [(2026, "今年"), (2025, "去年")]
 
     async def test_edit_survives_a_merchant_correction(self, db_session):
         result = _result_with(_item("殘字店", 100))
@@ -1116,20 +1111,6 @@ class TestManualEditsSurviveForcedReparse:
 
         rebuilt = (await db_session.execute(select(Bill))).scalar_one()
         assert rebuilt.is_paid is True
-
-    async def test_paid_is_not_carried_to_a_statement_with_another_total(
-        self, db_session
-    ):
-        result = _result_with(_item("甲店", 100))
-        await _write(db_session, result, force=False)
-        bill = (await db_session.execute(select(Bill))).scalar_one()
-        bill.is_paid = True
-        await db_session.flush()
-
-        await _write(db_session, replace(result, total_amount=99999), force=True)
-
-        rebuilt = (await db_session.execute(select(Bill))).scalar_one()
-        assert rebuilt.is_paid is False
 
 
 # -- delivery state survives a forced re-parse (#283) --
@@ -1180,17 +1161,21 @@ class TestDeliveryStateSurvivesForcedReparse:
             (rebuilt.id, "new_bill"),
         ]
 
-    async def test_a_statement_with_another_due_date_is_notified_again(
-        self, db_session
+    @pytest.mark.parametrize(
+        "change", [{"due_date": date(2026, 4, 30)}, {"total_amount": 99999}]
+    )
+    async def test_changed_statement_resets_payment_and_delivery(
+        self, db_session, change
     ):
         result = _result_with(_item("甲店", 100))
         await _write(db_session, result, force=False)
-        await _notify_and_send_reminders(db_session)
+        old = await _notify_and_send_reminders(db_session)
+        old.is_paid = True
+        await db_session.flush()
 
-        await _write(
-            db_session, replace(result, due_date=date(2026, 4, 30)), force=True
-        )
+        await _write(db_session, replace(result, **change), force=True)
 
         rebuilt = (await db_session.execute(select(Bill))).scalar_one()
+        assert rebuilt.is_paid is False
         assert rebuilt.is_notified is False
         assert await _sent_reminders(db_session) == []

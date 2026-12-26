@@ -1,6 +1,6 @@
 # Review Checklist
 
-Apply this checklist when reviewing a diff. It is a reviewer judgment call, not a lint: `scripts/check_docs.py` checks link destinations only.
+Judgment calls for reviewing a diff. What a check already rejects is not listed.
 
 ## Stale descriptions
 
@@ -35,7 +35,7 @@ Action: check that each such branch logs what was skipped, or that the diff stat
 
 Trigger: the diff arrives as commits to be merged.
 
-Action: read each commit message. Report any that has a subject line only, or whose body restates what changed without saying why the change was needed.
+Action: read each commit message. Report any whose body restates what changed without saying why the change was needed.
 
 ## Downstream checks
 
@@ -48,6 +48,14 @@ Action: find what consumes that output and check each consumer against the new r
 Trigger: the diff changes a bank parser (`backend/src/ccas/parser/banks/`), the shared row or summary parsing, or the parse-quality assessment (`backend/src/ccas/parser/result.py`).
 
 Action: check that the change reports a before-and-after comparison from `scripts/parse_snapshot.py` over the local statements, and that every line of the comparison is a change the task intended. If the report is missing, run it: `run` on the base commit, `run` on the change, then `diff`. Synthetic fixtures passing does not replace this; a pattern that fits the fixture can still drop or misread rows in real statements. Snapshots hold statement contents: keep them outside the repository and out of the review text.
+
+If the change touches `min_payment` or `closing_date`, check it against [the evidence per bank](bank-summary-fields.md), which records the unlabelled positions a maintainer confirmed on the rendered statement.
+
+## Delete routes
+
+Trigger: the diff adds or changes a route that deletes a row.
+
+Action: SQLite runs with `foreign_keys=ON`, so a row with children fails to delete. Check that the route handles every child table, by cascading or by returning 409, and that a test deletes a row that has children.
 
 ## Task briefs
 

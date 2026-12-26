@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Sequence
 from datetime import date
 from functools import partial
 from typing import TYPE_CHECKING
@@ -22,6 +21,8 @@ from ccas.parser.bill_summary import (
     ExtractedTransactionRows,
     SummaryLayout,
     SummarySource,
+    TransactionLayout,
+    TransactionPeriod,
     amount,
     first_value,
     parse_statement,
@@ -35,7 +36,7 @@ from ccas.parser.dates import (
     parse_slash_date,
     to_ad_year,
 )
-from ccas.parser.pages import StatementPage, StatementPages
+from ccas.parser.pages import StatementPages
 from ccas.parser.refund_utils import (
     UBOT_CASHBACK_KEYWORDS,
     is_refund_row,
@@ -46,19 +47,11 @@ from ccas.parser.result import StatementBalance, TransactionItem
 from ccas.parser.transaction_rows import (
     RowLayout,
     TableRowColumns,
-    extract_legacy_text_transactions,
-    extract_transactions_table,
     parse_integer_amount,
 )
 from ccas.parser.unmatched_transaction_rows import (
-    ConsumedStatementLines,
+    StatementLineScanner,
     UnmatchedRowPolicy,
-    count_unmatched_transaction_lines,
-    iter_statement_page_lines,
-)
-from ccas.parser.zero_balance import (
-    ZeroBalanceEvidence,
-    raise_if_zero_balance_statement,
 )
 
 if TYPE_CHECKING:
@@ -272,37 +265,6 @@ _UBOT_ZERO_BALANCE_MARKER = "無需繳款"
 _UBOT_ZERO_BALANCE_SKIP_REASON = "UBOT 無需繳款零結帳單，略過"
 
 
-def _ubot_zero_balance_evidence(
-    source: SummarySource,
-    transactions: Sequence[TransactionItem],
-    skipped_foreign: int,
-) -> ZeroBalanceEvidence | None:
-    if _UBOT_ZERO_BALANCE_MARKER not in source.full_text:
-        return None
-    total_amount = first_value(_SUMMARY_LAYOUT.total_amount_extractors, source)
-    if total_amount is None:
-        return None
-    return ZeroBalanceEvidence(
-        currency_amounts_due=(("TWD", total_amount),),
-        transaction_count=len(transactions),
-        skipped_foreign_consumer_count=skipped_foreign,
-        all_currency_amounts_due_established=False,
-        zero_balance_marker_present=True,
-    )
-
-
-def _ubot_raise_if_zero_balance(
-    source: SummarySource,
-    transactions: Sequence[TransactionItem],
-    skipped_foreign: int,
-) -> None:
-    evidence = _ubot_zero_balance_evidence(source, transactions, skipped_foreign)
-    if evidence is not None:
-        raise_if_zero_balance_statement(
-            evidence, skip_reason=_UBOT_ZERO_BALANCE_SKIP_REASON
-        )
-
-
 def _extract_closing_date(text: str) -> date | None:
     """Extract the date immediately following the real UBOT due-date row."""
     match = _RE_UBOT_CLOSING_DATE_REAL.search(text)
@@ -377,19 +339,12 @@ class UbotV1Parser(BankParser):
             return False
 
     def parse(self, pages: StatementPages) -> ParseResult:
-        source = SummarySource.from_pages(pages)
-
-        def extract_transactions(
-            year: int, month: int, _closing: date | None
-        ) -> ExtractedTransactionRows:
-            extracted = self._extract_transactions(pages, year, month)
-            # Runs before the shared flow decides on a missing due date, so a
-            # 無需繳款 statement with no transactions is skipped, not failed.
-            _ubot_raise_if_zero_balance(source, extracted.rows, 0)
-            return extracted
-
         return parse_statement(
-            self.bank_code, source, _SUMMARY_LAYOUT, extract_transactions
+            self.bank_code,
+            pages,
+            _SUMMARY_LAYOUT,
+            TransactionLayout(_ROW_LAYOUT, _extract_transactions_real, logger),
+            zero_balance_reason=_UBOT_ZERO_BALANCE_SKIP_REASON,
         )
 
     def _identify(self, text: str) -> bool:
@@ -402,46 +357,13 @@ class UbotV1Parser(BankParser):
             return True
         return all(kw in text for kw in _UBOT_KEYWORDS_REAL)
 
-    def _extract_transactions(
-        self,
-        pages: Sequence[StatementPage],
-        billing_year: int,
-        billing_month_num: int = 0,
-    ) -> ExtractedTransactionRows:
-        """Extract transaction items from all pages.
-
-        Tries table extraction first, then text line parsing.
-        """
-        items = extract_transactions_table(
-            pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
-        )
-        if items:
-            return ExtractedTransactionRows.from_rows(items)
-
-        items, unmatched = _extract_transactions_real(
-            pages, billing_year, billing_month_num
-        )
-        if items:
-            return ExtractedTransactionRows.from_rows(
-                items, unmatched_row_count=unmatched
-            )
-
-        return ExtractedTransactionRows.from_rows(
-            extract_legacy_text_transactions(
-                pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
-            ),
-            unmatched_row_count=None,
-        )
-
 
 # -- Real UBOT text extraction (unlabeled grid layout) --
 
 
 def _extract_transactions_real(
-    pages: Sequence[StatementPage],
-    billing_year: int,
-    billing_month_num: int = 0,
-) -> tuple[list[TransactionItem], int]:
+    pages: StatementPages, period: TransactionPeriod
+) -> ExtractedTransactionRows:
     """Extract transactions from real UBOT PDF text format.
 
     Processes each page line by line so we can track the currently-active
@@ -450,11 +372,12 @@ def _extract_transactions_real(
     leading ``+`` (mobile payment), FX trailers, country codes and
     negative amounts.
     """
+    billing_year, billing_month_num = period.year, period.month
     items: list[TransactionItem] = []
-    consumed = ConsumedStatementLines()
+    scanner = StatementLineScanner(pages, _UBOT_UNMATCHED_ROW_POLICY)
     current_card: str | None = None
     last_page_index = -1
-    for line_ctx in iter_statement_page_lines(pages):
+    for line_ctx in scanner.lines():
         if line_ctx.page_index != last_page_index:
             current_card = None
             last_page_index = line_ctx.page_index
@@ -473,12 +396,10 @@ def _extract_transactions_real(
             match, billing_year, billing_month_num, current_card
         )
         if item is not None:
-            consumed.consume(line_ctx.page_index, line_ctx.line_index)
+            scanner.consume(line_ctx.page_index, line_ctx.line_index)
             items.append(item)
-    unmatched = count_unmatched_transaction_lines(
-        pages, _UBOT_UNMATCHED_ROW_POLICY, consumed
-    )
-    return items, unmatched
+    unmatched = scanner.unmatched_count()
+    return ExtractedTransactionRows.from_rows(items, unmatched_row_count=unmatched)
 
 
 def _parse_ubot_real_transaction(

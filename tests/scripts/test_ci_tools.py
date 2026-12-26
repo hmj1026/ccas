@@ -162,6 +162,41 @@ class PlanTests(unittest.TestCase):
         self.commit()
         self.assertEqual(load("check_docs").check(self.root), [])
 
+    def test_retired_opsx_command_rejected_in_live_docs_only(self):
+        (self.root / "docs").mkdir()
+        (self.root / "docs" / "guide.md").write_text("Run `/opsx:archive` when done.\n")
+        (self.root / "CHANGELOG.md").write_text("Old note mentioning `/opsx:archive`.\n")
+        archive = self.root / "openspec" / "changes" / "archive" / "old"
+        archive.mkdir(parents=True)
+        (archive / "tasks.md").write_text("Used `/opsx:apply`.\n")
+        self.commit()
+        errors = load("check_docs").check(self.root)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("docs/guide.md:1", errors[0])
+        self.assertIn("/openspec-*", errors[0])
+
+    def test_stale_repository_path_is_rejected_in_agent_docs_only(self):
+        (self.root / ".gitignore").write_text("data/\n")
+        (self.root / "scripts").mkdir()
+        (self.root / "scripts" / "run.sh").write_text("true\n")
+        (self.root / "AGENTS.md").write_text(
+            "Run `./scripts/run.sh` in `scripts/`; it fills `backend/data/out`.\n"
+            "Then run `./scripts/gone.sh --update` on `backend/{a,b}/x.py`.\n"
+        )
+        (self.root / "README.md").write_text("Create `config/banks.yaml`.\n")
+        self.commit()
+        errors = load("check_docs").check(self.root)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("AGENTS.md:2: path does not exist: scripts/gone.sh", errors[0])
+
+    def test_claude_md_must_stay_a_symlink_to_agents_md(self):
+        (self.root / "AGENTS.md").write_text("rules\n")
+        (self.root / "CLAUDE.md").write_text("a second copy of the rules\n")
+        self.commit()
+        errors = load("check_docs").check(self.root)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("ln -sf AGENTS.md CLAUDE.md", errors[0])
+
 
 class GateTests(unittest.TestCase):
     def test_gate_requires_all_expected_results(self):

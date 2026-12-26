@@ -16,6 +16,7 @@ from telegram.ext import ContextTypes
 from ccas.bot import handlers, queries
 from ccas.bot.formatting import format_status
 from ccas.storage.models import BankConfig, Bill, Transaction
+from ccas.storage.queries import fetch_bank_names
 from tests.integration.conftest import make_ctbc_bank_config
 
 
@@ -179,7 +180,7 @@ class TestQueryHandlers:
 
     async def test_fetch_bank_names(self, db_session: AsyncSession):
         await _seed_bank_configs(db_session)
-        names = await queries.fetch_bank_names(db_session)
+        names = await fetch_bank_names(db_session)
         assert names == {"CTBC": "中國信託", "CATHAY": "國泰世華"}
 
     async def test_fetch_category_summary(self, db_session: AsyncSession):
@@ -225,7 +226,7 @@ class TestQueryHandlers:
         await _seed_bills(db_session)
 
         bills = await queries.fetch_bills_by_month(db_session, "2026-03")
-        bank_names = await queries.fetch_bank_names(db_session)
+        bank_names = await fetch_bank_names(db_session)
         text = format_status(bills, bank_names)
 
         assert "中國信託" in text

@@ -4,6 +4,9 @@
 帳單月份時屬於前一年（例如一月帳單列出的十二月消費）。``billing_month_num``
 為 0 代表帳單月份未知，此時不調整年份。
 
+帳單月份是週期起始月的銀行（玉山）不適用上述規則，改由
+``parse_mmdd_on_or_before`` 以結帳日為上限補年。
+
 明示年份（西元或民國）的日期照寫入值解析，不做跨年調整；民國年（< 200）
 加 1911 轉為西元。
 
@@ -68,6 +71,19 @@ def parse_mmdd_loose(
         return None
     try:
         return _mmdd_date(int(parts[0]), int(parts[1]), billing_year, billing_month_num)
+    except ValueError:
+        return None
+
+
+def parse_mmdd_on_or_before(raw: str, latest: date) -> date | None:
+    """解析 ``M/D``，取不晚於 ``latest`` 的最近一年；無法解析回 ``None``。"""
+    parts = raw.split("/")
+    if len(parts) != 2:
+        return None
+    try:
+        month, day = int(parts[0]), int(parts[1])
+        year = latest.year - ((month, day) > (latest.month, latest.day))
+        return date(year, month, day)
     except ValueError:
         return None
 

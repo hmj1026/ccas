@@ -139,7 +139,9 @@ def test_conversion_counts_write_failure_and_preserves_source(
     def fail_write(path, data, *, expected_stat, mode=None):
         raise OSError("disk full")
 
-    monkeypatch.setattr(tool, "atomic_write_bytes_if_unchanged", fail_write)
+    monkeypatch.setattr(
+        "ccas.storage.statement_pdfs.atomic_write_bytes_if_unchanged", fail_write
+    )
 
     summary = tool.encrypt_staged_pdfs(staging, manager)
 
@@ -194,8 +196,7 @@ def test_cli_returns_safety_code_when_legacy_conversion_write_fails(
         lambda: SimpleNamespace(staging_dir=str(staging), master_key_manager=manager),
     )
     monkeypatch.setattr(
-        tool,
-        "atomic_write_bytes_if_unchanged",
+        "ccas.storage.statement_pdfs.atomic_write_bytes_if_unchanged",
         lambda *args, **kwargs: (_ for _ in ()).throw(OSError("disk full")),
     )
     monkeypatch.setattr(

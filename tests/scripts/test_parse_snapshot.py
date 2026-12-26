@@ -259,10 +259,7 @@ class SnapshotStructureTests(unittest.TestCase):
             if node.module != "ccas.parser.result":
                 continue
             for alias in node.names:
-                if alias.name in (
-                    "apply_quality_findings",
-                    "finalize_parse_result",
-                ):
+                if alias.name == "assess_parse_result":
                     forbidden.add(alias.name)
         self.assertEqual(forbidden, set())
 
