@@ -263,10 +263,6 @@ async def resolve_pdf_passwords(
             ),
         )
 
-    if primary_row is None:
-        # Preserve fallback for Settings doubles that stub only get_pdf_password.
-        _append_unique(candidates, settings.get_pdf_password(code))
-
     for value in settings.get_pdf_passwords(code):
         _append_unique(candidates, value)
     return tuple(candidates)
