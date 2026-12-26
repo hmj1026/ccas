@@ -17,7 +17,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from ccas.config import Settings
 from ccas.errors import DecryptError, IngestError
 from ccas.storage import bank_credentials as bc
-from ccas.storage.models import BankLoginCredential, BankSecret, Base
+from ccas.storage.models import (
+    BankLoginCredential,
+    BankSecret,
+    BankSecretCandidate,
+    Base,
+)
 from ccas.storage.secrets import MasterKeyManager
 
 
@@ -165,6 +170,133 @@ async def test_import_pdf_passwords_from_env_is_idempotent(
     assert second.imported == () and second.skipped_already_in_db == 2
     assert await bc.resolve_pdf_password(session, settings, "CTBC") == "db"
     assert await bc.resolve_pdf_password(session, settings, "ESUN") == "b"
+
+
+# --- Multi-candidate PDF passwords -----------------------------------------
+
+
+async def test_pdf_password_candidates_add_list_resolve_order_and_delete(
+    session: AsyncSession, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    settings = _settings(
+        monkeypatch,
+        tmp_path,
+        PDF_PASSWORD_SINOPAC="env-pw",
+        PDF_PASSWORD_SINOPAC_LEGACY_1="legacy-pw",
+    )
+    await bc.store_pdf_password(session, settings, "SINOPAC", "db-primary")
+    first = await bc.add_pdf_password_candidate(
+        session, settings, " sinopac ", "extra-1", label="  證券對帳單  "
+    )
+    second = await bc.add_pdf_password_candidate(
+        session, settings, "SINOPAC", "env-pw", label="X" * 80
+    )
+
+    assert first.bank_code == "SINOPAC"
+    assert first.label == "證券對帳單"
+    assert len(second.label) == 64
+    assert "extra-1" not in repr(first)
+    row = await session.get(BankSecretCandidate, first.id)
+    assert row is not None and "extra-1" not in row.encrypted_password
+
+    # Order: primary DB -> extra DB (id ASC) -> env primary & legacy, deduped.
+    assert await bc.resolve_pdf_passwords(session, settings, "SINOPAC") == (
+        "db-primary",
+        "extra-1",
+        "env-pw",
+        "legacy-pw",
+    )
+
+    statuses = await bc.list_pdf_password_status(session, settings)
+    by_code = {s.bank_code: s for s in statuses}
+    assert by_code["SINOPAC"].has_db is True
+    assert by_code["SINOPAC"].effective_source == "db"
+    assert [c.id for c in by_code["SINOPAC"].extra_candidates] == [first.id, second.id]
+    assert "extra-1" not in repr(statuses)
+
+    # Wrong bank_code cannot delete another bank's candidate.
+    assert await bc.delete_pdf_password_candidate(session, "CTBC", first.id) is False
+    assert await bc.delete_pdf_password_candidate(session, "sinopac", first.id) is True
+    assert await bc.delete_pdf_password_candidate(session, "SINOPAC", first.id) is False
+    assert await bc.resolve_pdf_passwords(session, settings, "SINOPAC") == (
+        "db-primary",
+        "env-pw",
+        "legacy-pw",
+    )
+
+
+async def test_pdf_password_extra_candidate_precedes_env_when_no_primary_db(
+    session: AsyncSession, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    settings = _settings(monkeypatch, tmp_path, PDF_PASSWORD_ESUN="env-pw")
+    await bc.add_pdf_password_candidate(
+        session, settings, "ESUN", "extra-only", label="券商"
+    )
+
+    assert await bc.resolve_pdf_passwords(session, settings, "ESUN") == (
+        "extra-only",
+        "env-pw",
+    )
+
+    statuses = await bc.list_pdf_password_status(session, settings)
+    by_code = {s.bank_code: s for s in statuses}
+    assert by_code["ESUN"].has_db is True
+    assert by_code["ESUN"].has_env is True
+    assert by_code["ESUN"].effective_source == "db"
+
+
+async def test_pdf_password_extra_only_bank_included_in_status_and_resolve_all(
+    session: AsyncSession, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    settings = _settings(monkeypatch, tmp_path, PDF_PASSWORD_CTBC="env-ctbc")
+    await bc.add_pdf_password_candidate(
+        session, settings, "BROKER", "broker-pw", label="證券"
+    )
+    await bc.store_pdf_password(session, settings, "UBOT", "ubot-db")
+
+    statuses = await bc.list_pdf_password_status(session, settings)
+    by_code = {s.bank_code: s for s in statuses}
+    assert set(by_code) == {"BROKER", "CTBC", "UBOT"}
+    assert by_code["BROKER"].has_db is True
+    assert by_code["BROKER"].has_env is False
+    assert by_code["BROKER"].effective_source == "db"
+
+    all_passwords = await bc.resolve_all_pdf_passwords(session, settings)
+    assert all_passwords == [
+        ("BROKER", ("broker-pw",)),
+        ("CTBC", ("env-ctbc",)),
+        ("UBOT", ("ubot-db",)),
+    ]
+
+
+async def test_pdf_password_candidate_key_mismatch_raises_decrypt_error(
+    session: AsyncSession, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    settings = _settings(monkeypatch, tmp_path)
+    other = MasterKeyManager(tmp_path / "other.key")
+    session.add(
+        BankSecretCandidate(
+            bank_code="CTBC",
+            label="old",
+            encrypted_password=other.encrypt("secret"),
+        )
+    )
+    await session.commit()
+
+    with pytest.raises(DecryptError, match="master.key 與密文不匹配"):
+        await bc.resolve_pdf_passwords(session, settings, "CTBC")
+
+
+@pytest.mark.parametrize("code", ["", "bad code", "X" * 33])
+async def test_pdf_password_candidate_rejects_invalid_bank_code(
+    session: AsyncSession, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, code: str
+) -> None:
+    settings = _settings(monkeypatch, tmp_path)
+
+    with pytest.raises(bc.InvalidBankCodeError):
+        await bc.add_pdf_password_candidate(session, settings, code, "pw")
+    with pytest.raises(bc.InvalidBankCodeError):
+        await bc.delete_pdf_password_candidate(session, code, 1)
 
 
 # --- Login credentials -----------------------------------------------------

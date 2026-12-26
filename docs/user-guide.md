@@ -338,8 +338,30 @@ docker compose down
 ### 舊期帳單解密失敗
 - 若錯誤訊息顯示 `Invalid password (tried N candidates)`，表示所有候選密碼均無法解密
 - 部分銀行（如 TAISHIN）過去可能變更過密碼規則，舊帳單需要舊密碼
-- 在 `.env` 新增 `PDF_PASSWORD_<BANK_CODE>_LEGACY_1=舊密碼`，然後重跑 pipeline
-- 最多可設定 5 組 legacy 密碼（`_LEGACY_1` 到 `_LEGACY_5`）
+- 可在設定頁「PDF 密碼」（`/setup/secrets`）為該銀行新增多組加密備用密碼（例如證券對帳單），或在 `.env` 新增 `PDF_PASSWORD_<BANK_CODE>_LEGACY_1=舊密碼`（最多 `_LEGACY_1` 到 `_LEGACY_5`），然後重跑 pipeline
+
+### 以 `ccas-agent decrypt-pdf` 解密外部 PDF（本機 CLI）
+
+若需以已儲存的銀行 PDF 密碼在記憶體內解密外部 PDF（例如券商對帳單），可透過本機 CLI 入口 `backend/.venv/bin/ccas-agent`（或於 `backend/` 下執行 `uv run ccas-agent`）呼叫 `decrypt-pdf`：
+
+```bash
+# 指定單一銀行候選密碼（主 DB → 備用 DB → env / legacy）
+backend/.venv/bin/ccas-agent decrypt-pdf /path/to/statement.pdf --bank-code SINOPAC
+
+# 先嘗試指定銀行，再 fallback 其他已儲存密碼的銀行
+backend/.venv/bin/ccas-agent decrypt-pdf /path/to/statement.pdf --bank-code SINOPAC --all-stored
+
+# 在記憶體內擷取純文字（不寫出明文 PDF 到磁碟）
+backend/.venv/bin/ccas-agent decrypt-pdf /path/to/statement.pdf --all-stored --text
+
+# 輸出經 master.key（Fernet）加密的 PDF 檔（ADR-0003，絕不輸出明文 PDF）
+backend/.venv/bin/ccas-agent decrypt-pdf /path/to/statement.pdf --bank-code SINOPAC --output /path/to/statement.pdf.enc
+```
+
+- 必須至少指定 `--bank-code` 或 `--all-stored` 其中之一。
+- stdout 回傳單行 JSON（`unlocked`、`already_unencrypted`、`matched_bank_code`、`candidate_index`、`page_count`、`tried_banks`、`tried_count`；失敗且該銀行有設定 `pdf_password_rule` 時附上非機密的 `password_rule_hint`；加上 `--text` 或 `--output` 時才包含 `text` / `output_path` / `output_encrypted`）。
+- 退出碼：`0` 表示成功解開（含原本未加密的 PDF），`1` 表示所有候選密碼皆失敗，`2` 表示參數或檔案錯誤。
+- 安全保證：遵守 ADR-0001 與 ADR-0003，CLI 永不輸出或記錄任何密碼明文／密文，也不會將明文 PDF 寫入磁碟；`--output` 一律以 `master.key` Fernet 加密（權限 `0o600`）落檔。
 
 ### FUBON fetch 失敗
 

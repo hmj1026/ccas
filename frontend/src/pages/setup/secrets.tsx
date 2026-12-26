@@ -10,11 +10,12 @@
  * Response **不會**回傳明文；本頁也不要求使用者重複輸入即可看到密碼。
  */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, KeyRound, Trash2 } from 'lucide-react'
+import { AlertTriangle, KeyRound, Plus, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { apiDelete, apiGet, apiPost, apiPut } from '@/lib/api-client'
 import type {
   ApiResponse,
+  BankSecretCandidateInfo,
   BankSecretStatus,
   ImportFromEnvResult,
   SecretSource,
@@ -154,31 +155,198 @@ function SecretRow({
   readonly onChanged: () => void
   readonly onError: (message: string) => void
 }) {
+  const extraCandidates = item.extra_candidates ?? []
   return (
-    <li className="flex flex-col gap-3 rounded-lg border border-border bg-card p-4 sm:flex-row sm:items-center sm:justify-between">
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="text-base font-medium">{item.bank_code}</span>
-        <SourceBadge source={item.effective_source} />
-        {item.has_env_secret ? (
-          <span className="text-xs text-muted-foreground">env 仍存在</span>
-        ) : null}
-      </div>
-      <div className="flex gap-2">
-        <SetPasswordDialog
-          code={item.bank_code}
-          onSaved={onChanged}
-          onError={onError}
-        />
-        {item.has_db_secret ? (
-          <DeletePasswordDialog
+    <li className="space-y-3 rounded-lg border border-border bg-card p-4">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-base font-medium">{item.bank_code}</span>
+          <SourceBadge source={item.effective_source} />
+          {item.has_env_secret ? (
+            <span className="text-xs text-muted-foreground">env 仍存在</span>
+          ) : null}
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <SetPasswordDialog
             code={item.bank_code}
-            hasEnvFallback={item.has_env_secret}
-            onDeleted={onChanged}
+            onSaved={onChanged}
             onError={onError}
           />
-        ) : null}
+          <AddCandidateDialog
+            code={item.bank_code}
+            onSaved={onChanged}
+            onError={onError}
+          />
+          {item.has_db_secret ? (
+            <DeletePasswordDialog
+              code={item.bank_code}
+              hasEnvFallback={item.has_env_secret}
+              onDeleted={onChanged}
+              onError={onError}
+            />
+          ) : null}
+        </div>
       </div>
+      {extraCandidates.length > 0 ? (
+        <ul
+          className="space-y-1.5 border-t border-border pt-3"
+          aria-label={`${item.bank_code} 備用密碼列表`}
+        >
+          {extraCandidates.map((candidate) => (
+            <CandidateRow
+              key={candidate.id}
+              code={item.bank_code}
+              candidate={candidate}
+              onDeleted={onChanged}
+              onError={onError}
+            />
+          ))}
+        </ul>
+      ) : null}
     </li>
+  )
+}
+
+function CandidateRow({
+  code,
+  candidate,
+  onDeleted,
+  onError,
+}: {
+  readonly code: string
+  readonly candidate: BankSecretCandidateInfo
+  readonly onDeleted: () => void
+  readonly onError: (message: string) => void
+}) {
+  const displayLabel = candidate.label || `備用密碼 #${candidate.id}`
+  const deleteMutation = useMutation({
+    mutationFn: () =>
+      apiDelete<ApiResponse<unknown>>(
+        `/api/setup/secrets/${code}/candidates/${candidate.id}`,
+      ),
+    onSuccess: onDeleted,
+    onError: (error: Error) => onError(error.message),
+  })
+
+  return (
+    <li className="flex items-center justify-between gap-2 rounded-md bg-muted/40 px-3 py-1.5 text-sm">
+      <span className="text-foreground">{displayLabel}</span>
+      <Button
+        variant="ghost"
+        size="sm"
+        onClick={() => deleteMutation.mutate()}
+        disabled={deleteMutation.isPending}
+        aria-label={`刪除 ${code} 備用密碼 ${displayLabel}`}
+      >
+        <Trash2 className="size-3.5" data-icon="inline-start" />
+        刪除
+      </Button>
+    </li>
+  )
+}
+
+function AddCandidateDialog({
+  code,
+  onSaved,
+  onError,
+}: {
+  readonly code: string
+  readonly onSaved: () => void
+  readonly onError: (message: string) => void
+}) {
+  const [label, setLabel] = useState('')
+  const [password, setPassword] = useState('')
+  const [open, setOpen] = useState(false)
+
+  const mutation = useMutation({
+    mutationFn: () =>
+      apiPost<ApiResponse<BankSecretCandidateInfo>>(
+        `/api/setup/secrets/${code}/candidates`,
+        { password, label },
+      ),
+    onSuccess: () => {
+      setLabel('')
+      setPassword('')
+      setOpen(false)
+      onSaved()
+    },
+    onError: (error: Error) => {
+      onError(error.message)
+    },
+  })
+
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogTrigger
+        render={
+          <Button
+            variant="outline"
+            size="sm"
+            aria-label={`新增 ${code} 備用密碼`}
+          >
+            <Plus className="size-3.5" data-icon="inline-start" />
+            新增備用密碼
+          </Button>
+        }
+      />
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>新增 {code} 的備用 PDF 密碼</DialogTitle>
+          <DialogDescription>
+            適用於同銀行不同類型檔案（如證券對帳單）。密碼會以{' '}
+            <code>master.key</code> 加密後儲存，不會回傳明文。
+          </DialogDescription>
+        </DialogHeader>
+        <form
+          className="space-y-3 py-2"
+          onSubmit={(event) => {
+            event.preventDefault()
+            if (password) mutation.mutate()
+          }}
+        >
+          <label className="block space-y-1 text-sm">
+            <span>標籤（選填）</span>
+            <input
+              type="text"
+              value={label}
+              maxLength={64}
+              placeholder="例如：證券對帳單"
+              onChange={(event) => setLabel(event.target.value)}
+              aria-label={`${code} 備用密碼標籤`}
+              className="block w-full rounded-md border border-input bg-background px-3 py-1.5 text-sm shadow-sm focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"
+            />
+          </label>
+          <label className="block space-y-1 text-sm">
+            <span>備用密碼</span>
+            <input
+              type="password"
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+              required
+              aria-label={`${code} 備用密碼`}
+              className="block w-full rounded-md border border-input bg-background px-3 py-1.5 text-sm shadow-sm focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"
+            />
+          </label>
+          <DialogFooter>
+            <DialogClose
+              render={
+                <Button variant="outline" size="sm" type="button">
+                  取消
+                </Button>
+              }
+            />
+            <Button
+              type="submit"
+              size="sm"
+              disabled={!password || mutation.isPending}
+              aria-label={`儲存 ${code} 備用密碼`}
+            >
+              {mutation.isPending ? '儲存中...' : '儲存'}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
   )
 }
 

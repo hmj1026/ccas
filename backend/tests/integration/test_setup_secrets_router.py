@@ -10,7 +10,7 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.config import get_settings
-from ccas.storage.models import BankConfig, BankSecret
+from ccas.storage.models import BankConfig, BankSecret, BankSecretCandidate
 from tests.integration.conftest import auth_headers
 
 
@@ -324,3 +324,87 @@ class TestImportFromEnv:
         )
 
         assert "topsecretpw" not in resp.text
+
+
+class TestSecretCandidates:
+    async def test_create_list_and_delete_candidates_without_leaking_secrets(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        secrets_env: Path,
+    ) -> None:
+        db_session.add(_make_config("SINOPAC"))
+        await db_session.commit()
+
+        create_resp = await client.post(
+            "/api/setup/secrets/sinopac/candidates",
+            json={"password": "broker-secret-value", "label": "證券對帳單"},
+            headers=auth_headers(),
+        )
+        assert create_resp.status_code == 200, create_resp.text
+        created = create_resp.json()["data"]
+        assert created["label"] == "證券對帳單"
+        assert "id" in created and "created_at" in created
+        assert "broker-secret-value" not in create_resp.text
+        assert "encrypted_password" not in create_resp.text
+
+        row = await db_session.get(BankSecretCandidate, created["id"])
+        assert row is not None
+        assert row.bank_code == "SINOPAC"
+        assert row.encrypted_password != "broker-secret-value"
+
+        list_resp = await client.get("/api/setup/secrets", headers=auth_headers())
+        assert list_resp.status_code == 200, list_resp.text
+        item = next(i for i in list_resp.json()["data"] if i["bank_code"] == "SINOPAC")
+        assert item["has_db_secret"] is True
+        assert item["effective_source"] == "db"
+        assert item["extra_candidates"] == [
+            {
+                "id": created["id"],
+                "label": "證券對帳單",
+                "created_at": created["created_at"],
+            }
+        ]
+        assert "broker-secret-value" not in list_resp.text
+        assert row.encrypted_password not in list_resp.text
+
+        # Wrong bank code returns 404.
+        wrong_bank = await client.delete(
+            f"/api/setup/secrets/CTBC/candidates/{created['id']}",
+            headers=auth_headers(),
+        )
+        assert wrong_bank.status_code == 404
+
+        delete_resp = await client.delete(
+            f"/api/setup/secrets/sinopac/candidates/{created['id']}",
+            headers=auth_headers(),
+        )
+        assert delete_resp.status_code == 200, delete_resp.text
+        assert delete_resp.json()["data"] == {
+            "bank_code": "SINOPAC",
+            "deleted_id": created["id"],
+        }
+
+        missing_resp = await client.delete(
+            f"/api/setup/secrets/SINOPAC/candidates/{created['id']}",
+            headers=auth_headers(),
+        )
+        assert missing_resp.status_code == 404
+
+    async def test_rejects_invalid_bank_code_on_create_and_delete(
+        self,
+        client: AsyncClient,
+        secrets_env: Path,
+    ) -> None:
+        create_resp = await client.post(
+            "/api/setup/secrets/CT.BC/candidates",
+            json={"password": "pw", "label": "bad"},
+            headers=auth_headers(),
+        )
+        assert create_resp.status_code == 422
+
+        delete_resp = await client.delete(
+            "/api/setup/secrets/CT.BC/candidates/1",
+            headers=auth_headers(),
+        )
+        assert delete_resp.status_code == 422

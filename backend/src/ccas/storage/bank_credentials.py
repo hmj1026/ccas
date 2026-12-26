@@ -25,6 +25,7 @@ return plaintext (ADR-0001): status listings carry source flags only.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
 
 from sqlalchemy import select
@@ -32,7 +33,12 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.errors import DecryptError, IngestError
-from ccas.storage.models import BankConfig, BankLoginCredential, BankSecret
+from ccas.storage.models import (
+    BankConfig,
+    BankLoginCredential,
+    BankSecret,
+    BankSecretCandidate,
+)
 from ccas.storage.paths import normalize_bank_code
 from ccas.storage.secrets import MasterKeyMismatchError
 
@@ -42,6 +48,7 @@ if TYPE_CHECKING:
 SecretSource = Literal["db", "env", "none"]
 
 _BANK_CODE_MAX_LENGTH = 32  # BankSecret.bank_code is String(32)
+_CANDIDATE_LABEL_MAX_LENGTH = 64  # BankSecretCandidate.label is String(64)
 _KEY_MISMATCH_REASON = "master.key 與密文不匹配，請確認資料目錄完整還原"
 
 # 已知的銀行登入憑證鍵名（bank_code → 該行所需的 credential_key 集合）。
@@ -62,6 +69,16 @@ class InvalidLoginCredentialError(ValueError):
 
 
 @dataclass(frozen=True)
+class PdfPasswordCandidateInfo:
+    """Metadata for one extra stored PDF password; never holds the value."""
+
+    id: int
+    bank_code: str
+    label: str
+    created_at: datetime
+
+
+@dataclass(frozen=True)
 class PdfPasswordStatus:
     """Where a bank's PDF password comes from; never holds the value."""
 
@@ -69,6 +86,7 @@ class PdfPasswordStatus:
     has_db: bool
     has_env: bool
     effective_source: SecretSource
+    extra_candidates: tuple[PdfPasswordCandidateInfo, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -165,6 +183,20 @@ async def _pdf_password_db_codes(session: AsyncSession) -> set[str]:
     return {c for (c,) in (await session.execute(select(BankSecret.bank_code))).all()}
 
 
+async def _pdf_password_extra_codes(session: AsyncSession) -> set[str]:
+    return {
+        c
+        for (c,) in (
+            await session.execute(select(BankSecretCandidate.bank_code).distinct())
+        ).all()
+    }
+
+
+def _append_unique(candidates: list[str], value: str | None) -> None:
+    if value and value not in candidates:
+        candidates.append(value)
+
+
 async def resolve_pdf_password(
     session: AsyncSession, settings: Settings, bank_code: str
 ) -> str | None:
@@ -189,43 +221,175 @@ async def resolve_pdf_password(
 async def resolve_pdf_passwords(
     session: AsyncSession, settings: Settings, bank_code: str
 ) -> tuple[str, ...]:
-    """取得所有候選 PDF 密碼：主密碼（DB 優先）→ env 主密碼 → legacy_1.._N。
+    """取得所有候選 PDF 密碼。
 
-    legacy 密碼只存在 env；重複值只保留第一次出現。
+    順序：主 DB 密碼 → 備用 DB 候選密碼（``id ASC``）→ env 主密碼與 legacy。
+    重複值只保留第一次出現。
 
     Raises:
-        DecryptError: 主密碼 DB row 存在但 master.key 無法解密。
+        DecryptError: 任一 DB row 存在但 master.key 無法解密。
     """
+    code = bank_code.strip().upper()
     candidates: list[str] = []
-    primary = await resolve_pdf_password(session, settings, bank_code)
-    if primary:
-        candidates.append(primary)
-    for value in settings.get_pdf_passwords(bank_code):
-        if value and value not in candidates:
-            candidates.append(value)
+
+    primary_row = await session.get(BankSecret, code)
+    if primary_row is not None:
+        _append_unique(
+            candidates,
+            _decrypt(
+                settings,
+                primary_row.encrypted_password,
+                error=DecryptError,
+                message=f"PDF 密碼解密失敗（{code}）",
+                bank_code=code,
+            ),
+        )
+
+    extra_rows = (
+        await session.scalars(
+            select(BankSecretCandidate)
+            .where(BankSecretCandidate.bank_code == code)
+            .order_by(BankSecretCandidate.id.asc())
+        )
+    ).all()
+    for extra in extra_rows:
+        _append_unique(
+            candidates,
+            _decrypt(
+                settings,
+                extra.encrypted_password,
+                error=DecryptError,
+                message=f"PDF 密碼解密失敗（{code}）",
+                bank_code=code,
+            ),
+        )
+
+    for value in settings.get_pdf_passwords(code):
+        _append_unique(candidates, value)
     return tuple(candidates)
+
+
+async def resolve_all_pdf_passwords(
+    session: AsyncSession, settings: Settings
+) -> list[tuple[str, tuple[str, ...]]]:
+    """取得所有有儲存密碼（DB 主密碼、DB 備用密碼或 env）的銀行候選密碼。
+
+    依 ``bank_code`` 排序回傳，略過最終候選密碼為空的銀行。
+    """
+    db_codes = await _pdf_password_db_codes(session)
+    extra_codes = await _pdf_password_extra_codes(session)
+    env_codes = settings.pdf_password_env_bank_codes()
+    results: list[tuple[str, tuple[str, ...]]] = []
+    for code in sorted(db_codes | extra_codes | env_codes):
+        candidates = await resolve_pdf_passwords(session, settings, code)
+        if candidates:
+            results.append((code, candidates))
+    return results
+
+
+async def add_pdf_password_candidate(
+    session: AsyncSession,
+    settings: Settings,
+    bank_code: str,
+    password: str,
+    label: str = "",
+) -> PdfPasswordCandidateInfo:
+    """Encrypt and persist an extra PDF password candidate for *bank_code*.
+
+    Raises:
+        InvalidBankCodeError: *bank_code* fails the bank-code whitelist.
+    """
+    code = _normalize_pdf_bank_code(bank_code)
+    trimmed_label = label.strip()[:_CANDIDATE_LABEL_MAX_LENGTH]
+    row = BankSecretCandidate(
+        bank_code=code,
+        label=trimmed_label,
+        encrypted_password=settings.master_key_manager.encrypt(password),
+    )
+    session.add(row)
+    await session.commit()
+    await session.refresh(row)
+    return PdfPasswordCandidateInfo(
+        id=row.id,
+        bank_code=row.bank_code,
+        label=row.label,
+        created_at=row.created_at,
+    )
+
+
+async def delete_pdf_password_candidate(
+    session: AsyncSession, bank_code: str, candidate_id: int
+) -> bool:
+    """Delete one extra PDF password candidate scoped to *bank_code*.
+
+    Returns:
+        True when a matching ``(id, bank_code)`` row was deleted, else False.
+
+    Raises:
+        InvalidBankCodeError: *bank_code* fails the bank-code whitelist.
+    """
+    code = _normalize_pdf_bank_code(bank_code)
+    row = await session.scalar(
+        select(BankSecretCandidate).where(
+            BankSecretCandidate.id == candidate_id,
+            BankSecretCandidate.bank_code == code,
+        )
+    )
+    if row is None:
+        return False
+    await session.delete(row)
+    await session.commit()
+    return True
 
 
 async def list_pdf_password_status(
     session: AsyncSession, settings: Settings
 ) -> list[PdfPasswordStatus]:
-    """Source state for every known bank: configs ∪ DB rows ∪ env codes."""
+    """Source state for every known bank: configs ∪ DB rows ∪ extras ∪ env."""
     config_codes = {
         c for (c,) in (await session.execute(select(BankConfig.bank_code))).all()
     }
     db_codes = await _pdf_password_db_codes(session)
     env_codes = settings.pdf_password_env_bank_codes()
-    return [
-        PdfPasswordStatus(
-            bank_code=code,
-            has_db=code in db_codes,
-            has_env=code in env_codes,
-            effective_source=_source(
-                has_db=code in db_codes, has_env=code in env_codes
-            ),
+    extra_rows = (
+        await session.execute(
+            select(
+                BankSecretCandidate.id,
+                BankSecretCandidate.bank_code,
+                BankSecretCandidate.label,
+                BankSecretCandidate.created_at,
+            ).order_by(
+                BankSecretCandidate.bank_code.asc(),
+                BankSecretCandidate.id.asc(),
+            )
         )
-        for code in sorted(config_codes | db_codes | env_codes)
-    ]
+    ).all()
+    extra_by_code: dict[str, list[PdfPasswordCandidateInfo]] = {}
+    for cid, cbank, clabel, ccreated_at in extra_rows:
+        extra_by_code.setdefault(cbank, []).append(
+            PdfPasswordCandidateInfo(
+                id=cid,
+                bank_code=cbank,
+                label=clabel,
+                created_at=ccreated_at,
+            )
+        )
+
+    statuses: list[PdfPasswordStatus] = []
+    for code in sorted(config_codes | db_codes | env_codes | set(extra_by_code)):
+        extras = tuple(extra_by_code.get(code, ()))
+        has_db = (code in db_codes) or bool(extras)
+        has_env = code in env_codes
+        statuses.append(
+            PdfPasswordStatus(
+                bank_code=code,
+                has_db=has_db,
+                has_env=has_env,
+                effective_source=_source(has_db=has_db, has_env=has_env),
+                extra_candidates=extras,
+            )
+        )
+    return statuses
 
 
 async def store_pdf_password(

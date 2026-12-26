@@ -8,6 +8,7 @@
 - staged_attachments: Gmail 附件 staging 記錄
 - bank_settings: 銀行 enabled toggle 與 display metadata（oauth-onboarding-ui §2.1）
 - bank_secrets: PDF 解密密碼密文儲存（oauth-onboarding-ui §2.2）
+- bank_secret_candidates: 每銀行多組備用 PDF 解密密碼密文儲存（Issue #312）
 - gmail_oauth_state: Gmail OAuth Web flow PKCE state（oauth-onboarding-ui §2.3）
 - pipeline_runs: pipeline 執行歷史與即時進度 SSOT（pipeline-operations-center §1）
 - merchant_corrections: 商家名稱更正（ADR-0006）
@@ -486,6 +487,29 @@ class BankSecret(Base):
     __tablename__ = "bank_secrets"
 
     bank_code: Mapped[str] = mapped_column(String(32), primary_key=True)
+    encrypted_password: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=_utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+
+class BankSecretCandidate(Base):
+    """每銀行多組備用 PDF 解密密碼密文儲存（Issue #312）。
+
+    與 ``bank_secrets``（每銀行主密碼）並列，支援同一銀行代碼存放多組額外
+    加密候選密碼（例如證券對帳單與信用卡帳單不同密碼）。
+    ``encrypted_password`` 為 ``MasterKeyManager.encrypt`` 產生的 base64
+    Fernet ciphertext；明文密碼絕不入庫。
+    """
+
+    __tablename__ = "bank_secret_candidates"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    bank_code: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    label: Mapped[str] = mapped_column(String(64), default="", nullable=False)
     encrypted_password: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=_utcnow, nullable=False
