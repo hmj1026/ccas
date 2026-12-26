@@ -5,14 +5,15 @@
 """
 
 import logging
-from collections.abc import Sequence
-from datetime import datetime
+from collections import defaultdict
+from collections.abc import Callable, Hashable, Sequence
+from dataclasses import dataclass
+from datetime import date, datetime
 
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ccas.parser.manual_edits import restore_edits, snapshot_bill
 from ccas.parser.merchant_corrections import correct_merchant, load_corrections
 from ccas.parser.result import ParseResult, StatementWriteOutcome
 from ccas.shared.filters import apply_pipeline_filters
@@ -32,6 +33,7 @@ from ccas.storage.models import (
 )
 
 logger = logging.getLogger(__name__)
+_edits_logger = logging.getLogger("ccas.parser.manual_edits")
 
 
 async def fetch_parseable_attachments(
@@ -86,23 +88,7 @@ async def get_bank_config(session: AsyncSession, bank_code: str) -> BankConfig |
     return result.scalar_one_or_none()
 
 
-async def check_bill_exists(
-    session: AsyncSession, bank_code: str, billing_month: str
-) -> bool:
-    """檢查某銀行某月份的帳單是否已存在。
-
-    Args:
-        session: 非同步 DB Session。
-        bank_code: 銀行代碼。
-        billing_month: 帳單月份（如 "2026-03"）。
-
-    Returns:
-        True 表示帳單已存在。
-    """
-    return await get_existing_bill(session, bank_code, billing_month) is not None
-
-
-async def get_existing_bill(
+async def _get_existing_bill(
     session: AsyncSession, bank_code: str, billing_month: str
 ) -> Bill | None:
     """取得某銀行某月份的帳單；不存在時回傳 None。"""
@@ -131,43 +117,8 @@ async def _snapshot_sent_reminders(
     return [(kind, sent_at) for kind, sent_at in rows.all()]
 
 
-async def _snapshot_reminder_setting(
-    session: AsyncSession, bank_code: str, billing_month: str
-) -> tuple[bool, list[int], ReminderChannel] | None:
-    """讀取既有帳單的使用者自訂提醒設定（無設定列則回傳 None）。
-
-    force 重建會刪除舊帳單並產生新 id，呼叫端以此快照在重建後寫回設定。
-    """
-    stmt = (
-        select(ReminderSetting)
-        .join(Bill, Bill.id == ReminderSetting.bill_id)
-        .where(Bill.bank_code == bank_code, Bill.billing_month == billing_month)
-    )
-    setting = (await session.execute(stmt)).scalar_one_or_none()
-    if setting is None:
-        return None
-    return setting.enabled, list(setting.days_before), ReminderChannel(setting.channel)
-
-
-async def delete_existing_bill(
-    session: AsyncSession,
-    bank_code: str,
-    billing_month: str,
-) -> bool:
-    """刪除指定銀行月份的既有帳單及關聯資料。"""
-    stmt = select(Bill).where(
-        Bill.bank_code == bank_code,
-        Bill.billing_month == billing_month,
-    )
-    result = await session.execute(stmt)
-    bill = result.scalar_one_or_none()
-
-    if bill is None:
-        return False
-
-    # 先刪除參照該帳單的提醒資料（FK 無 cascade）：寄送紀錄、設定與橫幅。
-    # 重建後的帳單會取得新 id，故設定列一併刪除；使用者自訂的提醒設定由
-    # write_parsed_statement 先行快照、重建後再寫回（#103）。
+async def _delete_existing_bill(session: AsyncSession, bill: Bill) -> None:
+    """先清除沒有 FK cascade 的關聯資料，再刪除帳單與交易。"""
     for model in (
         BillForeignBalance,
         PaymentReminder,
@@ -179,24 +130,14 @@ async def delete_existing_bill(
     # Delete bill (cascade deletes transactions)
     await session.delete(bill)
     await session.flush()
-    return True
 
 
-async def create_bill_and_transactions(
+async def _create_bill_and_transactions(
     session: AsyncSession,
     parse_result: ParseResult,
-    file_path: str | None = None,
-) -> Bill:
-    """根據 ParseResult 建立 Bill 與 Transaction 記錄。
-
-    Args:
-        session: 非同步 DB Session。
-        parse_result: Parser 解析結果。
-        file_path: 原始 PDF 檔案路徑。
-
-    Returns:
-        新建立的 Bill 記錄。
-    """
+    file_path: str | None,
+) -> tuple[Bill, list[Transaction]]:
+    """建立帳單，並依帳單順序回傳交易供重解析時配對。"""
     bill = Bill(
         bank_code=parse_result.bank_code,
         billing_month=parse_result.billing_month,
@@ -233,6 +174,7 @@ async def create_bill_and_transactions(
     # the user's merchant correction (ADR-0006). A forced re-parse deletes and
     # recreates the rows, so it re-applies the corrections stored by then.
     corrections = await load_corrections(session, parse_result.bank_code)
+    transactions: list[Transaction] = []
     for item in parse_result.transactions:
         merchant, parsed_merchant = correct_merchant(corrections, item.merchant)
         txn = Transaction(
@@ -249,10 +191,10 @@ async def create_bill_and_transactions(
             installment_current=item.installment_current,
             installment_total=item.installment_total,
         )
-        session.add(txn)
+        transactions.append(txn)
 
-    await session.flush()
-    return bill
+    session.add_all(transactions)
+    return bill, transactions
 
 
 async def update_attachment_status(
@@ -285,108 +227,241 @@ async def write_parsed_statement(
 ) -> StatementWriteOutcome:
     """寫入一份已通過解析判定的帳單，並將帳單附件標為已解析。
 
-    同銀行同帳單月份已有帳單時：非 force 略過寫入；force 先刪除舊帳單與其
-    提醒資料再重建，並將使用者自訂的提醒設定（enabled / days_before / channel）、
-    已繳狀態、已通知狀態與已送出的提醒紀錄（皆限應繳總額與到期日都沒變時）與交易的手動編輯（手動分類覆寫、備註、標籤、商家別名）寫回新帳單；
-    對不到交易的手動編輯不保留並記錄警告（``ccas.parser.manual_edits``）。
-    三種情況附件皆標為 ``parsed``。只 flush 不 commit，
-    提交或回滾由逐附件持久化（``ccas.shared.attachment_persistence``）負責。
-    若同銀行同帳單月份的既有帳單與解析結果總額或到期日不同，會記錄警告；force
-    重解析且 file_path 與既有帳單路徑相同時不會警告，而 file_path=None 時
-    無法辨識為同一附件。
+    同銀行同帳單月份已有帳單時，非 force 略過，force 重建並還原可沿用的狀態。
+    所有路徑皆由附件狀態更新負責最後一次 flush，提交或回滾由呼叫端負責。
     """
-    bank_code = parse_result.bank_code
-    billing_month = parse_result.billing_month
-    existing_bill = await get_existing_bill(session, bank_code, billing_month)
-    exists = existing_bill is not None
-    same_statement_reparse = (
-        force
-        and file_path is not None
-        and existing_bill is not None
-        and existing_bill.file_path == file_path
+    existing = await _get_existing_bill(
+        session, parse_result.bank_code, parse_result.billing_month
     )
-    if (
-        existing_bill is not None
-        and not same_statement_reparse
-        and (
-            existing_bill.total_amount != parse_result.total_amount
-            or existing_bill.due_date != parse_result.due_date
-        )
-    ):
-        logger.warning(
-            "同銀行同帳單月份出現不同帳單資料：bank=%s billing_month=%s "
-            "existing_total=%s new_total=%s existing_due_date=%s new_due_date=%s",
-            bank_code,
-            billing_month,
-            existing_bill.total_amount,
-            parse_result.total_amount,
-            existing_bill.due_date,
-            parse_result.due_date,
-        )
-    if exists and not force:
-        outcome = StatementWriteOutcome.SKIPPED
+    if existing is None:
+        await _create_bill_and_transactions(session, parse_result, file_path)
+        outcome = StatementWriteOutcome.CREATED
     else:
-        saved_setting = None
-        saved_rows = None
-        was_paid = False
-        was_notified = False
-        sent_reminders: list[tuple[str, datetime]] = []
-        if existing_bill is not None:
-            saved_setting = await _snapshot_reminder_setting(
-                session, bank_code, billing_month
-            )
-            saved_rows = await snapshot_bill(session, existing_bill.id)
-            # 已繳與已通知狀態只在應繳總額與到期日都沒變時沿用：內容不同的
-            # 帳單（例如銀行重新出帳）不能因舊帳單已繳就視為已繳，也該再通知。
-            same_statement = (
-                existing_bill.total_amount == parse_result.total_amount
-                and existing_bill.due_date == parse_result.due_date
-            )
-            if same_statement:
-                was_paid = existing_bill.is_paid
-                was_notified = existing_bill.is_notified
-                sent_reminders = await _snapshot_sent_reminders(
-                    session, existing_bill.id
-                )
-            await delete_existing_bill(session, bank_code, billing_month)
-        new_bill = await create_bill_and_transactions(
-            session, parse_result, file_path=file_path
+        same_statement = (
+            existing.total_amount == parse_result.total_amount
+            and existing.due_date == parse_result.due_date
         )
-        if was_paid and not new_bill.is_paid:
-            new_bill.is_paid = True
-        if was_notified:
-            new_bill.is_notified = True
+        # 同一附件的解析修正不警告，但仍須依金額與到期日判斷能否沿用狀態。
+        same_attachment = (
+            force and file_path is not None and existing.file_path == file_path
+        )
+        if not same_statement and not same_attachment:
+            logger.warning(
+                "同銀行同帳單月份出現不同帳單資料：bank=%s billing_month=%s "
+                "existing_total=%s new_total=%s existing_due_date=%s new_due_date=%s",
+                existing.bank_code,
+                existing.billing_month,
+                existing.total_amount,
+                parse_result.total_amount,
+                existing.due_date,
+                parse_result.due_date,
+            )
+        if force:
+            snapshot = await _BillRebuildSnapshot.capture(
+                session, existing, same_statement=same_statement
+            )
+            await _delete_existing_bill(session, existing)
+            bill, transactions = await _create_bill_and_transactions(
+                session, parse_result, file_path
+            )
+            snapshot.restore(session, bill, transactions)
+            outcome = StatementWriteOutcome.REBUILT
+        else:
+            outcome = StatementWriteOutcome.SKIPPED
+
+    await update_attachment_status(
+        session, attachment, status=StagedAttachmentStatus.PARSED
+    )
+    return outcome
+
+
+@dataclass(frozen=True)
+class _ManualEdits:
+    """What the user changed on one transaction."""
+
+    category_override: str | None
+    """The category of a manual category override; None when there is none."""
+    note: str | None
+    tags: tuple[str, ...]
+    merchant_alias: str
+
+
+@dataclass(frozen=True)
+class _SnapshotRow:
+    """One transaction of the bill about to be deleted, in statement order."""
+
+    trans_date: date
+    amount: int
+    parsed_text: str
+    edits: _ManualEdits | None
+    """None when the user changed nothing on this transaction."""
+
+
+@dataclass(frozen=True)
+class _BillRebuildSnapshot:
+    """提醒設定與交易編輯跨重建保留，已繳與投遞狀態僅同一帳單沿用。"""
+
+    setting: tuple[bool, list[int], ReminderChannel] | None
+    rows: list[_SnapshotRow]
+    paid: bool
+    notified: bool
+    sent_reminders: list[tuple[str, datetime]]
+
+    @classmethod
+    async def capture(
+        cls, session: AsyncSession, bill: Bill, *, same_statement: bool
+    ) -> "_BillRebuildSnapshot":
+        setting = await session.get(ReminderSetting, bill.id)
+        transactions = await session.scalars(
+            select(Transaction)
+            .where(Transaction.bill_id == bill.id)
+            .order_by(Transaction.id)
+        )
+        # 未編輯的交易也要參與配對，避免同日同金額的相鄰交易拿到錯誤的編輯。
+        return cls(
+            setting=(
+                setting.enabled,
+                list(setting.days_before),
+                ReminderChannel(setting.channel),
+            )
+            if setting is not None
+            else None,
+            rows=[
+                _SnapshotRow(
+                    txn.trans_date, txn.amount, _parsed_text(txn), _edits_of(txn)
+                )
+                for txn in transactions
+            ],
+            paid=same_statement and bill.is_paid,
+            notified=same_statement and bill.is_notified,
+            sent_reminders=await _snapshot_sent_reminders(session, bill.id)
+            if same_statement
+            else [],
+        )
+
+    def restore(
+        self, session: AsyncSession, bill: Bill, transactions: Sequence[Transaction]
+    ) -> None:
+        if self.paid:
+            bill.is_paid = True
+        if self.notified:
+            bill.is_notified = True
         session.add_all(
-            PaymentReminder(bill_id=new_bill.id, reminder_type=kind, sent_at=sent_at)
-            for kind, sent_at in sent_reminders
+            PaymentReminder(bill_id=bill.id, reminder_type=kind, sent_at=sent_at)
+            for kind, sent_at in self.sent_reminders
         )
-        await session.flush()
-        if saved_rows is not None:
-            report = await restore_edits(session, saved_rows, new_bill.id)
-            if report.dropped:
-                logger.warning(
-                    "force 重解析後有手動編輯對不到交易而未保留：bank=%s "
-                    "billing_month=%s dropped=%d edited=%d",
-                    bank_code,
-                    billing_month,
-                    report.dropped,
-                    report.edited,
-                )
-        if saved_setting is not None:
-            enabled, days_before, channel = saved_setting
+        if self.setting is not None:
+            enabled, days_before, channel = self.setting
             session.add(
                 ReminderSetting(
-                    bill_id=new_bill.id,
+                    bill_id=bill.id,
                     enabled=enabled,
                     days_before=days_before,
                     channel=channel,
                 )
             )
-            await session.flush()
-        outcome = (
-            StatementWriteOutcome.REBUILT if exists else StatementWriteOutcome.CREATED
-        )
-    await update_attachment_status(
-        session, attachment, status=StagedAttachmentStatus.PARSED
+        _restore_edits(self.rows, transactions, bill)
+
+
+def _parsed_text(txn: Transaction) -> str:
+    return txn.parsed_merchant if txn.parsed_merchant is not None else txn.merchant
+
+
+def _edits_of(txn: Transaction) -> _ManualEdits | None:
+    tags = tuple(txn.tags or ())
+    if not (txn.manual_category_override or txn.note or tags or txn.merchant_alias):
+        return None
+    return _ManualEdits(
+        category_override=txn.category if txn.manual_category_override else None,
+        note=txn.note,
+        tags=tags,
+        merchant_alias=txn.merchant_alias,
     )
-    return outcome
+
+
+def _apply(edits: _ManualEdits, txn: Transaction) -> None:
+    if edits.category_override is not None:
+        txn.category = edits.category_override
+        txn.manual_category_override = True
+    txn.note = edits.note
+    txn.tags = list(edits.tags)
+    txn.merchant_alias = edits.merchant_alias
+
+
+def _pair(
+    old_rows: list[_SnapshotRow], new_rows: list[Transaction]
+) -> list[tuple[_SnapshotRow, Transaction | None]]:
+    """先配對相同解析商家文字，剩餘筆數相同才按帳單順序配對。"""
+    unused = list(new_rows)
+    paired: dict[int, Transaction] = {}
+    for index, old in enumerate(old_rows):
+        match = next((n for n in unused if _parsed_text(n) == old.parsed_text), None)
+        if match is not None:
+            paired[index] = match
+            unused.remove(match)
+    left = [index for index in range(len(old_rows)) if index not in paired]
+    if len(left) == len(unused):
+        paired.update(zip(left, unused, strict=True))
+    return [(old, paired.get(index)) for index, old in enumerate(old_rows)]
+
+
+def _pair_by(
+    key: Callable[[date, int], Hashable],
+    old_rows: Sequence[_SnapshotRow],
+    new_rows: Sequence[Transaction],
+) -> tuple[
+    list[tuple[_SnapshotRow, Transaction]], list[_SnapshotRow], list[Transaction]
+]:
+    """Pair rows within equal keys; also return the rows left on each side."""
+    old_groups: dict[Hashable, list[_SnapshotRow]] = defaultdict(list)
+    for row in old_rows:
+        old_groups[key(row.trans_date, row.amount)].append(row)
+    new_groups: dict[Hashable, list[Transaction]] = defaultdict(list)
+    for txn in new_rows:
+        new_groups[key(txn.trans_date, txn.amount)].append(txn)
+
+    pairs: list[tuple[_SnapshotRow, Transaction]] = []
+    paired_old: set[int] = set()
+    paired_new: set[int] = set()
+    for group, rows in old_groups.items():
+        for old, new in _pair(rows, new_groups.get(group, [])):
+            if new is not None:
+                pairs.append((old, new))
+                paired_old.add(id(old))
+                paired_new.add(id(new))
+    return (
+        pairs,
+        [row for row in old_rows if id(row) not in paired_old],
+        [txn for txn in new_rows if id(txn) not in paired_new],
+    )
+
+
+def _restore_edits(
+    snapshot: Sequence[_SnapshotRow], transactions: Sequence[Transaction], bill: Bill
+) -> None:
+    """先依完整日期與金額配對，再對剩餘交易忽略年份重試一次（#286）。"""
+    edited = sum(1 for row in snapshot if row.edits is not None)
+    if edited == 0:
+        return
+
+    pairs, old_left, new_left = _pair_by(
+        lambda day, amount: (day, amount),
+        snapshot,
+        transactions,
+    )
+    year_shifted, old_left, _ = _pair_by(
+        lambda day, amount: (day.month, day.day, amount), old_left, new_left
+    )
+    for old, new in (*pairs, *year_shifted):
+        if old.edits is not None:
+            _apply(old.edits, new)
+    dropped = sum(1 for row in old_left if row.edits is not None)
+    if dropped:
+        _edits_logger.warning(
+            "force 重解析後有手動編輯對不到交易而未保留：bank=%s "
+            "billing_month=%s dropped=%d edited=%d",
+            bill.bank_code,
+            bill.billing_month,
+            dropped,
+            edited,
+        )
