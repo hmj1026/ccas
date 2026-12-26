@@ -62,6 +62,7 @@ from ccas.parser.transaction_rows import (
 )
 from ccas.parser.unmatched_transaction_rows import (
     StatementLineScanner,
+    StatementSpan,
     UnmatchedRowPolicy,
 )
 
@@ -933,7 +934,6 @@ def _extract_transactions_roc(
     to inline text or a visible placeholder when none is available.
     """
     scanner = StatementLineScanner(pages, _CTBC_UNMATCHED_ROW_POLICY)
-    items: list[TransactionItem] = []
     cell_ocr_available = is_ocr_available()
     bitmap_readings: _BitmapReadings = {}
     for page_number, page in enumerate(pages, start=1):
@@ -1002,6 +1002,7 @@ def _extract_transactions_roc(
         page_image: Image.Image | None = None
         unmatched_rows = 0
         for index, match in enumerate(matches):
+            source = StatementSpan(page_index, *match.span())
             transaction_position = (
                 transaction_positions[index]
                 if index < len(transaction_positions)
@@ -1032,7 +1033,7 @@ def _extract_transactions_roc(
                     page_number,
                     index + 1,
                 )
-                scanner.consume_text_span(page_index, *match.span())
+                scanner.skip(source)
                 continue
             # Cell-OCR text intentionally skips _is_non_transaction_merchant
             # (image-OCR text above does not): the row count must not change
@@ -1085,9 +1086,7 @@ def _extract_transactions_roc(
                             exc_info=True,
                         )
             item = _parse_roc_transaction(match, merchant=merchant)
-            if item is not None:
-                scanner.consume_text_span(page_index, *match.span())
-                items.append(item)
+            scanner.add(item, source)
         unused_images = len(merchant_images) - len(used_indices)
         if merchant_images and (unmatched_rows or unused_images):
             logger.warning(
@@ -1097,8 +1096,7 @@ def _extract_transactions_roc(
                 unmatched_rows,
                 unused_images,
             )
-    unmatched = scanner.unmatched_count()
-    return ExtractedTransactionRows.from_rows(items, unmatched_row_count=unmatched)
+    return scanner.finish()
 
 
 def _parse_roc_transaction(

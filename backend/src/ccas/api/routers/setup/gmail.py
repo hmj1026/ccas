@@ -25,6 +25,7 @@ from ccas.ingestor.gmail_connection import (
     ConnectionStatus,
     GmailConnectionService,
     GmailOAuthConfig,
+    GmailStatusService,
     TokenExchange,
     UploadError,
 )
@@ -294,7 +295,7 @@ async def status(
     settings: Settings = Depends(get_settings),
 ) -> ApiResponse[GmailConnectionStatus]:
     """Return local Gmail connection status without calling Google."""
-    service = _build_service(settings)
+    service = GmailStatusService.from_settings(settings)
     result = service.get_status()
     return _status_response(result, settings)
 
@@ -307,7 +308,7 @@ async def verify(
     settings: Settings = Depends(get_settings),
 ) -> ApiResponse[GmailConnectionStatus]:
     """Actively probe refresh token validity and update the auth status sidecar."""
-    service = _build_service(settings)
+    service = GmailStatusService.from_settings(settings)
     result = await service.verify_status()
     return _status_response(result, settings)
 

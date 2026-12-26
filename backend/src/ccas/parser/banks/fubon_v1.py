@@ -317,7 +317,6 @@ def _extract_transactions_text(
     Tracks card_last4 from card header lines (e.g. "末４碼5273").
     """
     billing_year, billing_month_num = period.year, period.month
-    items: list[TransactionItem] = []
     current_card: str | None = None
     scanner = StatementLineScanner(
         pages, _FUBON_UNMATCHED_ROW_POLICY, line_splitter=str.splitlines
@@ -341,12 +340,9 @@ def _extract_transactions_text(
                 page_index=page_index,
                 line_index=line_index,
             )
-            if item is not None:
-                scanner.consume(line_ctx.page_index, line_ctx.line_index)
-                items.append(item)
+            scanner.add(item, line_ctx)
 
-    unmatched = scanner.unmatched_count()
-    return ExtractedTransactionRows.from_rows(items, unmatched_row_count=unmatched)
+    return scanner.finish()
 
 
 def _parse_fubon_text_transaction(

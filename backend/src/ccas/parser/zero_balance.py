@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal
 
 from ccas.errors import CcasError, _fmt
 
@@ -20,7 +21,7 @@ class ZeroBalanceStatement(CcasError):  # noqa: N818
 class ZeroBalanceEvidence:
     """各銀行提供的零結帳單證據；共用規則在此判定是否為零結帳單。"""
 
-    currency_amounts_due: tuple[tuple[str, int], ...]
+    currency_amounts_due: tuple[tuple[str, int | Decimal], ...]
     transaction_count: int
     skipped_foreign_consumer_count: int = 0
     all_currency_amounts_due_established: bool = True

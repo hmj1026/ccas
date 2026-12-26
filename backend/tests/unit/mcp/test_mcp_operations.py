@@ -245,6 +245,39 @@ async def test_gmail_auth_status_reports_invalid_grant_without_leaking_tokens(
     _assert_no_secrets(result.content[0].text)
 
 
+@pytest.mark.parametrize("verify", [False, True])
+async def test_gmail_auth_status_needs_no_web_callback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verify: bool
+) -> None:
+    from ccas.services.operations import get_gmail_auth_status
+
+    settings = _make_settings(tmp_path, enable_operations=True)
+    _write_encrypted_token(settings)
+    record_gmail_auth_error(settings.gmail_token_path, "invalid_grant")
+    refreshes = 0
+
+    def unexpected_callback_url(self: Settings) -> str:
+        raise AssertionError("Gmail status must not require Web OAuth configuration")
+
+    def refresh(self: Any, request: Any) -> None:
+        nonlocal refreshes
+        refreshes += 1
+        self.token = "refreshed-token"
+
+    monkeypatch.setattr(Settings, "get_public_base_url", unexpected_callback_url)
+    monkeypatch.setattr("google.oauth2.credentials.Credentials.refresh", refresh)
+
+    projection = await get_gmail_auth_status(settings=settings, verify=verify)
+    status = projection.payload.data
+    assert refreshes == int(verify)
+    assert status.connected
+    assert status.email == "operator@example.com"
+    assert status.credential_valid is verify
+    assert status.last_auth_error == (None if verify else "invalid_grant")
+    _assert_no_secrets(projection.payload.model_dump_json())
+    assert "refreshed-token" not in projection.payload.model_dump_json()
+
+
 async def test_gmail_auth_status_verify_true_calls_verify_status() -> None:
     from ccas.services.operations import get_gmail_auth_status
 

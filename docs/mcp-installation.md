@@ -49,7 +49,7 @@ HTTP 只聽 loopback，**不是**遠端公開 MCP。Streamable HTTP
 僅在本機明確設定 `MCP_ENABLE_OPERATIONS=true` 時，`tools/list` 才會額外暴露兩個受控工具：
 
 1. **`gmail_auth_status`**（`readOnlyHint=false`、`destructiveHint=false`、`idempotentHint=false`）
-   - 參數：`verify: bool = false`（預設只讀本機加密 token 與 auth status sidecar，不連 Google；設為 `true` 時會透過 `GmailConnectionService.verify_status()` 主動驗證 refresh token 並更新本機 status sidecar，因此標記為非唯讀／非冪等）。
+   - `verify: bool = false` 預設只讀本機加密 token 與 auth status sidecar，不連 Google。設為 `true` 時會主動驗證 refresh token，可能刷新本機憑證並更新錯誤紀錄，因此標記為非唯讀／非冪等。
    - 回傳：`data` 包含 `connected`、`credential_valid`、`email`、`granted_scopes`、`last_auth_error`、`last_auth_error_at`（UTC RFC3339 `Z`）。
    - 安全邊界：永不回傳 access token、refresh token、`client_secret` 或原始 Google 錯誤內容。
 
