@@ -7,8 +7,7 @@ from ccas.parser.result import (
     ForeignCurrencyBalance,
     ParseResult,
     QualityFinding,
-    apply_quality_findings,
-    finalize_parse_result,
+    assess_parse_result,
 )
 
 
@@ -101,10 +100,9 @@ def test_sinopac_quality_checks_emits_non_blocking_finding_for_foreign_block() -
         )
     )
     findings = parser.quality_checks(parsed)
-    finalized = finalize_parse_result(
-        apply_quality_findings(parsed, findings),
-        method="rules",
-    )
+    finalized = assess_parse_result(
+        parsed, method="rules", bank_checks=lambda _: findings
+    ).result
 
     assert parsed.skipped_foreign_txn_count > 0
     assert len(findings) == 1

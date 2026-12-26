@@ -14,14 +14,22 @@ from ccas.parser.candidate_gate import Accepted, Rejected, evaluate_candidate
 from ccas.parser.pages import StatementPage
 from ccas.parser.result import (
     ParseResult,
+    QualityFinding,
     StatementBalance,
     TransactionItem,
-    apply_quality_findings,
-    finalize_parse_result,
-    quality_findings_for_unmatched_rows,
+    assess_parse_result,
 )
 
 from .conftest import make_mock_page
+
+
+def _unmatched_findings(result: ParseResult) -> tuple[QualityFinding, ...]:
+    """Unmatched-row findings the single assessment adds."""
+    assessed = assess_parse_result(result, method="rules").result
+    return tuple(
+        finding for finding in assessed.findings if "日期開頭的明細列" in finding.reason
+    )
+
 
 _BANKS_DIR = Path(__file__).parents[3] / "src/ccas/parser/banks"
 _REAL_LAYOUT_EXTRACTORS = {
@@ -89,17 +97,17 @@ def _balanced_result(*, unmatched_row_count: int | None) -> ParseResult:
 
 def test_unmatched_finding_none_when_count_not_measured() -> None:
     result = _balanced_result(unmatched_row_count=None)
-    assert quality_findings_for_unmatched_rows(result) == ()
+    assert _unmatched_findings(result) == ()
 
 
 def test_unmatched_finding_none_when_count_zero() -> None:
     result = _balanced_result(unmatched_row_count=0)
-    assert quality_findings_for_unmatched_rows(result) == ()
+    assert _unmatched_findings(result) == ()
 
 
 def test_unmatched_finding_skipped_when_balance_confirmed() -> None:
     result = _balanced_result(unmatched_row_count=3)
-    assert quality_findings_for_unmatched_rows(result) == ()
+    assert _unmatched_findings(result) == ()
 
 
 def test_unmatched_finding_when_balance_not_read() -> None:
@@ -111,7 +119,7 @@ def test_unmatched_finding_when_balance_not_read() -> None:
         transactions=(),
         unmatched_row_count=2,
     )
-    findings = quality_findings_for_unmatched_rows(result)
+    findings = _unmatched_findings(result)
     assert len(findings) == 1
     assert findings[0].blocking is False
     assert "2" in findings[0].reason
@@ -133,10 +141,7 @@ def test_unmatched_finding_alongside_balance_failure() -> None:
         ),
         unmatched_row_count=1,
     )
-    finalized = finalize_parse_result(
-        apply_quality_findings(result, quality_findings_for_unmatched_rows(result)),
-        method="rules",
-    )
+    finalized = assess_parse_result(result, method="rules").result
     assert any("摘要勾稽不符" in reason for reason in finalized.review_reasons)
     assert any("日期開頭的明細列" in reason for reason in finalized.review_reasons)
 
@@ -144,10 +149,7 @@ def test_unmatched_finding_alongside_balance_failure() -> None:
 def test_balance_confirmed_unmatched_does_not_set_needs_review() -> None:
     before = _balanced_result(unmatched_row_count=2)
     assert before.needs_review is False
-    after = finalize_parse_result(
-        apply_quality_findings(before, quality_findings_for_unmatched_rows(before)),
-        method="rules",
-    )
+    after = assess_parse_result(before, method="rules").result
     assert after.needs_review is False
     assert after.unmatched_row_count == 2
 

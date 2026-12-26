@@ -13,12 +13,9 @@ import pytest
 from ccas.parser.base import ParseError
 from ccas.parser.pages import StatementPage
 from ccas.parser.result import (
-    AdvisoryReason,
     ForeignCurrencyBalance,
     QualityFinding,
-    apply_quality_findings,
-    finalize_parse_result,
-    is_parse_result_acceptable,
+    assess_parse_result,
 )
 
 from .conftest import (
@@ -837,8 +834,10 @@ class TestIssue239ZeroBalanceAndMultiCurrency:
 
         parsed = _parse_synthetic_text(parser, text)
         findings = parser.quality_checks(parsed)
-        checked = apply_quality_findings(parsed, findings)
-        finalized = finalize_parse_result(checked, method="rules")
+        assessment = assess_parse_result(
+            parsed, method="rules", bank_checks=parser.quality_checks
+        )
+        finalized = assessment.result
 
         assert parsed.total_amount == 0
         assert parsed.foreign_balances == (
@@ -851,7 +850,7 @@ class TestIssue239ZeroBalanceAndMultiCurrency:
         assert findings == ()
         assert finalized.needs_review is False
         assert finalized.review_reasons == ()
-        assert is_parse_result_acceptable(finalized) is True
+        assert assessment.acceptable is True
 
     def test_twd_overpayment_with_nonzero_jpy_captures_foreign_balances_cleanly(
         self,
@@ -873,9 +872,10 @@ class TestIssue239ZeroBalanceAndMultiCurrency:
 
         parsed = _parse_synthetic_text(parser, text)
         findings = parser.quality_checks(parsed)
-        finalized = finalize_parse_result(
-            apply_quality_findings(parsed, findings), method="rules"
+        assessment = assess_parse_result(
+            parsed, method="rules", bank_checks=parser.quality_checks
         )
+        finalized = assessment.result
 
         assert parsed.total_amount == -63
         assert parsed.foreign_balances == (
@@ -889,7 +889,7 @@ class TestIssue239ZeroBalanceAndMultiCurrency:
         assert finalized.parse_confidence == 1.0
         assert finalized.needs_review is False
         assert finalized.review_reasons == ()
-        assert is_parse_result_acceptable(finalized) is True
+        assert assessment.acceptable is True
 
     def test_foreign_transactions_without_foreign_summary_row_emit_non_blocking_finding(
         self,
@@ -910,17 +910,18 @@ class TestIssue239ZeroBalanceAndMultiCurrency:
 
         parsed = _parse_synthetic_text(parser, text)
         findings = parser.quality_checks(parsed)
-        finalized = finalize_parse_result(
-            apply_quality_findings(parsed, findings), method="rules"
+        assessment = assess_parse_result(
+            parsed, method="rules", bank_checks=parser.quality_checks
         )
+        finalized = assessment.result
 
         assert parsed.foreign_balances == ()
         assert len(findings) == 1
         assert findings[0] == QualityFinding(findings[0].reason, blocking=False)
         assert finalized.needs_review is True
         assert finalized.review_reasons == (findings[0].reason,)
-        assert isinstance(finalized.review_reasons[0], AdvisoryReason)
-        assert is_parse_result_acceptable(finalized) is True
+        assert finalized.findings[0].blocking is False
+        assert assessment.acceptable is True
 
     def test_twd_zero_with_netting_transactions_is_persisted_not_skipped(self):
         parser = _make_parser()
@@ -939,15 +940,15 @@ class TestIssue239ZeroBalanceAndMultiCurrency:
         )
 
         parsed = _parse_synthetic_text(parser, text)
-        finalized = finalize_parse_result(
-            apply_quality_findings(parsed, parser.quality_checks(parsed)),
-            method="rules",
+        assessment = assess_parse_result(
+            parsed, method="rules", bank_checks=parser.quality_checks
         )
+        finalized = assessment.result
 
         assert parsed.total_amount == 0
         assert [t.amount for t in parsed.transactions] == [500, -500]
         assert finalized.needs_review is False
-        assert is_parse_result_acceptable(finalized) is True
+        assert assessment.acceptable is True
 
     def test_twd_zero_with_payment_row_is_persisted_not_skipped(self):
         parser = _make_parser()
@@ -964,15 +965,15 @@ class TestIssue239ZeroBalanceAndMultiCurrency:
         )
 
         parsed = _parse_synthetic_text(parser, text)
-        finalized = finalize_parse_result(
-            apply_quality_findings(parsed, parser.quality_checks(parsed)),
-            method="rules",
+        assessment = assess_parse_result(
+            parsed, method="rules", bank_checks=parser.quality_checks
         )
+        finalized = assessment.result
 
         assert parsed.total_amount == 0
         assert len(parsed.transactions) == 1
         assert finalized.needs_review is False
-        assert is_parse_result_acceptable(finalized) is True
+        assert assessment.acceptable is True
 
     def test_zero_summary_with_foreign_transactions_only_is_not_skipped(self):
         parser = _make_parser()

@@ -29,7 +29,6 @@ from ccas.parser.intake import ParserIntake, ParseSummary
 from ccas.parser.pages import StatementPages
 from ccas.parser.registry import _ParserRegistry
 from ccas.parser.result import (
-    AdvisoryReason,
     ParseResult,
     QualityFinding,
     StatementBalance,
@@ -613,7 +612,7 @@ class TestProcessOneParseOutcomes:
         assert saved.parse_confidence == 1.0
         assert saved.needs_review is True
         assert saved.review_reasons == ("讀不到帳單摘要，未執行摘要勾稽",)
-        assert all(isinstance(r, AdvisoryReason) for r in saved.review_reasons)
+        assert not any(f.blocking for f in saved.findings)
 
     async def test_rules_transaction_after_due_date_reaches_ocr(self) -> None:
         raw_result = _make_parse_result()
@@ -660,7 +659,7 @@ class TestProcessOneParseOutcomes:
         assert persist.writes[-1].result.parse_method == "rules"
         assert persist.writes[-1].result.parse_confidence == 1.0
         assert persist.writes[-1].result.review_reasons == (reason,)
-        assert isinstance(persist.writes[-1].result.review_reasons[0], AdvisoryReason)
+        assert persist.writes[-1].result.findings[0].blocking is False
 
     async def test_invalid_billing_month_rules_result_reaches_ocr(self) -> None:
         invalid = replace(_make_parse_result(), billing_month="2026-13")
@@ -685,7 +684,7 @@ class TestProcessOneParseOutcomes:
         assert calls == ["ocr"]
         assert persist.writes[-1].result.parse_method == "ocr"
         assert persist.writes[-1].result.review_reasons == (reason,)
-        assert isinstance(persist.writes[-1].result.review_reasons[0], AdvisoryReason)
+        assert persist.writes[-1].result.findings[0].blocking is False
 
     async def test_low_confidence_ocr_reaches_llm_only_when_enabled(self) -> None:
         low = _make_parse_result()
@@ -694,7 +693,7 @@ class TestProcessOneParseOutcomes:
                 **low.__dict__,
                 "parse_confidence": 0.83,
                 "needs_review": True,
-                "review_reasons": ("低信心",),
+                "findings": (QualityFinding("低信心", blocking=True),),
             }
         )
         llm_result = _make_parse_result()
@@ -721,7 +720,7 @@ class TestProcessOneParseOutcomes:
         assert calls == ["ocr", "llm"]
         assert persist.writes[-1].result.parse_method == "llm"
         assert persist.writes[-1].result.review_reasons == (reason,)
-        assert isinstance(persist.writes[-1].result.review_reasons[0], AdvisoryReason)
+        assert persist.writes[-1].result.findings[0].blocking is False
 
     async def test_llm_off_stops_after_low_confidence_ocr(self) -> None:
         low = _make_parse_result()
@@ -730,7 +729,7 @@ class TestProcessOneParseOutcomes:
                 **low.__dict__,
                 "parse_confidence": 0.83,
                 "needs_review": True,
-                "review_reasons": ("低信心",),
+                "findings": (QualityFinding("低信心", blocking=True),),
             }
         )
         registry = _ParserRegistry()
@@ -1042,10 +1041,10 @@ async def test_llm_bill_candidate_is_decided_once(
     from ccas.parser import candidate_gate, llm_reference, result
     from ccas.parser.result_schema import BillParseResultSchema
 
-    decide = Mock(wraps=result.is_parse_result_acceptable)
+    decide = Mock(wraps=result.assess_parse_result)
     for module in (candidate_gate, result, llm_reference, intake_module):
-        if hasattr(module, "is_parse_result_acceptable"):
-            monkeypatch.setattr(module, "is_parse_result_acceptable", decide)
+        if hasattr(module, "assess_parse_result"):
+            monkeypatch.setattr(module, "assess_parse_result", decide)
     adapter = llm_reference.BillLlmReference(lambda: "test", lambda: 1.0)
     response = BillParseResultSchema(
         bank_code="CTBC",
@@ -1069,7 +1068,7 @@ async def test_llm_bill_candidate_is_decided_once(
     )
     await intake.process_one(AsyncMock(), _make_attachment(), ParseSummary(), None)
     assert persist.writes[-1].result.parse_method == "llm"
-    assert [c.args[0].parse_method for c in decide.call_args_list] == ["rules", "llm"]
+    assert [c.kwargs["method"] for c in decide.call_args_list] == ["rules", "llm"]
 
 
 @pytest.mark.parametrize(
@@ -1155,7 +1154,9 @@ async def test_fallback_bank_check_error_propagates(method: str) -> None:
 async def test_rejected_matching_rules_with_zero_balance_text_reaches_ocr() -> None:
     registry = _ParserRegistry()
     raw = replace(
-        _make_parse_result(), review_reasons=("zero-balance",), needs_review=True
+        _make_parse_result(),
+        findings=(QualityFinding("zero-balance", blocking=True),),
+        needs_review=True,
     )
     registry.register(FakeParser("CTBC", "v1", raw))
     calls: list[str] = []
