@@ -546,6 +546,9 @@ export interface GmailConnectionStatus {
   readonly email: string | null
   readonly granted_scopes: readonly string[]
   readonly redirect_uri: string
+  readonly credential_valid: boolean
+  readonly last_auth_error: string | null
+  readonly last_auth_error_at: string | null
 }
 
 /** Gmail credentials 上傳結果。 */
@@ -563,12 +566,20 @@ export interface GmailAuthorizeUrl {
 /** PDF 密碼來源優先序：db > env > none。 */
 export type SecretSource = 'db' | 'env' | 'none'
 
+/** 單一銀行備用 PDF 密碼 metadata（不含明文或密文）。 */
+export interface BankSecretCandidateInfo {
+  readonly id: number
+  readonly label: string
+  readonly created_at: string
+}
+
 /** 單一銀行密碼狀態（`GET /api/setup/secrets`）。 */
 export interface BankSecretStatus {
   readonly bank_code: string
   readonly has_db_secret: boolean
   readonly has_env_secret: boolean
   readonly effective_source: SecretSource
+  readonly extra_candidates?: readonly BankSecretCandidateInfo[]
 }
 
 /** 由 env 匯入 DB 密碼的結果。 */

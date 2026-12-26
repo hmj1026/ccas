@@ -412,6 +412,9 @@ class GmailConnectionStatus(BaseModel):
     email: str | None = None
     granted_scopes: list[str] = []
     redirect_uri: str
+    credential_valid: bool = False
+    last_auth_error: str | None = None
+    last_auth_error_at: datetime | None = None
 
 
 # -- Setup: Bank management UI --
@@ -442,6 +445,28 @@ class BankSettingsUpdateRequest(BaseModel):
 PdfSecretSource = Literal["db", "env", "none"]
 
 
+class BankSecretCandidateInfo(BaseModel):
+    """每銀行備用 PDF 密碼 metadata（不含明文或密文）。"""
+
+    id: int
+    label: str
+    created_at: datetime
+
+
+class BankSecretCandidateCreateRequest(BaseModel):
+    """``POST /api/setup/secrets/{code}/candidates`` request body。"""
+
+    password: str = Field(min_length=1)
+    label: str = Field(default="", max_length=64)
+
+
+class BankSecretCandidateDeleteResult(BaseModel):
+    """``DELETE /api/setup/secrets/{code}/candidates/{candidate_id}`` response。"""
+
+    bank_code: str
+    deleted_id: int
+
+
 class BankSecretStatus(BaseModel):
     """每銀行 PDF 密碼來源狀態（不含明文）。"""
 
@@ -449,6 +474,7 @@ class BankSecretStatus(BaseModel):
     has_db_secret: bool
     has_env_secret: bool
     effective_source: PdfSecretSource
+    extra_candidates: list[BankSecretCandidateInfo] = Field(default_factory=list)
 
 
 class BankSecretWriteRequest(BaseModel):

@@ -13,6 +13,7 @@ _BACKEND_ROOT = Path(__file__).resolve().parents[3]
 _OLD_HEAD = "c4f7a2e9d1b3"
 _EXPECTED = {
     ("bank_login_credentials_updated_at_trigger", "bank_login_credentials"),
+    ("bank_secret_candidates_updated_at_trigger", "bank_secret_candidates"),
     ("bank_secrets_updated_at_trigger", "bank_secrets"),
     ("bank_settings_updated_at_trigger", "bank_settings"),
     ("budgets_updated_at_trigger", "budgets"),

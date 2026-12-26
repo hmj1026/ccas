@@ -22,6 +22,7 @@ from ccas.ingestor.auth import GMAIL_SCOPES
 from ccas.ingestor.gmail_connection import (
     AuthorizeError,
     CallbackKind,
+    ConnectionStatus,
     GmailConnectionService,
     GmailOAuthConfig,
     TokenExchange,
@@ -268,6 +269,23 @@ async def callback(
     )
 
 
+def _status_response(
+    result: ConnectionStatus,
+    settings: Settings,
+) -> ApiResponse[GmailConnectionStatus]:
+    return ApiResponse(
+        data=GmailConnectionStatus(
+            connected=result.connected,
+            email=result.email,
+            granted_scopes=result.granted_scopes,
+            redirect_uri=_build_gmail_redirect_uri(settings),
+            credential_valid=result.credential_valid,
+            last_auth_error=result.last_auth_error,
+            last_auth_error_at=result.last_auth_error_at,
+        )
+    )
+
+
 @router.get(
     "/status",
     response_model=ApiResponse[GmailConnectionStatus],
@@ -275,17 +293,23 @@ async def callback(
 async def status(
     settings: Settings = Depends(get_settings),
 ) -> ApiResponse[GmailConnectionStatus]:
-    """Return whether token.json exists and which scopes were granted."""
+    """Return local Gmail connection status without calling Google."""
     service = _build_service(settings)
     result = service.get_status()
-    return ApiResponse(
-        data=GmailConnectionStatus(
-            connected=result.connected,
-            email=result.email,
-            granted_scopes=result.granted_scopes,
-            redirect_uri=_build_gmail_redirect_uri(settings),
-        )
-    )
+    return _status_response(result, settings)
+
+
+@router.post(
+    "/verify",
+    response_model=ApiResponse[GmailConnectionStatus],
+)
+async def verify(
+    settings: Settings = Depends(get_settings),
+) -> ApiResponse[GmailConnectionStatus]:
+    """Actively probe refresh token validity and update the auth status sidecar."""
+    service = _build_service(settings)
+    result = await service.verify_status()
+    return _status_response(result, settings)
 
 
 @router.post(
@@ -298,11 +322,4 @@ async def revoke(
     """Delete local token.json and best-effort POST to Google's revoke endpoint."""
     service = _build_service(settings)
     result = await service.revoke()
-    return ApiResponse(
-        data=GmailConnectionStatus(
-            connected=result.connected,
-            email=result.email,
-            granted_scopes=result.granted_scopes,
-            redirect_uri=_build_gmail_redirect_uri(settings),
-        )
-    )
+    return _status_response(result, settings)

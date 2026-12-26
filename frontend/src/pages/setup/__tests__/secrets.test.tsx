@@ -178,4 +178,79 @@ describe('SetupSecretsPage', () => {
       expect(mockApiDelete).toHaveBeenCalledWith('/api/setup/secrets/CTBC'),
     )
   })
+
+  it('adds, displays, and deletes extra password candidates without exposing secrets', async () => {
+    mockApiGet.mockResolvedValue({
+      success: true,
+      data: [
+        {
+          ...baseItems[0]!,
+          extra_candidates: [
+            {
+              id: 7,
+              label: '證券對帳單',
+              created_at: '2026-12-26T00:00:00Z',
+            },
+            {
+              id: 8,
+              label: '',
+              created_at: '2026-12-26T01:00:00Z',
+            },
+          ],
+        },
+      ],
+      message: '',
+    })
+    mockApiPost.mockResolvedValue({
+      success: true,
+      data: {
+        id: 9,
+        label: '期貨帳單',
+        created_at: '2026-12-26T02:00:00Z',
+      },
+      message: '',
+    })
+    mockApiDelete.mockResolvedValue({
+      success: true,
+      data: { bank_code: 'CTBC', deleted_id: 7 },
+      message: '',
+    })
+
+    const user = userEvent.setup()
+    renderWithProviders(<SetupSecretsPage />)
+
+    expect(await screen.findByText('證券對帳單')).toBeInTheDocument()
+    expect(screen.getByText('備用密碼 #8')).toBeInTheDocument()
+
+    await user.click(
+      screen.getByRole('button', { name: '新增 CTBC 備用密碼' }),
+    )
+    await user.type(
+      await screen.findByLabelText('CTBC 備用密碼標籤'),
+      '期貨帳單',
+    )
+    await user.type(
+      screen.getByLabelText('CTBC 備用密碼'),
+      'broker-secret-pw',
+    )
+    await user.click(
+      screen.getByRole('button', { name: '儲存 CTBC 備用密碼' }),
+    )
+
+    await waitFor(() =>
+      expect(mockApiPost).toHaveBeenCalledWith(
+        '/api/setup/secrets/CTBC/candidates',
+        { password: 'broker-secret-pw', label: '期貨帳單' },
+      ),
+    )
+
+    await user.click(
+      screen.getByRole('button', { name: '刪除 CTBC 備用密碼 證券對帳單' }),
+    )
+    await waitFor(() =>
+      expect(mockApiDelete).toHaveBeenCalledWith(
+        '/api/setup/secrets/CTBC/candidates/7',
+      ),
+    )
+  })
 })

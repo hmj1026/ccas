@@ -1,9 +1,10 @@
 """PDF secrets management router (oauth-onboarding-ui §5).
 
 Thin HTTP adapter over ``ccas.storage.bank_credentials``, which owns the
-Fernet storage, ``bank_secrets`` (DB) > env ``PDF_PASSWORD_<CODE>`` > none
+Fernet storage, ``bank_secrets`` (primary DB) > ``bank_secret_candidates``
+(extra DB candidates, ``id ASC``) > env ``PDF_PASSWORD_<CODE>`` > none
 precedence, delete-with-fallback and import-from-env rules. Plaintext
-**never** appears in any GET / PUT response (ADR-0001).
+**never** appears in any GET / PUT / POST response (ADR-0001).
 
 The bank-code path param is attacker-controllable by any valid-token holder;
 invalid codes are rejected with HTTP 422 before anything is written.
@@ -18,6 +19,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.api.schemas import (
     ApiResponse,
+    BankSecretCandidateCreateRequest,
+    BankSecretCandidateDeleteResult,
+    BankSecretCandidateInfo,
     BankSecretStatus,
     BankSecretWriteRequest,
     BankSecretWriteResult,
@@ -46,9 +50,69 @@ async def list_secret_status(
                 has_db_secret=s.has_db,
                 has_env_secret=s.has_env,
                 effective_source=s.effective_source,
+                extra_candidates=[
+                    BankSecretCandidateInfo(
+                        id=c.id,
+                        label=c.label,
+                        created_at=c.created_at,
+                    )
+                    for c in s.extra_candidates
+                ],
             )
             for s in statuses
         ]
+    )
+
+
+@router.post(
+    "/{code}/candidates",
+    response_model=ApiResponse[BankSecretCandidateInfo],
+)
+async def add_secret_candidate(
+    code: str,
+    payload: BankSecretCandidateCreateRequest,
+    session: AsyncSession = Depends(get_db_session),
+    settings: Settings = Depends(get_settings),
+) -> ApiResponse[BankSecretCandidateInfo]:
+    """Encrypt and store an extra PDF password candidate for a bank."""
+    try:
+        info = await bank_credentials.add_pdf_password_candidate(
+            session, settings, code, payload.password, label=payload.label
+        )
+    except bank_credentials.InvalidBankCodeError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return ApiResponse(
+        data=BankSecretCandidateInfo(
+            id=info.id,
+            label=info.label,
+            created_at=info.created_at,
+        )
+    )
+
+
+@router.delete(
+    "/{code}/candidates/{candidate_id}",
+    response_model=ApiResponse[BankSecretCandidateDeleteResult],
+)
+async def delete_secret_candidate(
+    code: str,
+    candidate_id: int,
+    session: AsyncSession = Depends(get_db_session),
+) -> ApiResponse[BankSecretCandidateDeleteResult]:
+    """Delete one extra PDF password candidate scoped to the given bank."""
+    try:
+        deleted = await bank_credentials.delete_pdf_password_candidate(
+            session, code, candidate_id
+        )
+    except bank_credentials.InvalidBankCodeError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail="找不到指定的備用密碼")
+    return ApiResponse(
+        data=BankSecretCandidateDeleteResult(
+            bank_code=code.strip().upper(),
+            deleted_id=candidate_id,
+        )
     )
 
 

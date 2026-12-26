@@ -11,7 +11,8 @@
 | API token version | `${CCAS_DATA_LOCATION}/secrets/api-token-version` | cookie session 失效控制 |
 | Gmail credentials | `${CCAS_DATA_LOCATION}/credentials.json` | OAuth client（含 `client_secret`）— 以 `master.key` 加密落檔 |
 | Gmail token | `${CCAS_DATA_LOCATION}/token.json` | Gmail OAuth refresh token — 以 `master.key` 加密落檔 |
-| `bank_secrets` | SQLite DB | 各銀行 PDF 密碼密文 |
+| `bank_secrets` | SQLite DB | 各銀行主 PDF 密碼密文 |
+| `bank_secret_candidates` | SQLite DB | 各銀行多組備用 PDF 密碼密文（Issue #312） |
 
 `master.key`、API token 與 Gmail token 都不應 commit。prod compose 會把
 `${CCAS_DATA_LOCATION}` 掛到容器內 `/data`。
@@ -68,11 +69,12 @@ Fernet 密文；解析與帳單 PDF 下載會在記憶體解密。
 
 密碼解析順序固定為：
 
-1. `bank_secrets` DB row
-2. `.env` 的 `PDF_PASSWORD_<BANK_CODE>`
-3. 無密碼
+1. `bank_secrets` 主 DB row
+2. `bank_secret_candidates` 備用 DB 候選密碼（依 `id ASC` 嘗試）
+3. `.env` 的 `PDF_PASSWORD_<BANK_CODE>`（及其 `_LEGACY_N`）
+4. 無密碼
 
-因此，從 `/setup/secrets` 設定密碼後，DB 會優先於 env。刪除 DB 條目後，如果 env 仍有值，系統會 fallback 到 env。
+因此，從 `/setup/secrets` 設定密碼後，DB 主密碼與備用候選密碼都會優先於 env。刪除 `bank_secrets` 主密碼後，若仍有備用候選密碼，有效來源仍為 `db`；兩者皆無且 env 仍有值時，系統才會 fallback 到 env。
 
 `/setup/secrets` 的「匯入 env 密碼」只會把 env 值加密寫入 DB，不會修改 `.env`。確認 DB 生效後，可在下次維護時手動移除 `.env` 的明文密碼。
 

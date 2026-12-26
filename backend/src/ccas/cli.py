@@ -11,6 +11,7 @@ import asyncio
 import json
 import sys
 from collections.abc import Awaitable, Callable, Sequence
+from pathlib import Path
 from typing import Any, NoReturn
 
 import click
@@ -18,6 +19,12 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ccas.config import get_settings
+from ccas.decryptor.external import (
+    ExternalDecryptResult,
+    OutputPathError,
+    decrypt_external_pdf_with_session,
+)
 from ccas.services.bills import get_bill, get_payment_due, list_bills
 from ccas.services.budgets import budget_status
 from ccas.services.pipeline import pipeline_status
@@ -42,6 +49,7 @@ from ccas.services.schemas import (
 from ccas.services.transactions import query_transactions
 from ccas.shared.due_date import format_due_date
 from ccas.shared.payment_rows import classify_transaction
+from ccas.storage.bank_credentials import InvalidBankCodeError
 from ccas.storage.models import Bill, Transaction
 
 
@@ -692,6 +700,97 @@ def reclassify_transactions_command(apply_changes: bool) -> None:
     }
     sys.stdout.write(json.dumps(output, ensure_ascii=False) + "\n")
     sys.stdout.flush()
+
+
+@cli.command(
+    "decrypt-pdf",
+    help="Unlock an external PDF in memory using stored bank passwords.",
+)
+@click.argument("file_path", type=click.Path(dir_okay=False, path_type=Path))
+@click.option(
+    "--bank-code",
+    type=str,
+    default=None,
+    help="Bank code whose stored PDF passwords are tried first.",
+)
+@click.option(
+    "--all-stored",
+    is_flag=True,
+    default=False,
+    help="Try all banks with stored PDF passwords.",
+)
+@click.option(
+    "--text",
+    "extract_text",
+    is_flag=True,
+    default=False,
+    help="Extract text from the unlocked PDF in memory.",
+)
+@click.option(
+    "--output",
+    "output_path",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Write Fernet-encrypted PDF output (ADR-0003; never plaintext).",
+)
+@click.option(
+    "--overwrite",
+    is_flag=True,
+    default=False,
+    help="Allow replacing an existing --output file.",
+)
+def decrypt_pdf_command(
+    file_path: Path,
+    bank_code: str | None,
+    all_stored: bool,
+    extract_text: bool,
+    output_path: Path | None,
+    overwrite: bool,
+) -> None:
+    if not bank_code and not all_stored:
+        raise click.UsageError("Specify --bank-code and/or --all-stored.")
+
+    settings = get_settings()
+
+    async def _action(session: AsyncSession) -> ExternalDecryptResult:
+        return await decrypt_external_pdf_with_session(
+            session,
+            settings,
+            file_path,
+            bank_code=bank_code,
+            all_stored=all_stored,
+            extract_text=extract_text,
+            output_path=output_path,
+            overwrite=overwrite,
+        )
+
+    try:
+        result = asyncio.run(_execute_with_session(_action))
+    except InvalidBankCodeError as exc:
+        raise click.UsageError(str(exc)) from exc
+    except OutputPathError:
+        _emit_error(
+            {
+                "code": "invalid_output_path",
+                "message": "Refusing to write to a protected path.",
+            }
+        )
+    except FileExistsError:
+        _emit_error(
+            {
+                "code": "output_exists",
+                "message": (
+                    "Output file already exists; pass --overwrite to replace it."
+                ),
+            }
+        )
+    except FileNotFoundError:
+        _emit_error({"code": "file_not_found", "message": "PDF file not found."})
+
+    sys.stdout.write(json.dumps(result.to_dict(), ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+    if not result.unlocked:
+        sys.exit(1)
 
 
 def main(args: Sequence[str] | None = None) -> None:

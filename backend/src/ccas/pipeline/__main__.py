@@ -1,6 +1,7 @@
 """CLI 模組入口：python -m ccas.pipeline
 
-同步呼叫 run_pipeline() 並將摘要輸出至 stdout。
+同步呼叫 run_pipeline()，比照 RQ worker 寫入 pipeline_runs，
+並將摘要輸出至 stdout。
 """
 
 import argparse
@@ -10,7 +11,7 @@ import sys
 
 from ccas.bot.job import run_notify_job
 from ccas.log import configure_logging
-from ccas.pipeline.lifecycle import RunLifecycle
+from ccas.pipeline.lifecycle import RunLifecycle, run_tracked_pipeline
 from ccas.pipeline.options import PipelineOptions
 from ccas.pipeline.orchestrator import STAGE_ORDER, run_pipeline
 from ccas.pipeline.summary import PipelineSummary
@@ -98,10 +99,17 @@ def _parse_args(argv: list[str] | None = None) -> PipelineOptions:
 
 async def _main(options: PipelineOptions) -> PipelineSummary:
     session_factory = get_session_factory()
-    async with session_factory() as session:
-        summary = await run_pipeline(session, options, notify_job=run_notify_job)
-    await get_engine().dispose()
-    return summary
+    try:
+        tracked = await run_tracked_pipeline(
+            session_factory,
+            options,
+            triggered_by="cli",
+            notify_job=run_notify_job,
+            pipeline_runner=run_pipeline,
+        )
+        return tracked.summary
+    finally:
+        await get_engine().dispose()
 
 
 def main() -> None:
