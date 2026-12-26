@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass
 
 from ccas.errors import CcasError, _fmt
-from ccas.parser.result import ParseResult
 
 
 class ZeroBalanceStatement(CcasError):  # noqa: N818
@@ -51,34 +49,3 @@ def raise_if_zero_balance_statement(
 ) -> None:
     if is_zero_balance_statement(evidence):
         raise ZeroBalanceStatement("zero-balance historical bill", reason=skip_reason)
-
-
-def evidence_from_parse_result(
-    result: ParseResult,
-    *,
-    currency_amounts_due: Sequence[tuple[str, int]] | None = None,
-) -> ZeroBalanceEvidence:
-    if currency_amounts_due is None:
-        amounts: list[tuple[str, int]] = [("TWD", result.total_amount)]
-        for balance in result.foreign_balances:
-            amounts.append((balance.currency, int(balance.total_amount)))
-        currency_amounts_due = amounts
-    return ZeroBalanceEvidence(
-        currency_amounts_due=tuple(currency_amounts_due),
-        transaction_count=len(result.transactions),
-        skipped_foreign_consumer_count=result.skipped_foreign_txn_count,
-        all_currency_amounts_due_established=True,
-    )
-
-
-def enforce_zero_balance_outcome(
-    result: ParseResult,
-    *,
-    skip_reason: str,
-    currency_amounts_due: Sequence[tuple[str, int]] | None = None,
-) -> ParseResult:
-    raise_if_zero_balance_statement(
-        evidence_from_parse_result(result, currency_amounts_due=currency_amounts_due),
-        skip_reason=skip_reason,
-    )
-    return result

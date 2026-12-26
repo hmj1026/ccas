@@ -833,7 +833,6 @@ class TestIssue239ZeroBalanceAndMultiCurrency:
         )
 
         parsed = _parse_synthetic_text(parser, text)
-        findings = parser.quality_checks(parsed)
         assessment = assess_parse_result(
             parsed, method="rules", bank_checks=parser.quality_checks
         )
@@ -847,7 +846,7 @@ class TestIssue239ZeroBalanceAndMultiCurrency:
                 min_payment=Decimal("3500.00"),
             ),
         )
-        assert findings == ()
+        assert assessment.result.findings == ()
         assert finalized.needs_review is False
         assert finalized.review_reasons == ()
         assert assessment.acceptable is True
@@ -871,7 +870,6 @@ class TestIssue239ZeroBalanceAndMultiCurrency:
         )
 
         parsed = _parse_synthetic_text(parser, text)
-        findings = parser.quality_checks(parsed)
         assessment = assess_parse_result(
             parsed, method="rules", bank_checks=parser.quality_checks
         )
@@ -885,7 +883,7 @@ class TestIssue239ZeroBalanceAndMultiCurrency:
                 min_payment=Decimal("3500.00"),
             ),
         )
-        assert findings == ()
+        assert assessment.result.findings == ()
         assert finalized.parse_confidence == 1.0
         assert finalized.needs_review is False
         assert finalized.review_reasons == ()
@@ -909,13 +907,13 @@ class TestIssue239ZeroBalanceAndMultiCurrency:
         )
 
         parsed = _parse_synthetic_text(parser, text)
-        findings = parser.quality_checks(parsed)
         assessment = assess_parse_result(
             parsed, method="rules", bank_checks=parser.quality_checks
         )
         finalized = assessment.result
 
         assert parsed.foreign_balances == ()
+        findings = assessment.result.findings
         assert len(findings) == 1
         assert findings[0] == QualityFinding(findings[0].reason, blocking=False)
         assert finalized.needs_review is True
@@ -994,7 +992,10 @@ class TestIssue239ZeroBalanceAndMultiCurrency:
         parsed = _parse_synthetic_text(parser, text)
 
         assert parsed.total_amount == 0
-        assert parser.quality_checks(parsed) == ()
+        assert not any(
+            "外幣交易明細" in f.reason
+            for f in assess_parse_result(parsed, method="rules").result.findings
+        )
 
     def test_conflicting_duplicate_currency_summary_rows_are_excluded(self):
         from ccas.parser.banks.esun_v1 import (
@@ -1052,7 +1053,7 @@ class TestIssue239ZeroBalanceAndMultiCurrency:
         page = make_mock_page(text, tables=[table])
 
         parsed = parser.parse(make_statement_pages(page))
-        findings = parser.quality_checks(parsed)
+        findings = assess_parse_result(parsed, method="rules").result.findings
 
         assert [t.amount for t in parsed.transactions] == [500]
         assert parsed.foreign_balances == ()

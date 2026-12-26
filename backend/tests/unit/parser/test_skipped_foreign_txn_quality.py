@@ -12,11 +12,8 @@ from ccas.parser.result import (
 
 
 def _skipped_foreign_findings(result: ParseResult):
-    from ccas.parser.skipped_foreign_quality import (
-        quality_findings_for_skipped_foreign_txn_lines,
-    )
-
-    return quality_findings_for_skipped_foreign_txn_lines(result)
+    assessed = assess_parse_result(result, method="rules").result
+    return tuple(f for f in assessed.findings if "外幣交易明細" in f.reason)
 
 
 def _parse_result_with_skipped_foreign(*, bank_code: str, count: int) -> ParseResult:
@@ -27,6 +24,15 @@ def _parse_result_with_skipped_foreign(*, bank_code: str, count: int) -> ParseRe
         due_date=date(2026, 4, 15),
         transactions=(),
         skipped_foreign_txn_count=count,
+    )
+
+
+def test_assessment_uses_the_candidate_bank_code_without_bank_checks() -> None:
+    result = _parse_result_with_skipped_foreign(bank_code="TEST", count=2)
+    assert _skipped_foreign_findings(result) == (
+        QualityFinding(
+            "TEST 帳單含 2 筆外幣交易明細，但未擷取到外幣應繳餘額", blocking=False
+        ),
     )
 
 
@@ -71,7 +77,7 @@ def test_esun_and_sinopac_produce_same_skipped_foreign_finding_for_same_count() 
     assert str(count) in esun_findings[0].reason
 
 
-def test_sinopac_quality_checks_emits_non_blocking_finding_for_foreign_block() -> None:
+def test_sinopac_assessment_emits_non_blocking_finding_for_foreign_block() -> None:
     from ccas.parser.banks.sinopac_v1 import SinopacV1Parser
 
     from .conftest import (
@@ -99,10 +105,8 @@ def test_sinopac_quality_checks_emits_non_blocking_finding_for_foreign_block() -
             make_mock_page(txn_text),
         )
     )
-    findings = parser.quality_checks(parsed)
-    finalized = assess_parse_result(
-        parsed, method="rules", bank_checks=lambda _: findings
-    ).result
+    finalized = assess_parse_result(parsed, method="rules").result
+    findings = tuple(f for f in finalized.findings if "外幣交易明細" in f.reason)
 
     assert parsed.skipped_foreign_txn_count > 0
     assert len(findings) == 1
@@ -111,7 +115,7 @@ def test_sinopac_quality_checks_emits_non_blocking_finding_for_foreign_block() -
     assert findings[0].reason in finalized.review_reasons
 
 
-def test_sinopac_quality_checks_none_without_foreign_block() -> None:
+def test_sinopac_assessment_none_without_foreign_block() -> None:
     from ccas.parser.banks.sinopac_v1 import SinopacV1Parser
 
     from .conftest import (
@@ -129,4 +133,4 @@ def test_sinopac_quality_checks_none_without_foreign_block() -> None:
     )
 
     assert parsed.skipped_foreign_txn_count == 0
-    assert parser.quality_checks(parsed) == ()
+    assert _skipped_foreign_findings(parsed) == ()

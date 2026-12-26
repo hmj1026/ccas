@@ -8,17 +8,20 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Sequence
 from datetime import date
+from typing import TYPE_CHECKING
 
+from ccas.parser.base import BankParser
 from ccas.parser.bill_summary import (
     RE_BILLING_MONTH,
     RE_ROC_BILLING_MONTH,
     ExtractedTransactionRows,
     SummaryLayout,
     SummarySource,
-    TableStatementParser,
+    TransactionLayout,
+    TransactionPeriod,
     amount,
+    parse_statement,
     roc_billing_month,
     roc_date,
     select_consistent_statement_row,
@@ -30,7 +33,7 @@ from ccas.parser.dates import (
     parse_labelled_closing_date,
     parse_slash_date,
 )
-from ccas.parser.pages import StatementPage, StatementPages
+from ccas.parser.pages import StatementPages
 from ccas.parser.refund_utils import (
     is_refund_merchant,
     parse_amount_cell,
@@ -41,15 +44,15 @@ from ccas.parser.result import StatementBalance, TransactionItem
 from ccas.parser.transaction_rows import (
     RowLayout,
     TableRowColumns,
-    extract_legacy_text_transactions,
 )
 from ccas.parser.unmatched_transaction_rows import (
-    ConsumedStatementLines,
+    StatementLineScanner,
     UnmatchedRowPolicy,
-    count_unmatched_transaction_lines,
-    iter_statement_page_lines,
 )
 from ccas.shared.payment_rows import TransactionKind, classify_transaction
+
+if TYPE_CHECKING:
+    from ccas.parser.result import ParseResult
 
 logger = logging.getLogger(__name__)
 
@@ -261,7 +264,7 @@ _SUMMARY_LAYOUT = SummaryLayout(
 )
 
 
-class FubonV1Parser(TableStatementParser):
+class FubonV1Parser(BankParser):
     """台北富邦銀行信用卡帳單 v1 parser。"""
 
     bank_code = "FUBON"
@@ -283,12 +286,13 @@ class FubonV1Parser(TableStatementParser):
             logger.debug("無法讀取帳單頁面: %s", pages.source_name, exc_info=True)
             return False
 
-    summary_layout = _SUMMARY_LAYOUT
-    row_layout = _ROW_LAYOUT
-    transaction_logger = logger
-    text_fallback = staticmethod(
-        lambda pages, year, month: _extract_transactions_text(pages, year, month)
-    )
+    def parse(self, pages: StatementPages) -> ParseResult:
+        return parse_statement(
+            self.bank_code,
+            pages,
+            _SUMMARY_LAYOUT,
+            TransactionLayout(_ROW_LAYOUT, _extract_transactions_text, logger),
+        )
 
     def _identify(self, text: str) -> bool:
         """Check if first-page text contains Taipei Fubon Bank statement markers."""
@@ -302,9 +306,7 @@ class FubonV1Parser(TableStatementParser):
 
 
 def _extract_transactions_text(
-    pages: Sequence[StatementPage],
-    billing_year: int,
-    billing_month_num: int = 0,
+    pages: StatementPages, period: TransactionPeriod
 ) -> ExtractedTransactionRows:
     """Extract transactions from text lines.
 
@@ -314,11 +316,13 @@ def _extract_transactions_text(
 
     Tracks card_last4 from card header lines (e.g. "末４碼5273").
     """
+    billing_year, billing_month_num = period.year, period.month
     items: list[TransactionItem] = []
     current_card: str | None = None
-    consumed = ConsumedStatementLines()
-    line_splitter = str.splitlines
-    for line_ctx in iter_statement_page_lines(pages, line_splitter=line_splitter):
+    scanner = StatementLineScanner(
+        pages, _FUBON_UNMATCHED_ROW_POLICY, line_splitter=str.splitlines
+    )
+    for line_ctx in scanner.lines():
         line = line_ctx.text
         page_index = line_ctx.page_index + 1
         line_index = line_ctx.line_index + 1
@@ -338,23 +342,11 @@ def _extract_transactions_text(
                 line_index=line_index,
             )
             if item is not None:
-                consumed.consume(line_ctx.page_index, line_ctx.line_index)
+                scanner.consume(line_ctx.page_index, line_ctx.line_index)
                 items.append(item)
 
-    unmatched = count_unmatched_transaction_lines(
-        pages,
-        _FUBON_UNMATCHED_ROW_POLICY,
-        consumed,
-        line_splitter=line_splitter,
-    )
-    if items:
-        return ExtractedTransactionRows.from_rows(items, unmatched_row_count=unmatched)
-    return ExtractedTransactionRows.from_rows(
-        extract_legacy_text_transactions(
-            pages, billing_year, billing_month_num, _ROW_LAYOUT, logger
-        ),
-        unmatched_row_count=None,
-    )
+    unmatched = scanner.unmatched_count()
+    return ExtractedTransactionRows.from_rows(items, unmatched_row_count=unmatched)
 
 
 def _parse_fubon_text_transaction(

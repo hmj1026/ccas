@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 from datetime import date
 
@@ -12,6 +13,7 @@ from ccas.parser.bill_summary import (
     ExtractedTransactionRows,
     SummaryLayout,
     SummarySource,
+    TransactionLayout,
     amount,
     extract_bill_summary,
     first_value,
@@ -22,6 +24,9 @@ from ccas.parser.bill_summary import (
     western_date,
 )
 from ccas.parser.result import TransactionItem
+from ccas.parser.transaction_rows import RowLayout
+
+from .conftest import make_statement_pages
 
 
 def test_extract_bill_summary_tries_extractors_in_order_and_uses_first_match() -> None:
@@ -229,25 +234,13 @@ def test_ctbc_page_one_due_date_fallback_sets_estimated_through_shared_flow() ->
     assert payment_slip_summary.due_date_estimated is False
 
 
-@pytest.mark.parametrize(
-    "missing", ["summary_layout", "row_layout", "transaction_logger", "text_fallback"]
-)
-def test_table_statement_parser_requires_layout_at_definition(missing: str) -> None:
-    from ccas.parser.banks.cathay_v1 import CathayV1Parser
-    from ccas.parser.bill_summary import TableStatementParser
-
-    declarations = {
-        name: vars(CathayV1Parser)[name]
-        for name in (
-            "summary_layout",
-            "row_layout",
-            "transaction_logger",
-            "text_fallback",
-        )
-        if name != missing
-    }
-    with pytest.raises(TypeError, match=missing):
-        type("IncompleteParser", (TableStatementParser,), declarations)
+def _transactions(*rows: TransactionItem) -> TransactionLayout:
+    return TransactionLayout(
+        RowLayout(header_requirements=(), row_shapes=()),
+        lambda pages, period: ExtractedTransactionRows.from_rows(rows),
+        logging.getLogger(__name__),
+        legacy=False,
+    )
 
 
 def _no_due_layout(*, total: int, notice: bool) -> SummaryLayout:
@@ -283,27 +276,23 @@ def test_bank_notice_with_amount_owed_still_requires_due_date() -> None:
 
 
 def test_statement_without_due_date_needs_at_least_one_transaction() -> None:
-    def no_rows(
-        year: int, month: int, closing: date | None
-    ) -> ExtractedTransactionRows:
-        return ExtractedTransactionRows.from_rows(())
-
     with pytest.raises(DueDateNotFoundError, match="找不到繳費截止日"):
         parse_statement(
-            "TEST", SummarySource(""), _no_due_layout(total=0, notice=True), no_rows
+            "TEST",
+            make_statement_pages(),
+            _no_due_layout(total=0, notice=True),
+            _transactions(),
         )
 
 
 def test_statement_without_due_date_and_with_transaction_is_a_bill() -> None:
     row = TransactionItem(trans_date=date(2026, 3, 2), merchant="測試商店", amount=80)
 
-    def one_row(
-        year: int, month: int, closing: date | None
-    ) -> ExtractedTransactionRows:
-        return ExtractedTransactionRows.from_rows((row,))
-
     result = parse_statement(
-        "TEST", SummarySource(""), _no_due_layout(total=0, notice=True), one_row
+        "TEST",
+        make_statement_pages(),
+        _no_due_layout(total=0, notice=True),
+        _transactions(row),
     )
 
     assert result.due_date is None

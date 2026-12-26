@@ -14,7 +14,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
-from ccas.parser.base import BankParser, DueDateNotFoundError
+from ccas.parser.base import BankParser
 from ccas.parser.bill_summary import (
     RE_BILLING_MONTH,
     RE_ROC_BILLING_MONTH,
@@ -22,9 +22,9 @@ from ccas.parser.bill_summary import (
     SummaryContext,
     SummaryLayout,
     SummarySource,
+    TransactionLayout,
+    TransactionPeriod,
     amount,
-    billing_period,
-    first_value,
     parse_statement,
     roc_billing_month,
     roc_date,
@@ -49,22 +49,13 @@ from ccas.parser.result import (
     StatementBalance,
     TransactionItem,
 )
-from ccas.parser.skipped_foreign_quality import SkippedForeignTxnQualityMixin
 from ccas.parser.transaction_rows import (
     RowLayout,
     TableRowColumns,
-    extract_legacy_text_transactions,
-    extract_transactions_table,
 )
 from ccas.parser.unmatched_transaction_rows import (
-    ConsumedStatementLines,
-    StatementLine,
+    StatementLineScanner,
     UnmatchedRowPolicy,
-    count_unmatched_transaction_lines,
-)
-from ccas.parser.zero_balance import (
-    ZeroBalanceEvidence,
-    raise_if_zero_balance_statement,
 )
 
 if TYPE_CHECKING:
@@ -209,15 +200,6 @@ def _esun_transaction_section_bounds(text: str) -> tuple[int, int]:
         if idx != -1 and idx < end:
             end = idx
     return start, end
-
-
-def _page_line_char_bounds(text: str) -> list[tuple[int, int]]:
-    bounds: list[tuple[int, int]] = []
-    offset = 0
-    for line in text.split("\n"):
-        bounds.append((offset, offset + len(line)))
-        offset += len(line) + 1
-    return bounds
 
 
 # Text line-based transactions:
@@ -376,39 +358,6 @@ def parse_esun_summary_currency_rows(text: str) -> tuple[EsunSummaryCurrencyRow,
 _ESUN_ZERO_BALANCE_SKIP_REASON = "ESUN 本期無消費且各幣別應繳皆為 0，略過"
 
 
-def _esun_zero_balance_evidence(
-    full_text: str,
-    transactions: Sequence[TransactionItem],
-    foreign_txn_count: int,
-) -> ZeroBalanceEvidence | None:
-    rows = parse_esun_summary_currency_rows(full_text)
-    if not rows:
-        return None
-    return ZeroBalanceEvidence(
-        currency_amounts_due=tuple((row.currency, int(row.total_due)) for row in rows),
-        transaction_count=len(transactions),
-        skipped_foreign_consumer_count=foreign_txn_count,
-        all_currency_amounts_due_established=True,
-    )
-
-
-def _enforce_esun_zero_balance(
-    *,
-    total_amount: int | None,
-    full_text: str,
-    transactions: Sequence[TransactionItem],
-    foreign_txn_count: int,
-) -> None:
-    if total_amount != 0:
-        return
-    evidence = _esun_zero_balance_evidence(full_text, transactions, foreign_txn_count)
-    if evidence is None:
-        return
-    raise_if_zero_balance_statement(
-        evidence, skip_reason=_ESUN_ZERO_BALANCE_SKIP_REASON
-    )
-
-
 def _count_foreign_txn_lines(pages: Sequence[StatementPage]) -> int:
     skipped_foreign_counts: dict[str, int] = {}
     for page in pages:
@@ -421,20 +370,6 @@ def _count_foreign_txn_lines(pages: Sequence[StatementPage]) -> int:
     for currency, count in skipped_foreign_counts.items():
         logger.warning("略過外幣 (%s) 交易明細區塊，共 %d 筆", currency, count)
     return sum(skipped_foreign_counts.values())
-
-
-def _extract_all_transactions(
-    pages: StatementPages, latest_date: date
-) -> ExtractedTransactionRows:
-    transactions = extract_transactions_table(
-        pages, latest_date.year, latest_date.month, _ROW_LAYOUT, logger
-    )
-    if transactions:
-        return ExtractedTransactionRows.from_rows(
-            transactions,
-            skipped_foreign_txn_count=_count_foreign_txn_lines(pages),
-        )
-    return _extract_transactions_text(pages, latest_date)
 
 
 def _foreign_balances(text: str) -> tuple[ForeignCurrencyBalance, ...]:
@@ -450,6 +385,10 @@ def _foreign_balances(text: str) -> tuple[ForeignCurrencyBalance, ...]:
 
 
 _SUMMARY_LAYOUT = SummaryLayout(
+    currency_amounts_due=lambda source: tuple(
+        (row.currency, int(row.total_due))
+        for row in parse_esun_summary_currency_rows(source.full_text)
+    ),
     statement_balance=lambda ctx: _extract_statement_balance(
         ctx.statement.full_text, ctx.billing_month
     ),
@@ -470,7 +409,7 @@ _SUMMARY_LAYOUT = SummaryLayout(
 )
 
 
-class EsunV1Parser(SkippedForeignTxnQualityMixin, BankParser):
+class EsunV1Parser(BankParser):
     """玉山銀行信用卡帳單 v1 parser。"""
 
     bank_code = "ESUN"
@@ -492,58 +431,19 @@ class EsunV1Parser(SkippedForeignTxnQualityMixin, BankParser):
             return False
 
     def parse(self, pages: StatementPages) -> ParseResult:
-        source = SummarySource.from_pages(pages)
-        extracted: ExtractedTransactionRows | None = None
-
-        def check_zero_balance(ctx: SummaryContext) -> None:
-            if ctx.total_amount != 0:
-                return
-            nonlocal extracted
-            extracted = _extract_all_transactions(
-                pages,
-                _latest_transaction_date(
-                    *billing_period(ctx.billing_month), _esun_closing_date(ctx)
-                ),
-            )
-            _enforce_esun_zero_balance(
-                total_amount=ctx.total_amount,
-                full_text=ctx.statement.full_text,
-                transactions=extracted.rows,
-                foreign_txn_count=extracted.skipped_foreign_txn_count,
-            )
-
-        try:
-            return parse_statement(
-                self.bank_code,
-                source,
-                _SUMMARY_LAYOUT,
-                lambda year, month, closing: (
-                    extracted
-                    or _extract_all_transactions(
-                        pages, _latest_transaction_date(year, month, closing)
-                    )
-                ),
-                before_optional_fields=check_zero_balance,
-            )
-        except DueDateNotFoundError:
-            # ESUN prints no 無需繳款 notice, so a missing due date never makes
-            # a bill; it is only checked for a 零結帳單 before failing.
-            billing_month = first_value(
-                _SUMMARY_LAYOUT.billing_month_extractors, source
-            )
-            total_amount = first_value(_ESUN_TOTAL_AMOUNT_EXTRACTORS, source)
-            if billing_month is None or total_amount != 0:
-                raise
-            extracted_rows = _extract_all_transactions(
-                pages, _latest_transaction_date(*billing_period(billing_month), None)
-            )
-            _enforce_esun_zero_balance(
-                total_amount=total_amount,
-                full_text=source.full_text,
-                transactions=extracted_rows.rows,
-                foreign_txn_count=extracted_rows.skipped_foreign_txn_count,
-            )
-            raise
+        return parse_statement(
+            self.bank_code,
+            pages,
+            _SUMMARY_LAYOUT,
+            TransactionLayout(
+                _ROW_LAYOUT,
+                _extract_transactions_text,
+                logger,
+                latest_date=_latest_transaction_date,
+                count_table_foreign=_count_foreign_txn_lines,
+            ),
+            zero_balance_reason=_ESUN_ZERO_BALANCE_SKIP_REASON,
+        )
 
     def _identify(self, text: str) -> bool:
         """Check if first-page text contains E.SUN statement markers."""
@@ -557,35 +457,29 @@ class EsunV1Parser(SkippedForeignTxnQualityMixin, BankParser):
 
 
 def _extract_transactions_text(
-    pages: Sequence[StatementPage], latest_date: date
+    pages: StatementPages, period: TransactionPeriod
 ) -> ExtractedTransactionRows:
     """Extract transactions from text lines and count skipped foreign rows.
 
     Tries the real ESUN MM/DD + TWD format first, then falls back to the
     older full-date patterns for synthetic/test fixtures.
     """
+    latest_date = period.latest_date
+    assert latest_date is not None
     items: list[TransactionItem] = []
     skipped_foreign_counts: dict[str, int] = {}
-    consumed = ConsumedStatementLines()
-    page_texts = [page.text() or "" for page in pages]
-    section_bounds = [_esun_transaction_section_bounds(text) for text in page_texts]
-    page_line_bounds = [_page_line_char_bounds(text) for text in page_texts]
-
-    def _esun_line_in_section(line_ctx: StatementLine) -> bool:
-        start, end = section_bounds[line_ctx.page_index]
-        bounds = page_line_bounds[line_ctx.page_index]
-        if line_ctx.line_index >= len(bounds):
-            return False
-        line_start, line_end = bounds[line_ctx.line_index]
-        return line_start >= start and line_end <= end
-
-    for page_index, page in enumerate(pages):
-        text = page_texts[page_index]
+    scanner = StatementLineScanner(
+        pages,
+        _ESUN_UNMATCHED_ROW_POLICY,
+        section_bounds=_esun_transaction_section_bounds,
+    )
+    for page_index in range(scanner.page_count):
+        text = scanner.page_text(page_index)
         page_spans: list[tuple[int, int]] = []
         for match in _RE_ESUN_TXN_LINE.finditer(text):
             item = _parse_esun_real_transaction(match, latest_date)
             if item is not None:
-                consumed.consume_text_span(page_index, text, *match.span())
+                scanner.consume_text_span(page_index, *match.span())
                 items.append(item)
                 page_spans.append(match.span())
         # Single-date rows (refunds, payments) — skip text already captured
@@ -595,13 +489,13 @@ def _extract_transactions_text(
                 continue
             item = _parse_esun_single_date_transaction(match, latest_date)
             if item is not None:
-                consumed.consume_text_span(page_index, text, *match.span())
+                scanner.consume_text_span(page_index, *match.span())
                 items.append(item)
                 page_spans.append(match.span())
         for match in _RE_ESUN_FOREIGN_TXN_LINE.finditer(text):
             if any(s <= match.start() < e for s, e in page_spans):
                 continue
-            consumed.consume_text_span(page_index, text, *match.span())
+            scanner.consume_text_span(page_index, *match.span())
             currency = match.group(1)
             skipped_foreign_counts[currency] = (
                 skipped_foreign_counts.get(currency, 0) + 1
@@ -609,28 +503,11 @@ def _extract_transactions_text(
     for currency, count in skipped_foreign_counts.items():
         logger.warning("略過外幣 (%s) 交易明細區塊，共 %d 筆", currency, count)
     foreign_txn_count = sum(skipped_foreign_counts.values())
-    unmatched = count_unmatched_transaction_lines(
-        pages,
-        _ESUN_UNMATCHED_ROW_POLICY,
-        consumed,
-        line_in_section=_esun_line_in_section,
-    )
-    if items:
-        return ExtractedTransactionRows.from_rows(
-            items,
-            skipped_foreign_txn_count=foreign_txn_count,
-            unmatched_row_count=unmatched,
-        )
-
-    # Legacy text fallback. Full format across all pages first; the simple-format
-    # guard must sit OUTSIDE the page loop so a multi-page bill does not skip the
-    # fallback on later pages once an earlier page matched full format.
+    unmatched = scanner.unmatched_count()
     return ExtractedTransactionRows.from_rows(
-        extract_legacy_text_transactions(
-            pages, latest_date.year, latest_date.month, _ROW_LAYOUT, logger
-        ),
+        items,
+        unmatched_row_count=unmatched,
         skipped_foreign_txn_count=foreign_txn_count,
-        unmatched_row_count=None,
     )
 
 

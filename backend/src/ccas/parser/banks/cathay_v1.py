@@ -8,17 +8,19 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Sequence
 from datetime import date
 from typing import TYPE_CHECKING
 
+from ccas.parser.base import BankParser
 from ccas.parser.bill_summary import (
     RE_BILLING_MONTH,
     RE_ROC_BILLING_MONTH,
     ExtractedTransactionRows,
     SummaryLayout,
-    TableStatementParser,
+    TransactionLayout,
+    TransactionPeriod,
     amount,
+    parse_statement,
     roc_billing_month,
     roc_date,
     select_consistent_statement_row,
@@ -31,7 +33,7 @@ from ccas.parser.dates import (
     parse_mmdd,
     parse_slash_date,
 )
-from ccas.parser.pages import StatementPage, StatementPages
+from ccas.parser.pages import StatementPages
 from ccas.parser.refund_utils import (
     is_refund_merchant,
     parse_amount_cell,
@@ -47,13 +49,10 @@ from ccas.parser.transaction_rows import (
     UNREADABLE_MERCHANT_PLACEHOLDER,
     RowLayout,
     TableRowColumns,
-    extract_legacy_text_transactions,
 )
 from ccas.parser.unmatched_transaction_rows import (
-    ConsumedStatementLines,
+    StatementLineScanner,
     UnmatchedRowPolicy,
-    count_unmatched_transaction_lines,
-    iter_statement_page_lines,
 )
 
 if TYPE_CHECKING:
@@ -535,7 +534,7 @@ _SUMMARY_LAYOUT = SummaryLayout(
 )
 
 
-class CathayV1Parser(TableStatementParser):
+class CathayV1Parser(BankParser):
     """國泰世華銀行信用卡帳單 v1 parser。"""
 
     bank_code = "CATHAY"
@@ -567,12 +566,18 @@ class CathayV1Parser(TableStatementParser):
             )
         return ()
 
-    summary_layout = _SUMMARY_LAYOUT
-    row_layout = _ROW_LAYOUT
-    transaction_logger = logger
-    text_fallback = staticmethod(
-        lambda pages, year, month: _extract_transactions_text(pages, year, month)
-    )
+    def parse(self, pages: StatementPages) -> ParseResult:
+        return parse_statement(
+            self.bank_code,
+            pages,
+            _SUMMARY_LAYOUT,
+            TransactionLayout(
+                _ROW_LAYOUT,
+                _extract_transactions_text,
+                logger,
+                legacy_transform=_crop_transaction_section,
+            ),
+        )
 
     def _identify(self, text: str) -> bool:
         """Check if text contains Cathay United Bank statement markers."""
@@ -588,9 +593,7 @@ class CathayV1Parser(TableStatementParser):
 
 
 def _extract_transactions_text(
-    pages: Sequence[StatementPage],
-    billing_year: int,
-    billing_month_num: int = 0,
+    pages: StatementPages, period: TransactionPeriod
 ) -> ExtractedTransactionRows:
     """Extract transactions from text lines.
 
@@ -602,14 +605,15 @@ def _extract_transactions_text(
     loop — otherwise a multi-page bill whose first page is full-format would
     skip the simple-format fallback on later pages and silently drop rows.
     """
+    billing_year, billing_month_num = period.year, period.month
     items: list[TransactionItem] = []
-    consumed = ConsumedStatementLines()
-    line_splitter = str.splitlines
-    for line_ctx in iter_statement_page_lines(
+    scanner = StatementLineScanner(
         pages,
+        _CATHAY_UNMATCHED_ROW_POLICY,
         page_text_transform=_cathay_prepare_transaction_text,
-        line_splitter=line_splitter,
-    ):
+        line_splitter=str.splitlines,
+    )
+    for line_ctx in scanner.lines():
         line = line_ctx.text
         page_index = line_ctx.page_index + 1
         line_index = line_ctx.line_index + 1
@@ -626,29 +630,10 @@ def _extract_transactions_text(
             match, billing_year, billing_month_num
         )
         if item is not None:
-            consumed.consume(line_ctx.page_index, line_ctx.line_index)
+            scanner.consume(line_ctx.page_index, line_ctx.line_index)
             items.append(item)
-    unmatched = count_unmatched_transaction_lines(
-        pages,
-        _CATHAY_UNMATCHED_ROW_POLICY,
-        consumed,
-        page_text_transform=_cathay_prepare_transaction_text,
-        line_splitter=line_splitter,
-    )
-    if items:
-        return ExtractedTransactionRows.from_rows(items, unmatched_row_count=unmatched)
-
-    return ExtractedTransactionRows.from_rows(
-        extract_legacy_text_transactions(
-            pages,
-            billing_year,
-            billing_month_num,
-            _ROW_LAYOUT,
-            logger,
-            text_transform=_crop_transaction_section,
-        ),
-        unmatched_row_count=None,
-    )
+    unmatched = scanner.unmatched_count()
+    return ExtractedTransactionRows.from_rows(items, unmatched_row_count=unmatched)
 
 
 def _parse_short_date_text_transaction(

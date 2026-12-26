@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import date
 from re import Pattern
 
-from ccas.parser.base import BankParser, DueDateNotFoundError, ParseError
+from ccas.parser.base import DueDateNotFoundError, ParseError
 from ccas.parser.dates import ROC_OFFSET
 from ccas.parser.pages import StatementPage, StatementPages
 from ccas.parser.result import (
@@ -18,7 +18,15 @@ from ccas.parser.result import (
     StatementBalance,
     TransactionItem,
 )
-from ccas.parser.transaction_rows import RowLayout, extract_transactions_table
+from ccas.parser.transaction_rows import (
+    RowLayout,
+    extract_legacy_text_transactions,
+    extract_transactions_table,
+)
+from ccas.parser.zero_balance import (
+    ZeroBalanceEvidence,
+    raise_if_zero_balance_statement,
+)
 
 logger = logging.getLogger(__name__)
 RE_ROC_BILLING_MONTH = re.compile(r"(\d{2,3})\s*年\s*(\d{1,2})\s*月")
@@ -90,6 +98,8 @@ class SummaryContext:
     total_amount: int
     due_date: date | None
     billing_month: str
+    due_date_estimated: bool = False
+    notice_present: bool = False
 
     @property
     def billing_year(self) -> int:
@@ -107,10 +117,13 @@ class SummaryLayout:
     foreign_balances: (
         Callable[[SummaryContext], tuple[ForeignCurrencyBalance, ...]] | None
     ) = None
+    currency_amounts_due: (
+        Callable[[SummarySource], tuple[tuple[str, int], ...]] | None
+    ) = None
     no_payment_due: Callable[[SummarySource], bool] | None = None
     """Whether the bank printed its 無需繳款 notice.
 
-    Consulted only when no due date is found: with the notice and an amount
+    Also supplies the zero-balance marker when configured: with the notice and an amount
     due of zero or less, the statement has no due date instead of failing.
     """
 
@@ -212,51 +225,68 @@ def extract_bill_summary(
     layout: SummaryLayout,
     *,
     pre_ocr: SummarySource | None = None,
-    before_optional_fields: Callable[[SummaryContext], None] | None = None,
 ) -> BillSummary:
+    ctx = _summary_context(source, layout, pre_ocr)
+    closing = layout.closing_date(ctx) if layout.closing_date else None
+    return _complete_summary(ctx, layout, closing)
+
+
+def _summary_context(
+    source: SummarySource,
+    layout: SummaryLayout,
+    pre_ocr: SummarySource | None,
+    *,
+    check_zero_balance: bool = False,
+) -> SummaryContext:
     billing_month = first_value(layout.billing_month_extractors, source)
     if billing_month is None:
         raise ParseError("帳單摘要缺失", reason="找不到帳單月份")
 
     due_value = first_value(layout.due_date_extractors, source)
-    notice_present = (
-        due_value is None
-        and layout.no_payment_due is not None
-        and layout.no_payment_due(source)
+    notice_present = layout.no_payment_due is not None and layout.no_payment_due(source)
+    # Only a complete currency summary can establish zero balance without a notice.
+    can_check_currencies = (
+        check_zero_balance and layout.currency_amounts_due is not None
     )
-    if due_value is None and not notice_present:
+    if due_value is None and not (notice_present or can_check_currencies):
         raise DueDateNotFoundError()
-    due_date: date | None
-    if due_value is None:
-        due_date = None
-        due_date_estimated = False
-    elif isinstance(due_value, DueDateValue):
-        due_date = due_value.value
-        due_date_estimated = due_value.estimated
-    else:
-        due_date = due_value
-        due_date_estimated = False
+    due_date = due_value.value if isinstance(due_value, DueDateValue) else due_value
+    due_date_estimated = isinstance(due_value, DueDateValue) and due_value.estimated
 
     total_amount = first_value(layout.total_amount_extractors, source)
-    if due_date is None and (total_amount is None or total_amount > 0):
-        # The notice alone is not evidence that nothing is owed.
+    if due_date is None and (
+        total_amount is None
+        or total_amount > 0
+        or (total_amount < 0 and not notice_present)
+    ):
         raise DueDateNotFoundError()
     if total_amount is None:
         raise ParseError("帳單摘要缺失", reason="找不到應繳總額")
 
-    context = SummaryContext(
-        source, pre_ocr or source, total_amount, due_date, billing_month
+    return SummaryContext(
+        source,
+        pre_ocr or source,
+        total_amount,
+        due_date,
+        billing_month,
+        due_date_estimated,
+        notice_present,
     )
-    if before_optional_fields is not None:
-        before_optional_fields(context)
+
+
+def _complete_summary(
+    context: SummaryContext,
+    layout: SummaryLayout,
+    closing: date | None,
+) -> BillSummary:
     return BillSummary(
-        billing_month=billing_month,
-        total_amount=total_amount,
-        due_date=due_date,
-        due_date_estimated=due_date_estimated,
-        no_payment_due=due_date is None,
+        billing_month=context.billing_month,
+        total_amount=context.total_amount,
+        due_date=context.due_date,
+        due_date_estimated=context.due_date_estimated,
+        no_payment_due=context.due_date is None,
         min_payment=layout.min_payment(context) if layout.min_payment else None,
-        closing_date=layout.closing_date(context) if layout.closing_date else None,
+        closing_date=closing,
         statement_balance=layout.statement_balance(context)
         if layout.statement_balance
         else None,
@@ -292,28 +322,101 @@ class ExtractedTransactionRows:
         )
 
 
-ExtractTransactions = Callable[[int, int, date | None], ExtractedTransactionRows]
+@dataclass(frozen=True)
+class TransactionPeriod:
+    year: int
+    month: int
+    closing_date: date | None
+    latest_date: date | None = None
+
+
+@dataclass(frozen=True)
+class TransactionLayout:
+    table: RowLayout
+    text: Callable[[StatementPages, TransactionPeriod], ExtractedTransactionRows]
+    logger: logging.Logger
+    legacy: bool = True
+    legacy_transform: Callable[[str], str] | None = None
+    latest_date: Callable[[int, int, date | None], date] | None = None
+    count_table_foreign: Callable[[StatementPages], int] | None = None
+
+
+def _extract_rows(
+    pages: StatementPages, layout: TransactionLayout, period: TransactionPeriod
+) -> ExtractedTransactionRows:
+    # Try each format across the whole statement before falling back.
+    year, month = period.year, period.month
+    if layout.latest_date:
+        limit = layout.latest_date(year, month, period.closing_date)
+        year, month = limit.year, limit.month
+        period = TransactionPeriod(
+            period.year, period.month, period.closing_date, limit
+        )
+    rows = extract_transactions_table(pages, year, month, layout.table, layout.logger)
+    if rows:
+        return ExtractedTransactionRows.from_rows(
+            rows,
+            skipped_foreign_txn_count=layout.count_table_foreign(pages)
+            if layout.count_table_foreign
+            else 0,
+        )
+    real = layout.text(pages, period)
+    if real.rows or not layout.legacy:
+        return real
+    return ExtractedTransactionRows.from_rows(
+        extract_legacy_text_transactions(
+            pages,
+            year,
+            month,
+            layout.table,
+            layout.logger,
+            text_transform=layout.legacy_transform,
+        ),
+        skipped_foreign_txn_count=real.skipped_foreign_txn_count,
+    )
 
 
 def parse_statement(
     bank_code: str,
-    source: SummarySource,
+    pages: StatementPages,
     layout: SummaryLayout,
-    extract_transactions: ExtractTransactions,
+    transactions: TransactionLayout,
     *,
-    pre_ocr: SummarySource | None = None,
-    before_optional_fields: Callable[[SummaryContext], None] | None = None,
+    zero_balance_reason: str | None = None,
+    prepare_summary: Callable[[StatementPages, SummarySource], SummarySource]
+    | None = None,
 ) -> ParseResult:
-    summary = extract_bill_summary(
-        source, layout, pre_ocr=pre_ocr, before_optional_fields=before_optional_fields
+    """Resolve zero balance before applying ADR-0005 and reading optional fields."""
+    original = SummarySource.from_pages(pages)
+    source = prepare_summary(pages, original) if prepare_summary else original
+    ctx = _summary_context(
+        source, layout, original, check_zero_balance=zero_balance_reason is not None
     )
-    year, month = billing_period(summary.billing_month)
-    extracted = extract_transactions(year, month, summary.closing_date)
-    if summary.due_date is None and not extracted.rows:
-        # Without a transaction the statement is either a 零結帳單 (which the
-        # bank's zero-balance check, run inside extract_transactions, raises)
-        # or an unreadable one; neither is a bill without a due date.
+    closing = layout.closing_date(ctx) if layout.closing_date else None
+    period = TransactionPeriod(*billing_period(ctx.billing_month), closing)
+    extracted = _extract_rows(pages, transactions, period)
+
+    # Resolve a zero balance before requiring a due date or converting optional amounts.
+    if zero_balance_reason is not None and ctx.total_amount == 0:
+        amounts = (
+            layout.currency_amounts_due(source)
+            if layout.currency_amounts_due
+            else (("TWD", ctx.total_amount),)
+        )
+        raise_if_zero_balance_statement(
+            ZeroBalanceEvidence(
+                amounts,
+                len(extracted.rows),
+                extracted.skipped_foreign_txn_count,
+                all_currency_amounts_due_established=layout.currency_amounts_due
+                is not None,
+                zero_balance_marker_present=ctx.notice_present,
+            ),
+            skip_reason=zero_balance_reason,
+        )
+    if ctx.due_date is None and (not ctx.notice_present or not extracted.rows):
         raise DueDateNotFoundError()
+    summary = _complete_summary(ctx, layout, closing)
     return ParseResult(
         bank_code=bank_code,
         billing_month=summary.billing_month,
@@ -329,39 +432,3 @@ def parse_statement(
         skipped_foreign_txn_count=extracted.skipped_foreign_txn_count,
         unmatched_row_count=extracted.unmatched_row_count,
     )
-
-
-class TableStatementParser(BankParser):
-    summary_layout: SummaryLayout
-    row_layout: RowLayout
-    transaction_logger: logging.Logger
-    text_fallback: Callable[[StatementPages, int, int], ExtractedTransactionRows]
-
-    def __init_subclass__(cls) -> None:
-        super().__init_subclass__()
-        for name in (
-            "summary_layout",
-            "row_layout",
-            "transaction_logger",
-            "text_fallback",
-        ):
-            if not hasattr(cls, name):
-                raise TypeError(f"{cls.__name__} must declare {name}")
-
-    def parse(self, pages: StatementPages) -> ParseResult:
-        def transactions(
-            year: int, month: int, _closing: date | None
-        ) -> ExtractedTransactionRows:
-            rows = extract_transactions_table(
-                pages, year, month, self.row_layout, self.transaction_logger
-            )
-            if rows:
-                return ExtractedTransactionRows.from_rows(rows)
-            return self.text_fallback(pages, year, month)
-
-        return parse_statement(
-            self.bank_code,
-            SummarySource.from_pages(pages),
-            self.summary_layout,
-            transactions,
-        )
