@@ -17,7 +17,15 @@ class FetchError(Exception):
         super().__init__(f"[{bank_code}] {message}")
 
 
-class CredentialsNotConfiguredError(FetchError):
+class FetchLinkExpiredError(FetchError):
+    """The statement link is expired or already consumed."""
+
+
+class FetchCredentialError(FetchError):
+    """Login credentials are invalid or incomplete."""
+
+
+class CredentialsNotConfiguredError(FetchCredentialError):
     """Credentials were not configured, so a web-fetch cannot be attempted."""
 
 
@@ -26,6 +34,9 @@ class BankFetcher(abc.ABC):
 
     子類別須實作 bank_code property、can_fetch() 與 fetch_pdf() 方法。
     """
+
+    # Resolver keys are passed to fetch_pdf under their lowercase names.
+    required_credential_keys: tuple[str, ...] = ()
 
     @property
     @abc.abstractmethod

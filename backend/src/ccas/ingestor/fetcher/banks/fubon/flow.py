@@ -6,10 +6,7 @@ This module wires together ``FubonClient`` + ``captcha`` (+ optional
     email_html → serial_key → open_spa → loop[captcha → ocr → do_login] →
     get_main_info → get_bill_pdf → PDF bytes
 
-All internal errors (``FubonFlowError`` subclasses) are remapped to the
-project-wide ``FetchError`` at the flow boundary so callers only see the
-public contract. Reason slugs are embedded in the ``FetchError`` message so
-tests and pipeline summary logs can match on them.
+Login codes map to typed fetch errors. Reason slugs are for diagnostics only.
 """
 
 from __future__ import annotations
@@ -26,7 +23,11 @@ from ccas.ingestor.fetcher.banks.fubon.errors import (
     FubonFlowError,
     FubonLoginError,
 )
-from ccas.ingestor.fetcher.base import FetchError
+from ccas.ingestor.fetcher.base import (
+    FetchCredentialError,
+    FetchError,
+    FetchLinkExpiredError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -166,11 +167,11 @@ async def _login_with_captcha_retry(
                 # Stale/expired serial_key or already-fetched bill: this is
                 # a soft skip, not a credential failure. Surface a distinct
                 # reason so operators are not directed to fix ID/birthday.
-                raise FetchError(
+                raise FetchLinkExpiredError(
                     _BANK,
                     f"record_not_found: doLogin msg={exc.raw_message!r}",
                 ) from exc
-            raise FetchError(
+            raise FetchCredentialError(
                 _BANK,
                 f"credentials_wrong: doLogin code={exc.code} "
                 f"raw={exc.raw_code} msg={exc.raw_message!r}",

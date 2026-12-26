@@ -13,6 +13,7 @@ from ccas.ingestor.fetcher.banks.fubon import FubonFetcher
 from ccas.ingestor.fetcher.base import (
     BankFetcher,
     CredentialsNotConfiguredError,
+    FetchCredentialError,
     FetchError,
 )
 
@@ -167,7 +168,7 @@ class TestFetchPdf:
         assert kwargs["max_retries"] >= 1
 
     def test_credential_error_does_not_fallback_to_manual_staging(self):
-        """FetchError with credentials_wrong prefix must re-raise directly."""
+        """FetchCredentialError must re-raise directly."""
         from unittest.mock import AsyncMock, patch
 
         from ccas.ingestor.fetcher.banks.fubon import flow
@@ -177,7 +178,7 @@ class TestFetchPdf:
             flow,
             "download",
             AsyncMock(
-                side_effect=FetchError(
+                side_effect=FetchCredentialError(
                     "FUBON", "credentials_wrong: FUBON_NATIONAL_ID invalid"
                 )
             ),
@@ -198,7 +199,7 @@ class TestFetchPdf:
             flow,
             "download",
             AsyncMock(
-                side_effect=FetchError(
+                side_effect=CredentialsNotConfiguredError(
                     "FUBON", "credentials_missing: FUBON_NATIONAL_ID not set"
                 )
             ),
@@ -272,12 +273,12 @@ class TestFetchPdf:
 
 
 class TestRegistryRegistration:
-    """Module-level registration test."""
+    """Production registration test."""
 
     def test_fubon_registered(self):
-        from ccas.ingestor.fetcher.registry import fetcher_registry
+        from ccas.ingestor.fetcher import build_fetcher_registry
 
-        fetcher = fetcher_registry.get("FUBON")
+        fetcher = build_fetcher_registry().get("FUBON")
         assert fetcher is not None
         assert isinstance(fetcher, BankFetcher)
         assert fetcher.bank_code == "FUBON"
