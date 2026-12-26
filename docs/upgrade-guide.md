@@ -14,7 +14,7 @@
 cd ~/ccas    # 你 docker-compose.yml 所在的目錄
 
 # 1) 修改 .env 的版本
-sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.18.2/' .env
+sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.19.0/' .env
 
 # 2) 拉新 image 並重啟
 docker compose -f docker-compose.yml pull
@@ -79,7 +79,7 @@ if uv run --directory backend --no-sync supervisorctl \
 fi
 
 git fetch --tags
-git checkout v0.18.2    # 改成目標 tag
+git checkout v0.19.0    # 改成目標 tag
 
 cd backend
 uv sync --frozen --extra supervisor
@@ -112,7 +112,7 @@ cd ..
 [`non-docker-agent-host.md`](non-docker-agent-host.md) 與
 [`non-docker-host-services.md`](non-docker-host-services.md)。
 `host-services.sh` 不會跑 alembic；有 schema 變更時先在 `backend/` 執行
-`uv run alembic upgrade head`。v0.18.2 與 v0.18.1 無 schema 變更；v0.18.0 含資料庫 schema 變更（`bills.due_date` 可空、`merchant_corrections` 表、`transactions.parsed_merchant` 與補回的 `updated_at` trigger）；v0.17.0 含資料庫 schema 變更（`transactions.kind` 與 `bill_foreign_balances` 表）；v0.15.0 含資料庫 schema 變更（`bills` 表新增可空的 `min_payment` 與 `closing_date`）；v0.16.0、v0.15.3、v0.15.2、v0.15.1 與 v0.14.1 無 schema 變更。自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表；v0.15.0 新增帳單繳款摘要欄位）。
+`uv run alembic upgrade head`。v0.19.0、v0.18.2 與 v0.18.1 無 schema 變更；v0.18.0 含資料庫 schema 變更（`bills.due_date` 可空、`merchant_corrections` 表、`transactions.parsed_merchant` 與補回的 `updated_at` trigger）；v0.17.0 含資料庫 schema 變更（`transactions.kind` 與 `bill_foreign_balances` 表）；v0.15.0 含資料庫 schema 變更（`bills` 表新增可空的 `min_payment` 與 `closing_date`）；v0.16.0、v0.15.3、v0.15.2、v0.15.1 與 v0.14.1 無 schema 變更。自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表；v0.15.0 新增帳單繳款摘要欄位）。
 
 升級後**不必**重跑 seed 命令，但重跑無害：已初始化的資料庫升級時沿用既有資料；只有
 全新資料庫（migration 後資料表為空）必須執行一次 `./scripts/host-services.sh bootstrap`。
@@ -134,6 +134,29 @@ CCAS 採 [SemVer](https://semver.org/)：
 | Major（`v0.x.x` → `v1.0.0`） | 可能 breaking change；release notes 會明示 | 升級前**閱讀 release notes**、備份 |
 
 每次 release 的詳細 changelog 見 [GitHub Releases](https://github.com/<owner>/ccas/releases)。
+
+---
+
+## v0.19.0（Minor）— 2026-12-26 — Python 3.14、Node 26、前後端依賴全面升級與 CHANGELOG 整合
+
+**適用對象**：v0.18.2 升級至 v0.19.0。**無資料庫 schema 變更**，不需執行 migration。**Docker 部署**直接拉取新版 image 即可（Python 3.14 與 Node 26 皆已內建）；**非 Docker 主機部署**升級前須先準備 **Python 3.14+**（若於主機自建或開發前端，亦須升級至 **Node.js 26+** 並使用 `pnpm 10.33.4`）。
+
+**非 Docker 主機升級提示**：
+- 後端 `requires-python` 改為 `>=3.14`。於 `backend/` 執行 `uv sync --frozen --extra supervisor` 時，`uv` 會自動使用或下載 Python 3.14 重建 `.venv`。
+- Node 26 不再內建 Corepack；若在非 Docker 主機開發或建置前端，請先執行 `npm install -g corepack` 或直接安裝 `pnpm@10.33.4`。
+
+**後端 Runtime 與依賴（#300、#301）**：
+- Python Runtime 由 3.12 升級至 **Python 3.14**，Docker 建置工具 `uv` 升至 `0.14`。
+- 升級核心與 OCR／PDF 相依套件：`sqlalchemy 2.1.10`、`rq 3.1.0`、`redis 8.2.1`、`fastapi 0.168.5`、`uvicorn 0.58.0`、`pydantic 2.14.4`、`cryptography 51.0.1`、`onnxruntime 1.32.0`、`pillow 13.0.0`、`opencv-python 5.1.0.95`、`anthropic 2.25.0`、`mcp 2.4.1` 等；`ddddocr==1.6.1` 維持精確釘選。
+
+**前端 Runtime、安全修補與依賴（#302、#303、#304）**：
+- Node.js 升級至 **26 Active LTS**、CI 與 Dockerfile 對齊 `pnpm 10.33.4`。
+- 升級 `react`/`react-dom 19.3.1`、`react-router 8.5.5`、`@fontsource-variable/geist 6.0.0`、`vite 8.4.6`、`tailwindcss 4.3.5`、`recharts 3.11.3`、`eslint 10.17.0`、`vitest 5.1.2`、`jsdom 31.3.0`、`@testing-library/jest-dom 8.0.0`。
+- 修補 `vite`、`react-router`、`shadcn`/`proxy-addr`、`eslint`/`cross-spawn`、`jsdom`/`undici` 與 `vitest` 相關漏洞（`pnpm audit --audit-level=moderate` 為 0）。
+
+**發版文件與工程防呆（#300、#305）**：
+- 新增根目錄 [`CHANGELOG.md`](../CHANGELOG.md) 並整合至發版流程與 CI 文件分流。
+- 新增工具鏈版本 SSOT 同步檢查（`scripts/check_toolchain_sync.py`）、前端統一 `downloadBlob` 與 ESLint 規則、以及 SQLite Alembic 遷移半途重跑契約測試。
 
 ---
 

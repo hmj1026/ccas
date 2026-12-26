@@ -9,6 +9,19 @@
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-26
+
+### 新增
+- 新增根目錄 `CHANGELOG.md`（Keep a Changelog 格式），並整合至 `RELEASE.md`、`scripts/bump_version.py` 與 `scripts/ci_plan.py` 文件輕量 CI lane（#300）。
+- 新增三項自動化防呆檢查：工具鏈版本 SSOT 同步（`scripts/check_toolchain_sync.py`）、前端統一 `downloadBlob`（`frontend/src/lib/download.ts`）搭配 ESLint 禁用散落 `URL.createObjectURL`，以及 Alembic SQLite 半途重跑契約測試（`test_migration_resumability.py`）（#305）。
+
+### 變更
+- **後端 Runtime 與依賴升級**：Python 最低版本升至 **3.14**（`backend/Dockerfile` 使用 `python:3.14-slim` + `ghcr.io/astral-sh/uv:0.14`），全面升級後端主要套件（`sqlalchemy 2.1.10`、`rq 3.1.0`、`redis 8.2.1`、`fastapi 0.168.5`、`cryptography 51.0.1`、`onnxruntime 1.32.0`、`pillow 13.0.0`、`opencv-python 5.1.0.95`、`anthropic 2.25.0`、`ruff 0.17.8`、`pyright 1.1.414`、`pytest 9.2.0` 等，維持 `ddddocr==1.6.1` 釘選）（#300、#301）。
+- **前端 Runtime 與依賴升級**：Node.js 升至 **26 Active LTS** 並對齊 `pnpm 10.33.4`（`frontend/Dockerfile` 改以 `npm install -g pnpm@10.33.4` 取代 Node 26 移除的 Corepack）；升級 `react`/`react-dom 19.3.1`、`react-router 8.5.5`、`@fontsource-variable/geist 6.0.0`、`vite 8.4.6`、`tailwindcss 4.3.5`、`recharts 3.11.3`、`eslint 10.17.0`、`vitest 5.1.2`、`jsdom 31.3.0`、`@testing-library/jest-dom 8.0.0`（#302、#303、#304）。
+
+### 安全性
+- 透過前端與開發工具鏈升級消除 `vite`、`react-router`、`shadcn`/`proxy-addr`、`eslint`/`cross-spawn`、`jsdom`/`undici` 與 `vitest` 相關漏洞，將 `pnpm audit --audit-level=moderate` 降至 0 個通報（#302、#304）。
+
 ## [0.18.2] - 2026-12-26
 
 ### 修正
@@ -322,7 +335,8 @@
 ### 新增
 - CCAS 首次正式發布：涵蓋 Gmail 帳單 PDF 抓取、解密、多銀行解析、交易分類、REST API、React 儀表板、Telegram Bot 通知與 Docker Compose 部署流程。
 
-[Unreleased]: https://github.com/hmj1026/ccas/compare/v0.18.2...develop
+[Unreleased]: https://github.com/hmj1026/ccas/compare/v0.19.0...develop
+[0.19.0]: https://github.com/hmj1026/ccas/compare/v0.18.2...v0.19.0
 [0.18.2]: https://github.com/hmj1026/ccas/compare/v0.18.1...v0.18.2
 [0.18.1]: https://github.com/hmj1026/ccas/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/hmj1026/ccas/compare/v0.17.0...v0.18.0
