@@ -3,27 +3,21 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, ExitStack
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Protocol
 
 from ccas.parser.base import BankParser, ParseError, PdfInput
 from ccas.parser.llm_reference import LlmResponse
 from ccas.parser.pages import StatementPages
 from ccas.parser.result import (
-    PARSE_CONFIDENCE_THRESHOLD,
+    BankChecks,
     ParseMethod,
     ParseResult,
-    QualityFinding,
-    apply_quality_findings,
-    finalize_parse_result,
-    is_parse_result_acceptable,
-    quality_findings_for_unmatched_rows,
+    assess_parse_result,
 )
 from ccas.parser.zero_balance import ZeroBalanceStatement
 
 logger = logging.getLogger(__name__)
-
-BankChecks = Callable[[ParseResult], Sequence[QualityFinding]]
 
 
 @dataclass(frozen=True)
@@ -84,26 +78,10 @@ def evaluate_candidate(
     if isinstance(raw, LlmResponse):
         response = raw
         raw = response.candidate
-    candidate = replace(raw, parse_method=method)
-    if checks is not None:
-        candidate = apply_quality_findings(candidate, checks(candidate))
-    candidate = apply_quality_findings(
-        candidate,
-        quality_findings_for_unmatched_rows(candidate),
-    )
-    result = finalize_parse_result(candidate, method=method)
-    # Generic OCR extracts only a summary, without supporting transaction rows.
-    if (
-        method == "ocr"
-        and not raw.transactions
-        and raw.statement_balance is None
-        and result.parse_confidence == 1.0
-    ):
-        result = replace(result, parse_confidence=0.95)
-    model_rejected = method == "llm" and (
-        raw.parse_confidence < PARSE_CONFIDENCE_THRESHOLD or raw.needs_review
-    )
-    if not is_parse_result_acceptable(result) or model_rejected:
+    assessment = assess_parse_result(raw, method=method, bank_checks=checks)
+    result = assessment.result
+    model_rejected = assessment.model_rejected
+    if not assessment.acceptable:
         context: dict[str, object] = {
             "pdf": pdf_filename,
             "bank_code": result.bank_code,

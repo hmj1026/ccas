@@ -14,7 +14,7 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from ccas.parser.result import ParseResult, TransactionItem
+from ccas.parser.result import ParseResult, QualityFinding, TransactionItem
 from ccas.parser.staging import (
     StatementWriteOutcome,
     check_bill_exists,
@@ -331,7 +331,7 @@ class TestCreateBillAndTransactions:
         result = replace(
             _make_parse_result(),
             needs_review=True,
-            review_reasons=(reason,),
+            findings=(QualityFinding(reason, blocking=False),),
             transactions=(
                 TransactionItem(
                     trans_date=date(2026, 3, 1),
@@ -370,7 +370,7 @@ class TestCreateBillAndTransactions:
             parse_method="ocr",
             parse_confidence=0.83,
             needs_review=True,
-            review_reasons=("OCR 信心不足",),
+            findings=(QualityFinding("OCR 信心不足", blocking=True),),
         )
         attachment = _make_attachment("decrypted")
         db_session.add(attachment)
