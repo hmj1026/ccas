@@ -186,7 +186,7 @@ async def plan_due_reminders(session: AsyncSession, today: date) -> DuePlan:
     )
     reminders: list[DueReminder] = []
     disabled: list[int] = []
-    for bill, row in (await session.execute(stmt)).tuples().all():
+    for bill, row in (await session.execute(stmt)).all():
         try:
             setting = effective_setting(row)
         except ValueError:
@@ -286,4 +286,6 @@ async def active_banners(
     return [
         ActiveBanner(bill_id, bank_code, total, due, kind)
         for bill_id, bank_code, total, due, kind in (await session.execute(stmt)).all()
+        # Unpaid bills always have a due date (ADR-0005); narrows the nullable column.
+        if due is not None
     ]
