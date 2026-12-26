@@ -5,9 +5,17 @@
  * 讓所有測試檔案可直接使用 DOM 斷言。
  */
 import '@testing-library/jest-dom/vitest'
-import { afterEach } from 'vitest'
+import { afterEach, beforeEach, vi } from 'vitest'
 import { teardownActiveProviderRender } from './test-utils'
+
+// Vitest 5's URL.createObjectURL bridge throws on jsdom 31 Blobs; install a
+// clean default stub for every unit test so tests never add ad-hoc polyfills.
+beforeEach(() => {
+  vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:test-object-url')
+  vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+})
 
 afterEach(async () => {
   await teardownActiveProviderRender()
+  vi.restoreAllMocks()
 })

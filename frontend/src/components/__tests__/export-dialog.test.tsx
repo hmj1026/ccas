@@ -3,7 +3,7 @@
  */
 import { fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ExportDialog } from '../export-dialog'
 import { renderWithProviders } from '@/test-utils'
 
@@ -44,10 +44,6 @@ describe('ExportDialog', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     mockApiGet.mockResolvedValue(BANKS_RESPONSE)
-  })
-
-  afterEach(() => {
-    vi.restoreAllMocks()
   })
 
   it('renders bank select fed by settings banks query with 全部銀行 first', async () => {
@@ -108,10 +104,6 @@ describe('ExportDialog', () => {
   it('submits selected bank code as export param', async () => {
     const onClose = vi.fn()
     mockApiFetchBlob.mockResolvedValue(new Blob(['x']))
-    // Vitest 5.1's createObjectURL bridge throws on jsdom 31 Blobs (it cannot
-    // read their bytes), so stub the object-URL helpers used by downloadBlob.
-    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:fake')
-    vi.spyOn(URL, 'revokeObjectURL').mockReturnValue(undefined)
     renderWithProviders(<ExportDialog isOpen onClose={onClose} />)
 
     await screen.findByLabelText('起始日期')

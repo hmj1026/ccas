@@ -17,3 +17,11 @@ Gmail PDF → decrypt → parse → classify → REST API / Telegram notificatio
 | Changing a function, class or method; committing | [code navigation](docs/agents/code-navigation.md) |
 | Reviewing a diff, or writing a task brief | [review checklist](docs/agents/review-checklist.md) |
 | Working on, triaging or closing an issue | [issue tracker](docs/agents/issue-tracker.md) |
+
+## Enforced rules
+
+| Rule | Enforced by |
+|---|---|
+| Python, Node, and pnpm versions stay aligned across config, Dockerfiles, and CI | `scripts/check_toolchain_sync.py` (pre-push, CI `scripts-checks`, `tests/scripts/test_toolchain_sync.py`) |
+| Frontend Blob downloads go through `downloadBlob` in `frontend/src/lib/download.ts`; tests never polyfill `URL.createObjectURL` | `frontend/eslint.config.js` (`no-restricted-properties`), `frontend/src/test-setup.ts`, `frontend/src/lib/__tests__/download.test.ts` |
+| Every new SQLite Alembic migration survives an upgrade or downgrade half-run rerun | `backend/tests/unit/storage/test_migration_resumability.py` (pre-push, CI `backend-test`) |

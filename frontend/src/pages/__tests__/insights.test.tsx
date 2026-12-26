@@ -147,20 +147,6 @@ describe('InsightsPage', () => {
     const blob = new Blob(['hello'], { type: 'text/csv' })
     mockedBlob.mockResolvedValueOnce(blob)
 
-    // jsdom provides URL.createObjectURL via vitest setup; if missing, polyfill.
-    if (typeof URL.createObjectURL !== 'function') {
-      Object.defineProperty(URL, 'createObjectURL', {
-        value: () => 'blob:fake',
-        configurable: true,
-      })
-    }
-    if (typeof URL.revokeObjectURL !== 'function') {
-      Object.defineProperty(URL, 'revokeObjectURL', {
-        value: () => undefined,
-        configurable: true,
-      })
-    }
-
     renderPage()
     const exportBtn = await screen.findByRole('button', { name: /匯出/ })
     await userEvent.click(exportBtn)

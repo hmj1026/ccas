@@ -46,6 +46,7 @@ for script in check-env-sync.sh check-csp-sync.sh sync-docker-image-assets.sh; d
     printf '#!/usr/bin/env bash\nexit 0\n' > "scripts/$script"
     chmod +x "scripts/$script"
 done
+printf 'import sys\nsys.exit(0)\n' > scripts/check_toolchain_sync.py
 cat > "$TMP/bin/uv" <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$HOOK_LOG"

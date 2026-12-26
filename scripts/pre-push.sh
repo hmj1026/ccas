@@ -100,6 +100,7 @@ echo "=== SSOT Sync Checks ==="
 "$REPO_ROOT/scripts/check-env-sync.sh"
 "$REPO_ROOT/scripts/check-csp-sync.sh"
 "$REPO_ROOT/scripts/sync-docker-image-assets.sh" --check
+python3 "$REPO_ROOT/scripts/check_toolchain_sync.py" --root "$REPO_ROOT"
 
 echo "=== Repo Hygiene Check ==="
 # Use the repository ignore rules so this gate follows new runtime/cache rules.
