@@ -309,6 +309,8 @@ docker exec -it ccas-backend-1 uv run python -m ccas.pipeline --from decrypt --t
 
 Pipeline 階段順序：`ingest` → `decrypt` → `parse` → `classify` → `notify`
 
+若 staging PDF 已清空，`--from parse --force` 會略過已解析（`parsed`）的附件，不會將其覆寫為 `parse_failed`；若需重新下載並解析，請改從 `--from ingest` 執行。
+
 ## 8. 查看報表
 
 1. 開啟瀏覽器 http://localhost:5173

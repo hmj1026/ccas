@@ -1329,3 +1329,80 @@ async def test_mixed_zero_balance_statement_and_parse_error_reaches_ocr(
     assert calls == ["ocr"]
     assert summary.skipped_count == 0
     assert (await _bill(db_session)).parse_method == "ocr"
+
+
+async def test_parsed_attachment_missing_staged_pdf_skips_without_overwriting(
+    db_session: AsyncSession,
+    make_intake,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    registry = _ParserRegistry()
+    registry.register(FakeParser("CTBC", "v1", _make_parse_result()))
+    intake = make_intake(registry=registry)
+    db_session.add(
+        Bill(
+            bank_code="CTBC",
+            billing_month="2026-03",
+            total_amount=5000,
+            due_date=date(2026, 4, 15),
+        )
+    )
+    attachment = _make_attachment(
+        db_session,
+        staged_path="CTBC/missing.pdf",
+        original_filename="secret-owner-2026-03.pdf",
+    )
+    attachment.status = StagedAttachmentStatus.PARSED
+    attachment.error_reason = "kept"
+    await db_session.commit()
+
+    summary = ParseSummary()
+    with caplog.at_level(logging.WARNING, logger="ccas.parser.intake"):
+        await intake.process_one(db_session, attachment, summary, None, force=True)
+
+    assert attachment.status == StagedAttachmentStatus.PARSED
+    assert attachment.error_reason == "kept"
+    assert summary.skipped_count == 1
+    assert summary.failed_count == 0
+    assert summary.parsed_count == 0
+    assert summary.errors == []
+    assert (await _bill(db_session)).total_amount == 5000
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    msg = warnings[0].getMessage()
+    assert "staging 檔缺失，未重解析" in msg
+    assert "bank_code=CTBC" in msg
+    assert f"attachment_id={attachment.id}" in msg
+    assert "status=parsed" in msg
+    assert "missing.pdf" not in msg
+    assert "secret-owner" not in msg
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        StagedAttachmentStatus.DECRYPTED,
+        StagedAttachmentStatus.PARSE_FAILED,
+        StagedAttachmentStatus.PARSE_SKIPPED,
+    ],
+)
+async def test_non_parsed_attachment_missing_staged_pdf_marks_failed(
+    db_session: AsyncSession,
+    make_intake,
+    status: StagedAttachmentStatus,
+) -> None:
+    registry = _ParserRegistry()
+    registry.register(FakeParser("CTBC", "v1", _make_parse_result()))
+    intake = make_intake(registry=registry)
+    attachment = _make_attachment(db_session, staged_path="CTBC/missing.pdf")
+    attachment.status = status
+    await db_session.commit()
+
+    summary = ParseSummary()
+    await intake.process_one(db_session, attachment, summary, None, force=True)
+
+    assert attachment.status == StagedAttachmentStatus.PARSE_FAILED
+    assert summary.failed_count == 1
+    assert summary.skipped_count == 0
+    assert len(summary.errors) == 1
+    assert "讀取 staged PDF 失敗" in summary.errors[0]

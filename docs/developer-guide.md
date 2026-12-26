@@ -152,6 +152,8 @@ docker compose --profile dev-tools up
 docker compose exec backend uv run python -m ccas.pipeline --bank CTBC
 ```
 
+若 staging PDF 已清空，`--from parse --force` 會略過狀態為 `parsed` 的附件，不會將其覆寫為 `parse_failed`，並記錄警告；若需重新下載 PDF，請改從 `--from ingest` 執行。
+
 ### Docker 內執行測試
 
 ```bash
@@ -358,6 +360,8 @@ uv run python -m ccas.pipeline --force
 # 指定階段範圍
 uv run python -m ccas.pipeline --from parse --to classify
 ```
+
+若 staging PDF 已清空，`--from parse --force` 會略過狀態為 `parsed` 的附件，不會將其覆寫為 `parse_failed`，並記錄警告；若需重新下載 PDF，請改從 `--from ingest` 執行。
 
 ### Agent CLI / MCP
 

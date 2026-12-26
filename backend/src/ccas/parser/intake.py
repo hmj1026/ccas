@@ -184,6 +184,18 @@ class ParserIntake:
         except MasterKeyMismatchError as exc:
             return await fail(str(exc), cause=exc)
         except Exception as exc:
+            if (
+                isinstance(exc, FileNotFoundError)
+                and attachment.status == StagedAttachmentStatus.PARSED
+            ):
+                summary.skipped_count += 1
+                logger.warning(
+                    "staging 檔缺失，未重解析：bank_code=%s attachment_id=%s status=%s",
+                    bank_code,
+                    attachment.id,
+                    attachment.status,
+                )
+                return
             return await fail(
                 f"讀取 staged PDF 失敗：bank_code={bank_code}, path={raw_path}: {exc}",
                 cause=exc,
