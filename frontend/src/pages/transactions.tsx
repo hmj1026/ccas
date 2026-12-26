@@ -7,6 +7,7 @@ import { Download, ChevronLeft, ChevronRight, Pencil } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { Link, useSearchParams } from 'react-router'
 import { apiGet, apiFetchBlob } from '@/lib/api-client'
+import { downloadBlob } from '@/lib/download'
 import type { PaginatedResponse, TransactionItem } from '@/lib/types'
 import { formatAmount, formatDate } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
@@ -66,12 +67,10 @@ function TransactionsPage() {
         category: category || undefined,
         q: q || undefined,
       })
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = `transactions${month ? `-${month}` : year ? `-${year}` : ''}.csv`
-      a.click()
-      URL.revokeObjectURL(url)
+      downloadBlob(
+        blob,
+        `transactions${month ? `-${month}` : year ? `-${year}` : ''}.csv`,
+      )
     } catch (err) {
       setExportError(err instanceof Error ? err.message : 'CSV 匯出失敗，請稍後再試')
     } finally {

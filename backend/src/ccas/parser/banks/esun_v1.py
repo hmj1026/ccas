@@ -539,7 +539,7 @@ def _parse_esun_real_transaction(
             amount=amount,
             posting_date=posting_date,
         )
-    except (ValueError, IndexError):
+    except ValueError, IndexError:
         logger.warning("跳過無法解析的 ESUN 交易行: %s", match.group(0))
         return None
 
@@ -570,7 +570,7 @@ def _parse_esun_single_date_transaction(
             merchant=merchant,
             amount=amount,
         )
-    except (ValueError, IndexError):
+    except ValueError, IndexError:
         logger.warning("跳過無法解析的 ESUN 單日期交易行: %s", match.group(0))
         return None
 

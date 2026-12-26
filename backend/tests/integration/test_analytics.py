@@ -20,7 +20,7 @@ class _FixedDate(datetime.date):
     """
 
     @classmethod
-    def today(cls) -> "datetime.date":
+    def today(cls) -> datetime.date:
         return datetime.date(2026, 3, 15)
 
 

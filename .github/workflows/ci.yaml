@@ -49,7 +49,7 @@ jobs:
 
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: "3.14"
 
       - name: Install dependencies
         run: uv sync --frozen --all-extras
@@ -81,7 +81,7 @@ jobs:
 
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: "3.14"
 
       - name: Install dependencies
         run: uv sync --frozen --all-extras
@@ -113,7 +113,7 @@ jobs:
 
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: "3.14"
 
       - name: Install CJK fonts
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends fonts-wqy-zenhei
@@ -223,6 +223,9 @@ jobs:
       - name: backend/docker-image SSOT sync
         run: ./scripts/sync-docker-image-assets.sh --check
 
+      - name: Python / Node / pnpm toolchain version sync
+        run: python3 scripts/check_toolchain_sync.py
+
       - name: CI tooling regression
         run: python3 tests/scripts/run_python_tests.py standalone
 
@@ -245,11 +248,11 @@ jobs:
 
       - uses: pnpm/action-setup@v6
         with:
-          version: 9
+          version: "10.33.4"
 
       - uses: actions/setup-node@v6
         with:
-          node-version: "22"
+          node-version: "26"
           cache: pnpm
           cache-dependency-path: frontend/pnpm-lock.yaml
 
@@ -282,11 +285,11 @@ jobs:
 
       - uses: pnpm/action-setup@v6
         with:
-          version: 9
+          version: "10.33.4"
 
       - uses: actions/setup-node@v6
         with:
-          node-version: "22"
+          node-version: "26"
           cache: pnpm
           cache-dependency-path: frontend/pnpm-lock.yaml
 

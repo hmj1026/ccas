@@ -117,10 +117,10 @@ class Bill(Base):
     needs_review: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     review_reasons: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
 
-    transactions: Mapped[list["Transaction"]] = relationship(
+    transactions: Mapped[list[Transaction]] = relationship(
         back_populates="bill", cascade="all, delete-orphan"
     )
-    foreign_balances: Mapped[list["BillForeignBalance"]] = relationship(
+    foreign_balances: Mapped[list[BillForeignBalance]] = relationship(
         back_populates="bill",
         cascade="all, delete-orphan",
         passive_deletes=True,
@@ -155,7 +155,7 @@ class BillForeignBalance(Base):
         ExactDecimalText(), nullable=True
     )
 
-    bill: Mapped["Bill"] = relationship(back_populates="foreign_balances")
+    bill: Mapped[Bill] = relationship(back_populates="foreign_balances")
 
 
 class Transaction(Base):
@@ -226,7 +226,7 @@ class Transaction(Base):
         server_default=text("CURRENT_TIMESTAMP"),
     )
 
-    bill: Mapped["Bill"] = relationship(back_populates="transactions")
+    bill: Mapped[Bill] = relationship(back_populates="transactions")
 
 
 class Category(Base):

@@ -43,7 +43,7 @@ def write_private_token_file(path: Path, content: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
-    except (OSError, UnicodeEncodeError):
+    except OSError, UnicodeEncodeError:
         # fdopen / write 失敗時 fd 可能尚未被接管，需手動關閉避免洩漏。
         try:
             os.close(fd)

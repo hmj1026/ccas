@@ -104,19 +104,6 @@ describe('ExportDialog', () => {
   it('submits selected bank code as export param', async () => {
     const onClose = vi.fn()
     mockApiFetchBlob.mockResolvedValue(new Blob(['x']))
-    // jsdom may lack URL.createObjectURL; polyfill for downloadBlob.
-    if (typeof URL.createObjectURL !== 'function') {
-      Object.defineProperty(URL, 'createObjectURL', {
-        value: () => 'blob:fake',
-        configurable: true,
-      })
-    }
-    if (typeof URL.revokeObjectURL !== 'function') {
-      Object.defineProperty(URL, 'revokeObjectURL', {
-        value: () => undefined,
-        configurable: true,
-      })
-    }
     renderWithProviders(<ExportDialog isOpen onClose={onClose} />)
 
     await screen.findByLabelText('起始日期')

@@ -21,9 +21,9 @@ __all__ = ["apply_pipeline_filters"]
 
 
 def apply_pipeline_filters(
-    stmt: Select[tuple[StagedAttachment]],
+    stmt: Select[StagedAttachment],
     options: PipelineOptions | None,
-) -> Select[tuple[StagedAttachment]]:
+) -> Select[StagedAttachment]:
     """Apply bank_code and date_range filters to a StagedAttachment query.
 
     Args:

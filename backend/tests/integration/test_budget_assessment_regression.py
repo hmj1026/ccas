@@ -25,7 +25,7 @@ ASSESSMENT_MONTH = "2026-06"
 
 
 @pytest.fixture(autouse=True)
-def _telegram_settings(monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, None]:
+def _telegram_settings(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-token")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "987654321")
     get_settings.cache_clear()  # type: ignore[attr-defined]

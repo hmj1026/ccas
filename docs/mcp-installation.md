@@ -28,14 +28,14 @@ HTTP 只聽 loopback，**不是**遠端公開 MCP。Streamable HTTP
 | 授權探索 | 不發布 RFC 9728 metadata 或 `resource_metadata` challenge；舊 `MCP_OAUTH_ISSUER_URL` 已棄用並忽略 |
 | List 快取 | 五個靜態清單方法（`server/discover`、`tools/list`、`prompts/list`、`resources/list`、`resources/templates/list`）回傳 `ttlMs=300000`、`cacheScope=private`（SEP-2549）；`resources/read` 為即時資料，不帶快取提示 |
 | 常駐 | supervisord capability `mcp-http`（比照 `api`）。systemd／launchd **不支援** |
-| Release metadata | 與 `backend/src/ccas/__init__.py` 的 package metadata 同步；目前為 v0.18.2 |
+| Release metadata | 與 `backend/src/ccas/__init__.py` 的 package metadata 同步；目前為 v0.19.0 |
 | Transport | stdio（stdout 僅 MCP JSON）或官方 SDK Streamable HTTP；禁止 deprecated HTTP+SSE |
 | Tools | `list_bills`、`get_bill`、`query_transactions`、`get_payment_due`、`budget_status`、`pipeline_status` |
 | Resources | `ccas://pipeline/status`、`ccas://payment-due`；template `ccas://bill/{bill_id}`（皆為 `application/json`） |
 | Prompts | `reconcile_with_notion`、`monthly_budget_review`（參數 `month`，內文帶 ADR-0001 邊界） |
 | Completions | 只補全 prompt 的 `month` 與 template 的 `bill_id`；MCP 的 `completion/complete` 不接受 tool reference，故 tool 參數無法補全 |
 | 寫入 | 未提供；`AGENT_WRITE_ENABLED` 不會把目前 server 變成寫入介面 |
-| 依賴 | Python 3.12+、uv；`backend/pyproject.toml` 宣告 `mcp>=2.2.0,<3` |
+| 依賴 | Python 3.14+、uv；`backend/pyproject.toml` 宣告 `mcp>=2.2.0,<3` |
 | 時間欄位 | Agent DTO 的 datetime 以 UTC RFC3339 `Z` suffix 輸出；既有 SQLite naive value 視為 UTC |
 
 需要了解安全邊界時，先讀 [`0001-agent-notion-trust-boundary.md`](adr/0001-agent-notion-trust-boundary.md)。

@@ -11,7 +11,10 @@ CODE_JOBS = (
     "backend-lint", "backend-test", "backend-integration-test",
     "frontend-lint-test", "frontend-e2e",
 )
-ROOT_DOCS = {"README.md", "README.zh-TW.md", "AGENTS.md", "CLAUDE.md", "GLOSSARY.md"}
+ROOT_DOCS = {
+    "README.md", "README.zh-TW.md", "AGENTS.md", "CLAUDE.md", "GLOSSARY.md",
+    "CHANGELOG.md",
+}
 
 
 def classify(root, base, head):

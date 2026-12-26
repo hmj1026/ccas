@@ -51,7 +51,7 @@ def _apply(conn: sqlite3.Connection) -> None:
 
 
 @pytest.fixture
-def in_memory_connection() -> Generator[sqlite3.Connection, None, None]:
+def in_memory_connection() -> Generator[sqlite3.Connection]:
     conn = sqlite3.connect(":memory:")
     yield conn
     conn.close()
@@ -98,7 +98,7 @@ def test_set_sqlite_wal_sets_busy_timeout_30_seconds(
 
 
 @pytest.fixture
-def _memory_engine(monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, None]:
+def _memory_engine(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     """Point engine/session factories at a throwaway in-memory SQLite URL.
 
     ``get_engine`` / ``get_session_factory`` are ``lru_cache`` singletons that

@@ -24,7 +24,7 @@ _BACKEND_ROOT = Path(__file__).resolve().parents[3]
 
 
 @pytest.fixture(autouse=True)
-def _restore_logging_state() -> Generator[None, None, None]:
+def _restore_logging_state() -> Generator[None]:
     """Restore global logging state around Alembic-driven tests.
 
     ``alembic/env.py`` calls ``logging.config.fileConfig`` when migrations run.
@@ -62,7 +62,7 @@ def _columns(db_path: Path, table: str) -> set[str]:
 @pytest.fixture
 def alembic_scratch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> Generator[tuple[Config, Path], None, None]:
+) -> Generator[tuple[Config, Path]]:
     """Alembic config pointed at a scratch SQLite DB via DATABASE_URL."""
     db_path = tmp_path / "scratch.db"
     monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{db_path}")

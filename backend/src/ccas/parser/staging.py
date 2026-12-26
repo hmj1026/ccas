@@ -314,7 +314,7 @@ class _BillRebuildSnapshot:
     @classmethod
     async def capture(
         cls, session: AsyncSession, bill: Bill, *, same_statement: bool
-    ) -> "_BillRebuildSnapshot":
+    ) -> _BillRebuildSnapshot:
         setting = await session.get(ReminderSetting, bill.id)
         transactions = await session.scalars(
             select(Transaction)

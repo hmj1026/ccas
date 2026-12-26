@@ -1,6 +1,6 @@
 # Stage: base — shared pnpm setup
-FROM node:22-slim AS base
-RUN corepack enable
+FROM node:26-slim AS base
+RUN npm install -g pnpm@10.33.4
 WORKDIR /app
 
 # Stage: dev — hot reload via bind mount

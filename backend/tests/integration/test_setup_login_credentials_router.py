@@ -29,7 +29,7 @@ _BIRTHDAY = "0801010"
 @pytest.fixture
 async def creds_env(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> AsyncGenerator[Path, None]:
+) -> AsyncGenerator[Path]:
     """Isolated master.key path + suppress any leaked FUBON_* from repo .env."""
     master_key = tmp_path / "master.key"
     get_settings.cache_clear()

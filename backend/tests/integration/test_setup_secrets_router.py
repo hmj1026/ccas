@@ -17,7 +17,7 @@ from tests.integration.conftest import auth_headers
 @pytest.fixture
 async def secrets_env(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> AsyncGenerator[Path, None]:
+) -> AsyncGenerator[Path]:
     """Isolated master.key path per test + clean Settings cache.
 
     Suppresses any ``PDF_PASSWORD_*`` value that may leak from the developer's

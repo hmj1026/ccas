@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 
 
 @pytest.fixture(autouse=True)
-def _reset_redis_singleton() -> Generator[None, None, None]:
+def _reset_redis_singleton() -> Generator[None]:
     """Drop the module-level async Redis singleton between tests."""
     ratelimit._redis = None
     yield

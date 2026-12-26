@@ -27,7 +27,7 @@ def _structured_error_reasons(exc: HttpError) -> tuple[str, ...]:
     # HttpError.reason 是外層 error.message；quota reason 在原始 JSON 本文中。
     try:
         payload = json.loads(exc.content.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except UnicodeDecodeError, json.JSONDecodeError:
         return ()
 
     if not isinstance(payload, dict):

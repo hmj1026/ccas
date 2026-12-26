@@ -29,7 +29,7 @@ def rank(totals: Mapping[str, int]) -> list[tuple[str, int]]:
     return sorted(totals.items(), key=lambda item: (-item[1], item[0]))
 
 
-def _base() -> Select[tuple[str, int]]:
+def _base() -> Select[str, int]:
     return (
         select(_CATEGORY, _NET_AMOUNT)
         .join(Bill, Transaction.bill_id == Bill.id)
@@ -49,7 +49,7 @@ async def category_totals(
         stmt = stmt.where(Bill.billing_month == month)
     elif year is not None:
         stmt = stmt.where(Bill.billing_month.startswith(f"{year}-"))
-    rows = (await session.execute(stmt)).tuples().all()
+    rows = (await session.execute(stmt)).all()
     return rank({category: int(total) for category, total in rows})
 
 
@@ -68,6 +68,6 @@ async def category_totals_by_month(
         .group_by(Bill.billing_month, _CATEGORY)
     )
     result: dict[str, dict[str, int]] = {}
-    for billing_month, category, total in (await session.execute(stmt)).tuples():
+    for billing_month, category, total in await session.execute(stmt):
         result.setdefault(billing_month, {})[category] = int(total)
     return result

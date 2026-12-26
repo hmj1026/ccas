@@ -118,5 +118,5 @@ def parse_optional_amount(raw: str) -> int | None:
         return None
     try:
         return parse_amount_cell(value)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None

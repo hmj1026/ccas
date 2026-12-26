@@ -38,7 +38,7 @@ Pipeline stages move PDFs through a state machine: `staged → decrypted → par
 
 | Layer | Stack |
 |---|---|
-| **Backend** | Python 3.12, FastAPI, SQLAlchemy (async) + aiosqlite, Alembic, RQ + Redis, APScheduler |
+| **Backend** | Python 3.14, FastAPI, SQLAlchemy (async) + aiosqlite, Alembic, RQ + Redis, APScheduler |
 | **Frontend** | React, Vite, TypeScript, Tailwind CSS, TanStack Query, React Router, Recharts（versions in `frontend/package.json`） |
 | **PDF / OCR** | pdfplumber, pikepdf, tabula-py, pytesseract, ddddocr (Fubon captcha) |
 | **Testing** | pytest (asyncio_mode=auto, cov ≥ 80%), Vitest, Playwright |
@@ -53,7 +53,7 @@ Requires Docker + Docker Compose. First create a Google Cloud OAuth client — s
 ```bash
 mkdir ~/ccas && cd ~/ccas
 REPO_OWNER=<owner>   # GHCR namespace / GitHub owner (the <owner> in the release URL)
-RELEASE=v0.18.2      # pin a released version
+RELEASE=v0.19.0      # pin a released version
 curl -fsSL -o docker-compose.yml \
   "https://github.com/${REPO_OWNER}/ccas/releases/download/${RELEASE}/docker-compose.yml"
 curl -fsSL -o example.env \
@@ -81,7 +81,7 @@ Non-Docker worker/scheduler: [docs/non-docker-host-services.md](docs/non-docker-
 
 ## Local Development
 
-Without Docker — requires Python 3.12+, Node.js 22+, `uv`, and `pnpm`.
+Without Docker — requires Python 3.14+, Node.js 26+, `uv`, and `pnpm`.
 
 ```bash
 cp .env.example .env
@@ -137,6 +137,7 @@ ccas/
 | Gmail OAuth setup | [`docs/gmail-setup.md`](docs/gmail-setup.md) |
 | Bank code reference | [`docs/bank-codes.md`](docs/bank-codes.md) |
 | Contributing | [`docs/CONTRIBUTING.md`](docs/CONTRIBUTING.md) |
+| Changelog | [`CHANGELOG.md`](CHANGELOG.md) |
 | Domain context | [`GLOSSARY.md`](GLOSSARY.md) |
 | MCP installation | [`docs/mcp-installation.md`](docs/mcp-installation.md) |
 

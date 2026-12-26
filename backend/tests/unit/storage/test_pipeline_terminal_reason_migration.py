@@ -19,7 +19,7 @@ _TERMINAL_REASON_REVISION = "b72e619af430"
 @pytest.fixture
 def alembic_scratch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> Generator[tuple[Config, Path], None, None]:
+) -> Generator[tuple[Config, Path]]:
     db_path = tmp_path / "pipeline-terminal-reason.sqlite3"
     monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{db_path}")
 
