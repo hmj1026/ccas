@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from ccas.ingestor.fetcher.base import BankFetcher
+from ccas.ingestor.fetcher.base import BankFetcher, FetchLinkExpiredError
 from ccas.ingestor.gmail_client import GmailAttachmentMeta, GmailMessage
 from ccas.ingestor.job import (
     _build_gmail_query,
@@ -264,19 +264,20 @@ class TestProcessAttachmentBlacklist:
 # --------------------------------------------------------------------------- #
 class TestProcessWebFetch:
     async def test_no_fetcher_returns_none(self, web_message) -> None:
-        with patch("ccas.ingestor.fetcher.fetcher_registry") as mock_reg:
-            mock_reg.get.return_value = None
-            result = await _process_web_fetch(
-                AsyncMock(), "FUBON", web_message, "/staging", MagicMock()
-            )
+        result = await _process_web_fetch(
+            AsyncMock(), "FUBON", web_message, "/staging", MagicMock(), fetcher=None
+        )
         assert result is None
 
     async def test_cannot_fetch_returns_none(self, web_message) -> None:
-        with patch("ccas.ingestor.fetcher.fetcher_registry") as mock_reg:
-            mock_reg.get.return_value = FakeFetcher(can=False)
-            result = await _process_web_fetch(
-                AsyncMock(), "FUBON", web_message, "/staging", MagicMock()
-            )
+        result = await _process_web_fetch(
+            AsyncMock(),
+            "FUBON",
+            web_message,
+            "/staging",
+            MagicMock(),
+            fetcher=FakeFetcher(can=False),
+        )
         assert result is None
 
     @patch("ccas.ingestor.lifecycle.backfill_part_id", new_callable=AsyncMock)
@@ -287,11 +288,14 @@ class TestProcessWebFetch:
         existing = MagicMock(status="staged")
         mock_find.return_value = existing
         session = AsyncMock()
-        with patch("ccas.ingestor.fetcher.fetcher_registry") as mock_reg:
-            mock_reg.get.return_value = FakeFetcher()
-            result = await _process_web_fetch(
-                session, "FUBON", web_message, "/staging", MagicMock()
-            )
+        result = await _process_web_fetch(
+            session,
+            "FUBON",
+            web_message,
+            "/staging",
+            MagicMock(),
+            fetcher=FakeFetcher(),
+        )
         assert result is not None
         assert result.disposition == StagingDisposition.SKIPPED
         session.commit.assert_awaited_once()
@@ -323,11 +327,14 @@ class TestProcessWebFetch:
         mock_build.return_value = mock_path
 
         session = AsyncMock()
-        with patch("ccas.ingestor.fetcher.fetcher_registry") as mock_reg:
-            mock_reg.get.return_value = FakeFetcher(pdf=b"%PDF data")
-            result = await _process_web_fetch(
-                session, "FUBON", web_message, "/staging", MagicMock()
-            )
+        result = await _process_web_fetch(
+            session,
+            "FUBON",
+            web_message,
+            "/staging",
+            MagicMock(),
+            fetcher=FakeFetcher(pdf=b"%PDF data"),
+        )
 
         assert result is not None
         assert result.disposition == StagingDisposition.STAGED
@@ -366,11 +373,14 @@ class TestProcessWebFetch:
         mock_build.return_value = mock_path
 
         session = AsyncMock()
-        with patch("ccas.ingestor.fetcher.fetcher_registry") as mock_reg:
-            mock_reg.get.return_value = FakeFetcher()
-            result = await _process_web_fetch(
-                session, "FUBON", web_message, "/staging", MagicMock()
-            )
+        result = await _process_web_fetch(
+            session,
+            "FUBON",
+            web_message,
+            "/staging",
+            MagicMock(),
+            fetcher=FakeFetcher(),
+        )
 
         assert result is not None
         assert result.disposition == StagingDisposition.STAGED
@@ -381,7 +391,7 @@ class TestProcessWebFetch:
     @patch("ccas.ingestor.lifecycle.create_staged_record", new_callable=AsyncMock)
     @patch("ccas.ingestor.lifecycle.find_existing_staged", new_callable=AsyncMock)
     @patch("ccas.ingestor.job.resolve_bank_credential", new_callable=AsyncMock)
-    async def test_expired_marker_sets_fetch_expired(
+    async def test_expired_link_sets_fetch_expired(
         self,
         mock_cred,
         mock_find,
@@ -390,14 +400,17 @@ class TestProcessWebFetch:
     ) -> None:
         mock_cred.return_value = ""
         mock_find.return_value = None
-        err = RuntimeError("record_not_found: serial consumed")
+        err = FetchLinkExpiredError("FUBON", "serial consumed")
 
         session = AsyncMock()
-        with patch("ccas.ingestor.fetcher.fetcher_registry") as mock_reg:
-            mock_reg.get.return_value = FakeFetcher(error=err)
-            result = await _process_web_fetch(
-                session, "FUBON", web_message, "/staging", MagicMock()
-            )
+        result = await _process_web_fetch(
+            session,
+            "FUBON",
+            web_message,
+            "/staging",
+            MagicMock(),
+            fetcher=FakeFetcher(error=err),
+        )
 
         assert result is not None
         assert result.disposition == StagingDisposition.SKIPPED
@@ -419,11 +432,14 @@ class TestProcessWebFetch:
         mock_find.return_value = None
 
         session = AsyncMock()
-        with patch("ccas.ingestor.fetcher.fetcher_registry") as mock_reg:
-            mock_reg.get.return_value = FakeFetcher(error=RuntimeError("boom"))
-            result = await _process_web_fetch(
-                session, "FUBON", web_message, "/staging", MagicMock()
-            )
+        result = await _process_web_fetch(
+            session,
+            "FUBON",
+            web_message,
+            "/staging",
+            MagicMock(),
+            fetcher=FakeFetcher(error=RuntimeError("record_not_found: unrelated")),
+        )
 
         assert result is not None
         assert result.disposition == StagingDisposition.FAILED
@@ -451,11 +467,14 @@ class TestProcessWebFetch:
         mock_find.return_value = existing
 
         session = AsyncMock()
-        with patch("ccas.ingestor.fetcher.fetcher_registry") as mock_reg:
-            mock_reg.get.return_value = FakeFetcher(error=RuntimeError("boom"))
-            result = await _process_web_fetch(
-                session, "FUBON", web_message, "/staging", MagicMock()
-            )
+        result = await _process_web_fetch(
+            session,
+            "FUBON",
+            web_message,
+            "/staging",
+            MagicMock(),
+            fetcher=FakeFetcher(error=RuntimeError("record_not_found: unrelated")),
+        )
 
         assert result is not None
         assert result.disposition == StagingDisposition.FAILED
@@ -467,6 +486,38 @@ class TestProcessWebFetch:
 # run_ingestion_job orchestration
 # --------------------------------------------------------------------------- #
 class TestRunIngestionJob:
+    async def test_injected_fetcher_receives_only_declared_credentials(
+        self, web_message, tmp_path, ingestion_settings_factory
+    ) -> None:
+        settings = ingestion_settings_factory(
+            staging_dir=str(tmp_path), ingest_lookback_days=120
+        )
+        bank = MagicMock(bank_code="OTHER", gmail_filter="from:other")
+        fetcher = MagicMock(spec=BankFetcher)
+        fetcher.required_credential_keys = ("USER_NAME",)
+        fetcher.fetch_pdf.return_value = b"%PDF-test"
+        engine, factory = await _make_db()
+        with (
+            patch("ccas.ingestor.job.get_settings", return_value=settings),
+            patch("ccas.ingestor.job.load_credentials"),
+            patch("ccas.ingestor.job.build_gmail_service"),
+            patch("ccas.ingestor.job._fetch_active_banks", return_value=[bank]),
+            patch("ccas.ingestor.job.search_messages", return_value=[web_message]),
+            patch(
+                "ccas.ingestor.job.resolve_bank_credential", return_value="alice"
+            ) as resolve,
+        ):
+            async with factory() as session:
+                summary = await run_ingestion_job(
+                    session, fetcher_lookup={"OTHER": fetcher}.get
+                )
+        await engine.dispose()
+        assert summary.staged_count == 1
+        resolve.assert_awaited_once_with(session, settings, "OTHER", "USER_NAME")
+        fetcher.fetch_pdf.assert_called_once_with(
+            web_message.html_body, {"user_name": "alice"}
+        )
+
     @pytest.mark.parametrize("lookback_days", [23, 0])
     async def test_unscoped_search_uses_configured_lookback_days(
         self, lookback_days: int, ingestion_settings_factory

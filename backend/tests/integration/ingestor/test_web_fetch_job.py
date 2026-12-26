@@ -18,8 +18,8 @@ from ccas.ingestor.fetcher.base import (
     BankFetcher,
     CredentialsNotConfiguredError,
     FetchError,
+    FetchLinkExpiredError,
 )
-from ccas.ingestor.fetcher.registry import _FetcherRegistry
 from ccas.ingestor.gmail_client import GmailMessage
 from ccas.ingestor.job import _process_web_fetch, run_ingestion_job
 from ccas.ingestor.lifecycle import StagingDisposition
@@ -57,6 +57,8 @@ class _MockFetcher(BankFetcher):
 
 class _ScenarioFubonFetcher(BankFetcher):
     """Scenario-controlled fetcher for run-level ingestion lifecycle tests."""
+
+    required_credential_keys = FubonFetcher.required_credential_keys
 
     def __init__(self) -> None:
         self.calls: list[dict[str, str]] = []
@@ -125,8 +127,6 @@ class TestProcessWebFetch:
     ):
         """Successful web-fetch creates StagedAttachment with web_fetch source."""
         engine, session_factory = await _create_test_session()
-        mock_registry = _FetcherRegistry()
-        mock_registry.register(_MockFetcher())
 
         settings = ingestion_settings_factory(
             ingest_lookback_days=120,
@@ -137,14 +137,14 @@ class TestProcessWebFetch:
         async with session_factory() as session:
             message = _web_fetch_message()
 
-            with patch("ccas.ingestor.fetcher.fetcher_registry", mock_registry):
-                outcome = await _process_web_fetch(
-                    session,
-                    "MOCKBANK",
-                    message,
-                    str(tmp_path),
-                    settings,
-                )
+            outcome = await _process_web_fetch(
+                session,
+                "MOCKBANK",
+                message,
+                str(tmp_path),
+                settings,
+                fetcher=_MockFetcher(),
+            )
 
             stmt = select(StagedAttachment).where(
                 StagedAttachment.bank_code == "MOCKBANK"
@@ -181,8 +181,6 @@ class TestMissingFubonCredentials:
             staging_dir=str(tmp_path),
             bank_credential_overrides=_TEST_BANK_CREDENTIALS,
         )
-        registry = _FetcherRegistry()
-        registry.register(FubonFetcher())
         credentials = {
             "NATIONAL_ID": national_id,
             "ROC_BIRTHDAY": birthday,
@@ -192,7 +190,6 @@ class TestMissingFubonCredentials:
             return credentials[key]
 
         with (
-            patch("ccas.ingestor.fetcher.fetcher_registry", registry),
             patch(
                 "ccas.ingestor.job.resolve_bank_credential",
                 new=AsyncMock(side_effect=resolve_credential),
@@ -212,6 +209,7 @@ class TestMissingFubonCredentials:
                     message,
                     str(tmp_path),
                     settings,
+                    fetcher=FubonFetcher(),
                 )
                 record = await session.scalar(select(StagedAttachment))
 
@@ -254,9 +252,7 @@ class TestMissingFubonCredentials:
         async def resolve_credential(session, current_settings, bank_code, key):
             return credentials[key]
 
-        registry = _FetcherRegistry()
         fetcher = _ScenarioFubonFetcher()
-        registry.register(fetcher)
 
         with (
             patch("ccas.ingestor.job.get_settings", return_value=settings),
@@ -274,11 +270,12 @@ class TestMissingFubonCredentials:
                 "ccas.ingestor.job.resolve_bank_credential",
                 new=AsyncMock(side_effect=resolve_credential),
             ),
-            patch("ccas.ingestor.fetcher.fetcher_registry", registry),
         ):
             async with session_factory() as session:
                 with caplog.at_level(logging.INFO):
-                    first = await run_ingestion_job(session)
+                    first = await run_ingestion_job(
+                        session, fetcher_lookup={"FUBON": fetcher}.get
+                    )
                     first_warnings = [
                         record
                         for record in caplog.records
@@ -297,7 +294,9 @@ class TestMissingFubonCredentials:
                     )
 
                     caplog.clear()
-                    second = await run_ingestion_job(session)
+                    second = await run_ingestion_job(
+                        session, fetcher_lookup={"FUBON": fetcher}.get
+                    )
                     second_warnings = [
                         record
                         for record in caplog.records
@@ -313,7 +312,9 @@ class TestMissingFubonCredentials:
                     credentials.update(NATIONAL_ID="configured-id")
                     fetcher.outcome = "credentials_wrong"
                     caplog.clear()
-                    partial = await run_ingestion_job(session)
+                    partial = await run_ingestion_job(
+                        session, fetcher_lookup={"FUBON": fetcher}.get
+                    )
                     partial_records = list(
                         (
                             await session.execute(
@@ -327,7 +328,9 @@ class TestMissingFubonCredentials:
                     credentials.update(ROC_BIRTHDAY="configured-birthday")
                     fetcher.outcome = "success"
                     caplog.clear()
-                    third = await run_ingestion_job(session)
+                    third = await run_ingestion_job(
+                        session, fetcher_lookup={"FUBON": fetcher}.get
+                    )
 
                 assert first.failed_count == 0
                 assert first.skipped_count == 2
@@ -382,8 +385,6 @@ class TestMissingFubonCredentials:
     ):
         """Web-fetch uses 'web_fetch_{message_id}' as the synthetic attachment ID."""
         engine, session_factory = await _create_test_session()
-        mock_registry = _FetcherRegistry()
-        mock_registry.register(_MockFetcher())
 
         settings = ingestion_settings_factory(
             ingest_lookback_days=120,
@@ -394,14 +395,14 @@ class TestMissingFubonCredentials:
         async with session_factory() as session:
             message = _web_fetch_message("msg-synth-test")
 
-            with patch("ccas.ingestor.fetcher.fetcher_registry", mock_registry):
-                outcome = await _process_web_fetch(
-                    session,
-                    "MOCKBANK",
-                    message,
-                    str(tmp_path),
-                    settings,
-                )
+            outcome = await _process_web_fetch(
+                session,
+                "MOCKBANK",
+                message,
+                str(tmp_path),
+                settings,
+                fetcher=_MockFetcher(),
+            )
 
             assert outcome is not None
             assert outcome.disposition == StagingDisposition.STAGED
@@ -418,8 +419,6 @@ class TestMissingFubonCredentials:
     ):
         """Calling _process_web_fetch twice for the same message skips the second."""
         engine, session_factory = await _create_test_session()
-        mock_registry = _FetcherRegistry()
-        mock_registry.register(_MockFetcher())
 
         settings = ingestion_settings_factory(
             ingest_lookback_days=120,
@@ -430,22 +429,23 @@ class TestMissingFubonCredentials:
         async with session_factory() as session:
             message = _web_fetch_message("msg-dedup")
 
-            with patch("ccas.ingestor.fetcher.fetcher_registry", mock_registry):
-                outcome1 = await _process_web_fetch(
-                    session,
-                    "MOCKBANK",
-                    message,
-                    str(tmp_path),
-                    settings,
-                )
+            outcome1 = await _process_web_fetch(
+                session,
+                "MOCKBANK",
+                message,
+                str(tmp_path),
+                settings,
+                fetcher=_MockFetcher(),
+            )
 
-                outcome2 = await _process_web_fetch(
-                    session,
-                    "MOCKBANK",
-                    message,
-                    str(tmp_path),
-                    settings,
-                )
+            outcome2 = await _process_web_fetch(
+                session,
+                "MOCKBANK",
+                message,
+                str(tmp_path),
+                settings,
+                fetcher=_MockFetcher(),
+            )
 
             assert outcome1 is not None
             assert outcome1.disposition == StagingDisposition.STAGED
@@ -464,7 +464,6 @@ class TestMissingFubonCredentials:
     ):
         """When no fetcher is registered for the bank, nothing happens."""
         engine, session_factory = await _create_test_session()
-        empty_registry = _FetcherRegistry()
 
         settings = ingestion_settings_factory(
             ingest_lookback_days=120,
@@ -475,14 +474,14 @@ class TestMissingFubonCredentials:
         async with session_factory() as session:
             message = _web_fetch_message()
 
-            with patch("ccas.ingestor.fetcher.fetcher_registry", empty_registry):
-                outcome = await _process_web_fetch(
-                    session,
-                    "MOCKBANK",
-                    message,
-                    str(tmp_path),
-                    settings,
-                )
+            outcome = await _process_web_fetch(
+                session,
+                "MOCKBANK",
+                message,
+                str(tmp_path),
+                settings,
+                fetcher=None,
+            )
 
             assert outcome is None
 
@@ -493,8 +492,6 @@ class TestMissingFubonCredentials:
     ):
         """PDF bytes are written to the staging directory."""
         engine, session_factory = await _create_test_session()
-        mock_registry = _FetcherRegistry()
-        mock_registry.register(_MockFetcher())
 
         settings = ingestion_settings_factory(
             ingest_lookback_days=120,
@@ -505,14 +502,14 @@ class TestMissingFubonCredentials:
         async with session_factory() as session:
             message = _web_fetch_message("msg-write-test")
 
-            with patch("ccas.ingestor.fetcher.fetcher_registry", mock_registry):
-                outcome = await _process_web_fetch(
-                    session,
-                    "MOCKBANK",
-                    message,
-                    str(tmp_path),
-                    settings,
-                )
+            outcome = await _process_web_fetch(
+                session,
+                "MOCKBANK",
+                message,
+                str(tmp_path),
+                settings,
+                fetcher=_MockFetcher(),
+            )
 
             assert outcome is not None
             assert outcome.disposition == StagingDisposition.STAGED
@@ -529,8 +526,6 @@ class TestMissingFubonCredentials:
     ):
         """Force retry to the same path must not delete the newly written PDF."""
         engine, session_factory = await _create_test_session()
-        mock_registry = _FetcherRegistry()
-        mock_registry.register(_MockFetcher())
 
         settings = ingestion_settings_factory(
             ingest_lookback_days=120,
@@ -542,26 +537,26 @@ class TestMissingFubonCredentials:
             message = _web_fetch_message("msg-retry-nodelete")
 
             # First call: stage the file
-            with patch("ccas.ingestor.fetcher.fetcher_registry", mock_registry):
-                await _process_web_fetch(
-                    session,
-                    "MOCKBANK",
-                    message,
-                    str(tmp_path),
-                    settings,
-                )
+            await _process_web_fetch(
+                session,
+                "MOCKBANK",
+                message,
+                str(tmp_path),
+                settings,
+                fetcher=_MockFetcher(),
+            )
 
             # Second call with force=True: retry to the exact same path
 
-            with patch("ccas.ingestor.fetcher.fetcher_registry", mock_registry):
-                second_outcome = await _process_web_fetch(
-                    session,
-                    "MOCKBANK",
-                    message,
-                    str(tmp_path),
-                    settings,
-                    force=True,
-                )
+            second_outcome = await _process_web_fetch(
+                session,
+                "MOCKBANK",
+                message,
+                str(tmp_path),
+                settings,
+                fetcher=_MockFetcher(),
+                force=True,
+            )
 
             # File must still exist on disk after retry
             pdf_files = list(tmp_path.rglob("*.pdf"))
@@ -584,9 +579,7 @@ class _RecordNotFoundFetcher(BankFetcher):
         return bool(html_body)
 
     def fetch_pdf(self, html_body: str, credentials: dict[str, str]) -> bytes:
-        from ccas.ingestor.fetcher.base import FetchError
-
-        raise FetchError(
+        raise FetchLinkExpiredError(
             "MOCKBANK",
             "record_not_found: doLogin msg='查無資料'",
         )
@@ -603,8 +596,6 @@ class _GenericFailureFetcher(BankFetcher):
         return bool(html_body)
 
     def fetch_pdf(self, html_body: str, credentials: dict[str, str]) -> bytes:
-        from ccas.ingestor.fetcher.base import FetchError
-
         raise FetchError("MOCKBANK", "captcha_retry_exhausted: 7 attempts failed")
 
 
@@ -615,8 +606,6 @@ class TestFetchExpiredStatus:
         self, tmp_path: Path, ingestion_settings_factory
     ):
         engine, session_factory = await _create_test_session()
-        mock_registry = _FetcherRegistry()
-        mock_registry.register(_RecordNotFoundFetcher())
 
         settings = ingestion_settings_factory(
             ingest_lookback_days=120,
@@ -627,14 +616,14 @@ class TestFetchExpiredStatus:
         async with session_factory() as session:
             message = _web_fetch_message("msg-expired-001")
 
-            with patch("ccas.ingestor.fetcher.fetcher_registry", mock_registry):
-                outcome = await _process_web_fetch(
-                    session,
-                    "MOCKBANK",
-                    message,
-                    str(tmp_path),
-                    settings,
-                )
+            outcome = await _process_web_fetch(
+                session,
+                "MOCKBANK",
+                message,
+                str(tmp_path),
+                settings,
+                fetcher=_RecordNotFoundFetcher(),
+            )
 
             stmt = select(StagedAttachment).where(
                 StagedAttachment.gmail_message_id == "msg-expired-001"
@@ -653,8 +642,6 @@ class TestFetchExpiredStatus:
         self, tmp_path: Path, ingestion_settings_factory
     ):
         engine, session_factory = await _create_test_session()
-        mock_registry = _FetcherRegistry()
-        mock_registry.register(_GenericFailureFetcher())
 
         settings = ingestion_settings_factory(
             ingest_lookback_days=120,
@@ -665,14 +652,14 @@ class TestFetchExpiredStatus:
         async with session_factory() as session:
             message = _web_fetch_message("msg-generic-fail")
 
-            with patch("ccas.ingestor.fetcher.fetcher_registry", mock_registry):
-                outcome = await _process_web_fetch(
-                    session,
-                    "MOCKBANK",
-                    message,
-                    str(tmp_path),
-                    settings,
-                )
+            outcome = await _process_web_fetch(
+                session,
+                "MOCKBANK",
+                message,
+                str(tmp_path),
+                settings,
+                fetcher=_GenericFailureFetcher(),
+            )
 
             assert outcome is not None
             assert outcome.disposition == StagingDisposition.FAILED
@@ -699,28 +686,24 @@ class TestFetchExpiredStatus:
 
         async with session_factory() as session:
             # 先用 generic failure 建立 failed 記錄
-            reg1 = _FetcherRegistry()
-            reg1.register(_GenericFailureFetcher())
-            with patch("ccas.ingestor.fetcher.fetcher_registry", reg1):
-                await _process_web_fetch(
-                    session,
-                    "MOCKBANK",
-                    _web_fetch_message("msg-retry"),
-                    str(tmp_path),
-                    settings,
-                )
+            await _process_web_fetch(
+                session,
+                "MOCKBANK",
+                _web_fetch_message("msg-retry"),
+                str(tmp_path),
+                settings,
+                fetcher=_GenericFailureFetcher(),
+            )
 
             # 再用 record_not_found 重試（is_failed_retry path）
-            reg2 = _FetcherRegistry()
-            reg2.register(_RecordNotFoundFetcher())
-            with patch("ccas.ingestor.fetcher.fetcher_registry", reg2):
-                await _process_web_fetch(
-                    session,
-                    "MOCKBANK",
-                    _web_fetch_message("msg-retry"),
-                    str(tmp_path),
-                    settings,
-                )
+            await _process_web_fetch(
+                session,
+                "MOCKBANK",
+                _web_fetch_message("msg-retry"),
+                str(tmp_path),
+                settings,
+                fetcher=_RecordNotFoundFetcher(),
+            )
 
             stmt = select(StagedAttachment).where(
                 StagedAttachment.gmail_message_id == "msg-retry"
@@ -743,29 +726,25 @@ class TestFetchExpiredStatus:
         )
 
         async with session_factory() as session:
-            reg_expire = _FetcherRegistry()
-            reg_expire.register(_RecordNotFoundFetcher())
-            with patch("ccas.ingestor.fetcher.fetcher_registry", reg_expire):
-                await _process_web_fetch(
-                    session,
-                    "MOCKBANK",
-                    _web_fetch_message("msg-no-retry"),
-                    str(tmp_path),
-                    settings,
-                )
+            await _process_web_fetch(
+                session,
+                "MOCKBANK",
+                _web_fetch_message("msg-no-retry"),
+                str(tmp_path),
+                settings,
+                fetcher=_RecordNotFoundFetcher(),
+            )
 
             # 第二次使用 success fetcher，若不當重試會變 staged
-            reg_ok = _FetcherRegistry()
-            reg_ok.register(_MockFetcher())
 
-            with patch("ccas.ingestor.fetcher.fetcher_registry", reg_ok):
-                second_outcome = await _process_web_fetch(
-                    session,
-                    "MOCKBANK",
-                    _web_fetch_message("msg-no-retry"),
-                    str(tmp_path),
-                    settings,
-                )
+            second_outcome = await _process_web_fetch(
+                session,
+                "MOCKBANK",
+                _web_fetch_message("msg-no-retry"),
+                str(tmp_path),
+                settings,
+                fetcher=_MockFetcher(),
+            )
 
             stmt = select(StagedAttachment).where(
                 StagedAttachment.gmail_message_id == "msg-no-retry"
