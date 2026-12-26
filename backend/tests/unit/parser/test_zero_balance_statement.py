@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import date
+from decimal import Decimal
 
 import pytest
 
@@ -57,6 +58,54 @@ _SINOPAC_ZERO_DUE_WITH_DUE_DATE_TEXT = (
 _UBOT_ZERO_DUE_WITH_DUE_DATE_TEXT = UBOT_REAL_SUMMARY_TEXT.replace(
     "6,850 6,850", "0 0"
 ).replace("5,839 8,000", "0 0")
+
+
+@pytest.mark.parametrize("amount", ["0.01", "0.50", "-0.50", "1.00", "0.00"])
+def test_esun_zero_balance_uses_exact_foreign_currency_balance(amount: str) -> None:
+    text = _ESUN_ZERO_BALANCE_TEXT + f"\nUSD 0.00 {amount} {amount} 0.00"
+    pages = StatementPages((make_mock_page(text),), "esun.pdf")
+    verdict = evaluate_rules(pages, [make_esun_parser()], pdf_filename="esun.pdf")
+
+    if Decimal(amount) == 0:
+        assert isinstance(verdict, ZeroBalance)
+    else:
+        assert isinstance(verdict, Accepted)
+        (balance,) = verdict.candidate.foreign_balances
+        assert balance.currency == "USD"
+        assert balance.total_amount == Decimal(amount)
+
+
+@pytest.mark.parametrize("second_due", ["1.00", "2.00"])
+def test_esun_duplicate_currency_rows_cannot_hide_a_balance(second_due: str) -> None:
+    text = _ESUN_ZERO_BALANCE_TEXT + (
+        f"\nUSD 0.00 1.00 1.00 0.00\nUSD 0.00 {second_due} {second_due} 0.00"
+    )
+    pages = StatementPages((make_mock_page(text),), "esun.pdf")
+    verdict = evaluate_rules(pages, [make_esun_parser()], pdf_filename="esun.pdf")
+    assert isinstance(verdict, Accepted)
+    balances = verdict.candidate.foreign_balances
+    if second_due == "1.00":
+        assert len(balances) == 1
+        assert balances[0].total_amount == Decimal("1.00")
+    else:
+        assert not balances
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        "TWD 0 0 0 0\nUSD 0.00 0.00 0.00 0.00\nUSD 0.00 1.00 1.00 0.00",
+        "TWD 0 1 1 0",
+        "USD 0.00 0.00 0.00 0.00",
+    ],
+    ids=["conflicting-usd", "inconsistent-twd", "missing-twd"],
+)
+def test_esun_incomplete_summary_cannot_establish_zero_balance(rows: str) -> None:
+    text = _ESUN_ZERO_BALANCE_TEXT.replace("2026/12/07 7.88%", "").replace(
+        "TWD 0 0 0 0", rows
+    )
+    with pytest.raises(DueDateNotFoundError):
+        parse_fixture_text(make_esun_parser(), text)
 
 
 class TestZeroBalanceStatementDefinition:
