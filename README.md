@@ -117,7 +117,7 @@ ccas/
 ├── docker-compose.override.yml  # dev overrides (bind-mount, hot reload)
 ├── config/            # banks.yaml, categories.yaml, bank-code-registry.yaml
 ├── scripts/           # 18 shell scripts: setup, start, lint, test, hooks, ...
-├── docs/              # user / developer / deployment / RUNBOOK + CODEMAPS/
+├── docs/              # user / developer / deployment / RUNBOOK
 ├── openspec/          # spec-driven change workflow artifacts
 └── .env.example       # environment variable template (SSOT)
 ```
@@ -138,10 +138,7 @@ ccas/
 | Bank code reference | [`docs/bank-codes.md`](docs/bank-codes.md) |
 | Contributing | [`docs/CONTRIBUTING.md`](docs/CONTRIBUTING.md) |
 | Domain context | [`GLOSSARY.md`](GLOSSARY.md) |
-| Current implementation | [`docs/CODEMAPS/current-implementation.md`](docs/CODEMAPS/current-implementation.md) |
 | MCP installation | [`docs/mcp-installation.md`](docs/mcp-installation.md) |
-
-Architecture maps for contributors: [`docs/CODEMAPS/`](docs/CODEMAPS/) — `current-implementation.md`, `architecture.md`, `backend.md`, `frontend.md`, `data.md`, `dependencies.md`.
 
 ## CI/CD
 

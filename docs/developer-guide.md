@@ -205,16 +205,11 @@ cd frontend && pnpm dev
 
 ## 6. 架構總覽
 
-技術棧、資料流、狀態與目錄責任以
-[目前實作總覽](CODEMAPS/current-implementation.md) 為準。需要查特定分支時，載入：
+Pipeline 依序執行 ingest → decrypt → parse → classify → notify，入口是
+`backend/src/ccas/pipeline/orchestrator.py`。實作細節以原始碼為準，需求意圖見 `openspec/specs/`，
+領域詞彙見 [`GLOSSARY.md`](../GLOSSARY.md)，已定案的取捨見 [`docs/adr/`](adr/)。
 
-- pipeline、stage、progress：`CODEMAPS/current-implementation.md`、`CODEMAPS/backend.md`
-- API、認證、設定：`CODEMAPS/backend.md`
-- ORM、狀態值、索引、migration：`CODEMAPS/data.md`
-- 前端路由、元件、型別：`CODEMAPS/frontend.md`
-- 外部服務、Compose、runtime：`CODEMAPS/dependencies.md`
-
-變更完成條件：受影響的 detail map 已反映新行為，且文件中的命令、設定名稱與
+變更完成條件：受影響的說明已反映新行為，且文件中的命令、設定名稱與
 實作／設定檔一致。
 
 ## 7. 測試
