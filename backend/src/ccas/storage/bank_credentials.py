@@ -1,0 +1,419 @@
+"""Encrypted bank credentials at rest: PDF passwords and web-banking logins.
+
+This module is the single owner of the two per-bank secret families stored
+with the master.key Fernet (``MasterKeyManager``):
+
+* ``BankSecret`` -- the PDF decrypt password for a bank (oauth-onboarding-ui §5).
+* ``BankLoginCredential`` -- a web-banking login value such as FUBON's
+  ``NATIONAL_ID`` / ``ROC_BIRTHDAY`` (P3-7).
+
+Both follow the same rules, kept here once:
+
+* Source precedence is DB row (Fernet) > env > none. PDF passwords also carry
+  the env-only legacy chain ``PDF_PASSWORD_{CODE}_LEGACY_{n}``.
+* A DB row the current master.key cannot decrypt fails loud with "master.key
+  與密文不匹配" instead of being mistaken for a wrong password / credential.
+* Writes are a race-safe SQLite ``ON CONFLICT DO UPDATE`` upsert.
+* Delete only removes the DB row and reports the source still in effect, so
+  operators can move from env to DB gradually.
+* ``import_*_from_env`` copies env-only values into DB rows and is idempotent.
+
+No function here returns ciphertext, and only the ``resolve_*`` functions
+return plaintext (ADR-0001): status listings carry source flags only.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal
+
+from sqlalchemy import select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ccas.errors import DecryptError, IngestError
+from ccas.storage.models import BankConfig, BankLoginCredential, BankSecret
+from ccas.storage.paths import normalize_bank_code
+from ccas.storage.secrets import MasterKeyMismatchError
+
+if TYPE_CHECKING:
+    from ccas.config import Settings
+
+SecretSource = Literal["db", "env", "none"]
+
+_BANK_CODE_MAX_LENGTH = 32  # BankSecret.bank_code is String(32)
+_KEY_MISMATCH_REASON = "master.key 與密文不匹配，請確認資料目錄完整還原"
+
+# 已知的銀行登入憑證鍵名（bank_code → 該行所需的 credential_key 集合）。
+# 這是「哪些 ``{BANK}_{KEY}`` env 屬於登入憑證」的唯一真實來源：不做任意
+# 前綴掃描（否則會誤把 ``REDIS_URL`` 等無關 env 視為憑證）。
+# 新增需要網銀登入的 parser 時，於此登錄其憑證鍵名。
+BANK_LOGIN_CREDENTIAL_KEYS: dict[str, tuple[str, ...]] = {
+    "FUBON": ("NATIONAL_ID", "ROC_BIRTHDAY"),
+}
+
+
+class InvalidBankCodeError(ValueError):
+    """A bank code outside the ``A-Z0-9_-`` whitelist or column width."""
+
+
+class InvalidLoginCredentialError(ValueError):
+    """A login credential key pair that is empty or not in the registry."""
+
+
+@dataclass(frozen=True)
+class PdfPasswordStatus:
+    """Where a bank's PDF password comes from; never holds the value."""
+
+    bank_code: str
+    has_db: bool
+    has_env: bool
+    effective_source: SecretSource
+
+
+@dataclass(frozen=True)
+class LoginCredentialStatus:
+    """Where one login credential comes from; never holds the value."""
+
+    bank_code: str
+    credential_key: str
+    has_db: bool
+    has_env: bool
+    effective_source: SecretSource
+
+
+@dataclass(frozen=True)
+class EnvImportReport:
+    """Outcome of an import-from-env run.
+
+    ``imported`` names what was written; an entry set in neither DB nor env is
+    counted in neither field.
+    """
+
+    imported: tuple[str, ...]
+    skipped_already_in_db: int
+
+
+def known_credentials() -> list[tuple[str, str]]:
+    """列舉所有已知的 ``(bank_code, credential_key)`` 組合（皆大寫）。"""
+    return [
+        (bank_code, key)
+        for bank_code, keys in BANK_LOGIN_CREDENTIAL_KEYS.items()
+        for key in keys
+    ]
+
+
+# --- Shared primitives -----------------------------------------------------
+
+
+def _source(*, has_db: bool, has_env: bool) -> SecretSource:
+    if has_db:
+        return "db"
+    return "env" if has_env else "none"
+
+
+def _decrypt(
+    settings: Settings,
+    ciphertext: str,
+    *,
+    error: type[DecryptError] | type[IngestError],
+    message: str,
+    bank_code: str,
+) -> str:
+    """Decrypt a stored value, turning a key mismatch into *error*."""
+    try:
+        return settings.master_key_manager.decrypt(ciphertext)
+    except MasterKeyMismatchError as exc:
+        raise error(message, _KEY_MISMATCH_REASON, bank_code=bank_code) from exc
+
+
+async def _upsert_encrypted(
+    session: AsyncSession,
+    model: type[BankSecret] | type[BankLoginCredential],
+    keys: dict[str, str],
+    column: str,
+    ciphertext: str,
+) -> None:
+    """Race-safe insert-or-replace of one encrypted column, then commit."""
+    stmt = sqlite_insert(model).values(**keys, **{column: ciphertext})
+    stmt = stmt.on_conflict_do_update(
+        index_elements=[getattr(model, name) for name in keys],
+        set_={column: ciphertext},
+    )
+    await session.execute(stmt)
+    await session.commit()
+
+
+async def _delete_row(session: AsyncSession, model: type[Any], key: Any) -> None:
+    row = await session.get(model, key)
+    if row is not None:
+        await session.delete(row)
+        await session.commit()
+
+
+# --- PDF passwords ---------------------------------------------------------
+
+
+def _normalize_pdf_bank_code(bank_code: str) -> str:
+    try:
+        return normalize_bank_code(bank_code, max_length=_BANK_CODE_MAX_LENGTH)
+    except ValueError as exc:
+        raise InvalidBankCodeError("bank code 格式無效，僅允許 A-Z、0-9、_、-") from exc
+
+
+async def _pdf_password_db_codes(session: AsyncSession) -> set[str]:
+    return {c for (c,) in (await session.execute(select(BankSecret.bank_code))).all()}
+
+
+async def resolve_pdf_password(
+    session: AsyncSession, settings: Settings, bank_code: str
+) -> str | None:
+    """取得指定銀行的主 PDF 解密密碼（DB > env > ``None``）。
+
+    Raises:
+        DecryptError: DB row 存在但 master.key 無法解密該密文。
+    """
+    code = bank_code.upper()
+    row = await session.get(BankSecret, code)
+    if row is not None:
+        return _decrypt(
+            settings,
+            row.encrypted_password,
+            error=DecryptError,
+            message=f"PDF 密碼解密失敗（{code}）",
+            bank_code=code,
+        )
+    return settings.get_pdf_password(code)
+
+
+async def resolve_pdf_passwords(
+    session: AsyncSession, settings: Settings, bank_code: str
+) -> tuple[str, ...]:
+    """取得所有候選 PDF 密碼：主密碼（DB 優先）→ env 主密碼 → legacy_1.._N。
+
+    legacy 密碼只存在 env；重複值只保留第一次出現。
+
+    Raises:
+        DecryptError: 主密碼 DB row 存在但 master.key 無法解密。
+    """
+    candidates: list[str] = []
+    primary = await resolve_pdf_password(session, settings, bank_code)
+    if primary:
+        candidates.append(primary)
+    for value in settings.get_pdf_passwords(bank_code):
+        if value and value not in candidates:
+            candidates.append(value)
+    return tuple(candidates)
+
+
+async def list_pdf_password_status(
+    session: AsyncSession, settings: Settings
+) -> list[PdfPasswordStatus]:
+    """Source state for every known bank: configs ∪ DB rows ∪ env codes."""
+    config_codes = {
+        c for (c,) in (await session.execute(select(BankConfig.bank_code))).all()
+    }
+    db_codes = await _pdf_password_db_codes(session)
+    env_codes = settings.pdf_password_env_bank_codes()
+    return [
+        PdfPasswordStatus(
+            bank_code=code,
+            has_db=code in db_codes,
+            has_env=code in env_codes,
+            effective_source=_source(
+                has_db=code in db_codes, has_env=code in env_codes
+            ),
+        )
+        for code in sorted(config_codes | db_codes | env_codes)
+    ]
+
+
+async def store_pdf_password(
+    session: AsyncSession, settings: Settings, bank_code: str, password: str
+) -> str:
+    """Encrypt and upsert a bank's PDF password; return the normalized code.
+
+    Raises:
+        InvalidBankCodeError: *bank_code* fails the bank-code whitelist.
+    """
+    code = _normalize_pdf_bank_code(bank_code)
+    await _upsert_encrypted(
+        session,
+        BankSecret,
+        {"bank_code": code},
+        "encrypted_password",
+        settings.master_key_manager.encrypt(password),
+    )
+    return code
+
+
+async def delete_pdf_password(
+    session: AsyncSession, settings: Settings, bank_code: str
+) -> tuple[str, SecretSource]:
+    """Remove the DB password; return the code and the source still in effect.
+
+    Raises:
+        InvalidBankCodeError: *bank_code* fails the bank-code whitelist.
+    """
+    code = _normalize_pdf_bank_code(bank_code)
+    await _delete_row(session, BankSecret, code)
+    has_env = settings.get_pdf_password(code) is not None
+    return code, _source(has_db=False, has_env=has_env)
+
+
+async def import_pdf_passwords_from_env(
+    session: AsyncSession, settings: Settings
+) -> EnvImportReport:
+    """Encrypt every env-only ``PDF_PASSWORD_{CODE}`` into a DB row."""
+    db_codes = await _pdf_password_db_codes(session)
+    imported: list[str] = []
+    skipped = 0
+    for code in sorted(settings.pdf_password_env_bank_codes()):
+        if code in db_codes:
+            skipped += 1
+            continue
+        plaintext = settings.get_pdf_password(code)
+        if not plaintext:
+            continue
+        session.add(
+            BankSecret(
+                bank_code=code,
+                encrypted_password=settings.master_key_manager.encrypt(plaintext),
+            )
+        )
+        imported.append(code)
+    if imported:
+        await session.commit()
+    return EnvImportReport(imported=tuple(imported), skipped_already_in_db=skipped)
+
+
+# --- Login credentials -----------------------------------------------------
+
+
+async def _login_credential_db_keys(session: AsyncSession) -> set[tuple[str, str]]:
+    rows = (
+        await session.execute(
+            select(BankLoginCredential.bank_code, BankLoginCredential.credential_key)
+        )
+    ).all()
+    return {(bank, key) for bank, key in rows}
+
+
+def _env_login_credential(settings: Settings, bank_code: str, key: str) -> str | None:
+    # 空字串 env 值（或未設定）一律視為「無」。
+    return settings.get_bank_credential(bank_code, key) or None
+
+
+async def resolve_login_credential(
+    session: AsyncSession, settings: Settings, bank_code: str, key: str
+) -> str | None:
+    """取得指定銀行的單一登入憑證值（DB > env > ``None``）。
+
+    Raises:
+        IngestError: DB row 存在但 master.key 無法解密該密文。
+    """
+    code = bank_code.upper()
+    cred_key = key.upper()
+    row = await session.get(BankLoginCredential, (code, cred_key))
+    if row is not None:
+        return _decrypt(
+            settings,
+            row.encrypted_value,
+            error=IngestError,
+            message=f"登入憑證解密失敗（{code}/{cred_key}）",
+            bank_code=code,
+        )
+    return _env_login_credential(settings, code, cred_key)
+
+
+async def list_login_credential_status(
+    session: AsyncSession, settings: Settings
+) -> list[LoginCredentialStatus]:
+    """Source state for every registry credential ∪ every DB row."""
+    db_keys = await _login_credential_db_keys(session)
+    items: list[LoginCredentialStatus] = []
+    for bank_code, credential_key in sorted(set(known_credentials()) | db_keys):
+        has_db = (bank_code, credential_key) in db_keys
+        has_env = _env_login_credential(settings, bank_code, credential_key) is not None
+        items.append(
+            LoginCredentialStatus(
+                bank_code=bank_code,
+                credential_key=credential_key,
+                has_db=has_db,
+                has_env=has_env,
+                effective_source=_source(has_db=has_db, has_env=has_env),
+            )
+        )
+    return items
+
+
+async def store_login_credential(
+    session: AsyncSession,
+    settings: Settings,
+    bank_code: str,
+    credential_key: str,
+    value: str,
+) -> tuple[str, str]:
+    """Encrypt and upsert one registry login credential; return its key pair.
+
+    Only registry credentials are accepted, so no orphan row that the resolver
+    never reads can be written.
+
+    Raises:
+        InvalidLoginCredentialError: the pair is empty or not in the registry.
+    """
+    bank = bank_code.strip().upper()
+    key = credential_key.strip().upper()
+    if not bank or not key:
+        raise InvalidLoginCredentialError("bank_code 與 credential_key 不可為空")
+    if (bank, key) not in set(known_credentials()):
+        raise InvalidLoginCredentialError(f"未知的登入憑證組合：{bank}/{key}")
+    await _upsert_encrypted(
+        session,
+        BankLoginCredential,
+        {"bank_code": bank, "credential_key": key},
+        "encrypted_value",
+        settings.master_key_manager.encrypt(value),
+    )
+    return bank, key
+
+
+async def delete_login_credential(
+    session: AsyncSession, settings: Settings, bank_code: str, credential_key: str
+) -> tuple[str, str, SecretSource]:
+    """Remove the DB credential; return its key pair and the source in effect."""
+    bank = bank_code.strip().upper()
+    key = credential_key.strip().upper()
+    await _delete_row(session, BankLoginCredential, (bank, key))
+    has_env = _env_login_credential(settings, bank, key) is not None
+    return bank, key, _source(has_db=False, has_env=has_env)
+
+
+async def import_login_credentials_from_env(
+    session: AsyncSession, settings: Settings
+) -> EnvImportReport:
+    """Encrypt every env-only registry credential into a DB row.
+
+    ``imported`` lists ``{BANK}_{KEY}`` names.
+    """
+    db_keys = await _login_credential_db_keys(session)
+    imported: list[str] = []
+    skipped = 0
+    for bank_code, credential_key in sorted(known_credentials()):
+        if (bank_code, credential_key) in db_keys:
+            skipped += 1
+            continue
+        plaintext = _env_login_credential(settings, bank_code, credential_key)
+        if plaintext is None:
+            continue
+        session.add(
+            BankLoginCredential(
+                bank_code=bank_code,
+                credential_key=credential_key,
+                encrypted_value=settings.master_key_manager.encrypt(plaintext),
+            )
+        )
+        imported.append(f"{bank_code}_{credential_key}")
+    if imported:
+        await session.commit()
+    return EnvImportReport(imported=tuple(imported), skipped_already_in_db=skipped)

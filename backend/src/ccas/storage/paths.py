@@ -24,6 +24,21 @@ def _sanitize_bank_code(bank_code: str) -> str:
     return value
 
 
+def normalize_bank_code(bank_code: str, *, max_length: int | None = None) -> str:
+    """Return the canonical upper-case bank code, or raise ``ValueError``.
+
+    This is the single bank-code whitelist (``A-Z0-9_-``) shared by staging
+    paths and the encrypted bank credentials store. ``max_length`` lets a
+    caller bound the code to its storage column width.
+    """
+    value = _sanitize_bank_code(bank_code).upper()
+    if not _BANK_CODE_RE.fullmatch(value) or (
+        max_length is not None and len(value) > max_length
+    ):
+        raise ValueError(f"Invalid bank_code: {bank_code}")
+    return value
+
+
 def _sanitize_filename(filename: str) -> str:
     normalized = filename.replace("\\", "/").strip()
     basename = normalized.rsplit("/", maxsplit=1)[-1].strip()

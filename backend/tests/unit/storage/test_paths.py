@@ -64,3 +64,24 @@ class TestStagedPathForStorageRoundtrip:
         relative = staged_path_for_storage(staging_dir, abs_path)
         assert not Path(relative).is_absolute()
         assert resolve_staged_path(staging_dir, relative) == abs_path
+
+
+class TestNormalizeBankCode:
+    def test_strips_and_uppercases(self):
+        from ccas.storage.paths import normalize_bank_code
+
+        assert normalize_bank_code("  ctbc_1-x ") == "CTBC_1-X"
+
+    @pytest.mark.parametrize("code", ["", "  ", "a b", "中信", "../x"])
+    def test_rejects_invalid_codes(self, code: str):
+        from ccas.storage.paths import normalize_bank_code
+
+        with pytest.raises(ValueError, match="bank_code"):
+            normalize_bank_code(code)
+
+    def test_enforces_optional_max_length(self):
+        from ccas.storage.paths import normalize_bank_code
+
+        assert normalize_bank_code("X" * 32, max_length=32) == "X" * 32
+        with pytest.raises(ValueError, match="bank_code"):
+            normalize_bank_code("X" * 33, max_length=32)
