@@ -22,6 +22,6 @@ Gmail PDF → decrypt → parse → classify → REST API / Telegram notificatio
 
 | Rule | Enforced by |
 |---|---|
-| Python, Node, and pnpm versions stay aligned across config, Dockerfiles, and CI | `scripts/check_toolchain_sync.py` (pre-push, CI `scripts-checks`, `tests/scripts/test_toolchain_sync.py`) |
+| Python, Node, and pnpm versions stay aligned across config, `backend/.python-version`, Dockerfiles, and CI | `backend/.python-version`, `scripts/check_toolchain_sync.py` (pre-push, CI `scripts-checks`, `tests/scripts/test_toolchain_sync.py`) |
 | Frontend Blob downloads go through `downloadBlob` in `frontend/src/lib/download.ts`; tests never polyfill `URL.createObjectURL` | `frontend/eslint.config.js` (`no-restricted-properties`), `frontend/src/test-setup.ts`, `frontend/src/lib/__tests__/download.test.ts` |
 | Every new SQLite Alembic migration survives an upgrade or downgrade half-run rerun | `backend/tests/unit/storage/test_migration_resumability.py` (pre-push, CI `backend-test`) |

@@ -57,6 +57,20 @@ def _check_python(root: Path, errors: list[str]) -> None:
             f"expected {expected!r} to match requires-python>={expected}"
         )
 
+    py_version_file = root / "backend/.python-version"
+    if not py_version_file.is_file():
+        errors.append(
+            f"backend/.python-version: missing; write {expected!r} so uv run/sync "
+            f"pins Python {expected} instead of picking a newer host interpreter"
+        )
+    else:
+        pinned = py_version_file.read_text(encoding="utf-8").strip()
+        if pinned != expected:
+            errors.append(
+                f"backend/.python-version={pinned!r} disagrees with "
+                f"backend/pyproject.toml requires-python>={expected}"
+            )
+
     dockerfile_text = (root / "backend/Dockerfile").read_text(encoding="utf-8")
     docker_versions = _PY_DOCKER_RE.findall(dockerfile_text)
     if not docker_versions:
