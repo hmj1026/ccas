@@ -17,3 +17,9 @@ Gmail PDF → decrypt → parse → classify → REST API / Telegram notificatio
 | Changing a function, class or method; committing | [code navigation](docs/agents/code-navigation.md) |
 | Reviewing a diff, or writing a task brief | [review checklist](docs/agents/review-checklist.md) |
 | Working on, triaging or closing an issue | [issue tracker](docs/agents/issue-tracker.md) |
+
+## Enforced rules
+
+| Rule | Enforced by |
+|---|---|
+| Python, Node, and pnpm versions stay aligned across config, Dockerfiles, and CI | `scripts/check_toolchain_sync.py` (pre-push, CI `scripts-checks`, `tests/scripts/test_toolchain_sync.py`) |
