@@ -1,16 +1,18 @@
 /**
  * Settings 子頁：預算管理（bills-management-and-insights §12）。
  *
- * 列出所有預算 + 每筆當月進度卡。提供新增 / 編輯 / 刪除。
+ * 列出所有預算 + 每筆當月進度卡。提供新增（類別／銀行改由參考資料下拉選擇）、
+ * 編輯金額與警示閾值、啟用切換與刪除確認。
  * 預算 scope：monthly_total / monthly_category / monthly_bank。
  */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Plus, Trash2 } from 'lucide-react'
-import { useState } from 'react'
+import { Pencil, Plus, Trash2 } from 'lucide-react'
+import { useMemo, useState } from 'react'
 import { apiDelete, apiGet, apiPost, apiPut } from '@/lib/api-client'
+import { useBanksQuery, useCategoriesQuery } from '@/hooks/use-reference-data'
 import { BudgetProgressCard } from '@/components/budget-progress-card'
 import { Button } from '@/components/ui/button'
-import { SelectField } from '@/components/ui/select-field'
+import { SelectField, type SelectOption } from '@/components/ui/select-field'
 import {
   Dialog,
   DialogClose,
@@ -40,10 +42,39 @@ const SCOPE_OPTIONS: ReadonlyArray<{ value: BudgetScope; label: string }> = [
   { value: 'monthly_bank', label: '單一銀行' },
 ]
 
+function formatBudgetLabel(budget: BudgetItem): string {
+  if (budget.scope === 'monthly_total') return '整月支出'
+  if (budget.scope === 'monthly_category') {
+    return budget.scope_ref ? `類別 ${budget.scope_ref}` : '單一類別'
+  }
+  return budget.scope_ref ? `銀行 ${budget.scope_ref}` : '單一銀行'
+}
+
+function validateBudgetNumbers(
+  amountRaw: string,
+  thresholdRaw: string,
+):
+  | { readonly ok: true; readonly amount: number; readonly threshold: number }
+  | { readonly ok: false; readonly error: string } {
+  const amountNum = Number.parseInt(amountRaw, 10)
+  const thresholdNum = Number.parseInt(thresholdRaw, 10)
+  if (!Number.isFinite(amountNum) || amountNum <= 0) {
+    return { ok: false, error: '金額必須為正整數' }
+  }
+  if (!Number.isFinite(thresholdNum) || thresholdNum < 1 || thresholdNum > 100) {
+    return { ok: false, error: '閾值必須在 1-100 之間' }
+  }
+  return { ok: true, amount: amountNum, threshold: thresholdNum }
+}
+
 function CreateBudgetDialog({
+  categoryOptions,
+  bankOptions,
   onCreate,
   isPending,
 }: {
+  readonly categoryOptions: readonly SelectOption[]
+  readonly bankOptions: readonly SelectOption[]
   readonly onCreate: (
     body: BudgetCreateRequest,
     opts: { onSuccess: () => void },
@@ -60,18 +91,15 @@ function CreateBudgetDialog({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault()
     setError(null)
-    const amountNum = Number.parseInt(amount, 10)
-    const thresholdNum = Number.parseInt(threshold, 10)
-    if (!Number.isFinite(amountNum) || amountNum <= 0) {
-      setError('金額必須為正整數')
-      return
-    }
-    if (!Number.isFinite(thresholdNum) || thresholdNum < 1 || thresholdNum > 100) {
-      setError('閾值必須在 1-100 之間')
+    const validated = validateBudgetNumbers(amount, threshold)
+    if (!validated.ok) {
+      setError(validated.error)
       return
     }
     if (scope !== 'monthly_total' && !scopeRef.trim()) {
-      setError(`${scope} 必須指定範圍（類別名 / 銀行代碼）`)
+      setError(
+        scope === 'monthly_category' ? '請選擇消費類別' : '請選擇銀行',
+      )
       return
     }
     // 僅在 API 成功後才關閉並清空表單；失敗時保留輸入並由父層顯示錯誤。
@@ -79,8 +107,8 @@ function CreateBudgetDialog({
       {
         scope,
         scope_ref: scope === 'monthly_total' ? null : scopeRef.trim(),
-        amount_ntd: amountNum,
-        alert_threshold_percent: thresholdNum,
+        amount_ntd: validated.amount,
+        alert_threshold_percent: validated.threshold,
         enabled: true,
       },
       {
@@ -115,7 +143,10 @@ function CreateBudgetDialog({
           type="button"
           variant="ghost"
           size="sm"
-          onClick={() => setOpen(false)}
+          onClick={() => {
+            setOpen(false)
+            setError(null)
+          }}
         >
           取消
         </Button>
@@ -124,24 +155,36 @@ function CreateBudgetDialog({
         label="範圍"
         triggerClassName="h-auto rounded px-2 py-1"
         value={scope}
-        onValueChange={(v) => setScope(v as BudgetScope)}
+        onValueChange={(v) => {
+          setScope(v as BudgetScope)
+          setScopeRef('')
+          setError(null)
+        }}
         options={SCOPE_OPTIONS}
       />
-      {scope !== 'monthly_total' && (
-        <label className="flex flex-col text-sm">
-          <span className="text-muted-foreground">
-            {scope === 'monthly_category' ? '類別名稱' : '銀行代碼'}
-          </span>
-          <input
-            type="text"
-            className="rounded border border-input bg-background px-2 py-1"
-            value={scopeRef}
-            onChange={(e) => setScopeRef(e.target.value)}
-            placeholder={
-              scope === 'monthly_category' ? '例如：餐飲' : '例如：CTBC'
-            }
-          />
-        </label>
+      {scope === 'monthly_category' && (
+        <SelectField
+          label="類別名稱"
+          triggerClassName="h-auto rounded px-2 py-1"
+          value={scopeRef}
+          onValueChange={(v) => {
+            setScopeRef(v)
+            setError(null)
+          }}
+          options={[{ value: '', label: '— 請選擇類別 —' }, ...categoryOptions]}
+        />
+      )}
+      {scope === 'monthly_bank' && (
+        <SelectField
+          label="銀行代碼"
+          triggerClassName="h-auto rounded px-2 py-1"
+          value={scopeRef}
+          onValueChange={(v) => {
+            setScopeRef(v)
+            setError(null)
+          }}
+          options={[{ value: '', label: '— 請選擇銀行 —' }, ...bankOptions]}
+        />
       )}
       <label className="flex flex-col text-sm">
         <span className="text-muted-foreground">月度上限金額（元）</span>
@@ -193,13 +236,107 @@ function BudgetCard({
 }: {
   readonly budget: BudgetItem
   readonly current: BudgetCurrentPeriod | null
-  readonly onUpdate: (body: BudgetUpdateRequest) => void
+  readonly onUpdate: (
+    body: BudgetUpdateRequest,
+    opts?: { onSuccess?: () => void },
+  ) => void
   readonly onDeleteRequest: () => void
   readonly isPending: boolean
 }) {
+  const budgetLabel = formatBudgetLabel(budget)
+  const [editing, setEditing] = useState(false)
+  const [amountDraft, setAmountDraft] = useState(String(budget.amount_ntd))
+  const [thresholdDraft, setThresholdDraft] = useState(
+    String(budget.alert_threshold_percent),
+  )
+  const [editError, setEditError] = useState<string | null>(null)
+
+  function openEdit() {
+    setAmountDraft(String(budget.amount_ntd))
+    setThresholdDraft(String(budget.alert_threshold_percent))
+    setEditError(null)
+    setEditing(true)
+  }
+
+  function handleSave(e: React.FormEvent) {
+    e.preventDefault()
+    const validated = validateBudgetNumbers(amountDraft, thresholdDraft)
+    if (!validated.ok) {
+      setEditError(validated.error)
+      return
+    }
+    setEditError(null)
+    onUpdate(
+      {
+        amount_ntd: validated.amount,
+        alert_threshold_percent: validated.threshold,
+      },
+      {
+        onSuccess: () => setEditing(false),
+      },
+    )
+  }
+
   return (
     <div className="space-y-2">
       <BudgetProgressCard budget={budget} current={current} />
+      {editing ? (
+        <form
+          onSubmit={handleSave}
+          className="space-y-2 rounded-lg border border-border bg-muted/20 p-3"
+        >
+          <div className="grid grid-cols-2 gap-2">
+            <label className="flex flex-col text-xs">
+              <span className="text-muted-foreground">月度上限（元）</span>
+              <input
+                type="number"
+                min={1}
+                className="rounded border border-input bg-background px-2 py-1 text-sm"
+                value={amountDraft}
+                onChange={(e) => setAmountDraft(e.target.value)}
+                aria-label={`${budgetLabel} 預算金額`}
+                required
+              />
+            </label>
+            <label className="flex flex-col text-xs">
+              <span className="text-muted-foreground">
+                警示閾值（{thresholdDraft}%）
+              </span>
+              <input
+                type="number"
+                min={1}
+                max={100}
+                className="rounded border border-input bg-background px-2 py-1 text-sm"
+                value={thresholdDraft}
+                onChange={(e) => setThresholdDraft(e.target.value)}
+                aria-label={`${budgetLabel} 警示閾值`}
+                required
+              />
+            </label>
+          </div>
+          {editError ? (
+            <p role="alert" className="text-xs text-destructive">
+              {editError}
+            </p>
+          ) : null}
+          <div className="flex items-center gap-2">
+            <Button type="submit" size="sm" disabled={isPending}>
+              儲存
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                setEditing(false)
+                setEditError(null)
+              }}
+            >
+              取消
+            </Button>
+          </div>
+        </form>
+      ) : null}
       <div className="flex items-center gap-2">
         <label className="flex items-center gap-1 text-xs">
           <input
@@ -207,14 +344,26 @@ function BudgetCard({
             checked={budget.enabled}
             disabled={isPending}
             onChange={(e) => onUpdate({ enabled: e.target.checked })}
+            aria-label={`啟用 ${budgetLabel} 預算`}
           />
           啟用
         </label>
         <Button
           variant="ghost"
           size="sm"
+          onClick={openEdit}
+          disabled={isPending || editing}
+          aria-label={`編輯 ${budgetLabel} 預算`}
+        >
+          <Pencil className="size-3.5" data-icon="inline-start" />
+          編輯
+        </Button>
+        <Button
+          variant="ghost"
+          size="sm"
           onClick={onDeleteRequest}
           disabled={isPending}
+          aria-label={`刪除 ${budgetLabel} 預算`}
         >
           <Trash2 className="size-4" data-icon="inline-start" />
           刪除
@@ -228,21 +377,41 @@ function SettingsBudgetsPage() {
   const queryClient = useQueryClient()
   const [mutationError, setMutationError] = useState<string | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<BudgetItem | null>(null)
-  const { data, isLoading, error } = useQuery({
+
+  const { data, isLoading, error, refetch, isRefetching } = useQuery({
     queryKey: ['budgets', 'list'],
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       apiGet<ApiResponse<readonly BudgetItem[]>>(
         // include_current_period：後端單次批次聚合內聯各筆當月累計，免逐筆 1+N。
         '/api/budgets?include_current_period=true',
+        undefined,
+        { signal },
       ),
   })
+
+  const categoriesQuery = useCategoriesQuery()
+  const banksQuery = useBanksQuery()
+
+  const categoryOptions = useMemo<readonly SelectOption[]>(() => {
+    const names = Array.from(
+      new Set((categoriesQuery.data?.data ?? []).map((c) => c.category)),
+    )
+    return names.map((name) => ({ value: name, label: name }))
+  }, [categoriesQuery.data])
+
+  const bankOptions = useMemo<readonly SelectOption[]>(() => {
+    return (banksQuery.data?.data ?? []).map((b) => ({
+      value: b.bank_code,
+      label: `${b.bank_name} (${b.bank_code})`,
+    }))
+  }, [banksQuery.data])
 
   const createMutation = useMutation({
     mutationFn: (body: BudgetCreateRequest) =>
       apiPost<ApiResponse<BudgetItem>>('/api/budgets', body),
     onSuccess: () => {
       setMutationError(null)
-      queryClient.invalidateQueries({ queryKey: ['budgets'] })
+      void queryClient.invalidateQueries({ queryKey: ['budgets'] })
     },
     onError: (err: Error) => setMutationError(err.message),
   })
@@ -252,7 +421,7 @@ function SettingsBudgetsPage() {
       apiPut<ApiResponse<BudgetItem>>(`/api/budgets/${id}`, body),
     onSuccess: () => {
       setMutationError(null)
-      queryClient.invalidateQueries({ queryKey: ['budgets'] })
+      void queryClient.invalidateQueries({ queryKey: ['budgets'] })
     },
     onError: (err: Error) => setMutationError(err.message),
   })
@@ -262,13 +431,21 @@ function SettingsBudgetsPage() {
       apiDelete<ApiResponse<{ deleted_id: number }>>(`/api/budgets/${id}`),
     onSuccess: () => {
       setMutationError(null)
-      queryClient.invalidateQueries({ queryKey: ['budgets'] })
+      void queryClient.invalidateQueries({ queryKey: ['budgets'] })
     },
     onError: (err: Error) => setMutationError(err.message),
   })
 
   if (isLoading) return <LoadingState />
-  if (error) return <ErrorState message={error.message} />
+  if (error) {
+    return (
+      <ErrorState
+        message={error.message}
+        onRetry={() => void refetch()}
+        isRetrying={isRefetching}
+      />
+    )
+  }
 
   const budgets = data?.data ?? []
 
@@ -294,6 +471,8 @@ function SettingsBudgetsPage() {
         </p>
       ) : null}
       <CreateBudgetDialog
+        categoryOptions={categoryOptions}
+        bankOptions={bankOptions}
         onCreate={(body, opts) => createMutation.mutate(body, opts)}
         isPending={createMutation.isPending}
       />
@@ -306,8 +485,8 @@ function SettingsBudgetsPage() {
               key={b.id}
               budget={b}
               current={b.current_period ?? null}
-              onUpdate={(body) =>
-                updateMutation.mutate({ id: b.id, body })
+              onUpdate={(body, opts) =>
+                updateMutation.mutate({ id: b.id, body }, opts)
               }
               onDeleteRequest={() => setDeleteTarget(b)}
               isPending={isPending}

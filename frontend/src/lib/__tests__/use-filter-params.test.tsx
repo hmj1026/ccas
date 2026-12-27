@@ -1,37 +1,44 @@
 /**
- * useFilterParams 測試 -- 驗證 URL search-param 變更的所有分支：
- * 一般 key 設定、bank → bank_code 別名、空值刪除、resetPage 對 page 的處理。
+ * useFilterParams 測試 -- 驗證單鍵 / 批次更新、bank → bank_code 別名、
+ * 空值刪除、replace: true 與 resetPage 分支。
  */
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it } from 'vitest'
-import { MemoryRouter, useSearchParams } from 'react-router'
-import type { FilterKey } from '@/components/shared/filter-bar'
+import { MemoryRouter, useNavigationType, useSearchParams } from 'react-router'
 import { useFilterParams } from '@/lib/use-filter-params'
 
-interface HarnessProps {
-  readonly resetPage?: boolean
-  readonly paramKey: FilterKey
-  readonly value: string
-}
-
-function Harness({ resetPage = false, paramKey, value }: HarnessProps) {
+function Harness({ resetPage = false }: { readonly resetPage?: boolean }) {
   const setFilter = useFilterParams(resetPage)
   const [params] = useSearchParams()
+  const navType = useNavigationType()
   return (
     <>
       <output data-testid="search">{params.toString()}</output>
-      <button type="button" onClick={() => setFilter(paramKey, value)}>
-        set
+      <output data-testid="nav-type">{navType}</output>
+      <button type="button" onClick={() => setFilter('year', '2026')}>
+        set-year
+      </button>
+      <button type="button" onClick={() => setFilter('bank', 'CTBC')}>
+        set-bank
+      </button>
+      <button type="button" onClick={() => setFilter('category', '')}>
+        clear-cat
+      </button>
+      <button
+        type="button"
+        onClick={() => setFilter({ month: '', year: '2026', bank: undefined })}
+      >
+        batch-year
       </button>
     </>
   )
 }
 
-function renderHarness(props: HarnessProps, initialEntry = '/') {
+function renderHarness(initialEntry = '/', resetPage = false) {
   return render(
     <MemoryRouter initialEntries={[initialEntry]}>
-      <Harness {...props} />
+      <Harness resetPage={resetPage} />
     </MemoryRouter>,
   )
 }
@@ -41,40 +48,39 @@ function searchString() {
 }
 
 describe('useFilterParams', () => {
-  it('sets a normal key as a search param', async () => {
+  it('sets keys, aliases bank to bank_code, deletes empty values, and uses replace navigation', async () => {
     const user = userEvent.setup()
-    renderHarness({ paramKey: 'year', value: '2026' })
-    await user.click(screen.getByRole('button', { name: 'set' }))
-    expect(searchString()).toBe('year=2026')
+    renderHarness('/?category=food')
+
+    await user.click(screen.getByRole('button', { name: 'set-year' }))
+    expect(searchString()).toBe('category=food&year=2026')
+    expect(screen.getByTestId('nav-type')).toHaveTextContent('REPLACE')
+
+    await user.click(screen.getByRole('button', { name: 'set-bank' }))
+    expect(new URLSearchParams(searchString()).get('bank_code')).toBe('CTBC')
+
+    await user.click(screen.getByRole('button', { name: 'clear-cat' }))
+    expect(new URLSearchParams(searchString()).has('category')).toBe(false)
   })
 
-  it('aliases the bank key to bank_code', async () => {
+  it('applies batched updates in a single replace navigation while skipping undefined keys', async () => {
     const user = userEvent.setup()
-    renderHarness({ paramKey: 'bank', value: 'CTBC' })
-    await user.click(screen.getByRole('button', { name: 'set' }))
-    expect(searchString()).toBe('bank_code=CTBC')
-  })
+    renderHarness('/?month=2026-03&bank_code=ESUN&page=3', true)
 
-  it('deletes the param when the value is empty', async () => {
-    const user = userEvent.setup()
-    renderHarness({ paramKey: 'category', value: '' }, '/?category=food')
-    await user.click(screen.getByRole('button', { name: 'set' }))
-    expect(searchString()).toBe('')
-  })
-
-  it('deletes page when resetPage is true', async () => {
-    const user = userEvent.setup()
-    renderHarness({ resetPage: true, paramKey: 'year', value: '2026' }, '/?page=3')
-    await user.click(screen.getByRole('button', { name: 'set' }))
+    await user.click(screen.getByRole('button', { name: 'batch-year' }))
     const params = new URLSearchParams(searchString())
-    expect(params.has('page')).toBe(false)
     expect(params.get('year')).toBe('2026')
+    expect(params.has('month')).toBe(false)
+    expect(params.get('bank_code')).toBe('ESUN')
+    expect(params.has('page')).toBe(false)
+    expect(screen.getByTestId('nav-type')).toHaveTextContent('REPLACE')
   })
 
-  it('keeps page when resetPage is false', async () => {
+  it('preserves page when resetPage is false', async () => {
     const user = userEvent.setup()
-    renderHarness({ resetPage: false, paramKey: 'year', value: '2026' }, '/?page=3')
-    await user.click(screen.getByRole('button', { name: 'set' }))
+    renderHarness('/?page=3', false)
+
+    await user.click(screen.getByRole('button', { name: 'set-year' }))
     const params = new URLSearchParams(searchString())
     expect(params.get('page')).toBe('3')
     expect(params.get('year')).toBe('2026')

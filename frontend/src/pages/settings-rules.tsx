@@ -1,17 +1,18 @@
 /**
  * Settings 子頁：個人分類規則（bills-management-and-insights §10）。
  *
- * 列出所有 user rules（priority DESC + id ASC），支援：
- * - 新增規則對話框（pattern + type + category + priority + 即時測試）
- * - inline 切換 enabled
- * - inline 編輯 priority（number input + debounced PUT）
+ * 列出所有使用者分類規則（priority DESC + id ASC），支援：
+ * - 新增規則對話框（比對條件 + 類型 + 類別 + 優先序 + 即時測試）
+ * - inline 切換啟用狀態
+ * - inline 編輯優先序（number input + debounced PUT，unmount 時清理計時器）
  * - 刪除（含確認）
  * - regex 複雜度警示（nested quantifier 偵測）
  */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, Plus, Trash2 } from 'lucide-react'
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { apiDelete, apiGet, apiPost, apiPut } from '@/lib/api-client'
+import { useCategoriesQuery } from '@/hooks/use-reference-data'
 import type {
   ApiResponse,
   CategoryKeywordItem,
@@ -40,15 +41,15 @@ import {
 } from '@/components/shared/states'
 
 const PATTERN_TYPE_LABELS: Record<PatternType, string> = {
-  keyword: '關鍵字 (keyword)',
-  exact: '完全相符 (exact)',
-  regex: '正規表達式 (regex)',
+  keyword: '關鍵字',
+  exact: '完全相符',
+  regex: '正規表達式',
 }
 
 const PATTERN_TYPE_HELP: Record<PatternType, string> = {
   keyword: '不分大小寫的子字串比對；例：「星巴克」可命中「星巴克 #1234」',
-  exact: '大小寫敏感的完全相等；適合精確商家名',
-  regex: 'Python 風格 regex；fail-soft；危險 pattern 會被擋下（ReDoS 防護）',
+  exact: '不分大小寫的完全相等；適合精確商家名',
+  regex: 'Python 風格正規表達式；安全失敗；危險樣式會被擋下（ReDoS 防護）',
 }
 
 /**
@@ -139,131 +140,133 @@ function RuleDialog({
           <DialogTitle>新增規則</DialogTitle>
         </DialogHeader>
         <form onSubmit={handleSubmit} className="space-y-3">
-        <div className="flex flex-col text-sm">
-          <SelectField
-            label="類型"
-            triggerClassName="h-auto rounded px-2 py-1"
-            value={patternType}
-            onValueChange={(v) => setPatternType(v as PatternType)}
-            options={(Object.keys(PATTERN_TYPE_LABELS) as PatternType[]).map(
-              (t) => ({ value: t, label: PATTERN_TYPE_LABELS[t] }),
-            )}
-          />
-          <span className="mt-1 text-xs text-muted-foreground">
-            {PATTERN_TYPE_HELP[patternType]}
-          </span>
-        </div>
-
-        <label className="flex flex-col text-sm">
-          <span className="text-muted-foreground">Pattern</span>
-          <input
-            id="rule-pattern"
-            type="text"
-            className="rounded border border-input bg-background px-2 py-1"
-            value={pattern}
-            onChange={(e) => setPattern(e.target.value)}
-            placeholder={
-              patternType === 'regex' ? '^蝦皮商城.*' : '例：星巴克'
-            }
-            aria-label="pattern"
-            aria-describedby="rule-error"
-            aria-invalid={error !== null}
-            required
-          />
-        </label>
-
-        {complexRegexWarning && (
-          <div
-            className="flex items-start gap-2 rounded border border-amber-300 bg-amber-500/10 p-2 text-xs text-amber-900 dark:border-amber-500/40 dark:text-amber-200"
-            role="alert"
-          >
-            <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-            <p>
-              偵測到 nested quantifier（如 <code>(a+)+</code>），可能造成 ReDoS。
-              系統有 100ms timeout 保護，但建議改寫為更明確的 pattern。
-            </p>
+          <div className="flex flex-col text-sm">
+            <SelectField
+              label="類型"
+              triggerClassName="h-auto rounded px-2 py-1"
+              value={patternType}
+              onValueChange={(v) => setPatternType(v as PatternType)}
+              options={(Object.keys(PATTERN_TYPE_LABELS) as PatternType[]).map(
+                (t) => ({ value: t, label: PATTERN_TYPE_LABELS[t] }),
+              )}
+            />
+            <span className="mt-1 text-xs text-muted-foreground">
+              {PATTERN_TYPE_HELP[patternType]}
+            </span>
           </div>
-        )}
 
-        <div className="grid grid-cols-2 gap-3">
-          <SelectField
-            label="類別"
-            triggerClassName="h-auto rounded px-2 py-1"
-            value={categoryId === '' ? '' : String(categoryId)}
-            onValueChange={(v) =>
-              setCategoryId(v === '' ? '' : Number(v))
-            }
-            required
-            options={[
-              { value: '', label: '— 請選擇 —' },
-              ...categories.map((c) => ({
-                value: String(c.id),
-                label: `${c.category}（${c.keyword}）`,
-              })),
-            ]}
-          />
           <label className="flex flex-col text-sm">
-            <span className="text-muted-foreground">priority</span>
+            <span className="text-muted-foreground">比對條件</span>
             <input
-              type="number"
+              id="rule-pattern"
+              type="text"
               className="rounded border border-input bg-background px-2 py-1"
-              value={priority}
-              onChange={(e) => setPriority(Number(e.target.value))}
-              min={0}
-              aria-label="priority"
+              value={pattern}
+              onChange={(e) => setPattern(e.target.value)}
+              placeholder={
+                patternType === 'regex' ? '^蝦皮商城.*' : '例：星巴克'
+              }
+              aria-label="比對條件"
+              aria-describedby="rule-error"
+              aria-invalid={error !== null}
+              required
             />
           </label>
-        </div>
 
-        <fieldset className="space-y-2 rounded border border-border p-2">
-          <legend className="px-1 text-xs text-muted-foreground">測試規則</legend>
-          <div className="flex gap-2">
-            <input
-              type="text"
-              className="flex-1 rounded border border-input bg-background px-2 py-1 text-sm"
-              value={sampleText}
-              onChange={(e) => setSampleText(e.target.value)}
-              placeholder="輸入要測試的 merchant 字串"
-              aria-label="sample_text"
-            />
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={handleTest}
-              disabled={
-                pattern.trim() === '' ||
-                sampleText.trim() === '' ||
-                testMutation.isPending
-              }
+          {complexRegexWarning && (
+            <div
+              className="flex items-start gap-2 rounded border border-amber-300 bg-amber-500/10 p-2 text-xs text-amber-900 dark:border-amber-500/40 dark:text-amber-200"
+              role="alert"
             >
-              {testMutation.isPending ? '…' : '測試'}
-            </Button>
-          </div>
-          {testResult !== null && (
-            <p
-              className={`text-xs ${
-                testResult.matches ? 'text-green-700' : 'text-muted-foreground'
-              }`}
-              role="status"
-            >
-              {testResult.matches ? '✓ 命中' : '✗ 未命中'}
-            </p>
+              <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+              <p>
+                偵測到巢狀量詞（nested quantifier，如 <code>(a+)+</code>
+                ），可能造成 ReDoS。系統有 100ms 逾時保護，建議改寫為更明確的比對條件。
+              </p>
+            </div>
           )}
-        </fieldset>
 
-        {/* 持續掛載的 live region：min-h 預留高度避免 layout shift。 */}
-        <p
-          id="rule-error"
-          role="alert"
-          className="min-h-4 text-xs text-destructive"
-        >
-          {error ?? ''}
-        </p>
+          <div className="grid grid-cols-2 gap-3">
+            <SelectField
+              label="類別"
+              triggerClassName="h-auto rounded px-2 py-1"
+              value={categoryId === '' ? '' : String(categoryId)}
+              onValueChange={(v) =>
+                setCategoryId(v === '' ? '' : Number(v))
+              }
+              required
+              options={[
+                { value: '', label: '— 請選擇 —' },
+                ...categories.map((c) => ({
+                  value: String(c.id),
+                  label: `${c.category}（${c.keyword}）`,
+                })),
+              ]}
+            />
+            <label className="flex flex-col text-sm">
+              <span className="text-muted-foreground">優先序</span>
+              <input
+                type="number"
+                className="rounded border border-input bg-background px-2 py-1"
+                value={priority}
+                onChange={(e) => setPriority(Number(e.target.value))}
+                min={0}
+                aria-label="優先序"
+              />
+            </label>
+          </div>
 
-        <Button type="submit" disabled={!canSubmit || createMutation.isPending}>
-          {createMutation.isPending ? '建立中…' : '建立規則'}
-        </Button>
+          <fieldset className="space-y-2 rounded border border-border p-2">
+            <legend className="px-1 text-xs text-muted-foreground">
+              測試規則
+            </legend>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                className="flex-1 rounded border border-input bg-background px-2 py-1 text-sm"
+                value={sampleText}
+                onChange={(e) => setSampleText(e.target.value)}
+                placeholder="輸入要測試的商家名稱"
+                aria-label="測試商家名稱"
+              />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={handleTest}
+                disabled={
+                  pattern.trim() === '' ||
+                  sampleText.trim() === '' ||
+                  testMutation.isPending
+                }
+              >
+                {testMutation.isPending ? '…' : '測試'}
+              </Button>
+            </div>
+            {testResult !== null && (
+              <p
+                className={`text-xs ${
+                  testResult.matches ? 'text-green-700' : 'text-muted-foreground'
+                }`}
+                role="status"
+              >
+                {testResult.matches ? '✓ 命中' : '✗ 未命中'}
+              </p>
+            )}
+          </fieldset>
+
+          {/* 持續掛載的 live region：min-h 預留高度避免 layout shift。 */}
+          <p
+            id="rule-error"
+            role="alert"
+            className="min-h-4 text-xs text-destructive"
+          >
+            {error ?? ''}
+          </p>
+
+          <Button type="submit" disabled={!canSubmit || createMutation.isPending}>
+            {createMutation.isPending ? '建立中…' : '建立規則'}
+          </Button>
         </form>
       </DialogContent>
     </Dialog>
@@ -295,6 +298,14 @@ function RuleRow({
   }
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
+  useEffect(() => {
+    return () => {
+      if (debounceRef.current !== null) {
+        clearTimeout(debounceRef.current)
+      }
+    }
+  }, [])
+
   function handlePriorityChange(v: string) {
     setPriorityDraft(v)
     if (debounceRef.current !== null) clearTimeout(debounceRef.current)
@@ -308,15 +319,13 @@ function RuleRow({
 
   return (
     <tr
-      className={
-        rule.enabled
-          ? ''
-          : 'opacity-60 [&_td]:bg-muted/30'
-      }
+      className={rule.enabled ? '' : 'opacity-60 [&_td]:bg-muted/30'}
       data-testid={`rule-row-${rule.id}`}
     >
       <td className="px-2 py-1 font-mono text-xs">{rule.pattern}</td>
-      <td className="px-2 py-1 text-xs">{rule.pattern_type}</td>
+      <td className="px-2 py-1 text-xs">
+        {PATTERN_TYPE_LABELS[rule.pattern_type]}
+      </td>
       <td className="px-2 py-1 text-xs">{rule.category_name}</td>
       <td className="px-2 py-1">
         <input
@@ -324,7 +333,7 @@ function RuleRow({
           className="w-16 rounded border border-input bg-background px-1 py-0.5 text-sm"
           value={priorityDraft}
           onChange={(e) => handlePriorityChange(e.target.value)}
-          aria-label={`priority of ${rule.pattern}`}
+          aria-label={`調整 ${rule.pattern} 優先序`}
           min={0}
           disabled={isPending}
         />
@@ -335,7 +344,7 @@ function RuleRow({
           checked={rule.enabled}
           disabled={isPending}
           onChange={(e) => onUpdate({ enabled: e.target.checked })}
-          aria-label={`toggle ${rule.pattern}`}
+          aria-label={`切換 ${rule.pattern} 啟用狀態`}
         />
       </td>
       <td className="px-2 py-1">
@@ -345,7 +354,7 @@ function RuleRow({
           size="sm"
           onClick={onDelete}
           disabled={isPending}
-          aria-label={`delete ${rule.pattern}`}
+          aria-label={`刪除規則 ${rule.pattern}`}
         >
           <Trash2 className="size-4 text-destructive" />
         </Button>
@@ -365,17 +374,15 @@ function SettingsRulesPage() {
 
   const rulesQuery = useQuery({
     queryKey: ['rules'],
-    queryFn: () =>
-      apiGet<ApiResponse<readonly ClassificationRuleItem[]>>('/api/rules'),
-  })
-
-  const categoriesQuery = useQuery({
-    queryKey: ['settings', 'categories'],
-    queryFn: () =>
-      apiGet<ApiResponse<readonly CategoryKeywordItem[]>>(
-        '/api/settings/categories',
+    queryFn: ({ signal }) =>
+      apiGet<ApiResponse<readonly ClassificationRuleItem[]>>(
+        '/api/rules',
+        undefined,
+        { signal },
       ),
   })
+
+  const categoriesQuery = useCategoriesQuery()
 
   const updateMutation = useMutation({
     mutationFn: ({
@@ -388,7 +395,7 @@ function SettingsRulesPage() {
       apiPut<ApiResponse<ClassificationRuleItem>>(`/api/rules/${id}`, body),
     onSuccess: () => {
       setMutationError(null)
-      queryClient.invalidateQueries({ queryKey: ['rules'] })
+      void queryClient.invalidateQueries({ queryKey: ['rules'] })
     },
     onError: (err: Error) => setMutationError(err.message),
   })
@@ -398,7 +405,7 @@ function SettingsRulesPage() {
       apiDelete<ApiResponse<{ deleted_id: number }>>(`/api/rules/${id}`),
     onSuccess: () => {
       setMutationError(null)
-      queryClient.invalidateQueries({ queryKey: ['rules'] })
+      void queryClient.invalidateQueries({ queryKey: ['rules'] })
     },
     onError: (err: Error) => setMutationError(err.message),
   })
@@ -409,8 +416,15 @@ function SettingsRulesPage() {
   }, [categoriesQuery.data])
 
   if (rulesQuery.isLoading) return <LoadingState />
-  if (rulesQuery.error)
-    return <ErrorState message={rulesQuery.error.message} />
+  if (rulesQuery.error) {
+    return (
+      <ErrorState
+        message={rulesQuery.error.message}
+        onRetry={() => void rulesQuery.refetch()}
+        isRetrying={rulesQuery.isRefetching}
+      />
+    )
+  }
 
   const rules = rulesQuery.data?.data ?? []
 
@@ -420,7 +434,7 @@ function SettingsRulesPage() {
         <div>
           <h1 className="text-2xl font-bold">分類規則</h1>
           <p className="text-sm text-muted-foreground">
-            自訂規則優先序高於內建 engine；priority 大者勝。
+            自訂規則優先序高於內建規則；優先序數值大者優先。
           </p>
         </div>
         <Button onClick={() => setDialogOpen(true)} size="sm">
@@ -445,10 +459,10 @@ function SettingsRulesPage() {
           <table className="w-full text-sm">
             <thead>
               <tr className="bg-muted/50 text-left">
-                <th className="px-2 py-2">Pattern</th>
+                <th className="px-2 py-2">比對條件</th>
                 <th className="px-2 py-2">類型</th>
                 <th className="px-2 py-2">類別</th>
-                <th className="px-2 py-2">Priority</th>
+                <th className="px-2 py-2">優先序</th>
                 <th className="px-2 py-2">啟用</th>
                 <th className="px-2 py-2 sr-only">操作</th>
               </tr>
@@ -476,7 +490,9 @@ function SettingsRulesPage() {
         <RuleDialog
           onClose={() => setDialogOpen(false)}
           categories={uniqueCategories}
-          onCreated={() => queryClient.invalidateQueries({ queryKey: ['rules'] })}
+          onCreated={() =>
+            void queryClient.invalidateQueries({ queryKey: ['rules'] })
+          }
         />
       )}
 

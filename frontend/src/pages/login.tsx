@@ -1,24 +1,37 @@
 /**
  * Login 頁面 -- 以 API Token 建立瀏覽器 session。
- * 登入成功後重導至原先欲存取的路徑，或預設至 `/overview`。
+ * 登入成功（或已持有有效 session）後重導至原先欲存取的路徑（含 query/hash），
+ * 或預設至 `/overview`。
  */
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { type FormEvent, useState } from 'react'
-import { useLocation, useNavigate } from 'react-router'
-import { apiPost } from '@/lib/api-client'
-import type { ApiResponse } from '@/lib/types'
+import { Navigate, useLocation, useNavigate } from 'react-router'
+import { apiGet, apiPost } from '@/lib/api-client'
+import { AUTH_SESSION_QUERY_KEY } from '@/lib/auth'
+import type { ApiResponse, SessionStatus } from '@/lib/types'
 import { Button } from '@/components/ui/button'
 
-/** React Router location state，記錄登入前的來源路徑以供重導。 */
+/** React Router location state，記錄登入前的來源路徑（含 search 與 hash）以供重導。 */
 type LocationState = {
   readonly from?: {
     readonly pathname?: string
+    readonly search?: string
+    readonly hash?: string
   }
+}
+
+/** 組合登入後重導目標，保留 query string 與 hash，並避開 `/login` 自我迴圈。 */
+function resolveRedirectTarget(state: LocationState | null): string {
+  const from = state?.from
+  if (!from?.pathname || from.pathname === '/login') {
+    return '/overview'
+  }
+  return `${from.pathname}${from.search ?? ''}${from.hash ?? ''}`
 }
 
 /**
  * 登入頁面元件。
- * 使用者輸入 API Token 後送出，成功則設定 session 並重導回來源頁。
+ * 若使用者已登入則直接重導回來源頁或 `/overview`；否則顯示 API Token 表單。
  */
 function LoginPage() {
   const navigate = useNavigate()
@@ -27,19 +40,44 @@ function LoginPage() {
   const [token, setToken] = useState('')
   const [errorMessage, setErrorMessage] = useState('')
 
+  const redirectTarget = resolveRedirectTarget(
+    location.state as LocationState | null,
+  )
+
+  const sessionQuery = useQuery({
+    queryKey: AUTH_SESSION_QUERY_KEY,
+    queryFn: async ({ signal }) => {
+      try {
+        const response = await apiGet<ApiResponse<SessionStatus>>(
+          '/api/auth/session',
+          undefined,
+          { signal },
+        )
+        return response?.data?.authenticated ?? false
+      } catch {
+        return false
+      }
+    },
+    retry: false,
+    staleTime: 30_000,
+  })
+
   const login = useMutation({
     mutationFn: (value: string) =>
       apiPost<ApiResponse<null>>('/api/auth/session', { token: value }),
     onSuccess: async () => {
-      queryClient.setQueryData(['auth', 'session'], true)
-      await queryClient.invalidateQueries({ queryKey: ['auth', 'session'] })
-      const state = location.state as LocationState | null
-      navigate(state?.from?.pathname ?? '/overview', { replace: true })
+      queryClient.setQueryData(AUTH_SESSION_QUERY_KEY, true)
+      await queryClient.invalidateQueries({ queryKey: AUTH_SESSION_QUERY_KEY })
+      navigate(redirectTarget, { replace: true })
     },
     onError: (error: Error) => {
       setErrorMessage(error.message)
     },
   })
+
+  if (sessionQuery.data === true) {
+    return <Navigate to={redirectTarget} replace />
+  }
 
   /**
    * 表單送出 handler；驗證 token 非空後呼叫登入 mutation。

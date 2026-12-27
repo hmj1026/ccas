@@ -12,7 +12,7 @@ function makeQuery<T>(overrides: Partial<SectionQuery<T>>): SectionQuery<T> {
 }
 
 describe('QuerySection', () => {
-  it('renders the loading state while query.isLoading is true', () => {
+  it('renders loading state while pending', () => {
     renderWithProviders(
       <QuerySection query={makeQuery<string>({ isLoading: true })}>
         {() => <div>內容</div>}
@@ -22,20 +22,18 @@ describe('QuerySection', () => {
     expect(screen.queryByText('內容')).not.toBeInTheDocument()
   })
 
-  it('renders the error message without a retry button when onRetry is omitted', () => {
-    renderWithProviders(
+  it('renders error without retry when omitted, triggers onRetry, and disables while fetching', async () => {
+    const onRetry = vi.fn()
+    const user = userEvent.setup()
+    const { rerender } = renderWithProviders(
       <QuerySection query={makeQuery<string>({ error: new Error('查詢失敗') })}>
         {() => <div>內容</div>}
       </QuerySection>,
     )
     expect(screen.getByText('查詢失敗')).toBeInTheDocument()
     expect(screen.queryByRole('button')).not.toBeInTheDocument()
-  })
 
-  it('renders a retry button wired to onRetry on error', async () => {
-    const onRetry = vi.fn()
-    const user = userEvent.setup()
-    renderWithProviders(
+    rerender(
       <QuerySection
         query={makeQuery<string>({ error: new Error('查詢失敗') })}
         onRetry={onRetry}
@@ -45,16 +43,14 @@ describe('QuerySection', () => {
     )
     await user.click(screen.getByRole('button', { name: '重試' }))
     expect(onRetry).toHaveBeenCalledTimes(1)
-  })
 
-  it('disables the retry button while query.isFetching is true', () => {
-    renderWithProviders(
+    rerender(
       <QuerySection
         query={makeQuery<string>({
           error: new Error('查詢失敗'),
           isFetching: true,
         })}
-        onRetry={vi.fn()}
+        onRetry={onRetry}
       >
         {() => <div>內容</div>}
       </QuerySection>,
@@ -62,8 +58,8 @@ describe('QuerySection', () => {
     expect(screen.getByRole('button', { name: '重試中...' })).toBeDisabled()
   })
 
-  it('renders children with the unwrapped data on success', () => {
-    renderWithProviders(
+  it('unwraps success data and falls back to an empty array when data is missing', () => {
+    const { rerender } = renderWithProviders(
       <QuerySection
         query={makeQuery<string>({
           data: { success: true, data: ['a', 'b'], message: '' },
@@ -73,10 +69,8 @@ describe('QuerySection', () => {
       </QuerySection>,
     )
     expect(screen.getByTestId('content')).toHaveTextContent('a|b')
-  })
 
-  it('falls back to an empty array when success data is missing', () => {
-    renderWithProviders(
+    rerender(
       <QuerySection query={makeQuery<string>({})}>
         {(data) => <div data-testid="content">len:{data.length}</div>}
       </QuerySection>,

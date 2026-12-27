@@ -1,15 +1,8 @@
 /**
  * Vitest for SettingsRulesPage (bills-management-and-insights §10.5)。
  *
- * 覆蓋：
- * - empty state
- * - 列表渲染（priority DESC + id ASC）
- * - toggle enabled 觸發 PUT
- * - 編輯 priority debounce 後送 PUT
- * - delete 流程（含 confirm）
- * - 開啟 dialog → test 規則 mutation
- * - regex nested quantifier 警示
- * - dialog 建立規則
+ * 覆蓋列表與空狀態、inline 更新（含 debounce 與離頁清理）、刪除確認、
+ * mutation 錯誤橫幅、regex 警示，以及對話框的測試與建立流程。
  */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { render, screen, waitFor, within } from '@testing-library/react'
@@ -112,69 +105,68 @@ describe('SettingsRulesPage', () => {
     vi.useRealTimers()
   })
 
-  it('shows empty state when no rules', async () => {
-    setupRoutes([])
-    renderPage()
-    await waitFor(() => {
-      expect(screen.getByText(/尚未建立規則/)).toBeInTheDocument()
-    })
-  })
+  function setupUser() {
+    return userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+  }
 
-  it('renders rules in priority order with type/category', async () => {
+  it('renders rules, the empty state, and a retryable load error', async () => {
     setupRoutes([RULE_A, RULE_B])
+    const list = renderPage()
+    expect(await screen.findByText('星巴克')).toBeInTheDocument()
+    for (const text of ['UBER', '餐飲', '交通', '關鍵字', '完全相符']) {
+      expect(screen.getByText(text)).toBeInTheDocument()
+    }
+    list.unmount()
+
+    setupRoutes([])
+    const empty = renderPage()
+    expect(await screen.findByText(/尚未建立規則/)).toBeInTheDocument()
+    empty.unmount()
+
+    mockedGet.mockRejectedValue(new Error('規則載入失敗'))
     renderPage()
-    await waitFor(() => {
-      expect(screen.getByText('星巴克')).toBeInTheDocument()
-    })
-    expect(screen.getByText('UBER')).toBeInTheDocument()
-    expect(screen.getByText('餐飲')).toBeInTheDocument()
-    expect(screen.getByText('交通')).toBeInTheDocument()
+    expect(await screen.findByText('規則載入失敗')).toBeInTheDocument()
+    setupRoutes([RULE_A])
+    await setupUser().click(screen.getByRole('button', { name: /重試/ }))
+    expect(await screen.findByText('星巴克')).toBeInTheDocument()
   })
 
-  it('toggling enabled sends PUT', async () => {
-    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+  it('sends PUT for the enabled toggle and a debounced priority edit', async () => {
+    const user = setupUser()
     setupRoutes([RULE_A])
-    mockedPut.mockResolvedValue({
-      success: true,
-      data: { ...RULE_A, enabled: false },
-      message: '',
-    })
+    mockedPut.mockResolvedValue({ success: true, data: RULE_A, message: '' })
     renderPage()
 
-    const toggle = await screen.findByLabelText('toggle 星巴克')
-    await user.click(toggle)
-
+    await user.click(await screen.findByLabelText('切換 星巴克 啟用狀態'))
     await waitFor(() => {
-      expect(mockedPut).toHaveBeenCalledWith('/api/rules/1', {
-        enabled: false,
-      })
+      expect(mockedPut).toHaveBeenCalledWith('/api/rules/1', { enabled: false })
     })
-  })
 
-  it('editing priority debounces a PUT', async () => {
-    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
-    setupRoutes([RULE_A])
-    mockedPut.mockResolvedValue({
-      success: true,
-      data: { ...RULE_A, priority: 35 },
-      message: '',
-    })
-    renderPage()
-
-    const input = await screen.findByLabelText('priority of 星巴克')
+    mockedPut.mockClear()
+    const input = screen.getByLabelText('調整 星巴克 優先序')
+    await waitFor(() => expect(input).toBeEnabled())
     await user.clear(input)
     await user.type(input, '35')
-    // 還沒過 debounce 不該送
     expect(mockedPut).not.toHaveBeenCalled()
     vi.advanceTimersByTime(500)
-
     await waitFor(() => {
       expect(mockedPut).toHaveBeenCalledWith('/api/rules/1', { priority: 35 })
     })
   })
 
-  it('deleting calls DELETE after confirming in the dialog', async () => {
-    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+  it('drops a pending priority edit when the page unmounts', async () => {
+    const user = setupUser()
+    setupRoutes([RULE_A])
+    const { unmount } = renderPage()
+
+    await user.type(await screen.findByLabelText('調整 星巴克 優先序'), '5')
+    unmount()
+    vi.advanceTimersByTime(1000)
+    expect(mockedPut).not.toHaveBeenCalled()
+  })
+
+  it('deletes only after confirmation', async () => {
+    const user = setupUser()
     setupRoutes([RULE_A])
     mockedDelete.mockResolvedValue({
       success: true,
@@ -183,168 +175,107 @@ describe('SettingsRulesPage', () => {
     })
     renderPage()
 
-    const delBtn = await screen.findByLabelText('delete 星巴克')
-    await user.click(delBtn)
-
-    // Confirmation dialog opens; no DELETE before confirming.
+    const deleteButton = await screen.findByLabelText('刪除規則 星巴克')
+    await user.click(deleteButton)
+    expect(await screen.findByRole('dialog')).toHaveTextContent(
+      '確定要刪除規則「星巴克」？',
+    )
+    await user.click(screen.getByRole('button', { name: '取消' }))
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    })
     expect(mockedDelete).not.toHaveBeenCalled()
-    const dialog = await screen.findByRole('dialog')
-    expect(dialog).toHaveTextContent('確定要刪除規則「星巴克」？')
 
-    await user.click(screen.getByRole('button', { name: '確認刪除' }))
-
+    await user.click(deleteButton)
+    await user.click(await screen.findByRole('button', { name: '確認刪除' }))
     await waitFor(() => {
       expect(mockedDelete).toHaveBeenCalledWith('/api/rules/1')
     })
   })
 
-  it('cancelling the delete dialog does not call DELETE', async () => {
-    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
-    setupRoutes([RULE_A])
-    renderPage()
-
-    const delBtn = await screen.findByLabelText('delete 星巴克')
-    await user.click(delBtn)
-    await screen.findByRole('dialog')
-    await user.click(screen.getByRole('button', { name: '取消' }))
-
-    await waitFor(() => {
-      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
-    })
-    expect(mockedDelete).not.toHaveBeenCalled()
-  })
-
-  it('shows error banner when toggle PUT fails', async () => {
-    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+  it('shows an error banner when an update or a delete fails', async () => {
+    const user = setupUser()
     setupRoutes([RULE_A])
     mockedPut.mockRejectedValue(new Error('更新規則失敗'))
-    renderPage()
-
-    const toggle = await screen.findByLabelText('toggle 星巴克')
-    await user.click(toggle)
-
-    const alert = await screen.findByRole('alert')
-    expect(alert).toHaveTextContent('更新規則失敗')
-  })
-
-  it('shows error banner when DELETE fails', async () => {
-    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
-    setupRoutes([RULE_A])
     mockedDelete.mockRejectedValue(new Error('刪除規則失敗'))
     renderPage()
 
-    const delBtn = await screen.findByLabelText('delete 星巴克')
-    await user.click(delBtn)
-    await screen.findByRole('dialog')
-    await user.click(screen.getByRole('button', { name: '確認刪除' }))
+    await user.click(await screen.findByLabelText('切換 星巴克 啟用狀態'))
+    expect(await screen.findByRole('alert')).toHaveTextContent('更新規則失敗')
 
-    const alert = await screen.findByRole('alert')
-    expect(alert).toHaveTextContent('刪除規則失敗')
+    await user.click(screen.getByLabelText('刪除規則 星巴克'))
+    await user.click(await screen.findByRole('button', { name: '確認刪除' }))
+    expect(await screen.findByText('刪除規則失敗')).toBeInTheDocument()
   })
 
-  it('shows nested-quantifier warning in regex dialog', async () => {
-    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+  it('warns on ReDoS-prone regex shapes only (SSOT with backend)', async () => {
+    const user = setupUser()
     setupRoutes([])
     renderPage()
 
     await user.click(await screen.findByRole('button', { name: '新增規則' }))
-    await pickOption(user, '類型', '正規表達式 (regex)')
-    await user.type(screen.getByLabelText('pattern'), '(a+)+')
-
-    expect(
-      screen.getByText(/nested quantifier/i),
-    ).toBeInTheDocument()
+    await pickOption(user, '類型', '正規表達式')
+    const input = screen.getByLabelText('比對條件')
+    // (a|b|ab)+ has no inner quantifier but still backtracks catastrophically.
+    for (const [pattern, risky] of [
+      ['(a+)+', true],
+      ['(a|b|ab)+', true],
+      ['^abc.*', false],
+    ] as const) {
+      await user.clear(input)
+      await user.type(input, pattern)
+      const warning = screen.queryByText(/nested quantifier/i)
+      if (risky) expect(warning, pattern).toBeInTheDocument()
+      else expect(warning, pattern).not.toBeInTheDocument()
+    }
   })
 
-  it('warns on ambiguous-alternation regex (SSOT with backend)', async () => {
-    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+  it('tests then creates a rule, keeping the dialog open on failure', async () => {
+    const user = setupUser()
     setupRoutes([])
+    mockedPost
+      .mockResolvedValueOnce({ success: true, data: { matches: true }, message: '' })
+      .mockResolvedValueOnce({ success: true, data: { matches: false }, message: '' })
+      .mockRejectedValueOnce(new Error('測試逾時'))
+      .mockRejectedValueOnce(new Error('規則重複'))
+      .mockResolvedValueOnce({ success: true, data: RULE_A, message: '' })
     renderPage()
 
     await user.click(await screen.findByRole('button', { name: '新增規則' }))
-    await pickOption(user, '類型', '正規表達式 (regex)')
-    // (a|b|ab)+ has no inner quantifier but still backtracks catastrophically;
-    // the broadened detectComplexRegex must flag it, matching backend rejection.
-    await user.type(screen.getByLabelText('pattern'), '(a|b|ab)+')
-
-    expect(
-      screen.getByText(/nested quantifier/i),
-    ).toBeInTheDocument()
-  })
-
-  it('test rule mutation calls /api/rules/test', async () => {
-    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
-    setupRoutes([])
-    mockedPost.mockImplementation((path: string) => {
-      if (path === '/api/rules/test') {
-        return Promise.resolve({
-          success: true,
-          data: { matches: true },
-          message: '',
-        })
-      }
-      return Promise.resolve({ success: true, data: null, message: '' })
-    })
-    renderPage()
-
-    await user.click(await screen.findByRole('button', { name: '新增規則' }))
-    await user.type(screen.getByLabelText('pattern'), '星巴克')
-    await user.type(screen.getByLabelText('sample_text'), '星巴克 #1234')
-    await user.click(screen.getByRole('button', { name: '測試' }))
-
-    await waitFor(() => {
-      expect(mockedPost).toHaveBeenCalledWith('/api/rules/test', {
-        pattern: '星巴克',
-        pattern_type: 'keyword',
-        sample_text: '星巴克 #1234',
-      })
-    })
+    await user.type(screen.getByLabelText('比對條件'), '蝦皮')
+    await user.type(screen.getByLabelText('測試商家名稱'), '蝦皮 #1234')
+    const testButton = screen.getByRole('button', { name: '測試' })
+    await user.click(testButton)
     expect(await screen.findByText('✓ 命中')).toBeInTheDocument()
-  })
-
-  it('creating a rule submits POST /api/rules and closes dialog', async () => {
-    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
-    setupRoutes([])
-    mockedPost.mockImplementation((path: string) => {
-      if (path === '/api/rules') {
-        return Promise.resolve({
-          success: true,
-          data: {
-            ...RULE_A,
-            id: 99,
-            pattern: '蝦皮',
-            category_id: 12,
-            category_name: '購物',
-            priority: 15,
-          },
-          message: '',
-        })
-      }
-      return Promise.resolve({ success: true, data: null, message: '' })
+    expect(mockedPost).toHaveBeenCalledWith('/api/rules/test', {
+      pattern: '蝦皮',
+      pattern_type: 'keyword',
+      sample_text: '蝦皮 #1234',
     })
-    renderPage()
+    await user.click(testButton)
+    expect(await screen.findByText('✗ 未命中')).toBeInTheDocument()
+    await user.click(testButton)
+    expect(await screen.findByText('測試逾時')).toBeInTheDocument()
 
-    await user.click(await screen.findByRole('button', { name: '新增規則' }))
-    await user.type(screen.getByLabelText('pattern'), '蝦皮')
     await pickOption(user, '類別', '購物（蝦皮）')
-    await user.clear(screen.getByLabelText('priority'))
-    await user.type(screen.getByLabelText('priority'), '15')
-    await user.click(screen.getByRole('button', { name: /建立規則/ }))
+    const priority = screen.getByLabelText('優先序')
+    await user.clear(priority)
+    await user.type(priority, '15')
+    const submit = screen.getByRole('button', { name: '建立規則' })
+    await user.click(submit)
+    expect(await screen.findByText('規則重複')).toBeInTheDocument()
+    expect(screen.getByLabelText('比對條件')).toHaveValue('蝦皮')
 
+    await user.click(submit)
     await waitFor(() => {
-      expect(mockedPost).toHaveBeenCalledWith('/api/rules', {
-        pattern: '蝦皮',
-        pattern_type: 'keyword',
-        category_id: 12,
-        priority: 15,
-        enabled: true,
-      })
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
     })
-    // dialog 收起後就拿不到「建立規則」按鈕（dialog 不再渲染）
-    await waitFor(() => {
-      expect(
-        screen.queryByRole('dialog'),
-      ).not.toBeInTheDocument()
+    expect(mockedPost).toHaveBeenLastCalledWith('/api/rules', {
+      pattern: '蝦皮',
+      pattern_type: 'keyword',
+      category_id: 12,
+      priority: 15,
+      enabled: true,
     })
   })
 })

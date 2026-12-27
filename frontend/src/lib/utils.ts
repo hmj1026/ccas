@@ -51,8 +51,27 @@ export function formatDate(iso: string): string {
     const date = new Date(Number(year), Number(month) - 1, 1)
     return Number.isNaN(date.getTime()) ? iso : MONTH_FORMATTER.format(date)
   }
+  // `YYYY-MM-DD`：以本地年月日建立 Date，避免 UTC 午夜解析在 UTC- 時區少一天。
+  const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso)
+  if (dateOnly) {
+    const [, year, month, day] = dateOnly
+    const date = new Date(Number(year), Number(month) - 1, Number(day))
+    return Number.isNaN(date.getTime()) ? iso : DAY_FORMATTER.format(date)
+  }
   const date = new Date(iso)
   return Number.isNaN(date.getTime()) ? iso : DAY_FORMATTER.format(date)
+}
+
+/**
+ * 解析 URL query 中的頁碼參數；非正整數（`NaN`、0、負數、小數、空值）一律回退為 `1`。
+ *
+ * @param raw - `searchParams.get('page')` 的原始字串
+ * @returns 合法的正整數頁碼（至少 1）
+ */
+export function parsePositivePage(raw: string | null): number {
+  if (!raw) return 1
+  const parsed = Number(raw)
+  return Number.isInteger(parsed) && parsed >= 1 ? parsed : 1
 }
 
 /** 銀行註明無需繳款、沒有繳費截止日的帳單，在到期日位置顯示的文字。 */

@@ -1,35 +1,21 @@
 /**
- * Vitest for InsightsPage (bills-management-and-insights §13.8)。
+ * InsightsPage 測試 -- 各區塊渲染、移除無效銀行篩選、指標切換、月對月比較、匯出與單區錯誤重試。
  */
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen, waitFor } from '@testing-library/react'
+import { screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { MemoryRouter } from 'react-router'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { renderWithProviders } from '@/test-utils'
 
 vi.mock('@/lib/api-client', () => ({
   apiGet: vi.fn(),
   apiFetchBlob: vi.fn(),
 }))
 
-import { apiGet, apiFetchBlob } from '@/lib/api-client'
+import { apiFetchBlob, apiGet } from '@/lib/api-client'
 import InsightsPage from '@/pages/insights'
 
 const mockedGet = vi.mocked(apiGet)
 const mockedBlob = vi.mocked(apiFetchBlob)
-
-function renderPage(url = '/insights') {
-  const client = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  })
-  return render(
-    <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={[url]}>
-        <InsightsPage />
-      </MemoryRouter>
-    </QueryClientProvider>,
-  )
-}
 
 function defaultMockResponses() {
   mockedGet.mockImplementation((path: string) => {
@@ -37,7 +23,10 @@ function defaultMockResponses() {
       return Promise.resolve({
         success: true,
         message: '',
-        data: [{ month: '2026-04', total: 5000 }, { month: '2026-05', total: 7500 }],
+        data: [
+          { month: '2026-04', total: 5000 },
+          { month: '2026-05', total: 7500 },
+        ],
       })
     }
     if (path === '/api/analytics/compare/banks') {
@@ -75,12 +64,9 @@ function defaultMockResponses() {
         success: true,
         message: '',
         data: [
-          {
-            category: '餐飲',
-            total: 1500,
-            previous_total: 1000,
-            change_percent: 50.0,
-          },
+          { category: '餐飲', total: 1500, previous_total: 1000, change_percent: 50.0 },
+          { category: '交通', total: 800, previous_total: 1000, change_percent: -20.0 },
+          { category: '其他', total: 500, previous_total: null, change_percent: null },
         ],
       })
     }
@@ -93,68 +79,72 @@ describe('InsightsPage', () => {
     vi.clearAllMocks()
   })
 
-  it('renders all insight sections with default state', async () => {
+  it('renders all sections without a broken bank filter and prompts when month is unset', async () => {
     defaultMockResponses()
-    renderPage()
+    renderWithProviders(<InsightsPage />, { initialEntries: ['/insights'] })
+
     expect(screen.getByRole('heading', { name: '消費分析' })).toBeInTheDocument()
     expect(screen.getByText('銀行對比')).toBeInTheDocument()
     expect(screen.getByText('年度對比')).toBeInTheDocument()
     expect(screen.getByText('商家排行')).toBeInTheDocument()
-    // Data renders progressively per section; wait for merchant row to appear.
+    expect(screen.getByText('類別 vs 上月')).toBeInTheDocument()
+    expect(screen.queryByLabelText('銀行篩選')).not.toBeInTheDocument()
     expect(await screen.findByText('STARBUCKS')).toBeInTheDocument()
-  })
-
-  it('switches year metric via select', async () => {
-    defaultMockResponses()
-    renderPage()
-    await waitFor(() => {
-      expect(screen.getByLabelText('年度對比指標')).toBeInTheDocument()
-    })
-    // SelectField (base-ui): open the listbox and pick the option.
-    await userEvent.click(screen.getByLabelText('年度對比指標'))
-    await userEvent.click(
-      await screen.findByRole('option', { name: '筆數' }),
-    )
-    await waitFor(() => {
-      expect(mockedGet).toHaveBeenCalledWith(
-        '/api/analytics/compare/years',
-        { metric: 'count' },
-      )
-    })
-  })
-
-  it('shows month-over-month compare section when month set', async () => {
-    defaultMockResponses()
-    renderPage('/insights?month=2026-05')
-    expect(screen.getByText('類別 vs 上月')).toBeInTheDocument()
-    // Categories data loads asynchronously; wait for the row to appear.
-    expect(await screen.findByText('餐飲')).toBeInTheDocument()
-    expect(screen.getByText('▲50.0%')).toBeInTheDocument()
-  })
-
-  it('prompts to pick a month in the compare section when none selected', async () => {
-    defaultMockResponses()
-    renderPage()
-    // Heading always renders now; previously the whole section was hidden.
-    expect(screen.getByText('類別 vs 上月')).toBeInTheDocument()
     expect(
-      await screen.findByText('請先於上方選擇月份以比較類別'),
+      screen.getByText('請先於上方選擇月份以比較類別'),
     ).toBeInTheDocument()
   })
 
-  it('opens export dialog and triggers blob download', async () => {
+  it('switches year metric and renders month-over-month category changes when month is set', async () => {
     defaultMockResponses()
-    const blob = new Blob(['hello'], { type: 'text/csv' })
-    mockedBlob.mockResolvedValueOnce(blob)
-
-    renderPage()
-    const exportBtn = await screen.findByRole('button', { name: /匯出/ })
-    await userEvent.click(exportBtn)
-    await waitFor(() => {
-      expect(screen.getByRole('dialog')).toBeInTheDocument()
+    const user = userEvent.setup()
+    renderWithProviders(<InsightsPage />, {
+      initialEntries: ['/insights?month=2026-05'],
     })
-    const submit = screen.getByRole('button', { name: /下載/ })
-    await userEvent.click(submit)
+
+    expect(await screen.findByText('餐飲')).toBeInTheDocument()
+    expect(screen.getByText('▲50.0%')).toBeInTheDocument()
+    expect(screen.getByText('▼20.0%')).toBeInTheDocument()
+    expect(screen.getByText('—')).toBeInTheDocument()
+
+    await user.click(screen.getByLabelText('年度對比指標'))
+    await user.click(await screen.findByRole('option', { name: '筆數' }))
+    await user.click(screen.getByLabelText('趨勢回溯月數'))
+    await user.click(await screen.findByRole('option', { name: '近 6 個月' }))
+    await user.click(screen.getByLabelText('商家排行期間'))
+    await user.click(await screen.findByRole('option', { name: '當年' }))
+    await user.click(screen.getByLabelText('商家排行筆數'))
+    await user.click(await screen.findByRole('option', { name: '前 20' }))
+    await waitFor(() => {
+      expect(mockedGet).toHaveBeenCalledWith('/api/analytics/compare/years', {
+        metric: 'count',
+      })
+      expect(mockedGet).toHaveBeenCalledWith('/api/analytics/trend', {
+        months: 6,
+      })
+      expect(mockedGet).toHaveBeenCalledWith('/api/analytics/top-merchants', {
+        limit: 20,
+        period: 'year',
+      })
+    })
+  })
+
+  it('opens ExportDialog, downloads blob, and closes on Escape', async () => {
+    defaultMockResponses()
+    mockedBlob.mockResolvedValueOnce(new Blob(['hello'], { type: 'text/csv' }))
+    const user = userEvent.setup()
+    renderWithProviders(<InsightsPage />, { initialEntries: ['/insights'] })
+
+    await user.click(await screen.findByRole('button', { name: /匯出/ }))
+    expect(await screen.findByRole('dialog')).toBeInTheDocument()
+
+    await user.keyboard('{Escape}')
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    })
+
+    await user.click(screen.getByRole('button', { name: /匯出/ }))
+    await user.click(await screen.findByRole('button', { name: /下載/ }))
     await waitFor(() => {
       expect(mockedBlob).toHaveBeenCalledWith(
         '/api/transactions/export',
@@ -163,22 +153,7 @@ describe('InsightsPage', () => {
     })
   })
 
-  it('closes export dialog on Escape', async () => {
-    defaultMockResponses()
-    renderPage()
-
-    await userEvent.click(await screen.findByRole('button', { name: /匯出/ }))
-    await waitFor(() => {
-      expect(screen.getByRole('dialog')).toBeInTheDocument()
-    })
-
-    await userEvent.keyboard('{Escape}')
-    await waitFor(() => {
-      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
-    })
-  })
-
-  it('isolates a failed section with a retry button; others render; retry recovers', async () => {
+  it('isolates a failed section with retry while other sections remain rendered', async () => {
     let banksCalls = 0
     mockedGet.mockImplementation((path: string) => {
       if (path === '/api/analytics/compare/banks') {
@@ -199,29 +174,19 @@ describe('InsightsPage', () => {
           data: [{ merchant: 'STARBUCKS', total: 5000, count: 12 }],
         })
       }
-      // 其餘區段成功（trend / years / 其他）
       return Promise.resolve({ success: true, message: '', data: [] })
     })
 
-    renderPage()
+    const user = userEvent.setup()
+    renderWithProviders(<InsightsPage />, { initialEntries: ['/insights'] })
 
-    // 其餘成功區段正常渲染，未被失敗區段牽連
     expect(await screen.findByText('STARBUCKS')).toBeInTheDocument()
-
-    // 失敗區段顯示錯誤訊息與重試按鈕（其餘成功區段不應出現重試）
     expect(await screen.findByText('銀行對比載入失敗')).toBeInTheDocument()
-    const retryBtn = screen.getByRole('button', { name: /重試/ })
-    expect(banksCalls).toBe(1)
 
-    // 點擊重試 → refetch → 成功後錯誤清除、重試按鈕消失
-    await userEvent.click(retryBtn)
+    await user.click(screen.getByRole('button', { name: /重試/ }))
     await waitFor(() => {
       expect(banksCalls).toBeGreaterThanOrEqual(2)
-    })
-    await waitFor(() => {
-      expect(
-        screen.queryByRole('button', { name: /重試/ }),
-      ).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: /重試/ })).not.toBeInTheDocument()
     })
   })
 })

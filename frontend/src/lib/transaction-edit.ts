@@ -69,6 +69,8 @@ export interface TransactionEditController {
   addTag(): void
   removeTag(tag: string): void
   resetOverride(): void
+  /** 掛載時呼叫；StrictMode 會在同一個 controller 上 dispose 後重新掛載。 */
+  activate(): void
   dispose(): void
 }
 
@@ -88,6 +90,10 @@ export function createTransactionEditController(
   const savedResetMs = deps.savedResetMs ?? SAVED_RESET_MS
 
   let detail: TransactionDetailItem | undefined
+  let disposed = false
+  let inFlightNote: string | null = null
+  let inFlightAlias: string | null = null
+
   let state: TransactionEditState = {
     noteDraft: null,
     aliasDraft: null,
@@ -103,8 +109,18 @@ export function createTransactionEditController(
   let savedResetTimer: TimerHandle | null = null
 
   function setState(patch: Partial<TransactionEditState>) {
+    if (disposed) return
     state = { ...state, ...patch }
     for (const listener of listeners) listener()
+  }
+
+  // 草稿的比較基準：送出中的值優先，否則改回原值時會誤判為「沒有變更」。
+  function savedNote() {
+    return inFlightNote ?? detail?.note ?? ''
+  }
+
+  function savedAlias() {
+    return inFlightAlias ?? detail?.merchant_alias
   }
 
   function clearNoteTimer() {
@@ -129,13 +145,29 @@ export function createTransactionEditController(
   }
 
   function autoSave(body: TransactionUpdateRequest) {
+    const sentNote = body.note
+    const sentAlias = body.merchant_alias
+    if (sentNote !== undefined) inFlightNote = sentNote
+    if (sentAlias !== undefined) inFlightAlias = sentAlias
+
     clearSavedResetTimer()
     setState({ saveStatus: 'saving', error: null })
     deps
       .patch(body)
       .then((resp) => {
+        detail = resp.data
         deps.setCache(resp)
-        setState({ saveStatus: 'saved' })
+        if (disposed) return
+        const nextPatch: Partial<TransactionEditState> = {
+          saveStatus: 'saved',
+          ...(sentNote !== undefined && state.noteDraft === sentNote
+            ? { noteDraft: null }
+            : {}),
+          ...(sentAlias !== undefined && state.aliasDraft === sentAlias
+            ? { aliasDraft: null }
+            : {}),
+        }
+        setState(nextPatch)
         savedResetTimer = scheduler.setTimeout(() => {
           savedResetTimer = null
           setState({ saveStatus: 'idle' })
@@ -144,6 +176,14 @@ export function createTransactionEditController(
       .catch((err: unknown) => {
         setState({ saveStatus: 'error', error: toError(err) })
       })
+      .finally(() => {
+        if (sentNote !== undefined && inFlightNote === sentNote) {
+          inFlightNote = null
+        }
+        if (sentAlias !== undefined && inFlightAlias === sentAlias) {
+          inFlightAlias = null
+        }
+      })
   }
 
   function commit(body: TransactionUpdateRequest) {
@@ -151,6 +191,7 @@ export function createTransactionEditController(
     deps
       .patch(body)
       .then((resp) => {
+        detail = resp.data
         deps.setCache(resp)
       })
       .catch((err: unknown) => {
@@ -178,7 +219,7 @@ export function createTransactionEditController(
     setNoteDraft(value) {
       clearNoteTimer()
       setState({ noteDraft: value })
-      if (value !== (detail?.note ?? '')) {
+      if (value !== savedNote()) {
         noteTimer = scheduler.setTimeout(() => {
           noteTimer = null
           autoSave({ note: value })
@@ -186,7 +227,10 @@ export function createTransactionEditController(
       }
     },
     flushNote() {
-      if (state.noteDraft !== null && state.noteDraft !== (detail?.note ?? '')) {
+      if (
+        state.noteDraft !== null &&
+        state.noteDraft !== savedNote()
+      ) {
         clearNoteTimer()
         autoSave({ note: state.noteDraft })
       }
@@ -194,7 +238,7 @@ export function createTransactionEditController(
     setAliasDraft(value) {
       clearAliasTimer()
       setState({ aliasDraft: value })
-      if (value !== detail?.merchant_alias) {
+      if (value !== savedAlias()) {
         aliasTimer = scheduler.setTimeout(() => {
           aliasTimer = null
           autoSave({ merchant_alias: value })
@@ -202,7 +246,10 @@ export function createTransactionEditController(
       }
     },
     flushAlias() {
-      if (state.aliasDraft !== null && state.aliasDraft !== detail?.merchant_alias) {
+      if (
+        state.aliasDraft !== null &&
+        state.aliasDraft !== savedAlias()
+      ) {
         clearAliasTimer()
         autoSave({ merchant_alias: state.aliasDraft })
       }
@@ -232,6 +279,7 @@ export function createTransactionEditController(
       deps
         .reset()
         .then((resp) => {
+          detail = resp.data
           deps.setCache(resp)
         })
         .catch((err: unknown) => {
@@ -241,10 +289,45 @@ export function createTransactionEditController(
           setState({ isResetting: false })
         })
     },
+    activate() {
+      disposed = false
+    },
     dispose() {
+      // 卸載前若尚有等待 debounce 的未送出草稿，best-effort 合併送出並更新快取，
+      // 之後標記 disposed 避免非同步回呼觸發 setState 或新計時器。
+      const pendingPatch: { note?: string; merchant_alias?: string } = {}
+      if (
+        noteTimer !== null &&
+        state.noteDraft !== null &&
+        state.noteDraft !== savedNote()
+      ) {
+        pendingPatch.note = state.noteDraft
+      }
+      if (
+        aliasTimer !== null &&
+        state.aliasDraft !== null &&
+        state.aliasDraft !== savedAlias()
+      ) {
+        pendingPatch.merchant_alias = state.aliasDraft
+      }
       clearNoteTimer()
       clearAliasTimer()
       clearSavedResetTimer()
+      disposed = true
+      listeners.clear()
+      if (
+        pendingPatch.note !== undefined ||
+        pendingPatch.merchant_alias !== undefined
+      ) {
+        void deps
+          .patch(pendingPatch)
+          .then((resp) => {
+            deps.setCache(resp)
+          })
+          .catch(() => {
+            // 卸載後背景 flush 失敗靜默略過，避免 unhandled rejection
+          })
+      }
     },
   }
 }

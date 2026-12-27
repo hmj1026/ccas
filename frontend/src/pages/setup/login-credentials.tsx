@@ -2,36 +2,30 @@
  * 銀行登入憑證設定頁（P3-7）。
  *
  * 管理網銀登入憑證（如 FUBON 的 NATIONAL_ID / ROC_BIRTHDAY），與 PDF 密碼
- * （/setup/secrets）分離。提供：
- * - 永久顯示 master.key 備份警告 banner（不可關閉）
- * - 來源 badge：db（綠）/ env（黃）/ none（灰），DB 優先於 env
- * - 設定 / 刪除單一憑證（dialog 確認）
- * - 一鍵將既有 env 憑證加密匯入 DB（adopt 既有部署）
+ * （/setup/secrets）分離。共用 `setup/shared.tsx` 的來源標記、備份橫幅、
+ * env 匯入與受控加密對話框。
  *
  * 憑證組合由後端註冊表（BANK_LOGIN_CREDENTIAL_KEYS）列舉；明文**不會**回傳。
  */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, Lock, Trash2 } from 'lucide-react'
+import { Lock, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { apiDelete, apiGet, apiPost, apiPut } from '@/lib/api-client'
 import type {
   ApiResponse,
   BankLoginCredentialStatus,
-  CredentialSource,
   LoginCredentialImportResult,
 } from '@/lib/types'
 import { Button } from '@/components/ui/button'
-import {
-  Dialog,
-  DialogClose,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-  DialogTrigger,
-} from '@/components/ui/dialog'
 import { ErrorState, LoadingState } from '@/components/shared/states'
+import {
+  ConfirmDeleteDialog,
+  EncryptedSecretDialog,
+  EnvImportBanner,
+  MasterKeyBackupBanner,
+  SetupStatusBanners,
+  SourceBadge,
+} from './shared'
 
 const QUERY_KEY = ['setup', 'login-credentials'] as const
 
@@ -42,9 +36,11 @@ function SetupLoginCredentialsPage() {
 
   const credentialsQuery = useQuery({
     queryKey: QUERY_KEY,
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       apiGet<ApiResponse<readonly BankLoginCredentialStatus[]>>(
         '/api/setup/login-credentials',
+        undefined,
+        { signal },
       ),
   })
 
@@ -71,7 +67,13 @@ function SetupLoginCredentialsPage() {
     return <LoadingState message="讀取登入憑證設定..." />
   }
   if (credentialsQuery.isError) {
-    return <ErrorState message={(credentialsQuery.error as Error).message} />
+    return (
+      <ErrorState
+        message={(credentialsQuery.error as Error).message}
+        onRetry={() => void credentialsQuery.refetch()}
+        isRetrying={credentialsQuery.isRefetching}
+      />
+    )
   }
   const items = credentialsQuery.data?.data ?? []
   const envOnlyCount = items.filter(
@@ -88,50 +90,15 @@ function SetupLoginCredentialsPage() {
         </p>
       </header>
 
-      <div
-        role="note"
-        className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-800 dark:text-amber-200"
-      >
-        <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-        <p>
-          備份提醒：憑證以 <code>master.key</code> 加密儲存。請定期完整備份{' '}
-          <code>${'{CCAS_DATA_LOCATION}'}</code> 目錄；遺失 master.key 將導致
-          所有 DB 憑證永久無法解密。
-        </p>
-      </div>
-
-      {mutationError ? (
-        <p
-          role="alert"
-          className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
-        >
-          {mutationError}
-        </p>
-      ) : null}
-      {importMessage ? (
-        <p
-          role="status"
-          className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-800 dark:text-emerald-200"
-        >
-          {importMessage}
-        </p>
-      ) : null}
-
-      {envOnlyCount > 0 ? (
-        <div className="flex flex-col gap-2 rounded-md border border-border bg-card p-3 sm:flex-row sm:items-center sm:justify-between">
-          <p className="text-sm">
-            偵測到 {envOnlyCount} 筆環境變數憑證尚未匯入 DB。是否一鍵加密匯入？
-          </p>
-          <Button
-            size="sm"
-            onClick={() => importMutation.mutate()}
-            disabled={importMutation.isPending}
-            aria-label="一鍵匯入 env 憑證"
-          >
-            {importMutation.isPending ? '匯入中...' : '一鍵匯入'}
-          </Button>
-        </div>
-      ) : null}
+      <MasterKeyBackupBanner subject="憑證" />
+      <SetupStatusBanners error={mutationError} notice={importMessage} />
+      <EnvImportBanner
+        count={envOnlyCount}
+        subject="憑證"
+        ariaLabel="一鍵匯入 env 憑證"
+        isPending={importMutation.isPending}
+        onImport={() => importMutation.mutate()}
+      />
 
       <ul className="space-y-2" aria-label="登入憑證列表">
         {items.map((item) => (
@@ -143,7 +110,6 @@ function SetupLoginCredentialsPage() {
               setImportMessage('')
               void queryClient.invalidateQueries({ queryKey: QUERY_KEY })
             }}
-            onError={setMutationError}
           />
         ))}
       </ul>
@@ -154,13 +120,13 @@ function SetupLoginCredentialsPage() {
 function CredentialRow({
   item,
   onChanged,
-  onError,
 }: {
   readonly item: BankLoginCredentialStatus
   readonly onChanged: () => void
-  readonly onError: (message: string) => void
 }) {
   const envVar = `${item.bank_code}_${item.credential_key}`
+  const label = `${item.bank_code} ${item.credential_key}`
+
   return (
     <li className="flex flex-col gap-3 rounded-lg border border-border bg-card p-4 sm:flex-row sm:items-center sm:justify-between">
       <div className="flex flex-wrap items-center gap-2">
@@ -174,214 +140,60 @@ function CredentialRow({
         ) : null}
       </div>
       <div className="flex gap-2">
-        <SetCredentialDialog
-          bankCode={item.bank_code}
-          credentialKey={item.credential_key}
+        <EncryptedSecretDialog
+          trigger={
+            <Button variant="outline" size="sm" aria-label={`設定 ${label}`}>
+              <Lock className="size-3.5" data-icon="inline-start" />
+              設定憑證
+            </Button>
+          }
+          title={`設定 ${item.bank_code} 的 ${item.credential_key}`}
+          description={
+            <>
+              憑證會立即用 <code>master.key</code> 加密後儲存於 DB。
+              既有條目將被覆寫。
+            </>
+          }
+          fieldLabel="新憑證值"
+          inputAriaLabel={`${label} 新憑證值`}
+          submitAriaLabel={`儲存 ${label}`}
+          onSubmitValue={(value) =>
+            apiPut<ApiResponse<unknown>>(
+              `/api/setup/login-credentials/${item.bank_code}/${item.credential_key}`,
+              { value },
+            )
+          }
           onSaved={onChanged}
-          onError={onError}
         />
         {item.has_db_value ? (
-          <DeleteCredentialDialog
-            bankCode={item.bank_code}
-            credentialKey={item.credential_key}
-            envVar={envVar}
-            hasEnvFallback={item.has_env_value}
+          <ConfirmDeleteDialog
+            trigger={
+              <Button
+                variant="destructive"
+                size="sm"
+                aria-label={`刪除 ${label} DB 憑證`}
+              >
+                <Trash2 className="size-3.5" data-icon="inline-start" />
+                刪除 DB 條目
+              </Button>
+            }
+            title={`刪除 ${label} 的 DB 憑證？`}
+            description={
+              item.has_env_value
+                ? `刪除後仍會 fallback 至環境變數 ${envVar}，web-fetch 登入不受影響。`
+                : `刪除後該憑證將無值可用，web-fetch 登入會失敗。請先設定 env（${envVar}）或重新設定憑證。`
+            }
+            confirmAriaLabel={`確認刪除 ${label}`}
+            onConfirm={() =>
+              apiDelete<ApiResponse<unknown>>(
+                `/api/setup/login-credentials/${item.bank_code}/${item.credential_key}`,
+              )
+            }
             onDeleted={onChanged}
-            onError={onError}
           />
         ) : null}
       </div>
     </li>
-  )
-}
-
-function SourceBadge({ source }: { readonly source: CredentialSource }) {
-  const styles: Record<CredentialSource, string> = {
-    db: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200',
-    env: 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200',
-    none: 'border-border bg-muted text-muted-foreground',
-  }
-  const label: Record<CredentialSource, string> = {
-    db: 'DB',
-    env: 'env',
-    none: '未設定',
-  }
-  return (
-    <span
-      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium ${styles[source]}`}
-      aria-label={`目前來源：${label[source]}`}
-      title="DB 優先於 env；DB 刪除後 env 仍生效則自動 fallback"
-    >
-      {label[source]}
-    </span>
-  )
-}
-
-function SetCredentialDialog({
-  bankCode,
-  credentialKey,
-  onSaved,
-  onError,
-}: {
-  readonly bankCode: string
-  readonly credentialKey: string
-  readonly onSaved: () => void
-  readonly onError: (message: string) => void
-}) {
-  const [value, setValue] = useState('')
-  const [open, setOpen] = useState(false)
-  const label = `${bankCode} ${credentialKey}`
-
-  const mutation = useMutation({
-    mutationFn: (v: string) =>
-      apiPut<ApiResponse<unknown>>(
-        `/api/setup/login-credentials/${bankCode}/${credentialKey}`,
-        { value: v },
-      ),
-    onSuccess: () => {
-      setValue('')
-      setOpen(false)
-      onSaved()
-    },
-    onError: (error: Error) => {
-      onError(error.message)
-    },
-  })
-
-  return (
-    <Dialog open={open} onOpenChange={setOpen}>
-      <DialogTrigger
-        render={
-          <Button variant="outline" size="sm" aria-label={`設定 ${label}`}>
-            <Lock className="size-3.5" data-icon="inline-start" />
-            設定憑證
-          </Button>
-        }
-      />
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>
-            設定 {bankCode} 的 {credentialKey}
-          </DialogTitle>
-          <DialogDescription>
-            憑證會立即用 <code>master.key</code> 加密後儲存於 DB。
-            既有條目將被覆寫。
-          </DialogDescription>
-        </DialogHeader>
-        <form
-          className="space-y-3 py-2"
-          onSubmit={(event) => {
-            event.preventDefault()
-            if (value) mutation.mutate(value)
-          }}
-        >
-          <label className="block space-y-1 text-sm">
-            <span>新憑證值</span>
-            <input
-              type="password"
-              value={value}
-              onChange={(event) => setValue(event.target.value)}
-              required
-              autoFocus
-              aria-label={`${label} 新憑證值`}
-              className="block w-full rounded-md border border-input bg-background px-3 py-1.5 text-sm shadow-sm focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"
-            />
-          </label>
-          <DialogFooter>
-            <DialogClose
-              render={
-                <Button variant="outline" size="sm" type="button">
-                  取消
-                </Button>
-              }
-            />
-            <Button
-              type="submit"
-              size="sm"
-              disabled={!value || mutation.isPending}
-              aria-label={`儲存 ${label}`}
-            >
-              {mutation.isPending ? '儲存中...' : '儲存'}
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-function DeleteCredentialDialog({
-  bankCode,
-  credentialKey,
-  envVar,
-  hasEnvFallback,
-  onDeleted,
-  onError,
-}: {
-  readonly bankCode: string
-  readonly credentialKey: string
-  readonly envVar: string
-  readonly hasEnvFallback: boolean
-  readonly onDeleted: () => void
-  readonly onError: (message: string) => void
-}) {
-  const label = `${bankCode} ${credentialKey}`
-  const mutation = useMutation({
-    mutationFn: () =>
-      apiDelete<ApiResponse<unknown>>(
-        `/api/setup/login-credentials/${bankCode}/${credentialKey}`,
-      ),
-    onSuccess: onDeleted,
-    onError: (error: Error) => onError(error.message),
-  })
-
-  return (
-    <Dialog>
-      <DialogTrigger
-        render={
-          <Button
-            variant="destructive"
-            size="sm"
-            aria-label={`刪除 ${label} DB 憑證`}
-          >
-            <Trash2 className="size-3.5" data-icon="inline-start" />
-            刪除 DB 條目
-          </Button>
-        }
-      />
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>刪除 {label} 的 DB 憑證？</DialogTitle>
-          <DialogDescription>
-            {hasEnvFallback
-              ? `刪除後仍會 fallback 至環境變數 ${envVar}，web-fetch 登入不受影響。`
-              : `刪除後該憑證將無值可用，web-fetch 登入會失敗。請先設定 env（${envVar}）或重新設定憑證。`}
-          </DialogDescription>
-        </DialogHeader>
-        <DialogFooter>
-          <DialogClose
-            render={
-              <Button variant="outline" size="sm">
-                取消
-              </Button>
-            }
-          />
-          <DialogClose
-            render={
-              <Button
-                variant="destructive"
-                size="sm"
-                onClick={() => mutation.mutate()}
-                disabled={mutation.isPending}
-                aria-label={`確認刪除 ${label}`}
-              >
-                {mutation.isPending ? '刪除中...' : '確認刪除'}
-              </Button>
-            }
-          />
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
   )
 }
 

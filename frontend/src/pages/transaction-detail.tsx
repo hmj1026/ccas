@@ -105,13 +105,22 @@ function TransactionDetailPage() {
     new Map(categories.map((c) => [c.category, c])).values(),
   )
 
+  function handleBack() {
+    const idx = (window.history.state as { idx?: number } | null)?.idx
+    if (typeof idx === 'number' && idx > 0) {
+      navigate(-1)
+    } else {
+      navigate('/transactions')
+    }
+  }
+
   return (
     <div className="space-y-6 max-w-3xl">
         <div className="flex items-center gap-2">
           <Button
             variant="ghost"
             size="sm"
-            onClick={() => navigate(-1)}
+            onClick={handleBack}
             aria-label="返回"
           >
             <ArrowLeft className="size-4" />

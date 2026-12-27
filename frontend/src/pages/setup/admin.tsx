@@ -1,17 +1,20 @@
 /**
  * Admin token rotate 頁（oauth-onboarding-ui §11）。
  *
- * 顯示目前 token 的 last4 + 建立時間 + version；按下「rotate」會：
- * 1. 開 confirm dialog（警告舊 token / cookie 立即失效）
- * 2. 呼叫 POST /api/setup/admin/token-rotate，dialog 切到「新 token」狀態
- * 3. 提供「複製到剪貼簿」與「登出 session」按鈕；登出後跳回 /login
+ * 顯示目前 token 的 last4 + 建立時間 + version；按下「產生新 token」會：
+ * 1. 開受控 confirm dialog（警告舊 token / cookie 立即失效）
+ * 2. 呼叫 POST /api/setup/admin/token-rotate，以 `setQueryData` 本地更新摘要
+ *    （不觸發 refetch，避免舊 session cookie 失效導致 401 卸載對話框），
+ *    並將 dialog 切到「新 token」狀態
+ * 3. 提供「複製到剪貼簿」與「登出 session」按鈕；登出透過共用 `useLogout`
+ *    清空 React Query 快取並跳回 `/login`
  *
- * 新 token 只會在 rotate response 出現一次；前端不持久化、不寫 localStorage。
+ * 新 token 只會在 rotate response 出現一次；前端不持久化，關閉對話框即清空 state。
  */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
-import { useNavigate } from 'react-router'
-import { apiDelete, apiGet, apiPost } from '@/lib/api-client'
+import { apiGet, apiPost } from '@/lib/api-client'
+import { useLogout } from '@/lib/auth'
 import type {
   AdminTokenInfo,
   AdminTokenRotateResult,
@@ -41,7 +44,7 @@ function formatCreatedAt(value: string | null): string {
 
 function SetupAdminPage() {
   const queryClient = useQueryClient()
-  const navigate = useNavigate()
+  const [dialogOpen, setDialogOpen] = useState(false)
   const [rotateError, setRotateError] = useState('')
   const [rotated, setRotated] = useState<AdminTokenRotateResult | null>(null)
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>(
@@ -50,8 +53,12 @@ function SetupAdminPage() {
 
   const tokenInfo = useQuery({
     queryKey: QUERY_KEY,
-    queryFn: () =>
-      apiGet<ApiResponse<AdminTokenInfo>>('/api/setup/admin/token-info'),
+    queryFn: ({ signal }) =>
+      apiGet<ApiResponse<AdminTokenInfo>>(
+        '/api/setup/admin/token-info',
+        undefined,
+        { signal },
+      ),
   })
 
   const rotateMutation = useMutation({
@@ -64,27 +71,41 @@ function SetupAdminPage() {
       setRotateError('')
       setRotated(resp.data)
       setCopyState('idle')
-      // 立即同步 token-info（last4 已變）。後續登出會清整個 query cache。
-      void queryClient.invalidateQueries({ queryKey: QUERY_KEY })
+      // 直接以 setQueryData 同步摘要；切勿 invalidateQueries，因為 rotate 後
+      // 舊 session cookie 立即失效，refetch 會回 401 並卸載一次性新 token 對話框。
+      queryClient.setQueryData<ApiResponse<AdminTokenInfo>>(QUERY_KEY, (prev) =>
+        prev
+          ? {
+              ...prev,
+              data: {
+                ...prev.data,
+                last4: resp.data.last4,
+                version: resp.data.version,
+                created_at: new Date().toISOString(),
+              },
+            }
+          : prev,
+      )
     },
     onError: (error: Error) => {
       setRotateError(error.message)
     },
   })
 
-  const logoutMutation = useMutation({
-    mutationFn: () => apiDelete<null>('/api/auth/session'),
-    onSuccess: () => {
-      queryClient.setQueryData(['auth', 'session'], false)
-      void queryClient.invalidateQueries({ queryKey: ['auth', 'session'] })
-      navigate('/login', { replace: true })
-    },
+  const logoutMutation = useLogout({
     onError: (error: Error) => {
-      // logout 失敗也不擋畫面：仍跳回 /login，讓 AuthGuard 攔截
       setRotateError(error.message)
-      navigate('/login', { replace: true })
     },
   })
+
+  function handleDialogOpenChange(nextOpen: boolean) {
+    setDialogOpen(nextOpen)
+    if (!nextOpen) {
+      setRotated(null)
+      setRotateError('')
+      setCopyState('idle')
+    }
+  }
 
   async function handleCopy() {
     if (!rotated) return
@@ -98,7 +119,13 @@ function SetupAdminPage() {
 
   if (tokenInfo.isLoading) return <LoadingState message="讀取 token 資訊..." />
   if (tokenInfo.isError) {
-    return <ErrorState message={(tokenInfo.error as Error).message} />
+    return (
+      <ErrorState
+        message={(tokenInfo.error as Error).message}
+        onRetry={() => void tokenInfo.refetch()}
+        isRetrying={tokenInfo.isRefetching}
+      />
+    )
   }
   const info = tokenInfo.data?.data
 
@@ -112,15 +139,6 @@ function SetupAdminPage() {
         </p>
       </header>
 
-      {rotateError ? (
-        <p
-          role="alert"
-          className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
-        >
-          {rotateError}
-        </p>
-      ) : null}
-
       <section
         aria-label="目前 token 資訊"
         className="space-y-3 rounded-lg border border-border bg-card p-4"
@@ -133,7 +151,7 @@ function SetupAdminPage() {
           <dt className="text-muted-foreground">版本</dt>
           <dd>v{info?.version ?? 1}</dd>
         </dl>
-        <Dialog>
+        <Dialog open={dialogOpen} onOpenChange={handleDialogOpenChange}>
           <DialogTrigger
             render={
               <Button variant="default" size="sm" aria-label="產生新 token">
@@ -146,13 +164,18 @@ function SetupAdminPage() {
               <RotatedTokenView
                 rotated={rotated}
                 copyState={copyState}
+                error={rotateError}
                 onCopy={handleCopy}
                 onLogout={() => logoutMutation.mutate()}
                 logoutPending={logoutMutation.isPending}
               />
             ) : (
               <RotateConfirmView
-                onConfirm={() => rotateMutation.mutate()}
+                error={rotateError}
+                onConfirm={() => {
+                  setRotateError('')
+                  rotateMutation.mutate()
+                }}
                 isPending={rotateMutation.isPending}
               />
             )}
@@ -164,9 +187,11 @@ function SetupAdminPage() {
 }
 
 function RotateConfirmView({
+  error,
   onConfirm,
   isPending,
 }: {
+  readonly error: string
   readonly onConfirm: () => void
   readonly isPending: boolean
 }) {
@@ -175,10 +200,18 @@ function RotateConfirmView({
       <DialogHeader>
         <DialogTitle>確定要產生新 token？</DialogTitle>
         <DialogDescription>
-          rotate 後**舊** Bearer token 與瀏覽器 session cookie 立即失效。
-          新 token 只會顯示一次，請事先準備保存位置。
+          rotate 後<strong>舊</strong> Bearer token 與瀏覽器 session cookie
+          立即失效。新 token 只會顯示一次，請事先準備保存位置。
         </DialogDescription>
       </DialogHeader>
+      {error ? (
+        <p
+          role="alert"
+          className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+        >
+          {error}
+        </p>
+      ) : null}
       <DialogFooter>
         <DialogClose
           render={
@@ -204,12 +237,14 @@ function RotateConfirmView({
 function RotatedTokenView({
   rotated,
   copyState,
+  error,
   onCopy,
   onLogout,
   logoutPending,
 }: {
   readonly rotated: AdminTokenRotateResult
   readonly copyState: 'idle' | 'copied' | 'failed'
+  readonly error: string
   readonly onCopy: () => void
   readonly onLogout: () => void
   readonly logoutPending: boolean
@@ -249,6 +284,14 @@ function RotatedTokenView({
             </span>
           ) : null}
         </div>
+        {error ? (
+          <p
+            role="alert"
+            className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+          >
+            {error}
+          </p>
+        ) : null}
       </div>
       <DialogFooter>
         <Button
