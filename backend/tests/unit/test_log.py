@@ -2,10 +2,9 @@
 
 import json
 import logging
+import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-
-import pytest
 
 from ccas.log import JsonFormatter, RedactingFilter, configure_logging
 
@@ -32,389 +31,243 @@ def _make_mock_settings(
     return s
 
 
-class TestJsonFormatter:
-    """JsonFormatter 輸出格式測試。"""
+def _make_record(
+    msg: str,
+    *,
+    name: str = "test",
+    level: int = logging.INFO,
+    args: object = None,
+    exc_info: object = None,
+) -> logging.LogRecord:
+    """建立測試用 LogRecord。"""
+    return logging.LogRecord(
+        name=name,
+        level=level,
+        pathname="",
+        lineno=0,
+        msg=msg,
+        args=args,  # type: ignore[arg-type]
+        exc_info=exc_info,  # type: ignore[arg-type]
+    )
 
-    def test_output_is_valid_json(self) -> None:
-        formatter = JsonFormatter()
-        record = logging.LogRecord(
-            name="test.module",
-            level=logging.INFO,
-            pathname="",
-            lineno=0,
-            msg="hello world",
-            args=None,
-            exc_info=None,
+
+def _file_handlers() -> list[RotatingFileHandler]:
+    return [
+        h for h in logging.getLogger().handlers if isinstance(h, RotatingFileHandler)
+    ]
+
+
+def test_json_formatter_emits_required_fields_args_and_exception() -> None:
+    """JsonFormatter 輸出合法 JSON，含必要欄位、展開 args 並附帶 exception。"""
+    formatter = JsonFormatter()
+
+    parsed = json.loads(
+        formatter.format(
+            _make_record("parse failed", name="ccas.parser.job", level=logging.WARNING)
         )
-        output = formatter.format(record)
-        parsed = json.loads(output)
-        assert isinstance(parsed, dict)
+    )
+    assert isinstance(parsed, dict)
+    assert "timestamp" in parsed
+    assert parsed["level"] == "WARNING"
+    assert parsed["logger"] == "ccas.parser.job"
+    assert parsed["message"] == "parse failed"
 
-    def test_required_fields_present(self) -> None:
-        formatter = JsonFormatter()
-        record = logging.LogRecord(
-            name="ccas.parser.job",
-            level=logging.WARNING,
-            pathname="",
-            lineno=0,
-            msg="parse failed",
-            args=None,
-            exc_info=None,
+    parsed = json.loads(
+        formatter.format(_make_record("processed %d items", args=(42,)))
+    )
+    assert parsed["message"] == "processed 42 items"
+
+    try:
+        raise ValueError("boom")
+    except ValueError:
+        exc_info = sys.exc_info()
+    parsed = json.loads(
+        formatter.format(
+            _make_record("error occurred", level=logging.ERROR, exc_info=exc_info)
         )
-        parsed = json.loads(formatter.format(record))
-        assert "timestamp" in parsed
-        assert parsed["level"] == "WARNING"
-        assert parsed["logger"] == "ccas.parser.job"
-        assert parsed["message"] == "parse failed"
-
-    def test_exception_included(self) -> None:
-        formatter = JsonFormatter()
-        try:
-            raise ValueError("boom")
-        except ValueError:
-            import sys
-
-            exc_info = sys.exc_info()
-
-        record = logging.LogRecord(
-            name="test",
-            level=logging.ERROR,
-            pathname="",
-            lineno=0,
-            msg="error occurred",
-            args=None,
-            exc_info=exc_info,
-        )
-        parsed = json.loads(formatter.format(record))
-        assert "exception" in parsed
-        assert "ValueError" in parsed["exception"]
-
-    def test_message_with_args(self) -> None:
-        formatter = JsonFormatter()
-        record = logging.LogRecord(
-            name="test",
-            level=logging.INFO,
-            pathname="",
-            lineno=0,
-            msg="processed %d items",
-            args=(42,),
-            exc_info=None,
-        )
-        parsed = json.loads(formatter.format(record))
-        assert parsed["message"] == "processed 42 items"
+    )
+    assert "exception" in parsed
+    assert "ValueError" in parsed["exception"]
 
 
-class TestRedactingFilter:
-    """RedactingFilter 機敏資訊遮罩測試。"""
+# (訊息, 必須被遮罩的機敏值, 必須保留的片段)
+_REDACTION_CASES: list[tuple[str, str, tuple[str, ...]]] = [
+    # Anthropic SDK 例外可能不帶 api_key= 前綴；保留前綴、遮罩後綴
+    (
+        "anthropic API error: invalid key sk-ant-api03-abc_DEF-123xyz",
+        "abc_DEF-123xyz",
+        ("sk-ant-api03-",),
+    ),
+    ("Authorization: Bearer ya29.abc123xyz", "ya29.abc123xyz", ()),
+    ("access_token=abc123secret", "abc123secret", ()),
+    ('refresh_token: "rt_secret_value"', "rt_secret_value", ()),
+    ("password=my_secret_pass", "my_secret_pass", ()),
+    (
+        "credentials_path=/home/user/.config/creds.json",
+        "/home/user/.config/creds.json",
+        (),
+    ),
+    ('national_id="A123456789"', "A123456789", ()),
+    ("nid=B987654321", "B987654321", ()),
+    ("roc_birthday=0881010", "0881010", ()),
+    ('card_last4="1234"', 'card_last4="1234"', ()),
+    ("chat_id=123456789", "123456789", ()),
+    ('telegram_chat_id: "-1001234567890"', "1001234567890", ()),
+    ('jwt="eyJhbGciOi.eyJzdWIiOi.SflKxwRJSM"', "SflKxwRJSM", ()),
+    # FUBON 在 Authorization 使用無 Bearer 前綴的原始 JWT
+    ("Authorization=eyJhbGciOi.eyJzdWIiOi.SflKxwRJSM", "SflKxwRJSM", ()),
+    (
+        "request headers: Cookie: ccas_session=1.1781102450.deadbeefcafe",
+        "deadbeefcafe",
+        ("ccas_session=",),
+    ),
+    (
+        "Set-Cookie: ccas_session=1.1781102450.deadbeefcafe;"
+        " HttpOnly; Path=/; SameSite=lax",
+        "deadbeefcafe",
+        ("HttpOnly", "SameSite=lax"),
+    ),
+    # 結構式 fallback：cookie 名稱被覆寫時 token 仍須遮罩
+    (
+        "Cookie: my_custom_session=3.1781102450." + "a1" * 32,
+        "3.1781102450." + "a1" * 32,
+        (),
+    ),
+    # 銀行後綴環境變數名稱：保留 key、遮罩值
+    (
+        "env dump: PDF_PASSWORD_CTBC=secret-pass-123",
+        "secret-pass-123",
+        ("PDF_PASSWORD_CTBC",),
+    ),
+    ("pdf_password_esun = TopSecret!9", "TopSecret!9", ()),
+]
 
-    @pytest.fixture()
-    def filt(self) -> RedactingFilter:
-        return RedactingFilter()
 
-    def _make_record(self, msg: str) -> logging.LogRecord:
-        return logging.LogRecord(
-            name="test",
-            level=logging.INFO,
-            pathname="",
-            lineno=0,
-            msg=msg,
-            args=None,
-            exc_info=None,
-        )
-
-    def test_redacts_anthropic_key_in_bare_message(self, filt: RedactingFilter) -> None:
-        """Anthropic SDK exceptions can echo keys without an ``api_key=``
-        prefix; the bare-prefix pattern must catch these defensively."""
-        record = self._make_record(
-            "anthropic API error: invalid key sk-ant-api03-abc_DEF-123xyz"
-        )
-        filt.filter(record)
-        assert "[REDACTED]" in record.msg
-        assert "abc_DEF-123xyz" not in record.msg
-        assert "sk-ant-api03-" in record.msg  # prefix kept, suffix redacted
-
-    def test_redacts_bearer_token(self, filt: RedactingFilter) -> None:
-        record = self._make_record("Authorization: Bearer ya29.abc123xyz")
-        filt.filter(record)
-        assert "[REDACTED]" in record.msg
-        assert "ya29.abc123xyz" not in record.msg
-
-    def test_redacts_access_token(self, filt: RedactingFilter) -> None:
-        record = self._make_record("access_token=abc123secret")
-        filt.filter(record)
-        assert "[REDACTED]" in record.msg
-        assert "abc123secret" not in record.msg
-
-    def test_redacts_refresh_token(self, filt: RedactingFilter) -> None:
-        record = self._make_record('refresh_token: "rt_secret_value"')
-        filt.filter(record)
-        assert "[REDACTED]" in record.msg
-        assert "rt_secret_value" not in record.msg
-
-    def test_redacts_password(self, filt: RedactingFilter) -> None:
-        record = self._make_record("password=my_secret_pass")
-        filt.filter(record)
-        assert "[REDACTED]" in record.msg
-        assert "my_secret_pass" not in record.msg
-
-    def test_redacts_credentials_path(self, filt: RedactingFilter) -> None:
-        record = self._make_record("credentials_path=/home/user/.config/creds.json")
-        filt.filter(record)
-        assert "[REDACTED]" in record.msg
-        assert "/home/user/.config/creds.json" not in record.msg
-
-    def test_normal_message_unchanged(self, filt: RedactingFilter) -> None:
-        record = self._make_record("Processed 5 bills successfully")
-        filt.filter(record)
-        assert record.msg == "Processed 5 bills successfully"
-
-    def test_redacts_in_tuple_args(self, filt: RedactingFilter) -> None:
-        record = self._make_record("token is %s")
-        record.args = ("bearer abc123",)
-        filt.filter(record)
-        assert record.args[0] == "bearer [REDACTED]"
-
-    def test_redacts_in_dict_args(self, filt: RedactingFilter) -> None:
-        record = self._make_record("%(key)s")
-        record.args = {"key": "password=secret123"}
-        filt.filter(record)
-        assert "[REDACTED]" in record.args["key"]
-
-    def test_filter_always_returns_true(self, filt: RedactingFilter) -> None:
-        record = self._make_record("anything")
+def test_redacting_filter_masks_secret_and_pii_patterns() -> None:
+    """每種機敏/PII 樣式皆被遮罩，且指定的除錯片段保留。"""
+    filt = RedactingFilter()
+    for msg, secret, kept in _REDACTION_CASES:
+        record = _make_record(msg)
         assert filt.filter(record) is True
+        assert "[REDACTED]" in record.msg, msg
+        assert secret not in record.msg, msg
+        for fragment in kept:
+            assert fragment in record.msg, (msg, fragment)
 
-    def test_redacts_national_id(self, filt: RedactingFilter) -> None:
-        record = self._make_record('national_id="A123456789"')
-        filt.filter(record)
-        assert "[REDACTED]" in record.msg
-        assert "A123456789" not in record.msg
-
-    def test_redacts_nid_short_form(self, filt: RedactingFilter) -> None:
-        record = self._make_record("nid=B987654321")
-        filt.filter(record)
-        assert "[REDACTED]" in record.msg
-        assert "B987654321" not in record.msg
-
-    def test_redacts_roc_birthday(self, filt: RedactingFilter) -> None:
-        record = self._make_record("roc_birthday=0881010")
-        filt.filter(record)
-        assert "[REDACTED]" in record.msg
-        assert "0881010" not in record.msg
-
-    def test_redacts_card_last4(self, filt: RedactingFilter) -> None:
-        record = self._make_record('card_last4="1234"')
-        filt.filter(record)
-        assert "[REDACTED]" in record.msg
-        # Only the value after the key is redacted
-        assert 'card_last4="1234"' not in record.msg
-
-    def test_redacts_chat_id(self, filt: RedactingFilter) -> None:
-        record = self._make_record("chat_id=123456789")
-        filt.filter(record)
-        assert "[REDACTED]" in record.msg
-        assert "123456789" not in record.msg
-
-    def test_redacts_telegram_chat_id(self, filt: RedactingFilter) -> None:
-        record = self._make_record('telegram_chat_id: "-1001234567890"')
-        filt.filter(record)
-        assert "[REDACTED]" in record.msg
-        assert "1001234567890" not in record.msg
-
-    def test_redacts_jwt_field(self, filt: RedactingFilter) -> None:
-        record = self._make_record('jwt="eyJhbGciOi.eyJzdWIiOi.SflKxwRJSM"')
-        filt.filter(record)
-        assert "[REDACTED]" in record.msg
-        assert "SflKxwRJSM" not in record.msg
-
-    def test_redacts_authorization_raw_jwt(self, filt: RedactingFilter) -> None:
-        """FUBON uses a raw JWT in Authorization (no Bearer prefix)."""
-        record = self._make_record("Authorization=eyJhbGciOi.eyJzdWIiOi.SflKxwRJSM")
-        filt.filter(record)
-        assert "[REDACTED]" in record.msg
-        assert "SflKxwRJSM" not in record.msg
-
-    def test_redacts_session_cookie_in_cookie_header(
-        self, filt: RedactingFilter
-    ) -> None:
-        record = self._make_record(
-            "request headers: Cookie: ccas_session=1.1781102450.deadbeefcafe"
-        )
-        filt.filter(record)
-        assert "[REDACTED]" in record.msg
-        assert "deadbeefcafe" not in record.msg
-        assert "ccas_session=" in record.msg  # cookie name kept, value redacted
-
-    def test_redacts_session_cookie_in_set_cookie_header(
-        self, filt: RedactingFilter
-    ) -> None:
-        record = self._make_record(
-            "Set-Cookie: ccas_session=1.1781102450.deadbeefcafe;"
-            " HttpOnly; Path=/; SameSite=lax"
-        )
-        filt.filter(record)
-        assert "[REDACTED]" in record.msg
-        assert "deadbeefcafe" not in record.msg
-        # Attributes after ";" stay readable for debugging.
-        assert "HttpOnly" in record.msg
-        assert "SameSite=lax" in record.msg
-
-    def test_redacts_session_token_with_custom_cookie_name(
-        self, filt: RedactingFilter
-    ) -> None:
-        """結構式 fallback：cookie 名稱被覆寫時，token 值仍須被遮罩。"""
-        token = "3.1781102450." + "a1" * 32
-        record = self._make_record(f"Cookie: my_custom_session={token}")
-        filt.filter(record)
-        assert "[REDACTED]" in record.msg
-        assert token not in record.msg
-
-    def test_redacts_pdf_password_env_assignment(self, filt: RedactingFilter) -> None:
-        """Bank-suffixed env names (PDF_PASSWORD_CTBC=...) lack ":"/"="
-        right after "password", so the generic rule misses them."""
-        record = self._make_record("env dump: PDF_PASSWORD_CTBC=secret-pass-123")
-        filt.filter(record)
-        assert "[REDACTED]" in record.msg
-        assert "secret-pass-123" not in record.msg
-        assert "PDF_PASSWORD_CTBC" in record.msg  # key kept, value redacted
-
-    def test_redacts_pdf_password_with_spaces_and_case(
-        self, filt: RedactingFilter
-    ) -> None:
-        record = self._make_record("pdf_password_esun = TopSecret!9")
-        filt.filter(record)
-        assert "[REDACTED]" in record.msg
-        assert "TopSecret!9" not in record.msg
-
-    def test_pii_field_in_dict_args(self, filt: RedactingFilter) -> None:
-        record = self._make_record("%(key)s")
-        record.args = {"key": "national_id=A123456789"}
-        filt.filter(record)
-        assert isinstance(record.args, dict)
-        assert "[REDACTED]" in record.args["key"]
-        assert "A123456789" not in record.args["key"]
+    normal = _make_record("Processed 5 bills successfully")
+    assert filt.filter(normal) is True
+    assert normal.msg == "Processed 5 bills successfully"
 
 
-class TestConfigureLogging:
-    """configure_logging 整合測試。"""
+def test_redacting_filter_masks_tuple_and_dict_args() -> None:
+    """tuple 與 dict 形式的 args 皆被遮罩。"""
+    filt = RedactingFilter()
 
-    def test_sets_log_level(self) -> None:
-        configure_logging(_make_mock_settings(level="DEBUG"))  # type: ignore[arg-type]
-        root = logging.getLogger()
-        assert root.level == logging.DEBUG
+    rec_tuple = _make_record("token is %s", args=("bearer abc123",))
+    filt.filter(rec_tuple)
+    assert isinstance(rec_tuple.args, tuple)
+    assert rec_tuple.args[0] == "bearer [REDACTED]"
 
-    def test_json_format_uses_json_formatter(self) -> None:
-        configure_logging(_make_mock_settings())  # type: ignore[arg-type]
-        root = logging.getLogger()
-        assert len(root.handlers) == 1
-        assert isinstance(root.handlers[0].formatter, JsonFormatter)
-
-    def test_text_format_uses_standard_formatter(self) -> None:
-        configure_logging(_make_mock_settings(fmt="text"))  # type: ignore[arg-type]
-        root = logging.getLogger()
-        assert len(root.handlers) == 1
-        assert not isinstance(root.handlers[0].formatter, JsonFormatter)
-
-    def test_redacting_filter_attached(self) -> None:
-        configure_logging(_make_mock_settings())  # type: ignore[arg-type]
-        root = logging.getLogger()
-        handler = root.handlers[0]
-        filter_types = [type(f) for f in handler.filters]
-        assert RedactingFilter in filter_types
-
-    def test_idempotent_no_duplicate_handlers(self) -> None:
-        s = _make_mock_settings()
-        configure_logging(s)  # type: ignore[arg-type]
-        configure_logging(s)  # type: ignore[arg-type]
-        root = logging.getLogger()
-        assert len(root.handlers) == 1
+    for value, secret in [
+        ("password=secret123", "secret123"),
+        ("national_id=A123456789", "A123456789"),
+    ]:
+        rec_dict = _make_record("%(key)s")
+        rec_dict.args = {"key": value}
+        filt.filter(rec_dict)
+        assert isinstance(rec_dict.args, dict)
+        assert "[REDACTED]" in rec_dict.args["key"], value
+        assert secret not in rec_dict.args["key"], value
 
 
-class TestFileHandler:
-    """RotatingFileHandler 相關測試。"""
+def test_redacts_telegram_bot_url_in_msg_exception_args_and_tracebacks() -> None:
+    """P0-1: Telegram bot token in URLs must be redacted across msg,
+    Exception args (without breaking numeric args), and formatted tracebacks."""
+    filt = RedactingFilter()
+    secret = "123456789:AAH_secret-Token_99"
+    url = f"https://api.telegram.org/bot{secret}/sendMessage"
 
-    def test_no_file_handler_when_log_dir_empty(self) -> None:
-        """5.1: log_dir 為空時不建立 file handler。"""
-        configure_logging(_make_mock_settings(log_dir=""))  # type: ignore[arg-type]
-        root = logging.getLogger()
-        assert len(root.handlers) == 1
-        assert isinstance(root.handlers[0], logging.StreamHandler)
-        assert not isinstance(root.handlers[0], RotatingFileHandler)
+    # 1. Message + Exception tuple/dict args + numeric args preserved
+    exc = RuntimeError(f"POST {url} failed")
+    rec_tuple = _make_record("err %d: %s", args=(500, exc))
+    filt.filter(rec_tuple)
+    formatted = rec_tuple.getMessage()
+    assert "err 500:" in formatted
+    assert secret not in formatted
+    assert "/bot[REDACTED]/sendMessage" in formatted
 
-    def test_file_handler_created_when_log_dir_set(self, tmp_path: Path) -> None:
-        """5.2: log_dir 非空時建立 RotatingFileHandler 並正確設定參數。"""
-        configure_logging(
-            _make_mock_settings(
-                log_dir=str(tmp_path),
-                log_file_max_bytes=5_000_000,
-                log_file_backup_count=3,
-            )  # type: ignore[arg-type]
-        )
-        root = logging.getLogger()
-        file_handlers = [h for h in root.handlers if isinstance(h, RotatingFileHandler)]
-        assert len(file_handlers) == 1
-        fh = file_handlers[0]
-        assert fh.maxBytes == 5_000_000
-        assert fh.backupCount == 3
+    rec_dict = _make_record("err: %(e)s")
+    rec_dict.args = {"e": exc}
+    filt.filter(rec_dict)
+    assert secret not in rec_dict.getMessage()
+    assert "/bot[REDACTED]/sendMessage" in rec_dict.getMessage()
 
-    def test_file_handler_has_redacting_filter(self, tmp_path: Path) -> None:
-        """5.3: file handler 掛載 RedactingFilter。"""
-        configure_logging(
-            _make_mock_settings(log_dir=str(tmp_path))  # type: ignore[arg-type]
-        )
-        root = logging.getLogger()
-        file_handlers = [h for h in root.handlers if isinstance(h, RotatingFileHandler)]
-        assert len(file_handlers) == 1
-        filter_types = [type(f) for f in file_handlers[0].filters]
-        assert RedactingFilter in filter_types
+    # 2. JsonFormatter + text formatter tracebacks
+    try:
+        raise RuntimeError(f"Client error for url '{url}'")
+    except RuntimeError:
+        exc_info = sys.exc_info()
 
-    def test_log_dir_created_if_not_exists(self, tmp_path: Path) -> None:
-        """5.4: 日誌目錄不存在時自動建立。"""
-        new_dir = tmp_path / "nested" / "logs"
-        assert not new_dir.exists()
-        configure_logging(
-            _make_mock_settings(log_dir=str(new_dir))  # type: ignore[arg-type]
-        )
-        assert new_dir.exists()
+    rec_exc = _make_record("failed", level=logging.ERROR, exc_info=exc_info)
+    json_out = json.loads(JsonFormatter().format(rec_exc))
+    assert secret not in json_out["exception"]
+    assert "/bot[REDACTED]/sendMessage" in json_out["exception"]
 
-    def test_log_file_prefix_affects_filename(self, tmp_path: Path) -> None:
-        """5.5: log_file_prefix 參數影響檔名。"""
-        configure_logging(
-            _make_mock_settings(
-                log_dir=str(tmp_path),
-                log_file_prefix="ccas-worker",
-            )  # type: ignore[arg-type]
-        )
-        root = logging.getLogger()
-        file_handlers = [h for h in root.handlers if isinstance(h, RotatingFileHandler)]
-        assert len(file_handlers) == 1
-        assert file_handlers[0].baseFilename.endswith("ccas-worker.log")
+    configure_logging(_make_mock_settings(fmt="text"))  # type: ignore[arg-type]
+    text_formatter = logging.getLogger().handlers[0].formatter
+    assert text_formatter is not None
+    text_out = text_formatter.format(rec_exc)
+    assert secret not in text_out
+    assert "/bot[REDACTED]/sendMessage" in text_out
 
-    def test_file_handler_idempotent_when_log_dir_set(self, tmp_path: Path) -> None:
-        """連續呼叫兩次 configure_logging 時只保留一個 RotatingFileHandler。"""
-        s = _make_mock_settings(log_dir=str(tmp_path))
-        configure_logging(s)  # type: ignore[arg-type]
-        configure_logging(s)  # type: ignore[arg-type]
-        root = logging.getLogger()
-        file_handlers = [h for h in root.handlers if isinstance(h, RotatingFileHandler)]
-        assert len(file_handlers) == 1
 
-    def test_file_handler_uses_json_formatter(self, tmp_path: Path) -> None:
-        """file handler 繼承與 StreamHandler 相同的 formatter 類型。"""
-        configure_logging(
-            _make_mock_settings(log_dir=str(tmp_path), fmt="json")  # type: ignore[arg-type]
-        )
-        root = logging.getLogger()
-        file_handlers = [h for h in root.handlers if isinstance(h, RotatingFileHandler)]
-        assert len(file_handlers) == 1
-        assert isinstance(file_handlers[0].formatter, JsonFormatter)
+def test_configure_logging_stream_handler_level_formatter_and_idempotence() -> None:
+    """未設 log_dir 時僅一個 StreamHandler；level/formatter/filter 正確且冪等。"""
+    configure_logging(_make_mock_settings(level="DEBUG"))  # type: ignore[arg-type]
+    root = logging.getLogger()
+    assert root.level == logging.DEBUG
 
-    def test_file_handler_uses_text_formatter(self, tmp_path: Path) -> None:
-        """log_format=text 時 file handler 使用標準 Formatter。"""
-        configure_logging(
-            _make_mock_settings(log_dir=str(tmp_path), fmt="text")  # type: ignore[arg-type]
-        )
-        root = logging.getLogger()
-        file_handlers = [h for h in root.handlers if isinstance(h, RotatingFileHandler)]
-        assert len(file_handlers) == 1
-        assert not isinstance(file_handlers[0].formatter, JsonFormatter)
+    s = _make_mock_settings()
+    configure_logging(s)  # type: ignore[arg-type]
+    configure_logging(s)  # type: ignore[arg-type]
+    assert len(root.handlers) == 1
+    handler = root.handlers[0]
+    assert isinstance(handler, logging.StreamHandler)
+    assert not isinstance(handler, RotatingFileHandler)
+    assert isinstance(handler.formatter, JsonFormatter)
+    assert RedactingFilter in [type(f) for f in handler.filters]
+
+    configure_logging(_make_mock_settings(fmt="text"))  # type: ignore[arg-type]
+    assert len(root.handlers) == 1
+    assert not isinstance(root.handlers[0].formatter, JsonFormatter)
+
+
+def test_file_handler_configuration(tmp_path: Path) -> None:
+    """設定 log_dir 時建立 RotatingFileHandler 並驗證參數、目錄、filter 與冪等。"""
+    new_dir = tmp_path / "nested" / "logs"
+    assert not new_dir.exists()
+    s = _make_mock_settings(
+        log_dir=str(new_dir),
+        log_file_max_bytes=5_000_000,
+        log_file_backup_count=3,
+        log_file_prefix="ccas-worker",
+    )
+    configure_logging(s)  # type: ignore[arg-type]
+    configure_logging(s)  # type: ignore[arg-type]
+
+    assert new_dir.exists()
+    file_handlers = _file_handlers()
+    assert len(file_handlers) == 1
+    fh = file_handlers[0]
+    assert fh.maxBytes == 5_000_000
+    assert fh.backupCount == 3
+    assert fh.baseFilename.endswith("ccas-worker.log")
+    assert RedactingFilter in [type(f) for f in fh.filters]
+    assert isinstance(fh.formatter, JsonFormatter)
+
+    configure_logging(
+        _make_mock_settings(log_dir=str(tmp_path), fmt="text")  # type: ignore[arg-type]
+    )
+    file_handlers = _file_handlers()
+    assert len(file_handlers) == 1
+    assert not isinstance(file_handlers[0].formatter, JsonFormatter)

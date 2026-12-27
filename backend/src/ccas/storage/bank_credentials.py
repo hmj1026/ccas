@@ -24,6 +24,7 @@ return plaintext (ADR-0001): status listings carry source flags only.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
@@ -182,15 +183,6 @@ async def _pdf_password_db_codes(session: AsyncSession) -> set[str]:
     return {c for (c,) in (await session.execute(select(BankSecret.bank_code))).all()}
 
 
-async def _pdf_password_extra_codes(session: AsyncSession) -> set[str]:
-    return {
-        c
-        for (c,) in (
-            await session.execute(select(BankSecretCandidate.bank_code).distinct())
-        ).all()
-    }
-
-
 def _append_unique(candidates: list[str], value: str | None) -> None:
     if value and value not in candidates:
         candidates.append(value)
@@ -217,6 +209,41 @@ async def resolve_pdf_password(
     return settings.get_pdf_password(code)
 
 
+def _assemble_pdf_passwords(
+    settings: Settings,
+    code: str,
+    primary_row: BankSecret | None,
+    extra_rows: Sequence[BankSecretCandidate],
+) -> tuple[str, ...]:
+    """Decrypt and deduplicate DB primary, DB extra, and env PDF passwords."""
+    candidates: list[str] = []
+    if primary_row is not None:
+        _append_unique(
+            candidates,
+            _decrypt(
+                settings,
+                primary_row.encrypted_password,
+                error=DecryptError,
+                message=f"PDF 密碼解密失敗（{code}）",
+                bank_code=code,
+            ),
+        )
+    for extra in extra_rows:
+        _append_unique(
+            candidates,
+            _decrypt(
+                settings,
+                extra.encrypted_password,
+                error=DecryptError,
+                message=f"PDF 密碼解密失敗（{code}）",
+                bank_code=code,
+            ),
+        )
+    for value in settings.get_pdf_passwords(code):
+        _append_unique(candidates, value)
+    return tuple(candidates)
+
+
 async def resolve_pdf_passwords(
     session: AsyncSession, settings: Settings, bank_code: str
 ) -> tuple[str, ...]:
@@ -229,21 +256,7 @@ async def resolve_pdf_passwords(
         DecryptError: 任一 DB row 存在但 master.key 無法解密。
     """
     code = bank_code.strip().upper()
-    candidates: list[str] = []
-
     primary_row = await session.get(BankSecret, code)
-    if primary_row is not None:
-        _append_unique(
-            candidates,
-            _decrypt(
-                settings,
-                primary_row.encrypted_password,
-                error=DecryptError,
-                message=f"PDF 密碼解密失敗（{code}）",
-                bank_code=code,
-            ),
-        )
-
     extra_rows = (
         await session.scalars(
             select(BankSecretCandidate)
@@ -251,21 +264,7 @@ async def resolve_pdf_passwords(
             .order_by(BankSecretCandidate.id.asc())
         )
     ).all()
-    for extra in extra_rows:
-        _append_unique(
-            candidates,
-            _decrypt(
-                settings,
-                extra.encrypted_password,
-                error=DecryptError,
-                message=f"PDF 密碼解密失敗（{code}）",
-                bank_code=code,
-            ),
-        )
-
-    for value in settings.get_pdf_passwords(code):
-        _append_unique(candidates, value)
-    return tuple(candidates)
+    return _assemble_pdf_passwords(settings, code, primary_row, extra_rows)
 
 
 async def resolve_all_pdf_passwords(
@@ -273,14 +272,32 @@ async def resolve_all_pdf_passwords(
 ) -> list[tuple[str, tuple[str, ...]]]:
     """取得所有有儲存密碼（DB 主密碼、DB 備用密碼或 env）的銀行候選密碼。
 
+    以兩次批次查詢載入所有 DB 主密碼與備用密碼，避免對每家銀行做 N+1 查詢。
     依 ``bank_code`` 排序回傳，略過最終候選密碼為空的銀行。
     """
-    db_codes = await _pdf_password_db_codes(session)
-    extra_codes = await _pdf_password_extra_codes(session)
+    primary_by_code = {
+        row.bank_code: row for row in (await session.scalars(select(BankSecret))).all()
+    }
+    extras_by_code: dict[str, list[BankSecretCandidate]] = {}
+    for extra in (
+        await session.scalars(
+            select(BankSecretCandidate).order_by(
+                BankSecretCandidate.bank_code.asc(),
+                BankSecretCandidate.id.asc(),
+            )
+        )
+    ).all():
+        extras_by_code.setdefault(extra.bank_code, []).append(extra)
+
     env_codes = settings.pdf_password_env_bank_codes()
     results: list[tuple[str, tuple[str, ...]]] = []
-    for code in sorted(db_codes | extra_codes | env_codes):
-        candidates = await resolve_pdf_passwords(session, settings, code)
+    for code in sorted(set(primary_by_code) | set(extras_by_code) | env_codes):
+        candidates = _assemble_pdf_passwords(
+            settings,
+            code,
+            primary_by_code.get(code),
+            extras_by_code.get(code, ()),
+        )
         if candidates:
             results.append((code, candidates))
     return results

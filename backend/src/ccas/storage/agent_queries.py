@@ -172,45 +172,47 @@ async def query_transactions_query(
         .label("dup_ordinal")
     )
 
-    base_subq = (
-        select(
-            Transaction.id,
-            Transaction.bill_id,
-            Transaction.trans_date,
-            Transaction.posting_date,
-            Transaction.merchant,
-            Transaction.amount,
-            Transaction.currency,
-            Transaction.original_amount,
-            Transaction.card_last4,
-            Transaction.category,
-            Transaction.installment_current,
-            Transaction.installment_total,
-            Transaction.created_at,
-            Bill.bank_code.label("bill_bank_code"),
-            Bill.billing_month.label("bill_billing_month"),
-            dup_ordinal,
-        )
-        .join(Bill, Transaction.bill_id == Bill.id)
-        .subquery("txn_ord")
-    )
+    base_select = select(
+        Transaction.id,
+        Transaction.bill_id,
+        Transaction.trans_date,
+        Transaction.posting_date,
+        Transaction.merchant,
+        Transaction.amount,
+        Transaction.currency,
+        Transaction.original_amount,
+        Transaction.card_last4,
+        Transaction.category,
+        Transaction.installment_current,
+        Transaction.installment_total,
+        Transaction.created_at,
+        Bill.bank_code.label("bill_bank_code"),
+        Bill.billing_month.label("bill_billing_month"),
+        dup_ordinal,
+    ).join(Bill, Transaction.bill_id == Bill.id)
 
-    stmt = select(base_subq)
-
-    # month wins year
+    # Bill-level filters (month/year/bank_code) select whole bill_id partitions,
+    # so pushing them into base_subq preserves dup_ordinal while avoiding a
+    # full-table window sort. Transaction-level filters (category/q) must stay
+    # on the outer query so dup_ordinal remains invariant across filtered views.
+    # month wins year.
     if month is not None:
-        stmt = stmt.where(base_subq.c.bill_billing_month == month)
+        base_select = base_select.where(Bill.billing_month == month)
     elif year is not None:
-        stmt = stmt.where(base_subq.c.bill_billing_month.startswith(f"{year}-"))
+        base_select = base_select.where(Bill.billing_month.startswith(f"{year}-"))
 
     if bank_code:
-        stmt = stmt.where(base_subq.c.bill_bank_code == bank_code)
+        base_select = base_select.where(Bill.bank_code == bank_code)
+
+    base_subq = base_select.subquery("txn_ord")
+
+    stmt = select(base_subq)
 
     if category:
         stmt = stmt.where(base_subq.c.category == category)
 
     if q:
-        stmt = stmt.where(base_subq.c.merchant.contains(q))
+        stmt = stmt.where(base_subq.c.merchant.contains(q, autoescape=True))
 
     sort_map = {
         "trans_date": base_subq.c.trans_date,

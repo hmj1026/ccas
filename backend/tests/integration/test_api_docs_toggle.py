@@ -55,6 +55,9 @@ async def test_docs_enabled_via_env(monkeypatch: pytest.MonkeyPatch):
             # docs 路徑使用 CDN JS + inline script，CSP 必須跳過
             assert "Content-Security-Policy" not in response.headers, path
 
-        # 非 docs 路徑仍應套用 CSP
+        # 非 docs 路徑仍應套用 CSP 與其他安全標頭（純 ASGI middleware）
         response = await client.get("/health")
         assert "Content-Security-Policy" in response.headers
+        assert response.headers["X-Content-Type-Options"] == "nosniff"
+        assert response.headers["X-Frame-Options"] == "DENY"
+        assert response.headers["Referrer-Policy"] == "strict-origin-when-cross-origin"

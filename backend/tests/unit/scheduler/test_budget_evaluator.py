@@ -512,3 +512,55 @@ async def test_aggregates_alerts_from_multiple_budgets_into_one_message(
     assert mock_send.call_count == 1
     text = mock_send.call_args.args[0]
     assert "整月支出" in text and "類別「交通」" in text
+
+
+async def test_handles_concurrent_unique_constraint_collision_gracefully(
+    session: AsyncSession,
+):
+    """並發 evaluator 插入同一告警鍵時，IntegrityError 不中斷整批。"""
+    from sqlalchemy.exc import IntegrityError
+
+    mock_send = AsyncMock()
+    today, period = _today_period()
+    await _seed_bill_with_txns(session, period_ym=period, txns=[(9000, "餐飲")])
+
+    b1 = Budget(
+        scope=BudgetScope.MONTHLY_TOTAL,
+        scope_ref=None,
+        amount_ntd=10000,
+        alert_threshold_percent=80,
+        enabled=True,
+    )
+    b2 = Budget(
+        scope=BudgetScope.MONTHLY_CATEGORY,
+        scope_ref="餐飲",
+        amount_ntd=10000,
+        alert_threshold_percent=80,
+        enabled=True,
+    )
+    session.add_all([b1, b2])
+    await session.commit()
+
+    # Simulate another evaluator winning the insert for b1 right between
+    # _existing_alerts_map() and session.flush() by injecting a one-shot
+    # IntegrityError on the first flush().
+    orig_flush = session.flush
+    failed_once = False
+
+    async def _flaky_flush(*args, **kwargs):
+        nonlocal failed_once
+        if not failed_once:
+            failed_once = True
+            raise IntegrityError("INSERT", {}, Exception("UNIQUE constraint failed"))
+        return await orig_flush(*args, **kwargs)
+
+    with patch.object(session, "flush", side_effect=_flaky_flush):
+        out = await evaluate_budgets(
+            session, today=today, outbox=Outbox(session, mock_send)
+        )
+
+    assert out["alerts_triggered"] == 1
+    rows = (await session.execute(BudgetAlert.__table__.select())).all()
+    assert len(rows) == 1
+    assert rows[0].budget_id == b2.id
+    mock_send.assert_called_once()

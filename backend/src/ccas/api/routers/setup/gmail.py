@@ -85,7 +85,15 @@ class _HttpxGoogleOAuth:
                 len(resp.text),
             )
             return TokenExchange(ok=False)
-        return TokenExchange(ok=True, token=resp.json())
+        try:
+            payload = resp.json()
+        except ValueError, UnicodeDecodeError:
+            logger.warning("Gmail token exchange returned non-JSON body")
+            return TokenExchange(ok=False)
+        if not isinstance(payload, dict):
+            logger.warning("Gmail token exchange returned non-object JSON body")
+            return TokenExchange(ok=False)
+        return TokenExchange(ok=True, token=payload)
 
     async def fetch_email(self, access_token: str) -> str | None:
         """Best-effort fetch of the connected mailbox address via Gmail getProfile.
@@ -169,7 +177,7 @@ async def upload_credentials(
     settings: Settings = Depends(get_settings),
 ) -> ApiResponse[GmailCredentialsUploadResult]:
     """Upload Google OAuth ``credentials.json``, encrypt, persist 0600."""
-    raw = await file.read()
+    raw = await file.read(1_000_001)
     service = _build_service(settings)
     result = service.prepare_upload(raw)
     if result is UploadError.OVERSIZED:

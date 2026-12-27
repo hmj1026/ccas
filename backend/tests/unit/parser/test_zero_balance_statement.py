@@ -60,174 +60,149 @@ _UBOT_ZERO_DUE_WITH_DUE_DATE_TEXT = UBOT_REAL_SUMMARY_TEXT.replace(
 ).replace("5,839 8,000", "0 0")
 
 
-@pytest.mark.parametrize("amount", ["0.01", "0.50", "-0.50", "1.00", "0.00"])
-def test_esun_zero_balance_uses_exact_foreign_currency_balance(amount: str) -> None:
-    text = _ESUN_ZERO_BALANCE_TEXT + f"\nUSD 0.00 {amount} {amount} 0.00"
-    pages = StatementPages((make_mock_page(text),), "esun.pdf")
-    verdict = evaluate_rules(pages, [make_esun_parser()], pdf_filename="esun.pdf")
+def test_esun_zero_balance_foreign_currency_and_duplicate_rows() -> None:
+    for amount in ("0.01", "0.50", "-0.50", "1.00", "0.00"):
+        text = _ESUN_ZERO_BALANCE_TEXT + f"\nUSD 0.00 {amount} {amount} 0.00"
+        pages = StatementPages((make_mock_page(text),), "esun.pdf")
+        verdict = evaluate_rules(pages, [make_esun_parser()], pdf_filename="esun.pdf")
 
-    if Decimal(amount) == 0:
-        assert isinstance(verdict, ZeroBalance)
-    else:
-        assert isinstance(verdict, Accepted)
-        (balance,) = verdict.candidate.foreign_balances
-        assert balance.currency == "USD"
-        assert balance.total_amount == Decimal(amount)
+        if Decimal(amount) == 0:
+            assert isinstance(verdict, ZeroBalance), f"amount={amount}"
+        else:
+            assert isinstance(verdict, Accepted), f"amount={amount}"
+            (balance,) = verdict.candidate.foreign_balances
+            assert balance.currency == "USD", f"amount={amount}"
+            assert balance.total_amount == Decimal(amount), f"amount={amount}"
+
+    for second_due in ("1.00", "2.00"):
+        text = _ESUN_ZERO_BALANCE_TEXT + (
+            f"\nUSD 0.00 1.00 1.00 0.00\nUSD 0.00 {second_due} {second_due} 0.00"
+        )
+        pages = StatementPages((make_mock_page(text),), "esun.pdf")
+        verdict = evaluate_rules(pages, [make_esun_parser()], pdf_filename="esun.pdf")
+        assert isinstance(verdict, Accepted), f"second_due={second_due}"
+        balances = verdict.candidate.foreign_balances
+        if second_due == "1.00":
+            assert len(balances) == 1
+            assert balances[0].total_amount == Decimal("1.00")
+        else:
+            assert not balances
 
 
-@pytest.mark.parametrize("second_due", ["1.00", "2.00"])
-def test_esun_duplicate_currency_rows_cannot_hide_a_balance(second_due: str) -> None:
-    text = _ESUN_ZERO_BALANCE_TEXT + (
-        f"\nUSD 0.00 1.00 1.00 0.00\nUSD 0.00 {second_due} {second_due} 0.00"
+def test_esun_incomplete_summary_cannot_establish_zero_balance() -> None:
+    cases = (
+        (
+            "conflicting-usd",
+            "TWD 0 0 0 0\nUSD 0.00 0.00 0.00 0.00\nUSD 0.00 1.00 1.00 0.00",
+        ),
+        ("inconsistent-twd", "TWD 0 1 1 0"),
+        ("missing-twd", "USD 0.00 0.00 0.00 0.00"),
     )
-    pages = StatementPages((make_mock_page(text),), "esun.pdf")
-    verdict = evaluate_rules(pages, [make_esun_parser()], pdf_filename="esun.pdf")
-    assert isinstance(verdict, Accepted)
-    balances = verdict.candidate.foreign_balances
-    if second_due == "1.00":
-        assert len(balances) == 1
-        assert balances[0].total_amount == Decimal("1.00")
-    else:
-        assert not balances
+    for label, rows in cases:
+        text = _ESUN_ZERO_BALANCE_TEXT.replace("2026/12/07 7.88%", "").replace(
+            "TWD 0 0 0 0", rows
+        )
+        with pytest.raises(DueDateNotFoundError):
+            parse_fixture_text(make_esun_parser(), text)
+        assert label
 
 
-@pytest.mark.parametrize(
-    "rows",
-    [
-        "TWD 0 0 0 0\nUSD 0.00 0.00 0.00 0.00\nUSD 0.00 1.00 1.00 0.00",
-        "TWD 0 1 1 0",
-        "USD 0.00 0.00 0.00 0.00",
-    ],
-    ids=["conflicting-usd", "inconsistent-twd", "missing-twd"],
-)
-def test_esun_incomplete_summary_cannot_establish_zero_balance(rows: str) -> None:
-    text = _ESUN_ZERO_BALANCE_TEXT.replace("2026/12/07 7.88%", "").replace(
-        "TWD 0 0 0 0", rows
+def test_zero_balance_definition_and_true_zero_balance_skip() -> None:
+    assert is_zero_balance_statement(
+        ZeroBalanceEvidence(
+            (("TWD", 0),),
+            transaction_count=0,
+            all_currency_amounts_due_established=True,
+        )
     )
-    with pytest.raises(DueDateNotFoundError):
-        parse_fixture_text(make_esun_parser(), text)
-
-
-class TestZeroBalanceStatementDefinition:
-    @pytest.mark.parametrize(
-        ("make_parser", "text"),
-        [
-            (make_esun_parser, _ESUN_ZERO_BALANCE_TEXT),
-            (make_sinopac_parser, SINOPAC_ZERO_BALANCE_FIRST_PAGE_TEXT),
-            (make_ubot_parser, UBOT_REAL_ZERO_BALANCE_TEXT),
-        ],
-        ids=["ESUN", "SINOPAC", "UBOT"],
+    assert not is_zero_balance_statement(
+        ZeroBalanceEvidence(
+            (("TWD", 0),),
+            transaction_count=1,
+            all_currency_amounts_due_established=True,
+        )
     )
-    def test_marker_or_summary_establishes_true_zero_balance(
-        self, make_parser: Callable[[], BankParser], text: str
-    ) -> None:
+    assert not is_zero_balance_statement(
+        ZeroBalanceEvidence(
+            (("TWD", 100),),
+            transaction_count=0,
+            all_currency_amounts_due_established=True,
+        )
+    )
+    assert not is_zero_balance_statement(
+        ZeroBalanceEvidence(
+            (),
+            transaction_count=0,
+            all_currency_amounts_due_established=True,
+        )
+    )
+    assert not is_zero_balance_statement(
+        ZeroBalanceEvidence(
+            (("TWD", 0),),
+            transaction_count=0,
+            all_currency_amounts_due_established=False,
+        )
+    )
+    assert is_zero_balance_statement(
+        ZeroBalanceEvidence(
+            (("TWD", 0),),
+            transaction_count=0,
+            all_currency_amounts_due_established=False,
+            zero_balance_marker_present=True,
+        )
+    )
+
+    skip_cases: tuple[tuple[str, Callable[[], BankParser], str], ...] = (
+        ("ESUN", make_esun_parser, _ESUN_ZERO_BALANCE_TEXT),
+        ("SINOPAC", make_sinopac_parser, SINOPAC_ZERO_BALANCE_FIRST_PAGE_TEXT),
+        ("UBOT", make_ubot_parser, UBOT_REAL_ZERO_BALANCE_TEXT),
+    )
+    for bank, make_parser, text in skip_cases:
         with pytest.raises(ZeroBalanceStatement, match="zero-balance historical bill"):
             parse_fixture_text(make_parser(), text)
-
-    def test_definition_requires_zero_amounts_and_no_transactions(self) -> None:
-        assert is_zero_balance_statement(
-            ZeroBalanceEvidence(
-                (("TWD", 0),),
-                transaction_count=0,
-                all_currency_amounts_due_established=True,
-            )
-        )
-        assert not is_zero_balance_statement(
-            ZeroBalanceEvidence(
-                (("TWD", 0),),
-                transaction_count=1,
-                all_currency_amounts_due_established=True,
-            )
-        )
-        assert not is_zero_balance_statement(
-            ZeroBalanceEvidence(
-                (("TWD", 100),),
-                transaction_count=0,
-                all_currency_amounts_due_established=True,
-            )
-        )
-        assert not is_zero_balance_statement(
-            ZeroBalanceEvidence(
-                (),
-                transaction_count=0,
-                all_currency_amounts_due_established=True,
-            )
-        )
-        assert not is_zero_balance_statement(
-            ZeroBalanceEvidence(
-                (("TWD", 0),),
-                transaction_count=0,
-                all_currency_amounts_due_established=False,
-            )
-        )
-        assert is_zero_balance_statement(
-            ZeroBalanceEvidence(
-                (("TWD", 0),),
-                transaction_count=0,
-                all_currency_amounts_due_established=False,
-                zero_balance_marker_present=True,
-            )
-        )
+        assert bank
 
 
-@pytest.mark.parametrize(
-    ("make_parser", "text"),
-    [
-        (make_sinopac_parser, SINOPAC_ZERO_BALANCE_FIRST_PAGE_TEXT),
-        (make_ubot_parser, UBOT_REAL_ZERO_BALANCE_TEXT),
-    ],
-    ids=["SINOPAC", "UBOT"],
-)
-def test_marker_zero_due_no_transactions_skips(
-    make_parser: Callable[[], BankParser], text: str
-) -> None:
-    with pytest.raises(ZeroBalanceStatement):
-        parse_fixture_text(make_parser(), text)
-
-
-@pytest.mark.parametrize(
-    ("make_parser", "text"),
-    [
+def test_nonzero_due_and_zero_due_with_due_date_parse_as_bill() -> None:
+    nonzero_cases: tuple[tuple[str, Callable[[], BankParser], str], ...] = (
         (
+            "SINOPAC",
             make_sinopac_parser,
             SINOPAC_REAL_FIRST_PAGE_TEXT
             + "※本期臺幣應繳總金額為「無需繳款」之說明文字\n",
         ),
-        (make_ubot_parser, UBOT_REAL_SUMMARY_TEXT + "無需繳款\n"),
-    ],
-    ids=["SINOPAC", "UBOT"],
-)
-def test_marker_nonzero_due_parses_as_bill(
-    make_parser: Callable[[], BankParser], text: str
-) -> None:
-    result = parse_fixture_text(make_parser(), text)
-    assert result.total_amount > 0
+        ("UBOT", make_ubot_parser, UBOT_REAL_SUMMARY_TEXT + "無需繳款\n"),
+    )
+    for bank, make_parser, text in nonzero_cases:
+        result = parse_fixture_text(make_parser(), text)
+        assert result.total_amount > 0, f"nonzero {bank}"
 
-
-@pytest.mark.parametrize(
-    ("make_parser", "text", "expected_due"),
-    [
-        (make_sinopac_parser, _SINOPAC_ZERO_DUE_WITH_DUE_DATE_TEXT, date(2026, 5, 27)),
+    zero_with_due_cases: tuple[tuple[str, Callable[[], BankParser], str, date], ...] = (
         (
+            "SINOPAC",
+            make_sinopac_parser,
+            _SINOPAC_ZERO_DUE_WITH_DUE_DATE_TEXT,
+            date(2026, 5, 27),
+        ),
+        (
+            "UBOT",
             make_ubot_parser,
             _UBOT_ZERO_DUE_WITH_DUE_DATE_TEXT,
             EXPECTED_UBOT_REAL_DUE_DATE,
         ),
-    ],
-    ids=["SINOPAC", "UBOT"],
-)
-def test_no_marker_zero_due_with_due_date_parses_as_bill(
-    make_parser: Callable[[], BankParser], text: str, expected_due: date
-) -> None:
-    result = parse_fixture_text(make_parser(), text)
-    assert result.total_amount == 0
-    assert result.due_date == expected_due
+    )
+    for bank, make_parser, text, expected_due in zero_with_due_cases:
+        result = parse_fixture_text(make_parser(), text)
+        assert result.total_amount == 0, f"zero-due {bank}"
+        assert result.due_date == expected_due, f"zero-due {bank}"
 
 
-@pytest.mark.parametrize(
-    ("make_parser", "run_parse"),
-    [
+def test_marker_zero_due_with_transaction_is_bill_without_due_date() -> None:
+    cases: tuple[
+        tuple[str, Callable[[], BankParser], Callable[[BankParser], ParseResult]], ...
+    ] = (
         (
+            "SINOPAC",
             make_sinopac_parser,
             lambda parser: parse_fixture_result(
                 parser,
@@ -238,34 +213,25 @@ def test_no_marker_zero_due_with_due_date_parses_as_bill(
             ),
         ),
         (
+            "UBOT",
             make_ubot_parser,
             lambda parser: parse_fixture_text(
                 parser, UBOT_REAL_ZERO_BALANCE_TEXT + "12/30 12/26 某商店 TW 500\n"
             ),
         ),
-    ],
-    ids=["SINOPAC", "UBOT"],
-)
-def test_marker_zero_due_with_transaction_is_bill_without_due_date(
-    make_parser: Callable[[], BankParser],
-    run_parse: Callable[[BankParser], ParseResult],
-) -> None:
-    result = run_parse(make_parser())
+    )
+    for bank, make_parser, run_parse in cases:
+        result = run_parse(make_parser())
+        assert result.due_date is None, bank
+        assert result.no_payment_due is True, bank
+        assert result.total_amount == 0, bank
+        assert [item.amount for item in result.transactions] == [500], bank
 
-    assert result.due_date is None
-    assert result.no_payment_due is True
-    assert result.total_amount == 0
-    assert [item.amount for item in result.transactions] == [500]
-
-
-def test_bill_without_due_date_passes_the_rules_gate() -> None:
     pages = StatementPages(
         (make_mock_page(UBOT_REAL_ZERO_BALANCE_TEXT + "12/30 12/26 某商店 TW 500\n"),),
         "ubot-fixture.pdf",
     )
-
     verdict = evaluate_rules(pages, [make_ubot_parser()], pdf_filename="ubot.pdf")
-
     assert isinstance(verdict, Accepted), verdict
     assert verdict.candidate.due_date is None
     assert len(verdict.candidate.transactions) == 1
@@ -303,10 +269,10 @@ def test_sinopac_marker_zero_due_skipped_foreign_rows_not_zero_balance() -> None
         parse_fixture_text(make_sinopac_parser(), text)
 
 
-@pytest.mark.parametrize(
-    ("make_parser", "text"),
-    [
+def test_missing_due_date_invalid_combinations_still_fail() -> None:
+    cases: tuple[tuple[str, Callable[[], BankParser], str], ...] = (
         (
+            "SINOPAC-positive-with-marker",
             make_sinopac_parser,
             SINOPAC_ZERO_BALANCE_FIRST_PAGE_TEXT.replace(
                 "臺幣 0 0 0 0 0 0 0", "臺幣 0 0 500 0 0 500 500"
@@ -314,41 +280,28 @@ def test_sinopac_marker_zero_due_skipped_foreign_rows_not_zero_balance() -> None
             + "03/05 03/05 悠遊卡自動加值 500\n",
         ),
         (
+            "UBOT-positive-with-marker",
             make_ubot_parser,
             UBOT_REAL_ZERO_BALANCE_TEXT.replace("0 0 2,000,000", "500 500 2,000,000")
             + "12/30 12/26 某商店 TW 500\n",
         ),
-    ],
-    ids=["SINOPAC", "UBOT"],
-)
-def test_marker_with_positive_amount_due_and_no_due_date_still_fails(
-    make_parser: Callable[[], BankParser], text: str
-) -> None:
-    with pytest.raises(DueDateNotFoundError, match="找不到繳費截止日"):
-        parse_fixture_text(make_parser(), text)
-
-
-@pytest.mark.parametrize(
-    ("make_parser", "text"),
-    [
         (
+            "SINOPAC-zero-without-marker",
             make_sinopac_parser,
             SINOPAC_ZERO_BALANCE_FIRST_PAGE_TEXT.replace("無需繳款", "")
             + "03/05 03/05 悠遊卡自動加值 500\n",
         ),
         (
+            "UBOT-zero-without-marker",
             make_ubot_parser,
             UBOT_REAL_ZERO_BALANCE_TEXT.replace("無需繳款\n", "")
             + "12/30 12/26 某商店 TW 500\n",
         ),
-    ],
-    ids=["SINOPAC", "UBOT"],
-)
-def test_zero_amount_due_without_marker_and_no_due_date_still_fails(
-    make_parser: Callable[[], BankParser], text: str
-) -> None:
-    with pytest.raises(DueDateNotFoundError, match="找不到繳費截止日"):
-        parse_fixture_text(make_parser(), text)
+    )
+    for label, make_parser, text in cases:
+        with pytest.raises(DueDateNotFoundError, match="找不到繳費截止日"):
+            parse_fixture_text(make_parser(), text)
+        assert label
 
 
 class FakeZeroBalanceOutcomeParser(BankParser):
@@ -379,7 +332,7 @@ class FakeBillParser(BankParser):
         return self._result
 
 
-def test_evaluate_rules_zero_balance_is_distinct_verdict() -> None:
+def test_evaluate_rules_zero_balance_verdict_and_fallback() -> None:
     parser = FakeZeroBalanceOutcomeParser("CTBC", "v1", "測試略過原因")
     verdict = evaluate_rules(
         StatementPages((), "bill.pdf"), [parser], pdf_filename="bill.pdf"
@@ -389,8 +342,6 @@ def test_evaluate_rules_zero_balance_is_distinct_verdict() -> None:
         verdict.reason == "CTBC/v1: [Parse] zero-balance historical bill: 測試略過原因"
     )
 
-
-def test_evaluate_rules_continues_after_zero_balance_for_later_parser() -> None:
     bill = ParseResult(
         bank_code="CTBC",
         billing_month="2026-03",
@@ -401,7 +352,7 @@ def test_evaluate_rules_continues_after_zero_balance_for_later_parser() -> None:
         ),
         statement_balance=StatementBalance(carried_balance=0, new_charges=100),
     )
-    verdict = evaluate_rules(
+    fallback_verdict = evaluate_rules(
         StatementPages((), "bill.pdf"),
         [
             FakeZeroBalanceOutcomeParser("CTBC", "v1", "略過"),
@@ -409,11 +360,11 @@ def test_evaluate_rules_continues_after_zero_balance_for_later_parser() -> None:
         ],
         pdf_filename="bill.pdf",
     )
-    assert isinstance(verdict, Accepted)
-    assert verdict.candidate.total_amount == 100
+    assert isinstance(fallback_verdict, Accepted)
+    assert fallback_verdict.candidate.total_amount == 100
 
 
-def test_evaluate_rules_plain_parse_error_zero_balance_is_rejected() -> None:
+def test_evaluate_rules_rejects_plain_or_mixed_zero_balance_parse_errors() -> None:
     class LegacyZeroBalanceParseErrorParser(BankParser):
         bank_code = "CTBC"
         version = "v1"
@@ -424,16 +375,14 @@ def test_evaluate_rules_plain_parse_error_zero_balance_is_rejected() -> None:
         def parse(self, pages: StatementPages) -> ParseResult:
             raise ParseError("zero-balance historical bill", reason="legacy tag")
 
-    verdict = evaluate_rules(
+    plain_verdict = evaluate_rules(
         StatementPages((), "bill.pdf"),
         [LegacyZeroBalanceParseErrorParser()],
         pdf_filename="bill.pdf",
     )
-    assert isinstance(verdict, Rejected)
-    assert "zero-balance" in verdict.reason
+    assert isinstance(plain_verdict, Rejected)
+    assert "zero-balance" in plain_verdict.reason
 
-
-def test_evaluate_rules_mixed_zero_balance_and_parse_error_is_rejected() -> None:
     class OtherParseErrorParser(BankParser):
         bank_code = "CTBC"
         version = "v2"
@@ -444,7 +393,7 @@ def test_evaluate_rules_mixed_zero_balance_and_parse_error_is_rejected() -> None
         def parse(self, pages: StatementPages) -> ParseResult:
             raise ParseError("帳單摘要缺失", reason="找不到帳單月份")
 
-    verdict = evaluate_rules(
+    mixed_verdict = evaluate_rules(
         StatementPages((), "bill.pdf"),
         [
             FakeZeroBalanceOutcomeParser("CTBC", "v1", "略過"),
@@ -452,6 +401,6 @@ def test_evaluate_rules_mixed_zero_balance_and_parse_error_is_rejected() -> None
         ],
         pdf_filename="bill.pdf",
     )
-    assert isinstance(verdict, Rejected)
-    assert "zero-balance historical bill" in verdict.reason
-    assert "找不到帳單月份" in verdict.reason
+    assert isinstance(mixed_verdict, Rejected)
+    assert "zero-balance historical bill" in mixed_verdict.reason
+    assert "找不到帳單月份" in mixed_verdict.reason

@@ -121,36 +121,31 @@ class TestCli:
         assert "removed=1" in capsys.readouterr().out
         assert asyncio.run(_surviving_states(url)) == {"new"}
 
-    async def test_run_cli_default_branch_uses_module_singletons(
+    async def test_run_cli_default_branch_uses_module_singletons_and_disposes(
         self,
+        tmp_path,
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        db_path = tmp_path / "default_cleanup.db"
+        url = f"sqlite+aiosqlite:///{db_path}"
+        await _setup_file_db(url)
+        engine = create_async_engine(url)
         factory = async_sessionmaker(
             engine, class_=AsyncSession, expire_on_commit=False
         )
-        async with factory() as session:
-            session.add(
-                GmailOAuthState(
-                    state="stale",
-                    code_verifier="v",
-                    created_at=datetime.now(UTC) - timedelta(days=3),
-                )
-            )
-            await session.commit()
-
-        monkeypatch.setattr(cleanup_mod, "get_engine", lambda: engine)
+        dispose_spy = AsyncMock(wraps=engine.dispose)
+        monkeypatch.setattr(
+            cleanup_mod, "get_engine", lambda: SimpleNamespace(dispose=dispose_spy)
+        )
         monkeypatch.setattr(cleanup_mod, "get_session_factory", lambda: factory)
 
         rc = await cleanup_mod._run_cli(None, 1)
 
         assert rc == 0
         assert "removed=1" in capsys.readouterr().out
-        # owns_engine is False here: engine NOT disposed, still usable.
-        async with factory() as session:
-            remaining = (await session.execute(select(GmailOAuthState))).scalars().all()
-        assert remaining == []
-        await engine.dispose()
+        dispose_spy.assert_awaited_once()
+        assert await _surviving_states(url) == {"new"}

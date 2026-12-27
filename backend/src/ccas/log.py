@@ -11,7 +11,7 @@ import re
 from datetime import UTC, datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
 if TYPE_CHECKING:
     from ccas.config import Settings
@@ -98,9 +98,28 @@ _REDACT_PATTERNS: list[re.Pattern[str]] = [
     # generic password rule above requires ":" or "=" right after the word
     # "password", so bank-suffixed env names slip through without this.
     re.compile(r"(PDF_PASSWORD_[A-Z0-9_]+\s*=\s*)\S+", re.IGNORECASE),
+    # Telegram Bot API URL path segment: ``/bot<digits>:<token>/...``.
+    # httpx exception messages and tracebacks embed the full request URL.
+    re.compile(r"(/bot)\d+:[A-Za-z0-9_-]+"),
 ]
 
 _REDACT_REPLACEMENT = r"\g<1>[REDACTED]"
+
+
+def _redact_arg(value: object) -> object:
+    """Redact string or non-numeric object args (e.g. Exceptions) safely.
+
+    Numeric types (int/float/bool) are preserved unchanged so ``%d`` / ``%.1f``
+    formatting never breaks. Other objects (Exceptions, URLs, etc.) are
+    converted to redacted strings only when a secret pattern matches.
+    """
+    if isinstance(value, str):
+        return _redact(value)
+    if isinstance(value, (int, float)):
+        return value
+    text = str(value)
+    redacted = _redact(text)
+    return redacted if redacted != text else value
 
 
 class JsonFormatter(logging.Formatter):
@@ -109,39 +128,53 @@ class JsonFormatter(logging.Formatter):
     包含 timestamp、level、logger、message 欄位。
     """
 
+    @override
+    def formatException(self, ei) -> str:
+        return _redact(super().formatException(ei))
+
     def format(self, record: logging.LogRecord) -> str:
         ts = datetime.fromtimestamp(record.created, tz=UTC)
         log_entry = {
             "timestamp": ts.isoformat(),
             "level": record.levelname,
             "logger": record.name,
-            "message": record.getMessage(),
+            "message": _redact(record.getMessage()),
         }
         if record.exc_info and record.exc_info[1] is not None:
             log_entry["exception"] = self.formatException(record.exc_info)
         return json.dumps(log_entry, ensure_ascii=False)
 
 
+class _RedactingTextFormatter(logging.Formatter):
+    """標準文字格式日誌，確保 traceback 與訊息本體皆經過遮罩。"""
+
+    @override
+    def formatException(self, ei) -> str:
+        return _redact(super().formatException(ei))
+
+    def format(self, record: logging.LogRecord) -> str:
+        return _redact(super().format(record))
+
+
 class RedactingFilter(logging.Filter):
     """在日誌輸出前遮罩機敏資訊。
 
-    掃描 log record 的 msg 與 args，
+    掃描 log record 的 msg、args（含 Exception 物件）與 exc_text，
     將符合機敏模式的值替換為 [REDACTED]。
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
         if isinstance(record.msg, str):
             record.msg = _redact(record.msg)
+        elif isinstance(record.msg, BaseException):
+            record.msg = _redact(str(record.msg))
         if record.args:
             if isinstance(record.args, dict):
-                record.args = {
-                    k: _redact(v) if isinstance(v, str) else v
-                    for k, v in record.args.items()
-                }
+                record.args = {k: _redact_arg(v) for k, v in record.args.items()}
             elif isinstance(record.args, tuple):
-                record.args = tuple(
-                    _redact(a) if isinstance(a, str) else a for a in record.args
-                )
+                record.args = tuple(_redact_arg(a) for a in record.args)
+        if record.exc_text:
+            record.exc_text = _redact(record.exc_text)
         return True
 
 
@@ -180,7 +213,7 @@ def configure_logging(settings: Settings | None = None) -> None:
         handler.setFormatter(JsonFormatter())
     else:
         handler.setFormatter(
-            logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+            _RedactingTextFormatter("%(asctime)s %(levelname)s %(name)s %(message)s")
         )
 
     # 掛載 RedactingFilter

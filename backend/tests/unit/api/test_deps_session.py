@@ -5,18 +5,23 @@ HMAC 簽章、token version、有效期（``api_session_max_age``）。
 """
 
 import base64
+import inspect
 import time
 from pathlib import Path
 
 import pytest
 
 from ccas.api.deps import (
+    current_api_token,
     current_api_token_version,
     decode_session_cookie,
     encode_session_cookie,
+    invalidate_auth_caches,
     is_valid_session_cookie,
+    verify_token,
 )
 from ccas.config import get_settings
+from ccas.storage.atomic import atomic_write_bytes
 
 _TOKEN = "test-api-token"  # matches unit conftest API_TOKEN
 
@@ -24,18 +29,16 @@ _TOKEN = "test-api-token"  # matches unit conftest API_TOKEN
 @pytest.fixture(autouse=True)
 def _isolated_secrets(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     """Isolated master.key + api-token-version files per test."""
-    import ccas.api.deps as _deps
-
-    # Reset the module-level derived-secret cache: low-resolution mtime
-    # filesystems could otherwise let a previous test's secret leak through.
-    _deps._session_secret_cache = None
+    # Reset module-level secret caches: low-resolution mtime filesystems could
+    # otherwise let a previous test's value leak through.
+    invalidate_auth_caches()
     monkeypatch.setenv("MASTER_KEY_PATH", str(tmp_path / "master.key"))
     version_file = tmp_path / "api-token-version"
     version_file.write_text("1")
     monkeypatch.setenv("API_TOKEN_VERSION_PATH", str(version_file))
     get_settings.cache_clear()
     yield
-    _deps._session_secret_cache = None
+    invalidate_auth_caches()
 
 
 class TestEncodeDecodeRoundtrip:
@@ -114,6 +117,38 @@ class TestValidationRejects:
         cookie = encode_session_cookie(_TOKEN, current_api_token_version())
         assert is_valid_session_cookie(cookie)
         # Simulate POST /api/setup/admin/token-rotate bumping the version file.
-        (tmp_path / "api-token-version").write_text("2")
+        atomic_write_bytes(tmp_path / "api-token-version", b"2", mode=0o600)
         assert current_api_token_version() == 2
         assert not is_valid_session_cookie(cookie)
+
+    async def test_token_and_version_caches_and_async_verify_token(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """P1-3: verify_token is async; token/version reads hit cache until rotated."""
+        assert inspect.iscoroutinefunction(verify_token)
+
+        token_file = tmp_path / "api-token"
+        atomic_write_bytes(token_file, b"tok-v1", mode=0o600)
+        monkeypatch.setenv("API_TOKEN_PATH", str(token_file))
+        get_settings.cache_clear()
+
+        read_calls = 0
+        orig_read_text = Path.read_text
+
+        def _counting_read_text(self: Path, *args, **kwargs) -> str:
+            nonlocal read_calls
+            if self in (token_file, tmp_path / "api-token-version"):
+                read_calls += 1
+            return orig_read_text(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", _counting_read_text)
+
+        assert current_api_token() == "tok-v1"
+        assert current_api_token() == "tok-v1"
+        assert current_api_token_version() == 1
+        assert current_api_token_version() == 1
+        assert read_calls == 2  # 1 read each, second calls hit cache
+
+        atomic_write_bytes(token_file, b"tok-v2", mode=0o600)
+        assert current_api_token() == "tok-v2"
+        assert read_calls == 3

@@ -101,6 +101,8 @@ class TestMultiBankProcessing:
             # Per bank: search(1) + download(1) + mkdir(1) + write(1) = 4
             # Bank1: calls 1-4, Bank2: calls 5-8
             async def fake_to_thread(fn, *args, **kwargs):
+                if fn in (mock_load_creds, mock_build_service):
+                    return fn(*args, **kwargs)
                 call_count["n"] += 1
                 n = call_count["n"]
                 if n in (1, 5):
@@ -158,7 +160,9 @@ class TestMultiBankProcessing:
 
             summary = await run_ingestion_job(session)
             assert summary.banks_processed == 0
-            mock_to_thread.assert_not_called()
+            # 憑證載入仍會經 to_thread；停用銀行不得觸發任何 Gmail 搜尋或下載。
+            called = [call.args[0] for call in mock_to_thread.call_args_list]
+            assert called == [mock_load_creds, mock_build_service]
 
         await engine.dispose()
 
@@ -215,6 +219,8 @@ class TestBatchSummary:
             call_count = {"n": 0}
 
             async def fake_to_thread(fn, *args, **kwargs):
+                if fn in (mock_load_creds, mock_build_service):
+                    return fn(*args, **kwargs)
                 call_count["n"] += 1
                 if call_count["n"] == 1:
                     # search_messages: 3 messages, 1 existing + 1 success + 1 fail
@@ -290,6 +296,8 @@ class TestFaultTolerance:
             call_count = {"n": 0}
 
             async def fake_to_thread(fn, *args, **kwargs):
+                if fn in (mock_load_creds, mock_build_service):
+                    return fn(*args, **kwargs)
                 call_count["n"] += 1
                 if call_count["n"] == 1:
                     # FAIL_BANK search fails

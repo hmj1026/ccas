@@ -28,7 +28,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 
 from sqlalchemy import update
 from sqlalchemy.exc import OperationalError
@@ -37,7 +37,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ccas.shared.progress import NoopProgressReporter, ProgressReporter
 from ccas.storage.models import PipelineRun
 
-__all__ = ["NoopProgressReporter", "ProgressReporter", "DbProgressReporter"]
+__all__ = [
+    "NoopProgressReporter",
+    "ProgressReporter",
+    "DbProgressReporter",
+    "retry_on_sqlite_lock",
+]
 
 #: Type alias for any callable that returns an :class:`AsyncSession` instance.
 #: ``async_sessionmaker[AsyncSession]`` from SQLAlchemy satisfies this protocol;
@@ -49,12 +54,59 @@ logger = logging.getLogger(__name__)
 
 THROTTLE_INTERVAL_SECONDS: float = 0.25
 
-#: ``stage_finished`` retry budget for transient ``database is locked``
-#: contention (issue #6). The PRAGMA ``busy_timeout=30000`` already gives the
-#: kernel-level wait; this loop is a second line of defence for the rare case
-#: where the timeout itself elapses (e.g. a long-running batch on the WAL).
+#: Retry budget for transient SQLite ``database is locked`` contention on
+#: critical pipeline state writes (``stage_started``, ``stage_finished``,
+#: ``persist_progress``, ``persist_terminal``). PRAGMA ``busy_timeout=30000``
+#: already provides kernel-level wait; this loop is a second line of defence
+#: so a run never gets stuck in ``RUNNING`` on transient WAL contention.
 _STAGE_FINISHED_MAX_RETRIES: int = 3
 _STAGE_FINISHED_BACKOFF_SECONDS: tuple[float, ...] = (0.1, 0.5, 2.0)
+
+
+async def retry_on_sqlite_lock[T](
+    operation: Callable[[], Awaitable[T]],
+    *,
+    op_name: str,
+    log_extra: Mapping[str, object] | None = None,
+    max_retries: int = _STAGE_FINISHED_MAX_RETRIES,
+    backoff_seconds: tuple[float, ...] = _STAGE_FINISHED_BACKOFF_SECONDS,
+) -> T:
+    """Retry an async DB write on transient SQLite ``database is locked``."""
+    extra_base = dict(log_extra or {})
+    last_exc: OperationalError | None = None
+    for attempt in range(max_retries):
+        try:
+            return await operation()
+        except OperationalError as exc:
+            # SQLite raises ``sqlite3.OperationalError("database is locked")``
+            # for SQLITE_BUSY; CPython does not expose a numeric code, so
+            # substring match on ``exc.args[0]`` is the standard recovery hook.
+            message = exc.args[0] if exc.args else ""
+            if "database is locked" not in str(message):
+                raise
+            last_exc = exc
+            if attempt + 1 >= max_retries:
+                logger.error(
+                    "%s gave up after retries on database-locked",
+                    op_name,
+                    extra={**extra_base, "attempts": max_retries},
+                )
+                raise
+            backoff = backoff_seconds[min(attempt, len(backoff_seconds) - 1)]
+            logger.warning(
+                "%s hit database-locked; retrying",
+                op_name,
+                extra={
+                    **extra_base,
+                    "attempt": attempt + 1,
+                    "max_attempts": max_retries,
+                    "backoff_s": backoff,
+                },
+            )
+            await asyncio.sleep(backoff)
+    raise RuntimeError(f"{op_name} retry loop exited without return or raise") from (
+        last_exc
+    )
 
 
 # ``ProgressReporter`` Protocol 與 ``NoopProgressReporter`` 已下移至
@@ -90,17 +142,24 @@ class DbProgressReporter:
         self._last_flush_at: float | None = None
 
     async def stage_started(self, stage: str, total: int) -> None:
-        async with self._session_factory() as session:
-            await session.execute(
-                update(PipelineRun)
-                .where(PipelineRun.id == self._run_id)
-                .values(
-                    current_stage=stage,
-                    current_stage_processed=0,
-                    current_stage_total=total,
+        async def _write() -> None:
+            async with self._session_factory() as session:
+                await session.execute(
+                    update(PipelineRun)
+                    .where(PipelineRun.id == self._run_id)
+                    .values(
+                        current_stage=stage,
+                        current_stage_processed=0,
+                        current_stage_total=total,
+                    )
                 )
-            )
-            await session.commit()
+                await session.commit()
+
+        await retry_on_sqlite_lock(
+            _write,
+            op_name="stage_started",
+            log_extra={"run_id": self._run_id, "stage": stage},
+        )
         # Reset throttle window so first item_done fires immediately for new
         # stage; otherwise the prior stage's last flush could suppress it.
         async with self._lock:
@@ -161,58 +220,29 @@ class DbProgressReporter:
             "errors": [str(error) for error in (errors or [])],
         }
 
-        last_exc: OperationalError | None = None
-        for attempt in range(_STAGE_FINISHED_MAX_RETRIES):
-            try:
-                async with self._session_factory() as session:
-                    row = await session.get(PipelineRun, self._run_id)
-                    if row is None:
-                        logger.warning(
-                            "pipeline_runs row %s not found",
-                            self._run_id,
-                            extra={"run_id": self._run_id, "stage": stage},
-                        )
-                        return
-                    new_summary = list(row.stage_summary or []) + [entry]
-                    row.stage_summary = new_summary
-                    row.current_stage_processed = row.current_stage_total
-                    await session.commit()
-                break
-            except OperationalError as exc:
-                # SQLite raises ``sqlite3.OperationalError("database is
-                # locked")`` for SQLITE_BUSY; CPython does not expose a
-                # numeric code, so substring match on ``exc.args[0]`` is the
-                # standard recovery hook (see SQLAlchemy issue #5184).
-                message = exc.args[0] if exc.args else ""
-                if "database is locked" not in str(message):
-                    raise
-                last_exc = exc
-                if attempt + 1 >= _STAGE_FINISHED_MAX_RETRIES:
-                    logger.error(
-                        "stage_finished gave up after retries on database-locked",
-                        extra={
-                            "run_id": self._run_id,
-                            "stage": stage,
-                            "attempts": _STAGE_FINISHED_MAX_RETRIES,
-                        },
+        async def _write() -> bool:
+            async with self._session_factory() as session:
+                row = await session.get(PipelineRun, self._run_id)
+                if row is None:
+                    logger.warning(
+                        "pipeline_runs row %s not found",
+                        self._run_id,
+                        extra={"run_id": self._run_id, "stage": stage},
                     )
-                    raise
-                backoff = _STAGE_FINISHED_BACKOFF_SECONDS[attempt]
-                logger.warning(
-                    "stage_finished hit database-locked; retrying",
-                    extra={
-                        "run_id": self._run_id,
-                        "stage": stage,
-                        "attempt": attempt + 1,
-                        "max_attempts": _STAGE_FINISHED_MAX_RETRIES,
-                        "backoff_s": backoff,
-                    },
-                )
-                await asyncio.sleep(backoff)
-        else:  # pragma: no cover — loop always breaks or raises
-            raise RuntimeError(
-                "stage_finished retry loop exited without break or raise"
-            ) from last_exc
+                    return False
+                new_summary = list(row.stage_summary or []) + [entry]
+                row.stage_summary = new_summary
+                row.current_stage_processed = row.current_stage_total
+                await session.commit()
+                return True
+
+        updated = await retry_on_sqlite_lock(
+            _write,
+            op_name="stage_finished",
+            log_extra={"run_id": self._run_id, "stage": stage},
+        )
+        if not updated:
+            return
 
         async with self._lock:
             self._last_flush_at = time.monotonic()

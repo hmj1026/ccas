@@ -8,10 +8,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import assert_never
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.config import get_settings
-from ccas.ingestor.staging import resolve_staged_path
 from ccas.parser import staging
 from ccas.parser.base import BankParser, InMemoryPdf, PdfInput
 from ccas.parser.candidate_gate import (
@@ -31,7 +31,8 @@ from ccas.parser.result import StatementWriteOutcome
 from ccas.shared.attachment_persistence import persist_attachment_batch
 from ccas.shared.pipeline_types import PipelineOptions
 from ccas.shared.progress import NoopProgressReporter, ProgressReporter
-from ccas.storage.models import StagedAttachment, StagedAttachmentStatus
+from ccas.storage.models import BankConfig, StagedAttachment, StagedAttachmentStatus
+from ccas.storage.paths import resolve_staged_path, staged_path_for_storage
 from ccas.storage.secrets import MasterKeyManager, MasterKeyMismatchError
 from ccas.storage.statement_pdfs import read_statement_pdf
 
@@ -74,6 +75,10 @@ class _DefaultOcrFallback:
         return OcrFallbackResult(None, text=text, error="OCR 文字無法形成帳單候選")
 
 
+# OCR 逐頁辨識掃描帳單，耗時遠高於規則解析，故另給較寬的上限。
+_FALLBACK_TIMEOUT_MULTIPLIER = 5
+
+
 @dataclass
 class ParserIntake:
     staging_root: str
@@ -91,7 +96,8 @@ class ParserIntake:
         bank_code: str,
         candidates: Sequence[BankParser],
     ) -> Accepted | Rejected | ZeroBalance:
-        # 逾時後批次可繼續，背景 thread 仍須等 pdfplumber 自行返回。
+        # 規則解析與 OCR/LLM fallback 各有逾時；逾時後批次可繼續，
+        # 背景 thread 仍須等 pdfplumber / tesseract 自行返回。
         rules = await asyncio.wait_for(
             asyncio.to_thread(
                 parse_rules,
@@ -102,15 +108,18 @@ class ParserIntake:
             ),
             timeout=self.timeout,
         )
-        return await select_candidate(
-            rules,
-            pdf=pdf,
-            pdf_filename=pdf_filename,
-            bank_code=bank_code,
-            candidates=candidates,
-            ocr=self.ocr_fallback,
-            llm=self.llm_reference,
-            llm_enabled=lambda: self.llm_enabled,
+        return await asyncio.wait_for(
+            select_candidate(
+                rules,
+                pdf=pdf,
+                pdf_filename=pdf_filename,
+                bank_code=bank_code,
+                candidates=candidates,
+                ocr=self.ocr_fallback,
+                llm=self.llm_reference,
+                llm_enabled=lambda: self.llm_enabled,
+            ),
+            timeout=self.timeout * _FALLBACK_TIMEOUT_MULTIPLIER,
         )
 
     async def process_one(
@@ -242,11 +251,12 @@ class ParserIntake:
             parse_result = verdict.candidate
         else:
             assert_never(verdict)
+        stored_file_path = staged_path_for_storage(self.staging_root, staged_path)
         outcome = await staging.write_parsed_statement(
             session,
             attachment,
             parse_result,
-            file_path=str(staged_path),
+            file_path=stored_file_path,
             force=force,
         )
         if outcome is StatementWriteOutcome.SKIPPED:
@@ -305,14 +315,19 @@ class ParserIntake:
             logger.info("沒有待解析的附件，跳過 parsing")
             return summary
 
-        # Stage N+1 cache: load each distinct bank_code's active_parser_version
-        # ONCE instead of querying bank_configs per attachment.
-        active_version_cache: dict[str, str | None] = {}
-        for bank_code in {a.bank_code for a in attachments}:
-            config = await staging.get_bank_config(session, bank_code)
-            active_version_cache[bank_code] = (
-                config.active_parser_version if config else None
+        # Load all distinct bank_codes' active_parser_version in a single query
+        # instead of issuing one bank_configs query per bank.
+        distinct_bank_codes = sorted({a.bank_code for a in attachments}, key=str)
+        rows = (
+            await session.execute(
+                select(BankConfig.bank_code, BankConfig.active_parser_version).where(
+                    BankConfig.bank_code.in_(distinct_bank_codes)
+                )
             )
+        ).all()
+        active_version_cache: dict[str, str | None] = {
+            bank_code: active_version for bank_code, active_version in rows
+        }
 
         async def process(attachment: StagedAttachment) -> ParseSummary:
             item = ParseSummary()

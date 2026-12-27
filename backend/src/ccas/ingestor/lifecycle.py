@@ -215,7 +215,7 @@ async def stage_source(
 
     if existing is not None:
         is_failed_retry = existing.status in (
-            "failed",
+            StagedAttachmentStatus.FAILED,
             StagedAttachmentStatus.FETCH_CREDENTIALS_MISSING,
         )
         if not force and not is_failed_retry:

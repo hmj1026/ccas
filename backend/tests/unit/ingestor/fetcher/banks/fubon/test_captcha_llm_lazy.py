@@ -32,6 +32,8 @@ async def test_solve_with_llm_api_error_is_unavailable() -> None:
     silently burning retry slots."""
     fake_anthropic = MagicMock()
     fake_client = MagicMock()
+    fake_client.__aenter__ = AsyncMock(return_value=fake_client)
+    fake_client.__aexit__ = AsyncMock(return_value=None)
     fake_client.messages.create = AsyncMock(
         side_effect=RuntimeError("401 invalid x-api-key")
     )
@@ -40,12 +42,15 @@ async def test_solve_with_llm_api_error_is_unavailable() -> None:
     with patch.dict(sys.modules, {"anthropic": fake_anthropic}):
         with pytest.raises(captcha_llm.CaptchaLlmUnavailableError):
             await captcha_llm.solve_with_llm(b"\xff\xd8\xff", api_key="sk-bad")
+    fake_client.__aexit__.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 async def test_solve_with_llm_parses_response() -> None:
     fake_anthropic = MagicMock()
     fake_client = MagicMock()
+    fake_client.__aenter__ = AsyncMock(return_value=fake_client)
+    fake_client.__aexit__ = AsyncMock(return_value=None)
     fake_response = MagicMock()
     fake_response.content = [MagicMock(type="text", text="4707")]
     fake_client.messages.create = AsyncMock(return_value=fake_response)
@@ -57,14 +62,19 @@ async def test_solve_with_llm_parses_response() -> None:
         )
 
     assert result == "4707"
-    fake_anthropic.AsyncAnthropic.assert_called_once_with(api_key="sk-test")
+    fake_anthropic.AsyncAnthropic.assert_called_once_with(
+        api_key="sk-test", timeout=captcha_llm._DEFAULT_TIMEOUT_SECONDS
+    )
     fake_client.messages.create.assert_awaited_once()
+    fake_client.__aexit__.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 async def test_solve_with_llm_rejects_non_4_digit_response() -> None:
     fake_anthropic = MagicMock()
     fake_client = MagicMock()
+    fake_client.__aenter__ = AsyncMock(return_value=fake_client)
+    fake_client.__aexit__ = AsyncMock(return_value=None)
     fake_response = MagicMock()
     fake_response.content = [MagicMock(type="text", text="not a number")]
     fake_client.messages.create = AsyncMock(return_value=fake_response)

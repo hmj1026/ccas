@@ -35,7 +35,6 @@ from ccas.storage.models import (
     StagedAttachmentStatus,
     Transaction,
 )
-from ccas.storage.paths import resolve_staged_path
 from ccas.storage.secrets import MasterKeyManager, MasterKeyMismatchError
 
 from .conftest import make_mock_page, make_statement_pages
@@ -838,7 +837,6 @@ class TestProcessOneParseOutcomes:
         self,
         db_session: AsyncSession,
         make_intake,
-        tmp_path,
     ) -> None:
         registry = _ParserRegistry()
         registry.register(FakeParser("CTBC", "v1", _make_parse_result()))
@@ -849,9 +847,39 @@ class TestProcessOneParseOutcomes:
         await intake.process_one(db_session, attachment, summary, None)
 
         assert summary.parsed_count == 1
-        assert (await _bill(db_session)).file_path == str(
-            resolve_staged_path(str(tmp_path), "CTBC/bill.pdf")
-        )
+        assert (await _bill(db_session)).file_path == "CTBC/bill.pdf"
+
+    async def test_ocr_fallback_timeout_marks_failed(
+        self,
+        db_session: AsyncSession,
+        make_intake,
+    ) -> None:
+        import asyncio
+
+        elapsed: list[float] = []
+
+        class HangingOcr:
+            async def parse(self, pdf_path: PdfInput, candidates) -> OcrFallbackResult:
+                started = asyncio.get_running_loop().time()
+                try:
+                    await asyncio.sleep(5.0)
+                finally:
+                    elapsed.append(asyncio.get_running_loop().time() - started)
+                return OcrFallbackResult(None)
+
+        registry = _ParserRegistry()
+        registry.register(FakeCannotParseParser("CTBC", "v1"))
+        intake = make_intake(registry=registry, timeout=0.05, ocr_fallback=HangingOcr())
+        attachment = _make_attachment(db_session)
+        summary = ParseSummary()
+
+        await intake.process_one(db_session, attachment, summary, None)
+
+        assert summary.failed_count == 1
+        assert any("逾時" in e for e in summary.errors)
+        assert attachment.status == StagedAttachmentStatus.PARSE_FAILED
+        # OCR 的上限比規則解析寬，多頁掃描帳單才不會在 0.05 秒就被中止。
+        assert elapsed[0] > 0.05 * 2
 
 
 # -- registry ordering (active-version-first + fallback) --
@@ -878,6 +906,60 @@ class TestRun:
         make_intake,
     ):
         assert await make_intake().run(db_session) == ParseSummary()
+
+    async def test_run_batches_bank_config_lookup_across_multiple_banks(
+        self,
+        db_session: AsyncSession,
+        make_intake,
+        tmp_path: Path,
+    ) -> None:
+        pdf = FPDF()
+        pdf.add_page()
+        raw_pdf = bytes(pdf.output())
+        registry = _ParserRegistry()
+        for bank_code, version in (("CTBC", "v1"), ("ESUN", "v2")):
+            folder = tmp_path / bank_code
+            folder.mkdir(exist_ok=True)
+            (folder / "stmt.pdf").write_bytes(raw_pdf)
+            db_session.add(
+                BankConfig(
+                    bank_code=bank_code,
+                    bank_name=bank_code,
+                    gmail_filter=f"from:{bank_code.lower()}",
+                    active_parser_version=version,
+                )
+            )
+            registry.register(
+                FakeParser(
+                    bank_code,
+                    version,
+                    _make_parse_result(bank_code=bank_code),
+                )
+            )
+            _make_attachment(
+                db_session,
+                bank_code=bank_code,
+                staged_path=f"{bank_code}/stmt.pdf",
+                original_filename=f"{bank_code}_stmt.pdf",
+            )
+        await db_session.commit()
+
+        bank_config_queries: list[str] = []
+
+        sync_engine = db_session.bind.sync_engine  # type: ignore[union-attr]
+
+        @event.listens_for(sync_engine, "before_cursor_execute")
+        def _count(_conn, _cursor, statement, *_args):
+            if "FROM bank_configs" in statement:
+                bank_config_queries.append(statement)
+
+        try:
+            summary = await make_intake(registry).run(db_session)
+        finally:
+            event.remove(sync_engine, "before_cursor_execute", _count)
+
+        assert summary.parsed_count == 2
+        assert len(bank_config_queries) == 1
 
     async def test_reporter_guard_swallows_reporter_failure(
         self, db_session: AsyncSession, make_intake, caplog

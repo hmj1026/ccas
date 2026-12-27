@@ -173,3 +173,51 @@ class TestTokenRotate:
         )
         assert resp.status_code == 200
         assert resp.headers.get("cache-control") == "no-store"
+
+    async def test_rotate_write_failures_never_lock_out_admin(
+        self,
+        client: AsyncClient,
+        admin_env: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """P0-5: Failure writing either version or token preserves old credentials."""
+        from ccas.api.routers.setup import admin as admin_router
+
+        real_write = admin_router._atomic_write_secret
+        token_file = admin_env / "api-token"
+        version_file = admin_env / "api-token-version"
+
+        # Case 1: version_path write fails -> token_path untouched
+        def _fail_version(path: Path, content: str) -> None:
+            if path == version_file:
+                raise OSError("disk full")
+            real_write(path, content)
+
+        monkeypatch.setattr(admin_router, "_atomic_write_secret", _fail_version)
+        resp = await client.post(
+            "/api/setup/admin/token-rotate", headers=auth_headers()
+        )
+        assert resp.status_code == 500
+        assert token_file.read_text().strip() == "test-token"
+        assert version_file.read_text().strip() == "1"
+
+        # Case 2: token_path write fails after version_path -> old Bearer works
+        # and version_path rolls back to 1.
+        def _fail_token(path: Path, content: str) -> None:
+            if path == token_file:
+                raise OSError("permission denied")
+            real_write(path, content)
+
+        monkeypatch.setattr(admin_router, "_atomic_write_secret", _fail_token)
+        resp2 = await client.post(
+            "/api/setup/admin/token-rotate", headers=auth_headers()
+        )
+        assert resp2.status_code == 500
+        assert token_file.read_text().strip() == "test-token"
+        assert version_file.read_text().strip() == "1"
+
+        monkeypatch.setattr(admin_router, "_atomic_write_secret", real_write)
+        check = await client.get(
+            "/api/setup/admin/token-info", headers=auth_headers("test-token")
+        )
+        assert check.status_code == 200

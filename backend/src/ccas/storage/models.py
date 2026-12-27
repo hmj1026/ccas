@@ -828,6 +828,13 @@ class BudgetAlert(Base):
     __tablename__ = "budget_alerts"
     __table_args__ = (
         Index(
+            "uq_budget_alerts_budget_period_threshold",
+            "budget_id",
+            "period_year_month",
+            "threshold_breached_percent",
+            unique=True,
+        ),
+        Index(
             "ix_budget_alerts_triggered_at_desc",
             text("triggered_at DESC"),
         ),

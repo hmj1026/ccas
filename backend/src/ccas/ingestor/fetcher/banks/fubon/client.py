@@ -143,13 +143,15 @@ class FubonClient:
             if resp.status_code in (301, 302, 303, 307, 308):
                 loc = resp.headers.get("location", "")
                 target = resp.url.join(loc)
-                # Explicit allowlist check: reject empty host and any host
-                # that is not exactly the FUBON SPA domain. ``target.host``
-                # may be empty if the Location header is malformed; treat
-                # that as a redirect failure rather than silently proceeding.
-                if target.host != ALLOWED_SPA_HOST:
+                # Explicit allowlist check: reject HTTPS downgrade, empty host,
+                # and any host that is not exactly the FUBON SPA domain.
+                # ``target.host`` may be empty if the Location header is
+                # malformed; treat that as a redirect failure rather than
+                # silently proceeding.
+                if target.scheme != "https" or target.host != ALLOWED_SPA_HOST:
                     raise FubonRedirectError(
-                        f"redirect escapes allowlist: host={target.host!r}"
+                        "redirect escapes allowlist: "
+                        f"scheme={target.scheme!r} host={target.host!r}"
                     )
                 url = str(target)
                 continue

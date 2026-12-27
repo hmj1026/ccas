@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.config import Settings, get_settings
@@ -39,6 +40,10 @@ from ccas.storage.models import (
 from ccas.storage.paths import normalize_bank_code
 
 _PIPELINE_TRIGGER_LOCK = asyncio.Lock()
+
+# 與 RQ job_timeout 相同。更舊的 QUEUED 列代表 job 已遺失（例如 Redis 重啟），
+# 不得永久擋住後續觸發。
+_QUEUED_RUN_MAX_AGE = timedelta(minutes=30)
 
 
 async def get_gmail_auth_status(
@@ -132,12 +137,21 @@ async def trigger_bank_pipeline(
         )
         if known_bank is None:
             raise AgentQueryError(QueryErrorKind.INVALID_ARGUMENT)
-        running_id = await session.scalar(
+        active_id = await session.scalar(
             select(PipelineRun.id)
-            .where(PipelineRun.status == PipelineRunStatus.RUNNING)
+            .where(
+                or_(
+                    PipelineRun.status == PipelineRunStatus.RUNNING,
+                    and_(
+                        PipelineRun.status == PipelineRunStatus.QUEUED,
+                        PipelineRun.created_at
+                        >= datetime.now(UTC) - _QUEUED_RUN_MAX_AGE,
+                    ),
+                )
+            )
             .limit(1)
         )
-        if running_id is not None:
+        if active_id is not None:
             raise AgentQueryError(QueryErrorKind.PIPELINE_ALREADY_RUNNING)
 
     tracked = await run_tracked_pipeline(

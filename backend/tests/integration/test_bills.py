@@ -50,13 +50,37 @@ async def test_list_bills_year_filter(client: AsyncClient, db_session: AsyncSess
 
 
 async def test_list_bills_bank_filter(client: AsyncClient, db_session: AsyncSession):
-    """bank_code 篩選應只回傳該銀行帳單。"""
-    await _seed_bills(db_session)
+    """bank_code 篩選應只回傳該銀行帳單，並排除其他銀行。"""
+    from ccas.storage.models import BankConfig
 
-    response = await client.get("/api/bills?bank_code=CTBC", headers=auth_headers())
-    assert response.status_code == 200
-    data = response.json()["data"]
-    assert all(b["bank_code"] == "CTBC" for b in data)
+    await _seed_bills(db_session)
+    db_session.add(
+        BankConfig(
+            bank_code="ESUN",
+            bank_name="玉山銀行",
+            gmail_filter="from:esun",
+            is_active=True,
+        )
+    )
+    db_session.add(
+        Bill(
+            bank_code="ESUN",
+            billing_month="2026-03",
+            total_amount=3500,
+            due_date=date(2026, 4, 20),
+            is_paid=False,
+        )
+    )
+    await db_session.commit()
+
+    for bank_code, expected_count in [("CTBC", 2), ("ESUN", 1)]:
+        response = await client.get(
+            f"/api/bills?bank_code={bank_code}", headers=auth_headers()
+        )
+        assert response.status_code == 200, bank_code
+        data = response.json()["data"]
+        assert len(data) == expected_count, bank_code
+        assert all(b["bank_code"] == bank_code for b in data), bank_code
 
 
 async def test_list_bills_no_month_returns_all(

@@ -168,15 +168,13 @@ async def test_parse_emits_started_and_per_attachment_progress() -> None:
     session = AsyncMock()
 
     attachments = [MagicMock(id=i) for i in range(2)]
+    # 銀行 active_parser_version 以單一 select 批次載入；此測試無任何銀行設定。
+    session.execute = AsyncMock(return_value=MagicMock(all=lambda: []))
 
     with (
         patch(
             "ccas.parser.intake.staging.fetch_parseable_attachments",
             new=AsyncMock(return_value=attachments),
-        ),
-        patch(
-            "ccas.parser.intake.staging.get_bank_config",
-            new=AsyncMock(return_value=None),
         ),
         patch(
             "ccas.parser.intake.ParserIntake.process_one",

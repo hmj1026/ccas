@@ -27,7 +27,11 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 
-from ccas.api.deps import current_api_token, current_api_token_version
+from ccas.api.deps import (
+    current_api_token,
+    current_api_token_version,
+    invalidate_auth_caches,
+)
 from ccas.api.schemas import AdminTokenInfo, AdminTokenRotateResult, ApiResponse
 from ccas.config import Settings, get_settings
 from ccas.storage.atomic import atomic_write_bytes
@@ -99,20 +103,45 @@ async def rotate_token(
 
     async with _rotate_lock:
         new_token = stdlib_secrets.token_hex(32)
-        new_version = current_api_token_version() + 1
+        old_version = current_api_token_version()
+        new_version = old_version + 1
 
+        # Write version_path BEFORE token_path so a failure on version_path
+        # leaves the old token intact, and a failure on token_path still allows
+        # existing Bearer auth (plus best-effort version rollback for cookies).
         try:
-            _atomic_write_secret(token_path, new_token)
             _atomic_write_secret(version_path, str(new_version))
         except OSError as exc:
             logger.error(
-                "token_rotate write failed",
-                extra={"path": str(token_path), "error": str(exc)},
+                "token_rotate version write failed",
+                extra={"path": str(version_path), "error": str(exc)},
             )
             raise HTTPException(
                 status_code=500,
                 detail="無法寫入 token 檔，請檢查 secrets 目錄權限",
             ) from exc
+
+        try:
+            _atomic_write_secret(token_path, new_token)
+        except OSError as exc:
+            logger.error(
+                "token_rotate token write failed",
+                extra={"path": str(token_path), "error": str(exc)},
+            )
+            try:
+                _atomic_write_secret(version_path, str(old_version))
+            except OSError as rollback_exc:
+                logger.warning(
+                    "token_rotate version rollback failed",
+                    extra={"path": str(version_path), "error": str(rollback_exc)},
+                )
+            invalidate_auth_caches()
+            raise HTTPException(
+                status_code=500,
+                detail="無法寫入 token 檔，請檢查 secrets 目錄權限",
+            ) from exc
+
+        invalidate_auth_caches()
 
     logger.info(
         "api_token_rotated",

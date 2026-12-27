@@ -33,6 +33,14 @@ class TelegramRejectedError(RuntimeError):
     """Telegram explicitly reported that the message was rejected."""
 
 
+_REDACTED_SEND_URL = "https://api.telegram.org/bot[REDACTED]/sendMessage"
+
+
+def _redacted_request(request: httpx.Request | None) -> httpx.Request:
+    method = request.method if request is not None else "POST"
+    return httpx.Request(method=method, url=_REDACTED_SEND_URL)
+
+
 async def send_message(
     bot_token: str,
     chat_id: str,
@@ -46,7 +54,7 @@ async def send_message(
     """透過 Telegram Bot API 發送訊息，含 exponential backoff retry。
 
     針對 429 與 5xx 狀態碼自動重試（最多 3 次，間隔 1s/2s/4s）。
-    非暫時性錯誤（如 4xx）不重試，直接拋出。
+    非暫時性錯誤（如 4xx）不重試，直接拋出不含明文 bot_token / URL 的安全例外。
 
     Args:
         bot_token: Telegram Bot API 權杖。
@@ -60,7 +68,8 @@ async def send_message(
         Telegram API 回應 JSON。
 
     Raises:
-        httpx.HTTPStatusError: 非暫時性錯誤或重試次數用盡。
+        httpx.HTTPStatusError: 非暫時性錯誤或重試次數用盡（已遮罩 URL）。
+        httpx.RequestError: 連線／逾時錯誤（已遮罩 URL）。
     """
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
     payload = {"chat_id": chat_id, "text": text}
@@ -69,7 +78,18 @@ async def send_message(
         last_error: httpx.HTTPStatusError | None = None
 
         for attempt in range(max_retries + 1):
-            response = await client.post(url, json=payload)
+            try:
+                response = await client.post(url, json=payload)
+            except httpx.HTTPError as exc:
+                safe_req = (
+                    _redacted_request(exc.request)
+                    if isinstance(exc, httpx.RequestError)
+                    else _redacted_request(None)
+                )
+                raise httpx.RequestError(
+                    f"Telegram API request failed ({type(exc).__name__})",
+                    request=safe_req,
+                ) from None
 
             if require_confirmation:
                 body = response.json()
@@ -85,14 +105,15 @@ async def send_message(
             if response.status_code == 200:
                 return response.json()
 
-            if response.status_code not in _RETRYABLE_STATUS_CODES:
-                response.raise_for_status()
-
-            last_error = httpx.HTTPStatusError(
+            safe_error = httpx.HTTPStatusError(
                 message=f"Telegram API error: {response.status_code}",
-                request=response.request,
+                request=_redacted_request(response.request),
                 response=response,
             )
+            if response.status_code not in _RETRYABLE_STATUS_CODES:
+                raise safe_error
+
+            last_error = safe_error
 
             if attempt < max_retries:
                 delay = base_delay * (2**attempt)

@@ -3,6 +3,7 @@
 Tests is_ocr_available() and extract_text_from_image() with mocked tesseract.
 """
 
+import logging
 from contextlib import nullcontext
 from unittest.mock import MagicMock, patch
 
@@ -25,38 +26,29 @@ def _reset_ocr_cache():
 
 
 class TestIsOcrAvailable:
-    @patch("shutil.which", return_value="/usr/bin/tesseract")
-    def test_available_when_installed(self, mock_which):
-        assert ocr.is_ocr_available() is True
+    def test_availability_caching_and_single_warning(self, caplog):
+        with patch("shutil.which", return_value="/usr/bin/tesseract") as mock_which:
+            assert ocr.is_ocr_available() is True
+            assert ocr.is_ocr_available() is True
+            mock_which.assert_called_once()
 
-    @patch("shutil.which", return_value=None)
-    def test_unavailable_when_not_installed(self, mock_which):
-        assert ocr.is_ocr_available() is False
-
-    @patch("shutil.which", return_value=None)
-    def test_logs_warning_once(self, mock_which, caplog):
-        import logging
-
-        with caplog.at_level(logging.WARNING, logger="ccas.parser.ocr"):
-            ocr.is_ocr_available()
+        ocr.is_ocr_available.cache_clear()
+        with (
+            patch("shutil.which", return_value=None),
+            caplog.at_level(logging.WARNING, logger="ccas.parser.ocr"),
+        ):
+            assert ocr.is_ocr_available() is False
             # Second call returns cached result; no duplicate warning
-            ocr.is_ocr_available()
+            assert ocr.is_ocr_available() is False
 
         warn_records = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert len(warn_records) == 1
         assert "tesseract 未安裝" in warn_records[0].message
 
-    @patch("shutil.which", return_value="/usr/bin/tesseract")
-    def test_result_is_cached(self, mock_which):
-        assert ocr.is_ocr_available() is True
-        assert ocr.is_ocr_available() is True
-        # shutil.which called only once due to functools.cache
-        mock_which.assert_called_once()
-
 
 class TestExtractBoxesFromImage:
     @patch("ccas.parser.ocr.is_ocr_available", return_value=True)
-    def test_returns_characters_with_left_and_right_edges(self, mock_avail):
+    def test_parses_valid_boxes_and_skips_malformed_lines(self, mock_avail):
         img = Image.new("L", (100, 40))
         boxes = "甲 10 5 30 35 0\nA 34 5 44 30 0\nB 46 5 56 30 0\n"
         with patch("pytesseract.image_to_boxes", return_value=boxes) as mock_boxes:
@@ -69,88 +61,72 @@ class TestExtractBoxesFromImage:
         ]
         mock_boxes.assert_called_once_with(img, lang="chi_tra", config="--psm 7")
 
-    @patch("ccas.parser.ocr.is_ocr_available", return_value=False)
-    def test_returns_nothing_when_unavailable(self, mock_avail):
-        with patch("pytesseract.image_to_boxes") as mock_boxes:
+        with patch("pytesseract.image_to_boxes", return_value="A 1 2\nB 4 0 9 9 0\n"):
+            malformed_result = ocr.extract_boxes_from_image(Image.new("L", (10, 10)))
+        assert malformed_result == [ocr.OcrBox("B", 4, 9)]
+
+    def test_returns_empty_when_unavailable_or_on_error(self, caplog):
+        with (
+            patch("ccas.parser.ocr.is_ocr_available", return_value=False),
+            patch("pytesseract.image_to_boxes") as mock_boxes,
+        ):
             assert ocr.extract_boxes_from_image(Image.new("L", (10, 10))) == []
         mock_boxes.assert_not_called()
 
-    @patch("ccas.parser.ocr.is_ocr_available", return_value=True)
-    def test_failure_is_logged_and_returns_nothing(self, mock_avail, caplog):
-        with patch("pytesseract.image_to_boxes", side_effect=RuntimeError("crash")):
-            with caplog.at_level("WARNING", logger="ccas.parser.ocr"):
-                result = ocr.extract_boxes_from_image(Image.new("L", (10, 10)))
+        with (
+            patch("ccas.parser.ocr.is_ocr_available", return_value=True),
+            patch("pytesseract.image_to_boxes", side_effect=RuntimeError("crash")),
+            caplog.at_level("WARNING", logger="ccas.parser.ocr"),
+        ):
+            result = ocr.extract_boxes_from_image(Image.new("L", (10, 10)))
 
         assert result == []
         assert any("OCR 字框辨識失敗" in r.message for r in caplog.records)
 
-    @patch("ccas.parser.ocr.is_ocr_available", return_value=True)
-    def test_malformed_lines_are_skipped(self, mock_avail):
-        with patch("pytesseract.image_to_boxes", return_value="A 1 2\nB 4 0 9 9 0\n"):
-            result = ocr.extract_boxes_from_image(Image.new("L", (10, 10)))
-
-        assert result == [ocr.OcrBox("B", 4, 9)]
-
 
 class TestExtractTextFromImage:
-    @patch("ccas.parser.ocr.is_ocr_available", return_value=False)
-    def test_returns_empty_when_unavailable(self, mock_avail):
-        img = Image.new("RGB", (100, 20))
-        result = ocr.extract_text_from_image(img)
-        assert result == ""
-
     @patch("ccas.parser.ocr.is_ocr_available", return_value=True)
-    def test_returns_stripped_text(self, mock_avail):
-        img = Image.new("RGB", (100, 20))
-        with patch("pytesseract.image_to_string", return_value="  統一超商  \n"):
-            result = ocr.extract_text_from_image(img)
-        assert result == "統一超商"
-
-    @patch("ccas.parser.ocr.is_ocr_available", return_value=True)
-    def test_returns_empty_on_error(self, mock_avail, caplog):
-        import logging
-
+    def test_strips_text_and_respects_language(self, mock_avail):
         img = Image.new("RGB", (100, 20))
         with patch(
-            "pytesseract.image_to_string",
-            side_effect=RuntimeError("tesseract crash"),
-        ):
-            with caplog.at_level(logging.WARNING, logger="ccas.parser.ocr"):
-                result = ocr.extract_text_from_image(img)
-
-        assert result == ""
-        assert any("OCR 辨識失敗" in r.message for r in caplog.records)
-
-    @patch("ccas.parser.ocr.is_ocr_available", return_value=True)
-    def test_uses_chi_tra_by_default(self, mock_avail):
-        img = Image.new("RGB", (100, 20))
-        with patch("pytesseract.image_to_string", return_value="test") as mock_ocr:
-            ocr.extract_text_from_image(img)
+            "pytesseract.image_to_string", return_value="  統一超商  \n"
+        ) as mock_ocr:
+            assert ocr.extract_text_from_image(img) == "統一超商"
         mock_ocr.assert_called_once_with(img, lang="chi_tra", config="--psm 7")
 
-    @patch("ccas.parser.ocr.is_ocr_available", return_value=True)
-    def test_custom_language(self, mock_avail):
-        img = Image.new("RGB", (100, 20))
-        with patch("pytesseract.image_to_string", return_value="test") as mock_ocr:
-            ocr.extract_text_from_image(img, lang="eng")
-        mock_ocr.assert_called_once_with(img, lang="eng", config="--psm 7")
+        with patch("pytesseract.image_to_string", return_value="test") as mock_ocr_eng:
+            assert ocr.extract_text_from_image(img, lang="eng") == "test"
+        mock_ocr_eng.assert_called_once_with(img, lang="eng", config="--psm 7")
 
-    @patch("ccas.parser.ocr.is_ocr_available", return_value=True)
-    def test_returns_empty_on_unexpected_ocr_error(self, mock_avail):
+    def test_returns_empty_when_unavailable_or_on_error(self, caplog):
         img = Image.new("RGB", (100, 20))
-        with patch("pytesseract.image_to_string", side_effect=ValueError("bad image")):
+        with patch("ccas.parser.ocr.is_ocr_available", return_value=False):
             assert ocr.extract_text_from_image(img) == ""
 
-    @patch("ccas.parser.ocr.is_ocr_available", return_value=True)
-    def test_contextual_ocr_error_log_keeps_traceback(self, mock_avail, caplog):
-        import logging
+        with patch("ccas.parser.ocr.is_ocr_available", return_value=True):
+            with (
+                patch(
+                    "pytesseract.image_to_string",
+                    side_effect=RuntimeError("tesseract crash"),
+                ),
+                caplog.at_level(logging.WARNING, logger="ccas.parser.ocr"),
+            ):
+                assert ocr.extract_text_from_image(img) == ""
+            assert any("OCR 辨識失敗" in r.message for r in caplog.records)
 
-        img = Image.new("RGB", (100, 20))
-        with patch(
-            "pytesseract.image_to_string",
-            side_effect=RuntimeError("sensitive OCR error"),
-        ):
-            with caplog.at_level(logging.WARNING, logger="ccas.parser.ocr"):
+            with patch(
+                "pytesseract.image_to_string", side_effect=ValueError("bad image")
+            ):
+                assert ocr.extract_text_from_image(img) == ""
+
+            caplog.clear()
+            with (
+                patch(
+                    "pytesseract.image_to_string",
+                    side_effect=RuntimeError("sensitive OCR error"),
+                ),
+                caplog.at_level(logging.WARNING, logger="ccas.parser.ocr"),
+            ):
                 result = ocr.extract_text_from_image(img, context="page=3 row=2")
 
         assert result == ""
@@ -165,18 +141,17 @@ class TestExtractTextFromImage:
 
 
 class TestExtractTextFromPdf:
-    @patch("ccas.parser.ocr.is_ocr_available", return_value=False)
-    def test_returns_empty_when_tesseract_is_unavailable(self, mock_avail, tmp_path):
-        with patch("ccas.parser.ocr.open_statement_pages") as open_pages:
+    def test_unavailable_skips_open_and_available_ocrs_pages_in_order(self, tmp_path):
+        with (
+            patch("ccas.parser.ocr.is_ocr_available", return_value=False),
+            patch("ccas.parser.ocr.open_statement_pages") as open_pages,
+        ):
             assert ocr.extract_text_from_pdf(tmp_path / "scan.pdf") == ""
         open_pages.assert_not_called()
 
-    @patch("ccas.parser.ocr.is_ocr_available", return_value=True)
-    def test_ocr_scanned_pages_in_order(self, mock_avail, tmp_path):
-        page1 = MagicMock()
-        page2 = MagicMock()
-        pages = StatementPages([page1, page2], "scan.pdf")
+        pages = StatementPages([MagicMock(), MagicMock()], "scan.pdf")
         with (
+            patch("ccas.parser.ocr.is_ocr_available", return_value=True),
             patch(
                 "ccas.parser.ocr.open_statement_pages",
                 return_value=nullcontext(pages),
@@ -189,7 +164,7 @@ class TestExtractTextFromPdf:
             assert ocr.extract_text_from_pdf(tmp_path / "scan.pdf") == "page 1\npage 2"
 
 
-def test_parse_ocr_text_extracts_summary_with_non_rules_confidence() -> None:
+def test_parse_ocr_text_valid_and_missing_required_fields() -> None:
     result = ocr.parse_ocr_text(
         "中國信託信用卡帳單\n帳單月份：2026年03月\n"
         "繳費截止日：2026/04/15\n本期應繳總額：NT$ 1,000",
@@ -199,20 +174,16 @@ def test_parse_ocr_text_extracts_summary_with_non_rules_confidence() -> None:
     assert result is not None
     verdict = evaluate_candidate(result, "ocr")
     assert isinstance(verdict, Accepted)
-    result = verdict.candidate
-    assert result.parse_method == "ocr"
-    assert result.parse_confidence == 0.95
-    assert result.needs_review is False
+    accepted = verdict.candidate
+    assert accepted.parse_method == "ocr"
+    assert accepted.parse_confidence == 0.95
+    assert accepted.needs_review is False
 
-
-def test_ocr_summary_missing_total_amount_is_never_accepted() -> None:
-    result = ocr.parse_ocr_text("帳單月份：2026年03月\n繳費截止日：2026/04/15", "CTBC")
-
-    assert result is None
-
-
-def test_ocr_summary_missing_due_date_forms_no_candidate() -> None:
-    assert (
-        ocr.parse_ocr_text("帳單月份：2026年03月\n本期應繳總額：NT$ 1,000", "CTBC")
-        is None
-    )
+    incomplete_cases = [
+        ("missing-total", "帳單月份：2026年03月\n繳費截止日：2026/04/15"),
+        ("missing-due-date", "帳單月份：2026年03月\n本期應繳總額：NT$ 1,000"),
+    ]
+    for label, text in incomplete_cases:
+        assert ocr.parse_ocr_text(text, "CTBC") is None, (
+            f"case {label!r}: expected None"
+        )

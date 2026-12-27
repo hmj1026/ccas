@@ -9,25 +9,28 @@
 
 Query params：
 - ``start`` / ``end``：``YYYY-MM-DD`` 範圍（含端點）
-- ``bank``：``bank_code``
+- ``bank``：``bank_code``（自動正規化大寫）
 - ``category``：``Transaction.category`` 字串完全相等
+- ``q``：關鍵字搜尋（比對 merchant / merchant_alias / note）
 - ``include_user_fields``：true 時加入 manual_category_override / tags /
   merchant_alias / note 四欄。
 """
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import json
 import logging
+import os
 import tempfile
 from collections.abc import AsyncIterator
 from datetime import date
 from typing import Any
 
 import openpyxl
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy import Select, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -35,6 +38,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ccas.api.schemas import ExportFormatLiteral
 from ccas.storage.database import get_db_session
 from ccas.storage.models import Bill, Transaction
+from ccas.storage.paths import normalize_bank_code
 
 router = APIRouter(prefix="/api/transactions", tags=["exports"])
 logger = logging.getLogger(__name__)
@@ -77,6 +81,9 @@ def _build_query(
     end: date | None,
     bank: str | None,
     category: str | None,
+    q: str | None = None,
+    month: str | None = None,
+    year: int | None = None,
 ) -> Select[Transaction, str, str]:
     """Build the SELECT statement applying filter params."""
     stmt = (
@@ -88,10 +95,19 @@ def _build_query(
         stmt = stmt.where(Transaction.trans_date >= start)
     if end is not None:
         stmt = stmt.where(Transaction.trans_date <= end)
+    # 與交易清單相同：依帳單月份篩選，month 優先於 year。
+    if month is not None:
+        stmt = stmt.where(Bill.billing_month == month)
+    elif year is not None:
+        stmt = stmt.where(Bill.billing_month.startswith(f"{year}-"))
     if bank is not None:
         stmt = stmt.where(Bill.bank_code == bank)
     if category is not None:
         stmt = stmt.where(Transaction.category == category)
+    if q is not None:
+        keyword = q.strip()
+        if keyword:
+            stmt = stmt.where(Transaction.merchant.contains(keyword, autoescape=True))
     return stmt
 
 
@@ -178,22 +194,37 @@ async def _xlsx_response(
     tmp.close()
 
     wb = openpyxl.Workbook(write_only=True)
-    ws = wb.create_sheet("transactions")
-    ws.append(columns)
+    ws = None
+    try:
+        os.chmod(tmp_path, 0o600)
+        ws = wb.create_sheet("transactions")
+        ws.append(columns)
 
-    result = await session.stream(stmt)
-    async for txn, bank_code, billing_month in result:
-        ws.append(
-            _row_values(
-                txn,
-                bank_code,
-                billing_month,
-                include_user_fields=include_user_fields,
+        result = await session.stream(stmt)
+        async for txn, bank_code, billing_month in result:
+            ws.append(
+                _row_values(
+                    txn,
+                    bank_code,
+                    billing_month,
+                    include_user_fields=include_user_fields,
+                )
             )
-        )
 
-    wb.save(tmp_path)
-    wb.close()
+        await asyncio.to_thread(wb.save, tmp_path)
+    except BaseException:
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            logger.warning("Failed to remove tempfile %s", tmp_path)
+        raise
+    finally:
+        wb.close()
 
     async def _iter_xlsx() -> AsyncIterator[bytes]:
         try:
@@ -205,8 +236,6 @@ async def _xlsx_response(
                     yield chunk
         finally:
             try:
-                import os
-
                 os.unlink(tmp_path)
             except OSError:
                 logger.warning("Failed to remove tempfile %s", tmp_path)
@@ -225,15 +254,39 @@ async def _xlsx_response(
 @router.get("/export")
 async def export_transactions(
     format: ExportFormatLiteral = Query(default="csv"),
-    start: date | None = Query(default=None),
-    end: date | None = Query(default=None),
+    start: date | None = Query(default=None, description="交易日起（含）"),
+    end: date | None = Query(default=None, description="交易日迄（含）"),
+    month: str | None = Query(
+        default=None,
+        description="帳單月份（YYYY-MM），與 year 互斥，month 優先",
+        pattern=r"^\d{4}-(0[1-9]|1[0-2])$",
+    ),
+    year: int | None = Query(default=None, ge=2000, le=2099, description="帳單年度"),
     bank: str | None = Query(default=None, max_length=32),
     category: str | None = Query(default=None, max_length=64),
+    q: str | None = Query(default=None, max_length=200),
     include_user_fields: bool = Query(default=False),
     session: AsyncSession = Depends(get_db_session),
 ):
     """Stream transactions as CSV or xlsx with optional filters."""
-    stmt = _build_query(start=start, end=end, bank=bank, category=category)
+    normalized_bank: str | None = None
+    if bank is not None:
+        try:
+            normalized_bank = normalize_bank_code(bank)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422, detail=f"無效的銀行代碼：{bank}"
+            ) from exc
+
+    stmt = _build_query(
+        start=start,
+        end=end,
+        bank=normalized_bank,
+        category=category,
+        q=q,
+        month=month,
+        year=year,
+    )
 
     if format == "csv":
         return StreamingResponse(

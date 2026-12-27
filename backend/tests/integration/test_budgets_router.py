@@ -217,6 +217,48 @@ class TestUpdateDeleteBudget:
         )
         assert resp.status_code == 404
 
+    async def test_update_can_switch_back_to_monthly_total_and_normalizes_bank(
+        self, client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        """P0-7: Explicit scope_ref=null allows switching to monthly_total;
+        monthly_bank normalizes bank_code and rejects invalid bank codes."""
+        db_session.add(
+            BankConfig(bank_code="CTBC", bank_name="中信", gmail_filter="from:ctbc")
+        )
+        await db_session.commit()
+
+        # Lowercase / padded bank code normalized on create
+        created = await client.post(
+            "/api/budgets",
+            json={
+                "scope": "monthly_bank",
+                "scope_ref": " ctbc ",
+                "amount_ntd": 5000,
+            },
+            headers=auth_headers(),
+        )
+        assert created.status_code == 201, created.text
+        budget_id = created.json()["data"]["id"]
+        assert created.json()["data"]["scope_ref"] == "CTBC"
+
+        # Invalid bank_code rejected with 422
+        bad = await client.put(
+            f"/api/budgets/{budget_id}",
+            json={"scope": "monthly_bank", "scope_ref": "bad!code"},
+            headers=auth_headers(),
+        )
+        assert bad.status_code == 422
+
+        # Explicit null scope_ref switches monthly_bank back to monthly_total
+        switched = await client.put(
+            f"/api/budgets/{budget_id}",
+            json={"scope": "monthly_total", "scope_ref": None},
+            headers=auth_headers(),
+        )
+        assert switched.status_code == 200, switched.text
+        assert switched.json()["data"]["scope"] == "monthly_total"
+        assert switched.json()["data"]["scope_ref"] is None
+
     async def test_delete(self, client: AsyncClient, db_session: AsyncSession) -> None:
         b = await _seed_budget(db_session)
         resp = await client.delete(f"/api/budgets/{b.id}", headers=auth_headers())

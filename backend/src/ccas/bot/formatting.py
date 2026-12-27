@@ -6,9 +6,25 @@
 
 from collections.abc import Sequence
 from datetime import date
+from decimal import Decimal
 
 from ccas.shared.due_date import format_due_date
 from ccas.storage.models import Bill
+
+
+def _format_bill_amount(bill: Bill) -> str:
+    """格式化帳單應繳金額；雙幣卡附帶外幣應繳餘額（ADR-0004）。"""
+    parts = [f"${bill.total_amount:,}"]
+    balances = getattr(bill, "foreign_balances", None)
+    if balances:
+        for balance in balances:
+            amount = (
+                balance.total_amount
+                if isinstance(balance.total_amount, Decimal)
+                else Decimal(balance.total_amount)
+            )
+            parts.append(f"{balance.currency} {amount:,f}")
+    return " / ".join(parts)
 
 
 def format_status(
@@ -40,7 +56,7 @@ def format_status(
         for b in bank_bills:
             paid_mark = "v" if b.is_paid else "x"
             lines.append(
-                f"  [{paid_mark}] #{b.id} ${b.total_amount:,} "
+                f"  [{paid_mark}] #{b.id} {_format_bill_amount(b)} "
                 f"到期 {format_due_date(b.due_date)}"
             )
 
@@ -70,7 +86,7 @@ def format_upcoming(bills: Sequence[Bill], bank_names: dict[str, str]) -> str:
         name = bank_names.get(b.bank_code, b.bank_code)
         days_left = (b.due_date - date.today()).days
         lines.append(
-            f"  #{b.id} {name} ${b.total_amount:,} "
+            f"  #{b.id} {name} {_format_bill_amount(b)} "
             f"到期 {b.due_date}（{days_left} 天後）"
         )
     total = sum(b.total_amount for b in bills)
@@ -107,7 +123,7 @@ def format_summary(
         lines.append(f"\n{name}（${subtotal:,}，已繳 {paid_count}/{total_count}）")
         for b in bank_bills:
             paid_mark = "v" if b.is_paid else "x"
-            lines.append(f"  [{paid_mark}] #{b.id} ${b.total_amount:,}")
+            lines.append(f"  [{paid_mark}] #{b.id} {_format_bill_amount(b)}")
 
     total = sum(b.total_amount for b in bills)
     lines.append(f"\n合計：${total:,}")
@@ -142,13 +158,13 @@ def format_category_summary(
 def format_paid_success(bill: Bill, bank_names: dict[str, str]) -> str:
     """格式化標記已繳成功的回覆。"""
     name = bank_names.get(bill.bank_code, bill.bank_code)
-    return f"已標記 #{bill.id}（{name} ${bill.total_amount:,}）為已繳。"
+    return f"已標記 #{bill.id}（{name} {_format_bill_amount(bill)}）為已繳。"
 
 
 def format_paid_already(bill: Bill, bank_names: dict[str, str]) -> str:
     """格式化帳單已是已繳狀態的回覆。"""
     name = bank_names.get(bill.bank_code, bill.bank_code)
-    return f"#{bill.id}（{name} ${bill.total_amount:,}）已經是已繳狀態。"
+    return f"#{bill.id}（{name} {_format_bill_amount(bill)}）已經是已繳狀態。"
 
 
 def _group_by_bank(

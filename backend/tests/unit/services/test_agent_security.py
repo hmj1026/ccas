@@ -30,7 +30,7 @@ NOW = datetime(2026, 3, 20, 12, 0, tzinfo=UTC)
 
 def _assert_nullable(schema: dict[str, Any], field: str) -> None:
     variants = schema["properties"][field].get("anyOf", [])
-    assert any(variant.get("type") == "null" for variant in variants)
+    assert any(variant.get("type") == "null" for variant in variants), field
 
 
 def _assert_safe_error(error: AgentQueryError, *secrets: str) -> None:
@@ -39,9 +39,46 @@ def _assert_safe_error(error: AgentQueryError, *secrets: str) -> None:
     assert all(secret not in error.message for secret in secrets)
 
 
-@pytest.mark.parametrize(
-    ("model", "required", "nullable"),
-    [
+def _valid_bill_payload(**overrides: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "id": 1,
+        "bank_code": "CTBC",
+        "bank_name": None,
+        "billing_month": "2026-03",
+        "total_amount": {"currency": "TWD", "value": "1234"},
+        "due_date": date(2026, 4, 15),
+        "is_paid": False,
+        "created_at": NOW,
+        "card_last4s": ["1234"],
+        "reconciliation_key": "CTBC:2026-03:1234",
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _valid_transaction_payload(**overrides: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "id": 7,
+        "bill_id": 1,
+        "trans_date": date(2026, 3, 14),
+        "posting_date": None,
+        "merchant": "Cafe",
+        "amount": {"currency": "TWD", "value": "-250"},
+        "original_amount": None,
+        "card_last4": "1234",
+        "category": None,
+        "bank_code": "CTBC",
+        "billing_month": "2026-03",
+        "installment_current": None,
+        "installment_total": None,
+        "reconciliation_key": "1:2026-03-14:-250:Cafe",
+    }
+    payload.update(overrides)
+    return payload
+
+
+async def test_agent_payload_schemas_and_card_last4_validation() -> None:
+    schema_cases: tuple[tuple[type[Any], set[str], set[str]], ...] = (
         (Money, {"currency", "value"}, set()),
         (
             PageMeta,
@@ -142,70 +179,22 @@ def _assert_safe_error(error: AgentQueryError, *secrets: str) -> None:
             },
             {"current_stage", "error_message", "started_at", "completed_at"},
         ),
-    ],
-)
-async def test_agent_payload_schema_has_canonical_required_and_nullable_fields(
-    model: type[Any], required: set[str], nullable: set[str]
-) -> None:
-    schema = model.model_json_schema()
+    )
+    for model, required, nullable in schema_cases:
+        schema = model.model_json_schema()
+        assert set(schema["required"]) == required, model.__name__
+        for field in nullable:
+            _assert_nullable(schema, field)
 
-    assert set(schema["required"]) == required
-    for field in nullable:
-        _assert_nullable(schema, field)
-
-
-def _valid_bill_payload(**overrides: Any) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "id": 1,
-        "bank_code": "CTBC",
-        "bank_name": None,
-        "billing_month": "2026-03",
-        "total_amount": {"currency": "TWD", "value": "1234"},
-        "due_date": date(2026, 4, 15),
-        "is_paid": False,
-        "created_at": NOW,
-        "card_last4s": ["1234"],
-        "reconciliation_key": "CTBC:2026-03:1234",
-    }
-    payload.update(overrides)
-    return payload
-
-
-def _valid_transaction_payload(**overrides: Any) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "id": 7,
-        "bill_id": 1,
-        "trans_date": date(2026, 3, 14),
-        "posting_date": None,
-        "merchant": "Cafe",
-        "amount": {"currency": "TWD", "value": "-250"},
-        "original_amount": None,
-        "card_last4": "1234",
-        "category": None,
-        "bank_code": "CTBC",
-        "billing_month": "2026-03",
-        "installment_current": None,
-        "installment_total": None,
-        "reconciliation_key": "1:2026-03-14:-250:Cafe",
-    }
-    payload.update(overrides)
-    return payload
-
-
-@pytest.mark.parametrize(
-    ("model", "payload"),
-    [
+    invalid_card_cases: tuple[tuple[type[Any], dict[str, Any]], ...] = (
         (AgentBill, _valid_bill_payload(card_last4s=["１２３４"])),
         (AgentBill, _valid_bill_payload(card_last4s=["12345"])),
         (AgentTransaction, _valid_transaction_payload(card_last4="12A4")),
         (AgentTransaction, _valid_transaction_payload(card_last4="１２３４")),
-    ],
-)
-async def test_agent_payload_rejects_non_ascii_or_non_four_digit_cards(
-    model: type[Any], payload: dict[str, Any]
-) -> None:
-    with pytest.raises(ValidationError):
-        model.model_validate(payload)
+    )
+    for model, payload in invalid_card_cases:
+        with pytest.raises(ValidationError):
+            model.model_validate(payload)
 
 
 async def test_bill_projection_does_not_expose_secrets_in_bank_name(
@@ -276,11 +265,7 @@ async def test_transaction_projection_redacts_category_and_keeps_negative_money(
         currency="TWD",
     )
     query_rows = AsyncMock(return_value=([row], 1, 1, False))
-    monkeypatch.setattr(
-        transactions,
-        "query_transactions_query",
-        query_rows,
-    )
+    monkeypatch.setattr(transactions, "query_transactions_query", query_rows)
 
     try:
         projection = await transactions.query_transactions(cast(Any, object()))
@@ -294,14 +279,8 @@ async def test_transaction_projection_redacts_category_and_keeps_negative_money(
     row.category = "dining"
     clean_projection = await transactions.query_transactions(cast(Any, object()))
     payload = clean_projection.payload.model_dump(mode="json")
-    assert payload["data"][0]["amount"] == {
-        "currency": "TWD",
-        "value": "-250",
-    }
-    assert payload["data"][0]["original_amount"] == {
-        "currency": "TWD",
-        "value": "-300",
-    }
+    assert payload["data"][0]["amount"] == {"currency": "TWD", "value": "-250"}
+    assert payload["data"][0]["original_amount"] == {"currency": "TWD", "value": "-300"}
 
 
 async def test_budget_projection_redacts_sensitive_scope_reference(
@@ -318,11 +297,7 @@ async def test_budget_projection_redacts_sensitive_scope_reference(
         updated_at=NOW,
     )
     budgets_query = AsyncMock(return_value=[budget])
-    monkeypatch.setattr(
-        budgets,
-        "list_budgets_query",
-        budgets_query,
-    )
+    monkeypatch.setattr(budgets, "list_budgets_query", budgets_query)
 
     try:
         projection = await budgets.budget_status(cast(Any, object()))
