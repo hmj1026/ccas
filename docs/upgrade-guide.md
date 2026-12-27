@@ -14,7 +14,7 @@
 cd ~/ccas    # 你 docker-compose.yml 所在的目錄
 
 # 1) 修改 .env 的版本
-sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.20.0/' .env
+sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.21.0/' .env
 
 # 2) 拉新 image 並重啟
 docker compose -f docker-compose.yml pull
@@ -79,7 +79,7 @@ if uv run --directory backend --no-sync supervisorctl \
 fi
 
 git fetch --tags
-git checkout v0.20.0    # 改成目標 tag
+git checkout v0.21.0    # 改成目標 tag
 
 cd backend
 uv sync --frozen --extra supervisor
@@ -112,7 +112,7 @@ cd ..
 [`non-docker-agent-host.md`](non-docker-agent-host.md) 與
 [`non-docker-host-services.md`](non-docker-host-services.md)。
 `host-services.sh` 不會跑 alembic；有 schema 變更時先在 `backend/` 執行
-`uv run alembic upgrade head`。v0.20.0 含資料庫 schema 變更（新增 `bank_secret_candidates` 表與其 `updated_at` trigger）；v0.19.0、v0.18.2 與 v0.18.1 無 schema 變更；v0.18.0 含資料庫 schema 變更（`bills.due_date` 可空、`merchant_corrections` 表、`transactions.parsed_merchant` 與補回的 `updated_at` trigger）；v0.17.0 含資料庫 schema 變更（`transactions.kind` 與 `bill_foreign_balances` 表）；v0.15.0 含資料庫 schema 變更（`bills` 表新增可空的 `min_payment` 與 `closing_date`）；v0.16.0、v0.15.3、v0.15.2、v0.15.1 與 v0.14.1 無 schema 變更。自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表；v0.15.0 新增帳單繳款摘要欄位）。
+`uv run alembic upgrade head`。v0.21.0 含資料庫 schema 變更（`budget_alerts` 唯一索引，並合併既有重複告警）；v0.20.0 含資料庫 schema 變更（新增 `bank_secret_candidates` 表與其 `updated_at` trigger）；v0.19.0、v0.18.2 與 v0.18.1 無 schema 變更；v0.18.0 含資料庫 schema 變更（`bills.due_date` 可空、`merchant_corrections` 表、`transactions.parsed_merchant` 與補回的 `updated_at` trigger）；v0.17.0 含資料庫 schema 變更（`transactions.kind` 與 `bill_foreign_balances` 表）；v0.15.0 含資料庫 schema 變更（`bills` 表新增可空的 `min_payment` 與 `closing_date`）；v0.16.0、v0.15.3、v0.15.2、v0.15.1 與 v0.14.1 無 schema 變更。自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表；v0.15.0 新增帳單繳款摘要欄位）。
 
 升級後**不必**重跑 seed 命令，但重跑無害：已初始化的資料庫升級時沿用既有資料；只有
 全新資料庫（migration 後資料表為空）必須執行一次 `./scripts/host-services.sh bootstrap`。
@@ -134,6 +134,35 @@ CCAS 採 [SemVer](https://semver.org/)：
 | Major（`v0.x.x` → `v1.0.0`） | 可能 breaking change；release notes 會明示 | 升級前**閱讀 release notes**、備份 |
 
 每次 release 的詳細 changelog 見 [GitHub Releases](https://github.com/<owner>/ccas/releases)。
+
+---
+
+## v0.21.0（Minor）— 2026-12-27 — 服務流程強化、匯出與清單一致、容器啟動防護
+
+**適用對象**：v0.20.0 升級至 v0.21.0。**含資料庫 schema 變更**；Docker 會在 backend 啟動時自動執行 alembic，非 Docker 須在 `backend/` 執行 `uv run alembic upgrade head`。升級前請**備份** `${CCAS_DATA_LOCATION}`（含 `master.key`）。建議所有 v0.20.0 部署升級。
+
+**升級前檢查 `.env`**：容器啟動檢查現在也會讀取由 compose 注入的環境變數，下列設定以往不會被發現，升級後會讓容器**拒絕啟動**：
+- `CCAS_DATA_LOCATION`、`CCAS_CONFIG_LOCATION` 或 `CCAS_LOG_LOCATION` 設為空字串：請填入路徑，或移除該行。
+- `PUBLIC_BASE_URL` 為 `https://` 且 `API_COOKIE_SECURE` 不是 `true`：請改為 `true`，或移除該行。
+
+**更新 `docker-compose.yml`（建議）**：新版 compose 讓 scheduler 與 bot 等待 backend 健康後才啟動，bot 健康檢查改為本地檢查、不再輪詢 Telegram，且 Redis 密碼不再內插至健康檢查指令。請從 v0.21.0 Release 重新下載，並保留自己的修改。
+
+**資料庫（#318）**：
+- `budget_alerts` 新增唯一索引 `uq_budget_alerts_budget_period_threshold`（Alembic `f8b2d4e6a9c1`）。建立前會合併同一預算、月份與門檻的重複告警；其中任一筆已確認，保留的那筆也會是已確認。
+- 降級只會移除索引，**不會還原**已合併的重複列；如需還原請使用升級前備份。
+
+**行為變更（#318）**：
+- `GET /api/transactions/export` 的 `q` 只比對商家名稱，與交易清單一致。交易頁依帳單月份匯出；匯出對話框仍依交易日期。
+- `staged-attachments` 清單收到未知的 `status` 或無效的 `bank_code` 時回傳 422，不再忽略；自行呼叫 API 的腳本請確認參數。
+- OCR／LLM fallback 的逾時為 `pdf_parse_timeout_seconds` 的 5 倍，掃描帳單的解析可能比以往久。
+- `:release`、`:vX` 與 `:vX.Y` image tag 只隨正式版更新。
+
+**使用原始碼 Compose 的開發環境（#318）**：
+- `docker-compose.yaml` 將 `api-token`、`api-token-version`、`master.key` 與 scheduler heartbeat 的路徑明確指向 `/data`。若升級後出現金鑰不匹配警告，請依上方「標準升級流程」的說明處理。
+
+**已知問題**：
+- 對舊帳單執行 force 重解析時，若金額或到期日有變，日誌可能誤報帳單資料不一致的警告。
+- 在不支援硬連結的檔案系統上，全新安裝首次建立 `master.key` 可能失敗；已有 `master.key` 的部署不受影響。
 
 ---
 

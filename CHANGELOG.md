@@ -9,6 +9,29 @@
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-27
+
+### 新增
+- 交易匯出 API 支援以帳單月份 `month`／年度 `year` 篩選與 `q` 商家關鍵字；交易頁匯出的 CSV 與畫面清單使用相同條件（#318）。
+- Telegram bot 的帳單訊息附帶雙幣卡的外幣應繳餘額（#318）。
+
+### 修正
+- **前端**：設定、設定精靈與維運頁於操作處顯示 API 錯誤，刪除前須確認；輪替 API token 後，畫面上的一次性 token 不再被重新載入覆蓋；離開頁面時會送出尚未儲存的交易備註與別名（#318）。
+- **預算告警**：以唯一索引避免並行評估寫入重複告警，既有重複列於遷移時合併並保留已確認狀態（Alembic `f8b2d4e6a9c1`）（#318）。
+- **輸入驗證**：更新分類規則時補上 ReDoS 檢查，避免先建關鍵字規則再改為 regex 而繞過；`staged-attachments` 的未知 `status` 與無效 `bank_code` 改回傳 422（#318）。
+- **Pipeline**：MCP 觸發會一併等待排隊中的執行，超過 30 分鐘的排隊紀錄視為遺失、不再阻擋；OCR／LLM fallback 改用獨立逾時（`pdf_parse_timeout_seconds` 的 5 倍），多頁掃描帳單不再被規則解析的上限中斷（#318）。
+- **容器啟動**：secrets 與設定檔改為原子建立，並可自動復原中斷啟動留下的空白 `api-token`；只有 backend 執行資料庫初始化，其他服務等待其健康後才啟動（#318）。
+- `host-services.sh` 正確跳脫 launchd plist 路徑中的特殊字元，`smoke` 改用設定的 API port（#318）。
+
+### 變更
+- 啟動檢查改為同時檢查容器環境變數：`CCAS_*_LOCATION` 為空字串，或 HTTPS 部署關閉 Secure cookie 時，容器會拒絕啟動（見升級指南）（#318）。
+- 憑證載入、試算表寫入與佇列呼叫移出 event loop，逐列查詢改為批次，Redis 連線加上逾時（#318）。
+- `:release`、`:vX`、`:vX.Y` image tag 不再被 pre-release 覆蓋；nginx 基底固定為 `1.27-alpine`（#318）。
+- CI 加入 job 逾時、依賴快取、secret scan 與 ShellCheck；合併重複測試（後端 3,969 → 2,411、前端 332 → 171），涵蓋率未降低（#318）。
+
+### 安全性
+- 日誌、traceback 與 Telegram 例外訊息會遮罩 bot token；Redis 密碼改由環境變數傳入健康檢查，不再內插至 shell 指令（#318）。
+
 ## [0.20.0] - 2026-12-27
 
 ### 新增
@@ -351,7 +374,8 @@
 ### 新增
 - CCAS 首次正式發布：涵蓋 Gmail 帳單 PDF 抓取、解密、多銀行解析、交易分類、REST API、React 儀表板、Telegram Bot 通知與 Docker Compose 部署流程。
 
-[Unreleased]: https://github.com/hmj1026/ccas/compare/v0.20.0...develop
+[Unreleased]: https://github.com/hmj1026/ccas/compare/v0.21.0...develop
+[0.21.0]: https://github.com/hmj1026/ccas/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/hmj1026/ccas/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/hmj1026/ccas/compare/v0.18.2...v0.19.0
 [0.18.2]: https://github.com/hmj1026/ccas/compare/v0.18.1...v0.18.2
