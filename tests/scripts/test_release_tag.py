@@ -27,10 +27,8 @@ release_tag = load("release_tag")
 
 
 class TagForTitleTests(unittest.TestCase):
-    def test_release_title_yields_tag(self):
+    def test_tag_for_title_accepts_release_and_rejects_other_titles(self):
         self.assertEqual(release_tag.tag_for_title("Release v0.14.0"), "v0.14.0")
-
-    def test_other_titles_yield_none(self):
         for title in ("fix: Release v0.14.0", "Release v0.14", "Release v0.14.0-rc.1",
                       "Release 0.14.0", "Release v0.14.0 hotfix", ""):
             with self.subTest(title=title):
@@ -70,18 +68,15 @@ class BumpTests(PinFixture):
             capture_output=True, text=True,
         )
 
-    def test_bump_rewrites_every_pin(self):
+    def test_bump_rewrites_only_pin_spans_with_or_without_leading_v(self):
+        before = self.snapshot()
         result = self.run_bump("9.8.7")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(set(release_tag.read_pins(self.root).values()), {"9.8.7"})
 
-    def test_bump_touches_only_pin_spans(self):
-        before = self.snapshot()
-        self.assertEqual(self.run_bump("9.8.7").returncode, 0)
         self.assertEqual(self.run_bump(self.current).returncode, 0)
         self.assertEqual(self.snapshot(), before)
 
-    def test_bump_accepts_leading_v(self):
         self.assertEqual(self.run_bump("v9.8.7").returncode, 0)
         self.assertEqual(set(release_tag.read_pins(self.root).values()), {"9.8.7"})
 
@@ -114,12 +109,12 @@ class ResolveTests(PinFixture):
             capture_output=True, text=True,
         )
 
-    def test_matching_pins_emit_tag(self):
+    def test_matching_and_non_release_titles_emit_expected_tag(self):
         result = self.run_cli(f"Release {self.tag}")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.output.read_text(), f"tag={self.tag}\n")
 
-    def test_non_release_title_emits_empty_tag(self):
+        self.output.unlink()
         result = self.run_cli("feat: something")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.output.read_text(), "tag=\n")

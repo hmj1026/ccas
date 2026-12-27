@@ -2,18 +2,14 @@
 # Tests for scripts/check-env.sh
 #
 # Locks down the spec contract:
-#   - .env-explicit empty (KEY=) for CCAS_*_LOCATION / API_TOKEN → rc=1 (§3.3, §3.3.1)
-#   - .env not mentioning the key (process env defaulted) → only warning, rc=0
-#   - CCAS_VERSION format regex (release / local / vX[.Y[.Z]][-suffix]) (§3.2)
-#   - CCAS_PORT range 1-65535 integer (§3.3.1)
-#
-# Background: path-C round-2 verification mistakenly reported a spec gap because
-# the test ENV_FILE was a fresh `mktemp` empty file with the value supplied via
-# process env. `is_explicitly_set_in_env_file` greps the file and returns false,
-# so the "set but empty" branch is correctly skipped. The actual contract — which
-# IS implemented — only triggers when the file *contains* `KEY=`. This regression
-# suite captures both legs so future refactors of `is_explicitly_set_in_env_file`
-# (or its callers) cannot silently drop one branch without a red test.
+#   - Explicit empty (KEY=) for CCAS_*_LOCATION / API_TOKEN → rc=1 (§3.3, §3.3.1),
+#     both in `.env` files and in Docker mode (empty ENV_FILE + process env).
+#   - Unset key (absent from .env and process env) → only warning, rc=0.
+#   - CCAS_VERSION format regex (release / local / vX[.Y[.Z]][-suffix]) (§3.2).
+#   - CCAS_PORT range 1-65535 integer (§3.3.1).
+#   - A1 security gate: PUBLIC_BASE_URL=https://... + API_COOKIE_SECURE!=true → rc=1,
+#     both in `.env` files and in Docker mode (empty ENV_FILE + process env).
+#   - A2 security gate: PUBLIC_BASE_URL=https://... + empty REDIS_PASSWORD → rc=1.
 #
 # Run:
 #   bash tests/scripts/test_check_env.sh
@@ -32,16 +28,18 @@ NC='\033[0m'
 pass() { printf "${GREEN}[PASS]${NC} %s\n" "$1"; }
 fail() { printf "${RED}[FAIL]${NC} %s\n" "$1" >&2; exit 1; }
 
-# Run check-env.sh against an inline .env body. Returns the script's exit code.
-# Captures stdout+stderr to $LAST_OUT for assertions.
+# Run check-env.sh against an inline .env body with a clean process env.
+# Returns the script's exit code and captures stdout+stderr to $LAST_OUT.
 LAST_OUT=""
 run_check() {
   local env_body="$1"
+  shift
   local tmp
   tmp=$(mktemp)
   printf '%s' "$env_body" > "$tmp"
   set +e
-  LAST_OUT=$(ENV_FILE="$tmp" EXAMPLE_FILE="$EXAMPLE" bash "$SCRIPT" 2>&1)
+  LAST_OUT=$(env -i PATH="$PATH" HOME="${HOME:-/tmp}" \
+    ENV_FILE="$tmp" EXAMPLE_FILE="$EXAMPLE" "$@" bash "$SCRIPT" 2>&1)
   local rc=$?
   set -e
   rm -f "$tmp"
@@ -178,5 +176,72 @@ fi
 printf '%s' "$LAST_OUT" | grep -q "HTTPS production 部署必須設定 REDIS_PASSWORD" \
   || fail "大寫 HTTPS 阻斷訊息缺對應字樣; out=$LAST_OUT"
 pass "PUBLIC_BASE_URL=HTTPS（大寫）+ 空 REDIS_PASSWORD → rc=1（大小寫不敏感）"
+
+# 19. A1（.env 模式）：PUBLIC_BASE_URL=https + API_COOKIE_SECURE=false → rc=1（阻斷）
+body="${BASE_ENV}PUBLIC_BASE_URL=https://ccas.example.com
+REDIS_PASSWORD=strong-secret
+API_COOKIE_SECURE=false
+"
+if run_check "$body"; then
+  fail "A1 (.env) https + API_COOKIE_SECURE=false 應 rc=1; out=$LAST_OUT"
+fi
+printf '%s' "$LAST_OUT" | grep -q "HTTPS 部署不可關閉 Secure cookie" \
+  || fail "A1 阻斷訊息缺對應字樣; out=$LAST_OUT"
+pass "A1 (.env): https + API_COOKIE_SECURE=false → rc=1（阻斷）"
+
+# 20. A1（.env 模式）：PUBLIC_BASE_URL=https + API_COOKIE_SECURE=true → rc=0
+body="${BASE_ENV}PUBLIC_BASE_URL=https://ccas.example.com
+REDIS_PASSWORD=strong-secret
+API_COOKIE_SECURE=true
+"
+run_check "$body" || fail "A1 (.env) https + API_COOKIE_SECURE=true 應 rc=0; out=$LAST_OUT"
+pass "A1 (.env): https + API_COOKIE_SECURE=true → rc=0"
+
+# 21. A1（.env 模式）：PUBLIC_BASE_URL=http + API_COOKIE_SECURE=false → rc=0（dev 允許）
+body="${BASE_ENV}PUBLIC_BASE_URL=http://localhost:8080
+API_COOKIE_SECURE=false
+"
+run_check "$body" || fail "http + API_COOKIE_SECURE=false 應 rc=0; out=$LAST_OUT"
+pass "A1 (.env): http + API_COOKIE_SECURE=false → rc=0"
+
+# 22. A1（Docker 模式：空 ENV_FILE + process env）：https + API_COOKIE_SECURE=false → rc=1
+if run_check "" \
+  CCAS_VERSION=local CCAS_DATA_LOCATION=./data CCAS_CONFIG_LOCATION=./config \
+  CCAS_LOG_LOCATION=./logs CCAS_PORT=8080 \
+  PUBLIC_BASE_URL=https://ccas.example.com REDIS_PASSWORD=strong-secret \
+  API_COOKIE_SECURE=false; then
+  fail "A1 (Docker 空 ENV_FILE) https + API_COOKIE_SECURE=false 應 rc=1; out=$LAST_OUT"
+fi
+printf '%s' "$LAST_OUT" | grep -q "HTTPS 部署不可關閉 Secure cookie" \
+  || fail "A1 (Docker) 阻斷訊息缺對應字樣; out=$LAST_OUT"
+pass "A1 (Docker 空 ENV_FILE): https + API_COOKIE_SECURE=false → rc=1（阻斷）"
+
+# 23. A1（Docker 模式：空 ENV_FILE + process env）：https + API_COOKIE_SECURE 未設 → rc=0（採用預設 true）
+run_check "" \
+  CCAS_VERSION=local CCAS_DATA_LOCATION=./data CCAS_CONFIG_LOCATION=./config \
+  CCAS_LOG_LOCATION=./logs CCAS_PORT=8080 \
+  PUBLIC_BASE_URL=https://ccas.example.com REDIS_PASSWORD=strong-secret \
+  || fail "A1 (Docker 空 ENV_FILE) 未設 API_COOKIE_SECURE 應 rc=0; out=$LAST_OUT"
+pass "A1 (Docker 空 ENV_FILE): https + API_COOKIE_SECURE 未設 → rc=0"
+
+# 24. Docker 模式（空 ENV_FILE）：CCAS_DATA_LOCATION="" 顯式空值 → rc=1
+if run_check "" \
+  CCAS_VERSION=local CCAS_DATA_LOCATION="" CCAS_CONFIG_LOCATION=./config \
+  CCAS_LOG_LOCATION=./logs CCAS_PORT=8080; then
+  fail "Docker 模式 CCAS_DATA_LOCATION='' 應 rc=1; out=$LAST_OUT"
+fi
+printf '%s' "$LAST_OUT" | grep -q "CCAS_DATA_LOCATION 已在 .env 設定但為空字串" \
+  || fail "Docker 模式 CCAS_DATA_LOCATION='' 訊息缺對應字樣; out=$LAST_OUT"
+pass "Docker 空 ENV_FILE: CCAS_DATA_LOCATION='' → rc=1"
+
+# 25. Docker 模式（空 ENV_FILE）：API_TOKEN="" 顯式空值 → rc=1
+if run_check "" \
+  CCAS_VERSION=local CCAS_DATA_LOCATION=./data CCAS_CONFIG_LOCATION=./config \
+  CCAS_LOG_LOCATION=./logs CCAS_PORT=8080 API_TOKEN=""; then
+  fail "Docker 模式 API_TOKEN='' 應 rc=1; out=$LAST_OUT"
+fi
+printf '%s' "$LAST_OUT" | grep -q "API_TOKEN 已在 .env 顯式設為空字串" \
+  || fail "Docker 模式 API_TOKEN='' 訊息缺對應字樣; out=$LAST_OUT"
+pass "Docker 空 ENV_FILE: API_TOKEN='' → rc=1"
 
 printf "\n${GREEN}All check-env tests passed.${NC}\n"

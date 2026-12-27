@@ -54,7 +54,7 @@ bootstrap_master_key() {
     return 1
   fi
 
-  uv run python -c "
+  uv run --no-sync python -c "
 import sys
 from pathlib import Path
 from ccas.storage.secrets import MasterKeyManager
@@ -79,11 +79,21 @@ bootstrap_api_token() {
   fi
 
   # (b) secrets 檔已存在 → 讀取載入
+  local _retry
   if [[ -f "${API_TOKEN_FILE}" ]]; then
-    API_TOKEN="$(<"${API_TOKEN_FILE}")"
-    export API_TOKEN
-    printf '[INFO] 從 %s 載入既有 API_TOKEN\n' "${API_TOKEN_FILE}"
-    return 0
+    # 空檔可能是另一個容器正在寫入；等不到內容則為前次啟動中斷的殘留，移除後重建。
+    for _retry in 1 2 3 4 5; do
+      [[ -s "${API_TOKEN_FILE}" ]] && break
+      sleep 0.05
+    done
+    if [[ -s "${API_TOKEN_FILE}" ]]; then
+      API_TOKEN="$(<"${API_TOKEN_FILE}")"
+      export API_TOKEN
+      printf '[INFO] 從 %s 載入既有 API_TOKEN\n' "${API_TOKEN_FILE}"
+      return 0
+    fi
+    printf '[WARN] %s 是空檔（前次啟動中斷），將重新產生\n' "${API_TOKEN_FILE}" >&2
+    rm -f "${API_TOKEN_FILE}"
   fi
 
   # (c) 兩者皆無 → 產生新 token、寫入 secrets/api-token（0600）、export
@@ -94,13 +104,25 @@ bootstrap_api_token() {
 
   local new_token
   new_token="$(openssl rand -hex 32)"
-  # 先以 0600 建立檔案再寫入，避免短暫 race window
-  ( umask 077 && printf '%s' "${new_token}" > "${API_TOKEN_FILE}" )
-  chmod 0600 "${API_TOKEN_FILE}"
-
-  API_TOKEN="${new_token}"
-  export API_TOKEN
-  printf '[INFO] 已自動產生 API_TOKEN，請至 %s 取得（首次啟動）\n' "${API_TOKEN_FILE}"
+  # 以 noclobber (O_EXCL) + umask 077 原子建立，避免併發啟動互覆；
+  # 若被同時間啟動的其他容器搶先建立則重讀既有檔案，保持跨容器一致。
+  if ( set -C; umask 077; printf '%s' "${new_token}" > "${API_TOKEN_FILE}" ) 2>/dev/null; then
+    chmod 0600 "${API_TOKEN_FILE}"
+    API_TOKEN="${new_token}"
+    export API_TOKEN
+    printf '[INFO] 已自動產生 API_TOKEN，請至 %s 取得（首次啟動）\n' "${API_TOKEN_FILE}"
+  elif [[ -f "${API_TOKEN_FILE}" ]]; then
+    for _retry in 1 2 3 4 5; do
+      [[ -s "${API_TOKEN_FILE}" ]] && break
+      sleep 0.05
+    done
+    API_TOKEN="$(<"${API_TOKEN_FILE}")"
+    export API_TOKEN
+    printf '[INFO] 從 %s 載入既有 API_TOKEN（併發啟動同步）\n' "${API_TOKEN_FILE}"
+  else
+    printf '[ERROR] 無法寫入 %s（檢查 ${CCAS_DATA_LOCATION} volume 權限）\n' "${API_TOKEN_FILE}" >&2
+    return 1
+  fi
 }
 
 # ------------------------------------------------------------------------------
@@ -119,9 +141,15 @@ bootstrap_api_token_version() {
     return 1
   fi
 
-  ( umask 077 && printf '%s' "1" > "${API_TOKEN_VERSION_FILE}" )
-  chmod 0600 "${API_TOKEN_VERSION_FILE}"
-  printf '[INFO] 已初始化 API token 版本檔 %s（v1）\n' "${API_TOKEN_VERSION_FILE}"
+  if ( set -C; umask 077; printf '%s' "1" > "${API_TOKEN_VERSION_FILE}" ) 2>/dev/null; then
+    chmod 0600 "${API_TOKEN_VERSION_FILE}"
+    printf '[INFO] 已初始化 API token 版本檔 %s（v1）\n' "${API_TOKEN_VERSION_FILE}"
+  elif [[ -f "${API_TOKEN_VERSION_FILE}" ]]; then
+    return 0
+  else
+    printf '[ERROR] 無法寫入 %s（檢查 ${CCAS_DATA_LOCATION} volume 權限）\n' "${API_TOKEN_VERSION_FILE}" >&2
+    return 1
+  fi
 }
 
 # ------------------------------------------------------------------------------
@@ -170,9 +198,24 @@ seed_config_file() {
     return 1
   fi
 
-  cp "${template}" "${target}"
-  printf '[WARN] %s 不存在，已從 image 範本複製預設值；如需自訂請編輯 ${CCAS_CONFIG_LOCATION}/%s\n' \
-    "${target}" "${file_name}"
+  # 以同目錄暫存檔 + mv -n 原子落地，避免多容器同時 seed 寫出半截檔案或互覆。
+  local tmp_target
+  tmp_target="$(mktemp "${CCAS_CONFIG_DIR}/.${file_name}.XXXXXX")"
+  # mktemp 建立的檔案是 0600；host 端使用者須能讀取 bind mount 出去的設定檔。
+  if ! cp "${template}" "${tmp_target}" || ! chmod 0644 "${tmp_target}"; then
+    rm -f "${tmp_target}"
+    return 1
+  fi
+  if mv -n "${tmp_target}" "${target}" 2>/dev/null && [[ ! -e "${tmp_target}" ]]; then
+    printf '[WARN] %s 不存在，已從 image 範本複製預設值；如需自訂請編輯 ${CCAS_CONFIG_LOCATION}/%s\n' \
+      "${target}" "${file_name}"
+  else
+    rm -f "${tmp_target}"
+    if [[ ! -f "${target}" ]]; then
+      printf '[ERROR] 無法寫入 %s（檢查 ${CCAS_CONFIG_LOCATION} volume 權限）\n' "${target}" >&2
+      return 1
+    fi
+  fi
 }
 
 seed_configs() {
@@ -187,13 +230,13 @@ seed_configs() {
 # ------------------------------------------------------------------------------
 db_bootstrap() {
   printf '==> 套用資料庫 migration\n'
-  uv run alembic upgrade head
+  uv run --no-sync alembic upgrade head
 
   printf '==> Encrypt existing staged statement PDFs\n'
   local conversion_output
   local conversion_status
   local skipped_files=""
-  if conversion_output="$(uv run python -m ccas.tools.encrypt_statement_pdfs 2>&1)"; then
+  if conversion_output="$(uv run --no-sync python -m ccas.tools.encrypt_statement_pdfs 2>&1)"; then
     printf '%s\n' "${conversion_output}"
   else
     conversion_status=$?
@@ -224,7 +267,7 @@ db_bootstrap() {
   fi
 
   printf '==> Seed bank_configs from %s\n' "${CCAS_CONFIG_DIR}"
-  if ! uv run python -m ccas.tools.bank_configs --apply; then
+  if ! uv run --no-sync python -m ccas.tools.bank_configs --apply; then
     printf '[ERROR] bank_configs seed failed (see stderr above)。\n' >&2
     printf '[ERROR] 請檢查 %s/banks.yaml 與 %s/bank-code-registry.yaml 是否存在且格式正確。\n' \
       "${CCAS_CONFIG_DIR}" "${CCAS_CONFIG_DIR}" >&2
@@ -232,7 +275,7 @@ db_bootstrap() {
   fi
 
   printf '==> Seed categories from %s\n' "${CCAS_CONFIG_DIR}"
-  if ! uv run python -m ccas.tools.categories --apply; then
+  if ! uv run --no-sync python -m ccas.tools.categories --apply; then
     printf '[ERROR] categories seed failed (see stderr above)。\n' >&2
     printf '[ERROR] 請檢查 %s/categories.yaml 是否存在且格式正確。\n' "${CCAS_CONFIG_DIR}" >&2
     exit 1
@@ -243,7 +286,7 @@ db_bootstrap() {
   # 既有 row 不覆寫，保留使用者透過 /setup/banks UI 做的修改。fail-soft：
   # 不阻擋啟動，避免 seed 異常讓使用者連登入都進不去。
   printf '==> Seed bank_settings from %s\n' "${CCAS_CONFIG_DIR}"
-  if ! uv run python -m ccas.tools.seed_bank_settings; then
+  if ! uv run --no-sync python -m ccas.tools.seed_bank_settings; then
     printf '[WARN] bank_settings seed 失敗，可至 /setup/banks 手動補；不阻擋啟動。\n' >&2
   fi
 
@@ -251,7 +294,7 @@ db_bootstrap() {
   # 清掉 24 小時以上未使用的 OAuth state row，避免堆積。一次性查詢，
   # 即便 router 端因 callback 流程已自動刪除多數 state，啟動時做總體清掃。
   printf '==> 清理 gmail_oauth_state 過期條目\n'
-  if ! uv run python -m ccas.tools.cleanup_gmail_state; then
+  if ! uv run --no-sync python -m ccas.tools.cleanup_gmail_state; then
     printf '[WARN] gmail_oauth_state 清理失敗（不阻擋啟動）。\n' >&2
   fi
 }
@@ -299,7 +342,8 @@ fi
 if [[ "$#" -gt 0 ]]; then
   # CMD 已透過 ENTRYPOINT/CMD 機制傳入 "$@"
   reload_flag=()
-  if [[ -n "${UVICORN_RELOAD:-}" && "$1" == "uv" && "$2" == "run" && "$3" == "uvicorn" ]]; then
+  if [[ -n "${UVICORN_RELOAD:-}" && "$1" == "uv" && "${2:-}" == "run" ]] && \
+     [[ "${3:-}" == "uvicorn" || ( "${3:-}" == "--no-sync" && "${4:-}" == "uvicorn" ) ]]; then
     reload_flag=(--reload)
     exec "$@" "${reload_flag[@]}"
   fi
@@ -310,7 +354,7 @@ fi
 printf '==> 啟動後端 API（fallback default CMD）\n'
 reload_flag=()
 [[ -n "${UVICORN_RELOAD:-}" ]] && reload_flag=(--reload)
-exec uv run uvicorn ccas.api.app:create_app \
+exec uv run --no-sync uvicorn ccas.api.app:create_app \
   --host 0.0.0.0 \
   --port 8000 \
   --factory \

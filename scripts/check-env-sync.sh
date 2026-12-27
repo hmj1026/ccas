@@ -113,7 +113,7 @@ while IFS=$'\t' read -r prod_key prod_val; do
   if ! is_shared_key "$prod_key"; then
     continue
   fi
-  dev_val="$(grep -E "^${prod_key}\s" <<< "$dev_kv" | head -1 | cut -f2-)"
+  dev_val="$(grep -E "^${prod_key}[[:space:]]" <<< "$dev_kv" | head -1 | cut -f2- || true)"
   if [[ "$prod_val" != "$dev_val" ]]; then
     drift_errors+=("key '${prod_key}' 預設值不一致：.env.example='${dev_val}' vs docker/example.env='${prod_val}'")
   fi

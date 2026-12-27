@@ -3,6 +3,7 @@
 __pycache__/
 *.pyc
 .env
+.env.*
 data/
 .pytest_cache/
 .coverage
@@ -13,3 +14,7 @@ docs/
 scripts/
 .mypy_cache/
 .ruff_cache/
+.DS_Store
+*.db
+*.sqlite*
+*.log

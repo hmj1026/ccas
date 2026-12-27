@@ -64,11 +64,18 @@ for arg in "$@"; do
     http*) url="$arg" ;;
   esac
 done
+printf 'curl %s\n' "$url" >> "${FAKE_LOG:?}"
 if [[ "$url" == *"/mcp"* ]]; then
   printf '%s' "${FAKE_MCP_CURL_CODE:-401}"
 else
   printf '%s' "${FAKE_CURL_CODE:-200}"
 fi
+EOF
+
+cat > "${FAKE_BIN}/launchctl" <<'EOF'
+#!/usr/bin/env bash
+printf 'launchctl %s\n' "$*" >> "${FAKE_LOG:?}"
+exit 0
 EOF
 
 cat > "${FAKE_BIN}/uv" <<'EOF'
@@ -103,6 +110,10 @@ case "$command_name" in
     fi
     if [[ "$*" == *"redis_url"* ]]; then
       printf 'redis://localhost:6379/0\n'
+      exit 0
+    fi
+    if [[ "$*" == *"api_port"* ]]; then
+      printf '%s\n' "${FAKE_API_PORT:-8000}"
       exit 0
     fi
     if [[ "$*" == *"mcp_http_port"* ]]; then
@@ -347,11 +358,27 @@ MCP_HTTP_CONF="${STATE_DIR}/supervisord/conf.d/ccas-mcp-http.conf"
 assert_not_contains "$(sed -n '1,160p' "$MCP_HTTP_CONF")" 'ccas-mcp '
 pass 'supervisord mcp-http program is installable without stdio ccas-mcp'
 
+: > "$FAKE_LOG"
+run_capture env FAKE_API_PORT=8123 bash "$SCRIPT" --driver=supervisord smoke api
+[[ "$LAST_RC" == 0 ]] || fail "custom-port api smoke check failed: $LAST_OUT"
+assert_contains "$(cat "$FAKE_LOG")" 'curl http://127.0.0.1:8123/health/ready'
+pass 'api smoke check honors configured api_port'
+
+: > "$FAKE_LOG"
+run_capture env FAKE_API_PORT=8123 FAKE_RUNNER_PROBE=1 bash "$RUNNER" api "${FAKE_BIN}/uv"
+[[ "$LAST_RC" == 0 ]] || fail "custom-port api runner failed: $LAST_OUT"
+assert_contains "$(cat "$FAKE_LOG")" \
+  'uv run --no-sync uvicorn ccas.api.app:create_app --factory --host 127.0.0.1 --port 8123'
+pass 'host-service-runner honors configured api_port'
+
 FAKE_MCP_CURL_CODE=401
+: > "$FAKE_LOG"
 run_capture bash "$SCRIPT" --driver=supervisord smoke mcp-http
 [[ "$LAST_RC" == 0 ]] || fail "mcp-http smoke check failed: $LAST_OUT"
 assert_contains "$LAST_OUT" 'smoke check passed'
-pass 'mcp-http smoke check accepts HTTP 401 without a Bearer token'
+assert_not_contains "$(cat "$FAKE_LOG")" 'redis_url'
+assert_not_contains "$(cat "$FAKE_LOG")" 'scheduler_heartbeat_path'
+pass 'mcp-http smoke check accepts HTTP 401 without querying redis_url or heartbeat_path'
 
 FAKE_MCP_CURL_CODE=200
 run_capture bash "$SCRIPT" --driver=supervisord smoke mcp-http
@@ -417,5 +444,24 @@ run_capture bash "$SCRIPT" bootstrap all
 run_capture bash "$SCRIPT" --help
 assert_contains "$LAST_OUT" 'bootstrap'
 pass 'bootstrap takes no service argument and is listed in usage'
+
+# launchd plist rendering escapes XML metacharacters in HOME paths.
+XML_HOME="${TMP_ROOT}/home&dir<1>"
+mkdir -p "$XML_HOME"
+set +e
+LAST_OUT="$(env \
+  HOME="$XML_HOME" \
+  XDG_STATE_HOME="$STATE_DIR" \
+  PATH="${FAKE_BIN}:/usr/bin:/bin" \
+  bash "$SCRIPT" --driver=launchd install worker 2>&1)"
+LAST_RC=$?
+set -e
+[[ "$LAST_RC" == 0 ]] || fail "launchd install with XML chars in HOME failed: $LAST_OUT"
+PLIST_OUT="${XML_HOME}/Library/LaunchAgents/com.ccas.worker.plist"
+[[ -f "$PLIST_OUT" ]] || fail "launchd plist not rendered at $PLIST_OUT"
+assert_contains "$(cat "$PLIST_OUT")" 'home&amp;dir&lt;1&gt;'
+python3 -c 'import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1])' "$PLIST_OUT" \
+  || fail "rendered launchd plist is not valid XML: $(cat "$PLIST_OUT")"
+pass 'launchd plist rendering XML-escapes special characters in paths'
 
 printf "\n${GREEN}All host-services tests passed.${NC}\n"

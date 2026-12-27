@@ -9,8 +9,9 @@ name: Release Docker Images
 #   - workflow_dispatch（--ref vX.Y.Z）→ 等同 tag push；release-tag.yaml 自動打 tag 後用此路徑
 #
 # Tag 策略（D3）：
-#   main / master 推送 → release, sha-<short>
-#   git tag v0.1.0    → v0.1.0, v0.1, v0, release, sha-<short>
+#   main / master 推送     → release, sha-<short>
+#   git tag v0.1.0         → v0.1.0, v0.1, v0, release, sha-<short>
+#   git tag v0.1.0-rc.1    → v0.1.0-rc.1, sha-<short>（pre-release 不覆蓋 :release / :vX / :vX.Y）
 
 on:
   push:
@@ -18,9 +19,7 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
-permissions:
-  contents: write
-  packages: write
+permissions: {}
 
 env:
   REGISTRY: ghcr.io
@@ -29,18 +28,30 @@ jobs:
   preflight:
     name: Tag Existence Preflight
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      packages: read
     outputs:
       is_tag: ${{ steps.detect.outputs.is_tag }}
+      is_prerelease: ${{ steps.detect.outputs.is_prerelease }}
       ref_name: ${{ steps.detect.outputs.ref_name }}
     steps:
       - name: Detect ref kind
         id: detect
         run: |
+          set -euo pipefail
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            ref_name="${GITHUB_REF#refs/tags/}"
             echo "is_tag=true" >> "$GITHUB_OUTPUT"
-            echo "ref_name=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+            echo "ref_name=${ref_name}" >> "$GITHUB_OUTPUT"
+            if [[ "${ref_name}" == *-* ]]; then
+              echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+            fi
           else
             echo "is_tag=false" >> "$GITHUB_OUTPUT"
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
             echo "ref_name=${GITHUB_REF#refs/heads/}" >> "$GITHUB_OUTPUT"
           fi
 
@@ -59,12 +70,21 @@ jobs:
           REPO_OWNER: ${{ github.repository_owner }}
           TAG: ${{ steps.detect.outputs.ref_name }}
         run: |
-          set -e
+          set -euo pipefail
           conflicts=()
           for image in ccas-backend ccas-frontend ccas-proxy; do
             ref="${REGISTRY}/${REPO_OWNER}/${image}:${TAG}"
-            if docker manifest inspect "$ref" >/dev/null 2>&1; then
+            set +e
+            inspect_out="$(docker manifest inspect "$ref" 2>&1)"
+            rc=$?
+            set -e
+            if [[ "$rc" -eq 0 ]]; then
               conflicts+=("$ref")
+            elif [[ "$inspect_out" =~ (manifest\ unknown|no\ such\ manifest|not\ found|name\ unknown|404) ]]; then
+              continue
+            else
+              printf '::error::查詢 %s manifest 失敗（非 404 錯誤，rc=%d）：%s\n' "$ref" "$rc" "$inspect_out"
+              exit 1
             fi
           done
           if [[ ${#conflicts[@]} -gt 0 ]]; then
@@ -77,6 +97,10 @@ jobs:
     name: Build & Push (${{ matrix.image }})
     needs: preflight
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: true
       matrix:
@@ -97,6 +121,7 @@ jobs:
       - uses: actions/checkout@v6
 
       - name: Set up QEMU
+        if: needs.preflight.outputs.is_tag == 'true'
         uses: docker/setup-qemu-action@v4
 
       - name: Set up Buildx
@@ -115,22 +140,25 @@ jobs:
           IMAGE: ${{ matrix.image }}
           REPO_OWNER: ${{ github.repository_owner }}
           IS_TAG: ${{ needs.preflight.outputs.is_tag }}
+          IS_PRERELEASE: ${{ needs.preflight.outputs.is_prerelease }}
           REF_NAME: ${{ needs.preflight.outputs.ref_name }}
         run: |
-          set -e
+          set -euo pipefail
           base="${REGISTRY}/${REPO_OWNER}/${IMAGE}"
           short_sha="${GITHUB_SHA::7}"
           declare -a tags
           if [[ "$IS_TAG" == "true" ]]; then
-            # 預期格式 v<MAJOR>.<MINOR>.<PATCH>[-suffix]
-            ver="${REF_NAME#v}"
-            major="${ver%%.*}"
-            rest="${ver#*.}"
-            minor="${rest%%.*}"
             tags+=("${base}:${REF_NAME}")
-            tags+=("${base}:v${major}.${minor}")
-            tags+=("${base}:v${major}")
-            tags+=("${base}:release")
+            if [[ "$IS_PRERELEASE" != "true" ]]; then
+              # 預期格式 v<MAJOR>.<MINOR>.<PATCH>；pre-release 不移動 floating tags
+              ver="${REF_NAME#v}"
+              major="${ver%%.*}"
+              rest="${ver#*.}"
+              minor="${rest%%.*}"
+              tags+=("${base}:v${major}.${minor}")
+              tags+=("${base}:v${major}")
+              tags+=("${base}:release")
+            fi
           else
             tags+=("${base}:release")
           fi
@@ -183,8 +211,19 @@ jobs:
     needs: [preflight, build-and-push]
     if: needs.preflight.outputs.is_tag == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Verify published multi-arch manifests
+        env:
+          TAG: ${{ needs.preflight.outputs.ref_name }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: python3 scripts/check_release_images.py "$TAG" --owner "$REPO_OWNER"
 
       - name: Stage release artifacts
         run: |
@@ -196,6 +235,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.preflight.outputs.ref_name }}
+          prerelease: ${{ needs.preflight.outputs.is_prerelease == 'true' }}
           generate_release_notes: true
           files: |
             release-artifacts/docker-compose.yml

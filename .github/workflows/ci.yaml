@@ -9,10 +9,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   plan:
     name: CI Change Plan
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       docs_only: ${{ steps.plan.outputs.docs_only }}
     steps:
@@ -29,6 +34,7 @@ jobs:
   docs-check:
     name: Documentation Links
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v6
       - run: python3 scripts/check_docs.py
@@ -38,6 +44,7 @@ jobs:
     if: needs.plan.outputs.docs_only != 'true'
     name: Backend Lint & Type Check
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: backend
@@ -46,6 +53,10 @@ jobs:
       - uses: actions/checkout@v6
 
       - uses: astral-sh/setup-uv@v8.2.0
+        with:
+          version: "0.14"
+          enable-cache: true
+          cache-dependency-glob: "backend/uv.lock"
 
       - uses: actions/setup-python@v6
         with:
@@ -70,6 +81,7 @@ jobs:
     # The unit suite includes the real ONNX Runtime CAPTCHA fixture gate.
     # Keep its CPU topology aligned with the integration evaluator below.
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: backend
@@ -78,6 +90,10 @@ jobs:
       - uses: actions/checkout@v6
 
       - uses: astral-sh/setup-uv@v8.2.0
+        with:
+          version: "0.14"
+          enable-cache: true
+          cache-dependency-glob: "backend/uv.lock"
 
       - uses: actions/setup-python@v6
         with:
@@ -102,6 +118,7 @@ jobs:
     # The evaluator below keeps the gate strict while retrying fresh processes
     # across the known affinity modes instead of trusting one logical CPU.
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: backend
@@ -110,6 +127,10 @@ jobs:
       - uses: actions/checkout@v6
 
       - uses: astral-sh/setup-uv@v8.2.0
+        with:
+          version: "0.14"
+          enable-cache: true
+          cache-dependency-glob: "backend/uv.lock"
 
       - uses: actions/setup-python@v6
         with:
@@ -210,9 +231,28 @@ jobs:
   scripts-checks:
     name: Scripts & Env Sync Checks
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@v6
+
+      - name: Secret scan (gitleaks)
+        run: |
+          set -euo pipefail
+          GITLEAKS_VERSION="8.30.1"
+          ARCHIVE="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          BASE_URL="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${tmp}/${ARCHIVE}"
+          curl -fsSL "${BASE_URL}/gitleaks_${GITLEAKS_VERSION}_checksums.txt" -o "${tmp}/checksums.txt"
+          (cd "$tmp" && grep -E "[[:space:]]${ARCHIVE}\$" checksums.txt | sha256sum -c -)
+          tar -xzf "${tmp}/${ARCHIVE}" -C "$tmp" gitleaks
+          "${tmp}/gitleaks" detect --no-git --redact --no-banner \
+            --config .gitleaks.toml --source .
+
+      - name: ShellCheck scripts
+        run: shellcheck -S warning scripts/*.sh
 
       - name: docker/example.env ⊆ .env.example sync
         run: ./scripts/check-env-sync.sh
@@ -223,7 +263,7 @@ jobs:
       - name: backend/docker-image SSOT sync
         run: ./scripts/sync-docker-image-assets.sh --check
 
-      - name: Python / Node / pnpm toolchain version sync
+      - name: Python / Node / pnpm / uv toolchain version sync
         run: python3 scripts/check_toolchain_sync.py
 
       - name: CI tooling regression
@@ -239,6 +279,7 @@ jobs:
     if: needs.plan.outputs.docs_only != 'true'
     name: Frontend Lint & Test
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: frontend
@@ -276,6 +317,7 @@ jobs:
     # ("Playwright does not support chromium on ubuntu26.04-x64"). Pin until a
     # Playwright release supports it.
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: frontend
@@ -296,8 +338,22 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('frontend/pnpm-lock.yaml') }}
+          restore-keys: |
+            playwright-${{ runner.os }}-
+
       - name: Install Playwright browser (chromium)
-        run: pnpm exec playwright install --with-deps chromium
+        run: |
+          if [[ "${{ steps.playwright-cache.outputs.cache-hit }}" == "true" ]]; then
+            pnpm exec playwright install-deps chromium
+          else
+            pnpm exec playwright install --with-deps chromium
+          fi
 
       # mock-route 規格透過 page.route 攔截後端，毋需真實 API；需後端的
       # auth/pages 規格在 E2E_BACKEND 未設時自我 skip（見 playwright.config.ts）。
@@ -317,6 +373,7 @@ jobs:
     if: always()
     needs: [plan, docs-check, scripts-checks, backend-lint, backend-test, backend-integration-test, frontend-lint-test, frontend-e2e]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v6
       - name: Require the selected checks to pass

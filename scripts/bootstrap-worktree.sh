@@ -9,7 +9,7 @@ install_frontend_dependencies() {
 }
 
 sync_backend_dependencies() {
-    (cd "$REPO_ROOT/backend" && uv sync)
+    (cd "$REPO_ROOT/backend" && uv sync --frozen)
 }
 
 install_git_hooks() {
@@ -33,7 +33,7 @@ run_step() {
 }
 
 run_step 'frontend dependencies (pnpm install --frozen-lockfile)' install_frontend_dependencies
-run_step 'backend dependencies (uv sync)' sync_backend_dependencies
+run_step 'backend dependencies (uv sync --frozen)' sync_backend_dependencies
 run_step 'Git hook installation (scripts/setup-hooks.sh)' install_git_hooks
 
 printf 'Worktree dependencies and Git hooks are ready.\n'
