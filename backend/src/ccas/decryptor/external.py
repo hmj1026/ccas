@@ -32,7 +32,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_BANK_CODE_MAX_LENGTH = 32
 _SQLITE_ASYNC_PREFIX = "sqlite+aiosqlite:///"
 
 
@@ -305,9 +304,7 @@ async def decrypt_external_pdf_with_session(
     normalized_code: str | None = None
     if bank_code is not None:
         try:
-            normalized_code = normalize_bank_code(
-                bank_code, max_length=_BANK_CODE_MAX_LENGTH
-            )
+            normalized_code = normalize_bank_code(bank_code)
         except ValueError as exc:
             raise bank_credentials.InvalidBankCodeError(
                 "bank code 格式無效，僅允許 A-Z、0-9、_、-"

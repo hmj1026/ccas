@@ -7,13 +7,15 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from ccas.errors import IngestError
 from ccas.ingestor.credentials import known_credentials, resolve_bank_credential
-from ccas.storage.secrets import MasterKeyMismatchError
+from ccas.storage.secrets import MasterKeyManager, MasterKeyMismatchError
+from tests.conftest import build_test_settings
 
 
 def test_known_credentials_returns_fubon_pairs() -> None:
@@ -27,31 +29,32 @@ def test_known_credentials_returns_fubon_pairs() -> None:
         assert key == key.upper()
 
 
-async def test_db_row_decrypts_and_returns() -> None:
-    """DB row 存在時以 master_key_manager 解密並回傳。"""
-    db_row = MagicMock(encrypted_value=b"cipher")
+async def test_db_row_decrypts_and_returns(tmp_path: Path) -> None:
+    """DB row 存在時以 master_key_manager 解密並回傳（優先於 env）。"""
+    key_path = tmp_path / "master.key"
+    cipher = MasterKeyManager(key_path).encrypt("A123456789")
+    db_row = MagicMock(encrypted_value=cipher)
     session = AsyncMock()
     session.get.return_value = db_row
 
-    settings = MagicMock()
-    settings.master_key_manager.decrypt.return_value = "A123456789"
+    settings = build_test_settings(
+        master_key_path=key_path,
+        bank_credential_overrides={("FUBON", "NATIONAL_ID"): "env-should-be-ignored"},
+    )
 
     result = await resolve_bank_credential(session, settings, "FUBON", "NATIONAL_ID")
 
     assert result == "A123456789"
-    settings.master_key_manager.decrypt.assert_called_once_with(b"cipher")
-    # env fallback 不應被觸碰。
-    settings.get_bank_credential.assert_not_called()
 
 
-async def test_db_row_decrypt_failure_raises_ingest_error() -> None:
+async def test_db_row_decrypt_failure_raises_ingest_error(tmp_path: Path) -> None:
     """master.key 不匹配時轉拋 ``IngestError`` 並帶入 bank_code。"""
-    db_row = MagicMock(encrypted_value=b"cipher")
+    cipher = MasterKeyManager(tmp_path / "key_a.key").encrypt("A123456789")
+    db_row = MagicMock(encrypted_value=cipher)
     session = AsyncMock()
     session.get.return_value = db_row
 
-    settings = MagicMock()
-    settings.master_key_manager.decrypt.side_effect = MasterKeyMismatchError("boom")
+    settings = build_test_settings(master_key_path=tmp_path / "key_b.key")
 
     with pytest.raises(IngestError) as exc_info:
         await resolve_bank_credential(session, settings, "fubon", "national_id")
@@ -67,13 +70,13 @@ async def test_no_db_row_returns_env_value() -> None:
     session = AsyncMock()
     session.get.return_value = None
 
-    settings = MagicMock()
-    settings.get_bank_credential.return_value = "env-secret"
+    settings = build_test_settings(
+        bank_credential_overrides={("FUBON", "NATIONAL_ID"): "env-secret"}
+    )
 
     result = await resolve_bank_credential(session, settings, "FUBON", "NATIONAL_ID")
 
     assert result == "env-secret"
-    settings.get_bank_credential.assert_called_once_with("FUBON", "NATIONAL_ID")
 
 
 async def test_no_db_row_empty_env_returns_none() -> None:
@@ -81,8 +84,9 @@ async def test_no_db_row_empty_env_returns_none() -> None:
     session = AsyncMock()
     session.get.return_value = None
 
-    settings = MagicMock()
-    settings.get_bank_credential.return_value = ""
+    settings = build_test_settings(
+        bank_credential_overrides={("FUBON", "ROC_BIRTHDAY"): ""}
+    )
 
     result = await resolve_bank_credential(session, settings, "FUBON", "ROC_BIRTHDAY")
 
@@ -94,8 +98,7 @@ async def test_lookup_key_is_normalized_to_upper() -> None:
     session = AsyncMock()
     session.get.return_value = None
 
-    settings = MagicMock()
-    settings.get_bank_credential.return_value = None
+    settings = build_test_settings()
 
     await resolve_bank_credential(session, settings, "fubon", "national_id")
 

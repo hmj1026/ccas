@@ -38,7 +38,6 @@ from ccas.storage.models import (
 )
 from ccas.storage.paths import normalize_bank_code
 
-_BANK_CODE_MAX_LENGTH = 32
 _PIPELINE_TRIGGER_LOCK = asyncio.Lock()
 
 
@@ -101,9 +100,7 @@ async def trigger_bank_pipeline(
     the returned DTO strictly redacted and secret-free.
     """
     try:
-        normalized_bank = normalize_bank_code(
-            bank_code, max_length=_BANK_CODE_MAX_LENGTH
-        )
+        normalized_bank = normalize_bank_code(bank_code)
     except ValueError as exc:
         raise AgentQueryError(QueryErrorKind.INVALID_ARGUMENT) from exc
     if confirm is not True:

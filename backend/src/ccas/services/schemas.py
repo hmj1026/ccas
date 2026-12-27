@@ -21,7 +21,12 @@ from pydantic import (
 )
 
 from ccas.services.query_errors import AgentQueryError, QueryErrorKind
-from ccas.storage.paths import normalize_bank_code
+from ccas.shared.schema_literals import (
+    BudgetScopeLiteral,
+    PipelineRunStatusLiteral,
+    PipelineStageLiteral,
+)
+from ccas.shared.validation import NormalizedBankCode
 
 
 def validate_billing_month(value: str) -> str:
@@ -206,7 +211,7 @@ class BudgetStatus(AgentModel):
     model_config = ConfigDict(extra="forbid")
 
     id: int
-    scope: Literal["monthly_total", "monthly_category", "monthly_bank"]
+    scope: BudgetScopeLiteral
     scope_ref: str | None
     amount: Money
     alert_threshold_percent: int = Field(ge=1, le=100)
@@ -237,7 +242,7 @@ class PipelineStatus(AgentModel):
 
     id: str
     job_id: str
-    status: Literal["queued", "running", "succeeded", "failed", "cancelled"]
+    status: PipelineRunStatusLiteral
     triggered_by: str
     params: dict[str, Any]
     current_stage: str | None
@@ -315,7 +320,7 @@ class ListBillsInput(BaseModel):
 
     month: BillingMonth | None = None
     year: int | None = Field(default=None, ge=2000, le=2099)
-    bank_code: str | None = None
+    bank_code: NormalizedBankCode | None = None
     status: Literal["all", "paid", "unpaid"] = "all"
     page: int = Field(default=1, ge=1)
     page_size: int = Field(default=20, ge=1, le=100)
@@ -336,7 +341,7 @@ class QueryTransactionsInput(BaseModel):
 
     month: BillingMonth | None = None
     year: int | None = Field(default=None, ge=2000, le=2099)
-    bank_code: str | None = None
+    bank_code: NormalizedBankCode | None = None
     category: str | None = None
     q: str | None = Field(default=None, min_length=2)
     sort: Literal[
@@ -362,15 +367,14 @@ class BudgetStatusInput(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    scope: Literal["monthly_total", "monthly_category", "monthly_bank"] | None = None
+    scope: BudgetScopeLiteral | None = None
     include_current_period: bool = False
     month: BillingMonth | None = None
 
 
 # --- Opt-in Operational Tool DTOs ---
 
-PipelineStageName = Literal["ingest", "decrypt", "parse", "classify", "notify"]
-_BANK_CODE_MAX_LENGTH = 32
+PipelineStageName = PipelineStageLiteral
 
 
 class GmailAuthStatus(AgentModel):
@@ -421,7 +425,7 @@ class TriggerBankPipelineOutcome(AgentModel):
 
     run_id: str
     bank_code: str
-    status: Literal["queued", "running", "succeeded", "failed", "cancelled"]
+    status: PipelineRunStatusLiteral
     terminal_reason: str | None
     total_seconds: float = Field(ge=0)
     stages: list[TriggerBankPipelineStage]
@@ -441,15 +445,10 @@ class TriggerBankPipelineInput(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    bank_code: str
+    bank_code: NormalizedBankCode
     from_stage: PipelineStageName | None = None
     to_stage: PipelineStageName | None = None
     force: bool = False
     year: int | None = Field(default=None, ge=2000, le=2099)
     month: int | None = Field(default=None, ge=1, le=12)
     confirm: bool = False
-
-    @field_validator("bank_code", mode="after")
-    @classmethod
-    def _normalize_bank_code(cls, value: str) -> str:
-        return normalize_bank_code(value, max_length=_BANK_CODE_MAX_LENGTH)

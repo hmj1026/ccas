@@ -239,9 +239,12 @@ async def test_notify_disabled_settings_emits_started_zero() -> None:
     reporter = FakeReporter()
     session = AsyncMock()
 
-    fake_settings = MagicMock()
-    fake_settings.telegram_bot_token = SecretStr("")
-    fake_settings.telegram_chat_id = ""
+    from tests.conftest import build_test_settings
+
+    fake_settings = build_test_settings(
+        telegram_bot_token=SecretStr(""),
+        telegram_chat_id="",
+    )
 
     with patch("ccas.bot.job.get_settings", return_value=fake_settings):
         await run_notify_job(session, reporter=reporter)

@@ -17,27 +17,15 @@ from pydantic import (
 )
 
 from ccas.services.schemas import ForeignCurrencyBalanceSchema
-
-# NOTE: 下列 Literal 的 SSOT 為 ccas.storage.models 的對應 StrEnum
-# （StagedAttachmentStatus / PipelineRunStatus / PatternType / ReminderChannel /
-# BudgetScope）。pyright 不接受動態 Literal，故保留顯式宣告；
-# tests/unit/api/test_schema_enum_sync.py 保證兩者同步。
-StagedAttachmentStatusLiteral = Literal[
-    "staged",
-    "decrypted",
-    "decrypt_failed",
-    "parsed",
-    "parse_skipped",
-    "parse_failed",
-    "manual_review_needed",
-    "failed",
-    "fetch_expired",
-    "fetch_credentials_missing",
-]
-PipelineRunStatusLiteral = Literal[
-    "queued", "running", "succeeded", "failed", "cancelled"
-]
-PipelineStageLiteral = Literal["ingest", "decrypt", "parse", "classify", "notify"]
+from ccas.shared.schema_literals import (
+    BudgetScopeLiteral,
+    PatternTypeLiteral,
+    PipelineRunStatusLiteral,
+    PipelineStageLiteral,
+    ReminderChannelLiteral,
+    StagedAttachmentStatusLiteral,
+)
+from ccas.shared.validation import NormalizedBankCode
 
 # 交易列表合法排序值（欄位 x 方向的笛卡兒積）；非法值由 FastAPI 直接回 422，
 # 取代過去 _parse_sort 的靜默 fallback。
@@ -291,7 +279,7 @@ class BankConfigItem(BaseModel):
 class BankConfigCreateRequest(BaseModel):
     """新增銀行設定請求。"""
 
-    bank_code: str
+    bank_code: NormalizedBankCode
     bank_name: str
     gmail_filter: str
     active_parser_version: str = "v1"
@@ -340,7 +328,7 @@ class PipelineTriggerRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     force: bool = False
-    bank_code: str | None = None
+    bank_code: NormalizedBankCode | None = None
     year: int | None = Field(default=None, ge=2000, le=2099)
     month: int | None = Field(default=None, ge=1, le=12)
     from_stage: PipelineStageLiteral | None = None
@@ -558,8 +546,6 @@ class AdminTokenRotateResult(BaseModel):
 
 # -- bills-management-and-insights §4: User classification rules ---------------
 
-PatternTypeLiteral = Literal["keyword", "exact", "regex"]
-
 # audit P2 classify-regex-perf-and-redos：與前端 ``detectComplexRegex`` 啟發式維持
 # SSOT（``settings-rules.tsx`` — 兩處 regex 必須完全一致），於 API 層拒收疑似
 # catastrophic-backtracking 的 regex，杜絕直接打 API 繞過前端警示注入 ReDoS pattern。
@@ -701,7 +687,7 @@ class MerchantCorrectionCreateRequest(BaseModel):
     ``parsed_text`` 必須是解析商家文字原樣（不去空白），才能完全相等比對。
     """
 
-    bank_code: str = Field(min_length=1, max_length=32)
+    bank_code: NormalizedBankCode
     parsed_text: str = Field(min_length=1, max_length=500)
     corrected_text: _CorrectedMerchantStr
 
@@ -721,8 +707,6 @@ class MerchantCorrectionApplyResult(BaseModel):
 
 
 # -- bills-management-and-insights §5: Reminder settings ----------------------
-
-ReminderChannelLiteral = Literal["telegram", "ui_banner", "both", "none"]
 
 
 class ReminderSettingItem(BaseModel):
@@ -757,8 +741,6 @@ class ReminderTestResult(BaseModel):
 
 
 # -- bills-management-and-insights §6: Budgets --------------------------------
-
-BudgetScopeLiteral = Literal["monthly_total", "monthly_category", "monthly_bank"]
 
 
 class BudgetCurrentPeriod(BaseModel):
