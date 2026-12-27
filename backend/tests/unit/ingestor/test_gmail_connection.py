@@ -9,12 +9,18 @@ from typing import Any
 
 import pytest
 
+from ccas.ingestor.auth import (
+    auth_status_path,
+    read_gmail_auth_error,
+    record_gmail_auth_error,
+)
 from ccas.ingestor.gmail_connection import (
     AuthorizeError,
     AuthorizeResult,
     CallbackKind,
     GmailConnectionService,
     GmailOAuthConfig,
+    GmailStatusService,
     TokenExchange,
     UploadError,
     UploadResult,
@@ -81,6 +87,14 @@ def manager(tmp_path: Path) -> MasterKeyManager:
 
 
 @pytest.fixture
+def status_service(tmp_path: Path, manager: MasterKeyManager) -> GmailStatusService:
+    def unexpected_refresh() -> bool:
+        raise AssertionError("Reading local Gmail status must not refresh credentials")
+
+    return GmailStatusService(tmp_path / "token.json", manager, unexpected_refresh)
+
+
+@pytest.fixture
 def service(tmp_path: Path, manager, google) -> GmailConnectionService:
     return GmailConnectionService(
         credentials_path=tmp_path / "credentials.json",
@@ -137,7 +151,7 @@ async def authorization(service, db_session) -> AuthorizeResult:
 
 
 async def test_connect_and_revoke(
-    service, authorization, db_session, tmp_path, manager, google
+    service, status_service, authorization, db_session, tmp_path, manager, google
 ):
     assert authorization.authorize_url.startswith(
         "https://accounts.google.com/o/oauth2/v2/auth?"
@@ -163,7 +177,7 @@ async def test_connect_and_revoke(
     assert data["token"] == "ya29.fake-access"  # noqa: S105
     assert data["refresh_token"] == "1//fake-refresh"  # noqa: S105
     assert data["email"] == outcome.email
-    status = service.get_status()
+    status = status_service.get_status()
     assert status.connected and status.email == outcome.email
     assert status.granted_scopes == ["https://www.googleapis.com/auth/gmail.readonly"]
     for secret in (data["token"], data["refresh_token"], _CLIENT_SECRET):
@@ -174,8 +188,8 @@ async def test_connect_and_revoke(
     assert not path.exists()
     assert not (await service.revoke()).connected
     assert google.revoked_tokens == ["ya29.fake-access"]
-    assert not service.get_status().connected
-    assert service.get_status().email is None
+    assert not status_service.get_status().connected
+    assert status_service.get_status().email is None
 
 
 @pytest.mark.parametrize(
@@ -225,10 +239,80 @@ async def test_profile_failure_still_connected(
     assert "email" not in read_token_payload(tmp_path / "token.json", manager)
 
 
-async def test_corrupt_token_still_deleted(service, google, tmp_path):
+async def test_corrupt_token_still_deleted(service, status_service, google, tmp_path):
     path = tmp_path / "token.json"
     path.write_text("not json")
-    assert not service.get_status().connected
+    record_gmail_auth_error(path, "invalid_grant")
+    assert not status_service.get_status().connected
+    assert not (await status_service.verify_status()).connected
     assert not (await service.revoke()).connected
     assert not path.exists()
+    assert not auth_status_path(path).exists()
     assert google.revoked_tokens == []
+
+
+async def test_get_status_surfaces_sidecar_auth_error(
+    service, status_service, authorization, db_session, tmp_path
+):
+    await service.handle_callback(db_session, "code", authorization.state, None)
+    token_path = tmp_path / "token.json"
+    fixed_now = datetime(2026, 4, 10, 8, 0, 0, tzinfo=UTC)
+    record_gmail_auth_error(token_path, "invalid_grant", now=fixed_now)
+
+    status = status_service.get_status()
+    assert status.connected is True
+    assert status.credential_valid is False
+    assert status.last_auth_error == "invalid_grant"
+    assert status.last_auth_error_at == fixed_now
+
+
+async def test_handle_callback_and_revoke_clear_auth_error(
+    service, status_service, authorization, db_session, tmp_path
+):
+    token_path = tmp_path / "token.json"
+    record_gmail_auth_error(token_path, "invalid_grant")
+
+    await service.handle_callback(db_session, "code", authorization.state, None)
+    assert not auth_status_path(token_path).exists()
+    status = status_service.get_status()
+    assert status.connected is True
+    assert status.credential_valid is True
+    assert status.last_auth_error is None
+    assert status.last_auth_error_at is None
+
+    record_gmail_auth_error(token_path, "invalid_grant")
+    revoked = await service.revoke()
+    assert revoked.connected is False
+    assert revoked.credential_valid is False
+    assert revoked.last_auth_error is None
+    assert revoked.last_auth_error_at is None
+    assert not auth_status_path(token_path).exists()
+
+
+async def test_verify_status_uses_verifier_and_reflects_sidecar(
+    service, authorization, db_session, tmp_path, manager
+):
+    token_path = tmp_path / "token.json"
+    calls = 0
+
+    def failing_verifier() -> bool:
+        nonlocal calls
+        calls += 1
+        record_gmail_auth_error(token_path, "invalid_grant")
+        return False
+
+    svc = GmailStatusService(token_path, manager, failing_verifier)
+    # No token yet: verifier must not be called.
+    missing = await svc.verify_status()
+    assert missing.connected is False
+    assert missing.credential_valid is False
+    assert calls == 0
+
+    await service.handle_callback(db_session, "code", authorization.state, None)
+    verified = await svc.verify_status()
+    assert calls == 1
+    assert verified.connected is True
+    assert verified.credential_valid is False
+    assert verified.last_auth_error == "invalid_grant"
+    assert verified.last_auth_error_at is not None
+    assert read_gmail_auth_error(token_path)[0] == "invalid_grant"

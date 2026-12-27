@@ -177,7 +177,7 @@ docker cp backend/data/token.json ccas-backend-1:/data/token.json
 1. 上傳 Google client secret JSON → `POST /api/setup/gmail/credentials`
 2. 取得授權 URL → `GET /api/setup/gmail/authorize`
 3. 完成授權後由 `GET /api/setup/gmail/callback` 自動寫回 token
-4. 確認狀態 → `GET /api/setup/gmail/status`
+4. 確認狀態 → `GET /api/setup/gmail/status`（僅讀本機狀態）；需即時驗證 refresh token 時呼叫 `POST /api/setup/gmail/verify`
 
 `gmail_oauth_state` 表存放 PKCE state，redirect URI 由 `PUBLIC_BASE_URL` 組成
 `${PUBLIC_BASE_URL}/setup/gmail/callback`（local / docker / prod 依部署網址設定）。

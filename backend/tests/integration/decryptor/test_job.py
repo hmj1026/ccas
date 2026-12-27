@@ -4,7 +4,7 @@ import os
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pikepdf
 from sqlalchemy import inspect, select
@@ -20,6 +20,7 @@ from ccas.ingestor.staging import resolve_staged_path
 from ccas.pipeline.options import PipelineOptions
 from ccas.storage.models import Base, StagedAttachment
 from ccas.storage.secrets import MasterKeyManager
+from tests.conftest import build_test_settings
 from tests.integration.conftest import fail_first_commit
 
 os.environ.setdefault("TELEGRAM_BOT_TOKEN", "test")
@@ -87,14 +88,13 @@ class TestMixedBatchScenario:
             pdf.add_blank_page()
             pdf.save(unprotected_path)
 
-        manager = MasterKeyManager(tmp_path / "secrets" / "master.key")
-        settings = MagicMock()
-        settings.staging_dir = str(staging_root)
-        settings.master_key_manager = manager
-        settings.get_pdf_password.side_effect = lambda code: (
-            "bank-password" if code == "CTBC" else None
+        key_path = tmp_path / "secrets" / "master.key"
+        manager = MasterKeyManager(key_path)
+        settings = build_test_settings(
+            staging_dir=str(staging_root),
+            master_key_path=key_path,
+            pdf_password_overrides={"CTBC": "bank-password"},
         )
-        settings.get_pdf_passwords.return_value = []
         mock_get_settings.return_value = settings
 
         async with session_factory() as session:
@@ -161,14 +161,10 @@ class TestMixedBatchScenario:
             )
             await session.commit()
 
-            mock_settings = MagicMock()
-            mock_settings.get_pdf_password.side_effect = lambda code: {
-                "CTBC": "correct_pw",
-                "CATHAY": None,
-                "ESUN": "wrong_pw",
-            }.get(code.upper())
-            mock_settings.staging_dir = TEST_STAGING_DIR
-            mock_get_settings.return_value = mock_settings
+            mock_get_settings.return_value = build_test_settings(
+                staging_dir=TEST_STAGING_DIR,
+                pdf_password_overrides={"CTBC": "correct_pw", "ESUN": "wrong_pw"},
+            )
 
             async def fake_to_thread(fn, *args):
                 pdf_path = args[0]
@@ -211,10 +207,10 @@ class TestMixedBatchScenario:
             )
             await session.commit()
 
-            mock_settings = MagicMock()
-            mock_settings.get_pdf_password.return_value = "bad_pw"
-            mock_settings.staging_dir = TEST_STAGING_DIR
-            mock_get_settings.return_value = mock_settings
+            mock_get_settings.return_value = build_test_settings(
+                staging_dir=TEST_STAGING_DIR,
+                pdf_password_overrides={"ESUN": "bad_pw"},
+            )
 
             async def fake_to_thread(fn, *args):
                 raise DecryptionError("Invalid password")
@@ -256,10 +252,10 @@ class TestMixedBatchScenario:
             )
             await session.commit()
 
-            mock_settings = MagicMock()
-            mock_settings.get_pdf_password.return_value = "correct_pw"
-            mock_settings.staging_dir = TEST_STAGING_DIR
-            mock_get_settings.return_value = mock_settings
+            mock_get_settings.return_value = build_test_settings(
+                staging_dir=TEST_STAGING_DIR,
+                pdf_password_overrides={"CTBC": "correct_pw"},
+            )
 
             async def fake_to_thread(fn, *args):
                 raise OSError("disk full during atomic save")
@@ -298,10 +294,9 @@ class TestMixedBatchScenario:
             )
             await session.commit()
 
-            mock_settings = MagicMock()
-            mock_settings.get_pdf_password.return_value = None
-            mock_settings.staging_dir = TEST_STAGING_DIR
-            mock_get_settings.return_value = mock_settings
+            mock_get_settings.return_value = build_test_settings(
+                staging_dir=TEST_STAGING_DIR,
+            )
 
             call_paths = []
 
@@ -359,10 +354,10 @@ class TestCommitFailure:
             )
             await session.commit()
 
-            mock_settings = MagicMock()
-            mock_settings.get_pdf_password.return_value = "pw"
-            mock_settings.staging_dir = TEST_STAGING_DIR
-            mock_get_settings.return_value = mock_settings
+            mock_get_settings.return_value = build_test_settings(
+                staging_dir=TEST_STAGING_DIR,
+                pdf_password_overrides={"CTBC": "pw"},
+            )
 
             async def fake_to_thread(fn, *args):
                 return DecryptResult(needed_decryption=True)
@@ -405,10 +400,10 @@ class TestCommitFailure:
             )
             await session.commit()
 
-            mock_settings = MagicMock()
-            mock_settings.get_pdf_password.return_value = "pw"
-            mock_settings.staging_dir = TEST_STAGING_DIR
-            mock_get_settings.return_value = mock_settings
+            mock_get_settings.return_value = build_test_settings(
+                staging_dir=TEST_STAGING_DIR,
+                pdf_password_overrides={"CTBC": "pw"},
+            )
 
             async def fake_to_thread(fn, *args):
                 return DecryptResult(needed_decryption=True)
@@ -447,10 +442,10 @@ class TestCommitFailure:
             )
             await session.commit()
 
-            mock_settings = MagicMock()
-            mock_settings.get_pdf_password.return_value = "pw"
-            mock_settings.staging_dir = TEST_STAGING_DIR
-            mock_get_settings.return_value = mock_settings
+            mock_get_settings.return_value = build_test_settings(
+                staging_dir=TEST_STAGING_DIR,
+                pdf_password_overrides={"CTBC": "pw"},
+            )
 
             async def fake_to_thread(fn, *args):
                 return DecryptResult(needed_decryption=True)
@@ -490,11 +485,13 @@ class TestCommitFailure:
         with pikepdf.Pdf.new() as pdf:
             pdf.add_blank_page()
             pdf.save(path, encryption=pikepdf.Encryption(owner="owner", user="pw"))
-        manager = MasterKeyManager(tmp_path / "master.key")
-        mock_get_settings.return_value.staging_dir = tmp_path
-        mock_get_settings.return_value.get_pdf_password.return_value = "pw"
-        mock_get_settings.return_value.get_pdf_passwords.return_value = []
-        mock_get_settings.return_value.master_key_manager = manager
+        key_path = tmp_path / "master.key"
+        manager = MasterKeyManager(key_path)
+        mock_get_settings.return_value = build_test_settings(
+            staging_dir=str(tmp_path),
+            master_key_path=key_path,
+            pdf_password_overrides={"CTBC": "pw"},
+        )
         engine, session_factory = await _create_test_session()
         try:
             async with session_factory() as session:

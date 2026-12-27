@@ -14,7 +14,11 @@ from redis import Redis
 from rq import Retry
 from rq.job import Job
 
-from ccas.pipeline.lifecycle import DbLifecycleStore, LifecycleResult, RunLifecycle
+from ccas.pipeline.lifecycle import (
+    DbLifecycleStore,
+    LifecycleResult,
+    execute_running_pipeline,
+)
 from ccas.pipeline.summary import PipelineSummary
 from ccas.storage.models import PipelineRunTerminalReason
 
@@ -49,64 +53,34 @@ def run_pipeline_sync(opts: dict | None = None, run_id: str | None = None) -> di
     from ccas.bot.job import run_notify_job
     from ccas.pipeline.options import PipelineOptions
     from ccas.pipeline.orchestrator import run_pipeline
-    from ccas.pipeline.progress import DbProgressReporter
     from ccas.storage.database import get_engine, get_session_factory
 
     options = PipelineOptions.from_dict(opts)
 
     async def _run() -> PipelineSummary:
         session_factory = get_session_factory()
-        active_run_id = run_id
-        store = DbLifecycleStore(session_factory) if active_run_id is not None else None
         try:
-            if store is not None and active_run_id is not None:
-                await store.persist_progress(active_run_id)
-
-            reporter = (
-                DbProgressReporter(run_id, session_factory)
-                if run_id is not None
-                else None
-            )
-            try:
+            if run_id is None:
                 async with session_factory() as session:
-                    # Assembly point: bind the concrete notify stage here so
-                    # the orchestrator stays decoupled from the bot layer.
-                    result = await run_pipeline(
+                    return await run_pipeline(
                         session,
                         options,
-                        progress_reporter=reporter,
+                        progress_reporter=None,
                         notify_job=run_notify_job,
                     )
-            except BaseException as exc:  # noqa: BLE001 — deliberate: must also
-                # catch CancelledError/SystemExit so the run never leaks in
-                # RUNNING state; the exception is re-raised to preserve RQ retry.
-                if store is not None and active_run_id is not None:
-                    try:
-                        await store.persist_terminal(
-                            active_run_id,
-                            LifecycleResult.failed(
-                                f"{type(exc).__name__}: {exc}",
-                                terminal_reason=PipelineRunTerminalReason.WORKER_EXCEPTION,
-                            ),
-                        )
-                    except Exception:
-                        logger.error(
-                            "Failed to mark pipeline run %s as failed",
-                            run_id,
-                            exc_info=True,
-                        )
-                raise
 
-            if store is not None and active_run_id is not None:
-                # run_pipeline 雖正常回傳，但任一階段可能失敗（classify 整批
-                # rollback，或 ingest/decrypt/parse/notify 的 stage errors）：
-                # 不 re-raise，仍回傳 result 作為 RQ job result（保留各階段
-                # 摘要供查閱）。
-                await store.persist_terminal(
-                    active_run_id,
-                    RunLifecycle.classify(result),
-                )
-            return result
+            # 佇列送出前已建立 run，重試也沿用同一筆並清除前次終態。
+            store = DbLifecycleStore(session_factory)
+            await store.persist_progress(run_id)
+            tracked = await execute_running_pipeline(
+                session_factory,
+                options,
+                run_id=run_id,
+                store=store,
+                pipeline_runner=run_pipeline,
+                notify_job=run_notify_job,
+            )
+            return tracked.summary
         finally:
             await get_engine().dispose()
 

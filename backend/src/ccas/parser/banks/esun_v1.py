@@ -18,6 +18,7 @@ from ccas.parser.base import BankParser
 from ccas.parser.bill_summary import (
     RE_BILLING_MONTH,
     RE_ROC_BILLING_MONTH,
+    CurrencySummary,
     ExtractedTransactionRows,
     SummaryContext,
     SummaryLayout,
@@ -55,6 +56,7 @@ from ccas.parser.transaction_rows import (
 )
 from ccas.parser.unmatched_transaction_rows import (
     StatementLineScanner,
+    StatementSpan,
     UnmatchedRowPolicy,
 )
 
@@ -328,10 +330,10 @@ def _parse_decimal_cell(raw: str) -> Decimal:
     return Decimal(normalized)
 
 
-def parse_esun_summary_currency_rows(text: str) -> tuple[EsunSummaryCurrencyRow, ...]:
-    """Parse consistent currency rows from the E.SUN statement summary table."""
+def _currency_summary(source: SummarySource, total_amount: int) -> CurrencySummary:
+    """Keep unambiguous balances, but never infer zero from a partial table."""
     rows_by_currency: dict[str, list[EsunSummaryCurrencyRow]] = {}
-    for match in _RE_SUMMARY_CURRENCY_ROW.finditer(text):
+    for match in _RE_SUMMARY_CURRENCY_ROW.finditer(source.full_text):
         row = EsunSummaryCurrencyRow(
             currency=match.group(1),
             carried_balance=_parse_decimal_cell(match.group(2)),
@@ -341,7 +343,8 @@ def parse_esun_summary_currency_rows(text: str) -> tuple[EsunSummaryCurrencyRow,
         )
         rows_by_currency.setdefault(row.currency, []).append(row)
 
-    consistent: list[EsunSummaryCurrencyRow] = []
+    foreign: list[ForeignCurrencyBalance] = []
+    complete = "TWD" in rows_by_currency
     for currency, group in rows_by_currency.items():
         first = group[0]
         if any(row != first for row in group[1:]):
@@ -350,9 +353,16 @@ def parse_esun_summary_currency_rows(text: str) -> tuple[EsunSummaryCurrencyRow,
                 currency,
                 len(group),
             )
+            complete = False
             continue
-        consistent.append(first)
-    return tuple(consistent)
+        if currency == "TWD":
+            if first.total_due != total_amount:
+                complete = False
+        else:
+            foreign.append(
+                ForeignCurrencyBalance(currency, first.total_due, first.min_payment)
+            )
+    return CurrencySummary(tuple(foreign), complete)
 
 
 _ESUN_ZERO_BALANCE_SKIP_REASON = "ESUN 本期無消費且各幣別應繳皆為 0，略過"
@@ -372,29 +382,13 @@ def _count_foreign_txn_lines(pages: Sequence[StatementPage]) -> int:
     return sum(skipped_foreign_counts.values())
 
 
-def _foreign_balances(text: str) -> tuple[ForeignCurrencyBalance, ...]:
-    return tuple(
-        ForeignCurrencyBalance(
-            currency=row.currency,
-            total_amount=row.total_due,
-            min_payment=row.min_payment,
-        )
-        for row in parse_esun_summary_currency_rows(text)
-        if row.currency != "TWD"
-    )
-
-
 _SUMMARY_LAYOUT = SummaryLayout(
-    currency_amounts_due=lambda source: tuple(
-        (row.currency, int(row.total_due))
-        for row in parse_esun_summary_currency_rows(source.full_text)
-    ),
+    currency_summary=_currency_summary,
     statement_balance=lambda ctx: _extract_statement_balance(
         ctx.statement.full_text, ctx.billing_month
     ),
     min_payment=lambda ctx: _extract_min_payment(ctx.statement.full_text),
     closing_date=_esun_closing_date,
-    foreign_balances=lambda ctx: _foreign_balances(ctx.statement.full_text),
     billing_month_extractors=(
         roc_billing_month(_RE_ESUN_REAL_BILLING, guard=True),
         western_billing_month(RE_BILLING_MONTH),
@@ -466,7 +460,6 @@ def _extract_transactions_text(
     """
     latest_date = period.latest_date
     assert latest_date is not None
-    items: list[TransactionItem] = []
     skipped_foreign_counts: dict[str, int] = {}
     scanner = StatementLineScanner(
         pages,
@@ -478,9 +471,7 @@ def _extract_transactions_text(
         page_spans: list[tuple[int, int]] = []
         for match in _RE_ESUN_TXN_LINE.finditer(text):
             item = _parse_esun_real_transaction(match, latest_date)
-            if item is not None:
-                scanner.consume_text_span(page_index, *match.span())
-                items.append(item)
+            if scanner.add(item, StatementSpan(page_index, *match.span())):
                 page_spans.append(match.span())
         # Single-date rows (refunds, payments) — skip text already captured
         # by the two-date pattern to avoid double-counting.
@@ -488,27 +479,19 @@ def _extract_transactions_text(
             if any(s <= match.start() < e for s, e in page_spans):
                 continue
             item = _parse_esun_single_date_transaction(match, latest_date)
-            if item is not None:
-                scanner.consume_text_span(page_index, *match.span())
-                items.append(item)
+            if scanner.add(item, StatementSpan(page_index, *match.span())):
                 page_spans.append(match.span())
         for match in _RE_ESUN_FOREIGN_TXN_LINE.finditer(text):
             if any(s <= match.start() < e for s, e in page_spans):
                 continue
-            scanner.consume_text_span(page_index, *match.span())
+            scanner.skip(StatementSpan(page_index, *match.span()), foreign=True)
             currency = match.group(1)
             skipped_foreign_counts[currency] = (
                 skipped_foreign_counts.get(currency, 0) + 1
             )
     for currency, count in skipped_foreign_counts.items():
         logger.warning("略過外幣 (%s) 交易明細區塊，共 %d 筆", currency, count)
-    foreign_txn_count = sum(skipped_foreign_counts.values())
-    unmatched = scanner.unmatched_count()
-    return ExtractedTransactionRows.from_rows(
-        items,
-        unmatched_row_count=unmatched,
-        skipped_foreign_txn_count=foreign_txn_count,
-    )
+    return scanner.finish()
 
 
 def _parse_esun_real_transaction(

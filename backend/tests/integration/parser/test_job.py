@@ -164,9 +164,13 @@ class TestSuccessfulParse:
                 patch("ccas.parser.intake.registry", test_registry),
                 patch("ccas.parser.intake.get_settings") as mock_get_settings,
             ):
+                from tests.conftest import build_test_settings
+
                 staging_root = tmp_path / "staging"
-                mock_get_settings.return_value.staging_dir = str(staging_root)
-                mock_get_settings.return_value.pdf_parse_timeout_seconds = 30.0
+                mock_get_settings.return_value = build_test_settings(
+                    staging_dir=str(staging_root),
+                    pdf_parse_timeout_seconds=30.0,
+                )
                 staged_pdf = Path(
                     _resolved_test_path("/tmp/ctbc.pdf", str(staging_root))
                 )

@@ -76,8 +76,11 @@ def test_generate_token_runs_oauth_and_creates_dirs(
 
     # Stage 6 A3: the CLI now encrypts token.json at rest. Point the master.key
     # at tmp so the test never writes into the repo's ./data/secrets.
-    manager = MasterKeyManager(tmp_path / "secrets" / "master.key")
-    mock_get_settings.return_value.master_key_manager = manager
+    from tests.conftest import build_test_settings
+
+    key_path = tmp_path / "secrets" / "master.key"
+    manager = MasterKeyManager(key_path)
+    mock_get_settings.return_value = build_test_settings(master_key_path=key_path)
 
     mock_creds = MagicMock()
     mock_creds.to_json.return_value = '{"token": "new", "refresh_token": "1//secret"}'

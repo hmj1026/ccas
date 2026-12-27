@@ -22,6 +22,11 @@ Gmail PDF → decrypt → parse → classify → REST API / Telegram notificatio
 
 | Rule | Enforced by |
 |---|---|
-| Python, Node, and pnpm versions stay aligned across config, Dockerfiles, and CI | `scripts/check_toolchain_sync.py` (pre-push, CI `scripts-checks`, `tests/scripts/test_toolchain_sync.py`) |
+| Python, Node, and pnpm versions stay aligned across config, `backend/.python-version`, Dockerfiles, and CI | `backend/.python-version`, `scripts/check_toolchain_sync.py` (pre-push, CI `scripts-checks`, `tests/scripts/test_toolchain_sync.py`) |
 | Frontend Blob downloads go through `downloadBlob` in `frontend/src/lib/download.ts`; tests never polyfill `URL.createObjectURL` | `frontend/eslint.config.js` (`no-restricted-properties`), `frontend/src/test-setup.ts`, `frontend/src/lib/__tests__/download.test.ts` |
 | Every new SQLite Alembic migration survives an upgrade or downgrade half-run rerun | `backend/tests/unit/storage/test_migration_resumability.py` (pre-push, CI `backend-test`) |
+| Every SQLite table with an `updated_at` column has a guarded `<table>_updated_at_trigger` at Alembic head | `backend/tests/unit/storage/test_restore_updated_at_migration.py` (pre-push, CI `backend-test`) |
+| Request/input `bank_code` values use `NormalizedBankCode` (`ccas.shared.validation`) or `normalize_bank_code` (`ccas.storage.paths`) instead of ad-hoc `.strip().upper()` or duplicate regex/length limits | `backend/tests/unit/api/test_bank_code_contract.py` (pre-push, CI `backend-test`) |
+| Production file writes go through `ccas.storage.atomic` (`atomic_write_bytes` / `atomic_replace_via`) or `write_statement_pdf`, never raw `.write_bytes()`, `.write_text()`, or write-mode `open()` | `backend/tests/unit/storage/test_atomic_writes_guard.py` (pre-push, CI `backend-test`) |
+| Shared domain `Literal` types live in `ccas.shared.schema_literals` (no inline duplicates in `api`/`services` schemas), and backend/frontend ReDoS complex-regex heuristics stay identical | `backend/tests/unit/api/test_schema_enum_sync.py` (pre-push, CI `backend-test`), `tests/scripts/test_redos_regex_sync.py` (pre-push, CI `scripts-checks`) |
+| Tests build real `Settings` via `tests.conftest.build_test_settings` (or `spec=Settings`), never unspec'd `MagicMock()` doubles | `backend/tests/unit/test_settings_doubles_guard.py` (pre-push, CI `backend-test`) |

@@ -1,9 +1,13 @@
-"""Loopback Streamable HTTP adapter for the read-only Agent MCP server.
+"""Loopback Streamable HTTP adapter for the Agent MCP server.
 
 stdio remains in ``ccas.mcp.server``. This module owns HTTP bind, Bearer
 auth, and the official Streamable HTTP ASGI app. Loopback enforcement lives
 here rather than on Settings so a stray ``MCP_HTTP_HOST=0.0.0.0`` cannot
 fail worker or REST API processes that share ``get_settings()``.
+
+Per ADR-0002 Decision 4, this transport stays read-only by default and only
+exposes opt-in operational tools when ``MCP_ENABLE_OPERATIONS=true`` is
+explicitly configured on loopback.
 """
 
 from __future__ import annotations
@@ -76,7 +80,7 @@ def create_http_app() -> ASGIApp:
     host = _require_loopback_host(settings.mcp_http_host)
     port = settings.mcp_http_port
     resource_url = _loopback_resource_url(host, port)
-    server = create_server()
+    server = create_server(enable_operations=settings.mcp_enable_operations)
     return server.streamable_http_app(
         streamable_http_path=_STREAMABLE_HTTP_PATH,
         host=host,

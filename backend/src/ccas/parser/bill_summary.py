@@ -92,6 +92,14 @@ def select_consistent_statement_row(
 
 
 @dataclass(frozen=True)
+class CurrencySummary:
+    """Balances safe to persist, and whether they account for every currency."""
+
+    foreign_balances: tuple[ForeignCurrencyBalance, ...] = ()
+    complete: bool = False
+
+
+@dataclass(frozen=True)
 class SummaryContext:
     statement: SummarySource
     pre_ocr: SummarySource
@@ -100,6 +108,7 @@ class SummaryContext:
     billing_month: str
     due_date_estimated: bool = False
     notice_present: bool = False
+    currencies: CurrencySummary = CurrencySummary()
 
     @property
     def billing_year(self) -> int:
@@ -114,12 +123,7 @@ class SummaryLayout:
     min_payment: Callable[[SummaryContext], int | None] | None = None
     closing_date: Callable[[SummaryContext], date | None] | None = None
     statement_balance: Callable[[SummaryContext], StatementBalance | None] | None = None
-    foreign_balances: (
-        Callable[[SummaryContext], tuple[ForeignCurrencyBalance, ...]] | None
-    ) = None
-    currency_amounts_due: (
-        Callable[[SummarySource], tuple[tuple[str, int], ...]] | None
-    ) = None
+    currency_summary: Callable[[SummarySource, int], CurrencySummary] | None = None
     no_payment_due: Callable[[SummarySource], bool] | None = None
     """Whether the bank printed its 無需繳款 notice.
 
@@ -245,9 +249,7 @@ def _summary_context(
     due_value = first_value(layout.due_date_extractors, source)
     notice_present = layout.no_payment_due is not None and layout.no_payment_due(source)
     # Only a complete currency summary can establish zero balance without a notice.
-    can_check_currencies = (
-        check_zero_balance and layout.currency_amounts_due is not None
-    )
+    can_check_currencies = check_zero_balance and layout.currency_summary is not None
     if due_value is None and not (notice_present or can_check_currencies):
         raise DueDateNotFoundError()
     due_date = due_value.value if isinstance(due_value, DueDateValue) else due_value
@@ -271,6 +273,9 @@ def _summary_context(
         billing_month,
         due_date_estimated,
         notice_present,
+        layout.currency_summary(source, total_amount)
+        if layout.currency_summary
+        else CurrencySummary(),
     )
 
 
@@ -290,9 +295,7 @@ def _complete_summary(
         statement_balance=layout.statement_balance(context)
         if layout.statement_balance
         else None,
-        foreign_balances=layout.foreign_balances(context)
-        if layout.foreign_balances
-        else (),
+        foreign_balances=context.currencies.foreign_balances,
     )
 
 
@@ -398,18 +401,16 @@ def parse_statement(
 
     # Resolve a zero balance before requiring a due date or converting optional amounts.
     if zero_balance_reason is not None and ctx.total_amount == 0:
-        amounts = (
-            layout.currency_amounts_due(source)
-            if layout.currency_amounts_due
-            else (("TWD", ctx.total_amount),)
-        )
         raise_if_zero_balance_statement(
             ZeroBalanceEvidence(
-                amounts,
+                (("TWD", ctx.total_amount),)
+                + tuple(
+                    (balance.currency, balance.total_amount)
+                    for balance in ctx.currencies.foreign_balances
+                ),
                 len(extracted.rows),
                 extracted.skipped_foreign_txn_count,
-                all_currency_amounts_due_established=layout.currency_amounts_due
-                is not None,
+                all_currency_amounts_due_established=ctx.currencies.complete,
                 zero_balance_marker_present=ctx.notice_present,
             ),
             skip_reason=zero_balance_reason,

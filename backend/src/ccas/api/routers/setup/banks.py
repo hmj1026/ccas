@@ -22,6 +22,7 @@ from ccas.api.schemas import (
 from ccas.storage import bank_directory
 from ccas.storage.database import get_db_session
 from ccas.storage.models import StagedAttachment
+from ccas.storage.paths import normalize_bank_code
 
 router = APIRouter(prefix="/api/setup/banks", tags=["setup-banks"])
 
@@ -78,9 +79,12 @@ async def update_setup_bank(
     session: AsyncSession = Depends(get_db_session),
 ) -> ApiResponse[SetupBankItem]:
     """Upsert a ``bank_settings`` row; returns the merged view of that bank."""
-    normalized = code.strip().upper()
-    if not normalized:
-        raise HTTPException(status_code=422, detail="bank code 不可為空")
+    try:
+        normalized = normalize_bank_code(code)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422, detail="bank code 格式無效，僅允許 A-Z、0-9、_、-"
+        ) from exc
 
     bank = await bank_directory.update_settings(
         session,

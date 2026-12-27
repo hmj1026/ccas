@@ -311,9 +311,6 @@ def _extract_transactions_text(
     # ALL pages before the next tier's guard is evaluated — guards must live
     # outside the page loop, otherwise a multi-page bill that matched an earlier
     # tier on page 1 would silently skip later pages' rows.
-    items: list[TransactionItem] = []
-    skipped_foreign_total = 0
-
     # Tier 1: real-PDF MM/DD format (covers all production SINOPAC bills).
     foreign_currency: str | None = None
     foreign_skipped = 0
@@ -322,9 +319,8 @@ def _extract_transactions_text(
     )
 
     def _flush_foreign_warning() -> None:
-        nonlocal foreign_currency, foreign_skipped, skipped_foreign_total
+        nonlocal foreign_currency, foreign_skipped
         if foreign_currency is not None and foreign_skipped > 0:
-            skipped_foreign_total += foreign_skipped
             logger.warning(
                 "略過永豐外幣帳單區塊 (%s): 共 %d 筆交易",
                 foreign_currency,
@@ -334,8 +330,6 @@ def _extract_transactions_text(
         foreign_skipped = 0
 
     for line_ctx in scanner.lines():
-        page_index = line_ctx.page_index
-        line_index = line_ctx.line_index
         line = line_ctx.text
         stripped = line_ctx.stripped
         header = _RE_AMOUNT_HEADER.match(stripped)
@@ -351,23 +345,15 @@ def _extract_transactions_text(
         if foreign_currency is not None:
             if _RE_DATED_ROW_PREFIX.match(stripped):
                 foreign_skipped += 1
-                scanner.consume(page_index, line_index)
+                scanner.skip(line_ctx, foreign=True)
             continue
 
         match = _RE_SINOPAC_REAL_TXN.match(line)
         if match is not None:
             item = _parse_real_text_transaction(match, billing_year, billing_month_num)
-            if item is not None:
-                scanner.consume(page_index, line_index)
-                items.append(item)
+            scanner.add(item, line_ctx)
     _flush_foreign_warning()
-
-    unmatched = scanner.unmatched_count()
-    return ExtractedTransactionRows.from_rows(
-        items,
-        unmatched_row_count=unmatched,
-        skipped_foreign_txn_count=skipped_foreign_total,
-    )
+    return scanner.finish()
 
 
 def _parse_real_text_transaction(

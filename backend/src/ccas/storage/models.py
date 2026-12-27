@@ -8,6 +8,7 @@
 - staged_attachments: Gmail 附件 staging 記錄
 - bank_settings: 銀行 enabled toggle 與 display metadata（oauth-onboarding-ui §2.1）
 - bank_secrets: PDF 解密密碼密文儲存（oauth-onboarding-ui §2.2）
+- bank_secret_candidates: 每銀行多組備用 PDF 解密密碼密文儲存（Issue #312）
 - gmail_oauth_state: Gmail OAuth Web flow PKCE state（oauth-onboarding-ui §2.3）
 - pipeline_runs: pipeline 執行歷史與即時進度 SSOT（pipeline-operations-center §1）
 - merchant_corrections: 商家名稱更正（ADR-0006）
@@ -495,6 +496,29 @@ class BankSecret(Base):
     )
 
 
+class BankSecretCandidate(Base):
+    """每銀行多組備用 PDF 解密密碼密文儲存（Issue #312）。
+
+    與 ``bank_secrets``（每銀行主密碼）並列，支援同一銀行代碼存放多組額外
+    加密候選密碼（例如證券對帳單與信用卡帳單不同密碼）。
+    ``encrypted_password`` 為 ``MasterKeyManager.encrypt`` 產生的 base64
+    Fernet ciphertext；明文密碼絕不入庫。
+    """
+
+    __tablename__ = "bank_secret_candidates"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    bank_code: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    label: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    encrypted_password: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=_utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+
 class BankLoginCredential(Base):
     """銀行網銀登入憑證密文儲存（P3-7）。
 
@@ -574,15 +598,17 @@ class PipelineRunTerminalReason(StrEnum):
 class PipelineRun(Base):
     """Pipeline 執行歷史與即時進度 SSOT（pipeline-operations-center §1）。
 
-    取代「trigger 後只回 job_id、跑完即遺」的舊行為；每筆 trigger 對應
-    一筆 row，由 ``DbProgressReporter`` 在 worker 執行期間更新進度欄位。
-    CLI 與 scheduler 路徑走 ``NoopProgressReporter`` 不寫此表（D10）。
+    取代「trigger 後只回 job_id、跑完即遺」的舊行為；每筆 API / scheduler / CLI
+    trigger 對應一筆 row，由 ``DbProgressReporter`` 在執行期間更新進度欄位
+    （``run_pipeline()`` 未傳入 ``progress_reporter`` 時才預設
+    ``NoopProgressReporter``）。
 
     欄位：
     - ``id``: UUID PK，由 router 端產生（不依賴 DB autoincrement）
     - ``job_id``: RQ enqueue 後的 job id，與 ``id`` 一對一
     - ``status``: 狀態 enum，初始 queued、worker 開始 running、終態 succeeded/failed
-    - ``triggered_by``: ``"api"`` / ``"cli"`` / ``"scheduler"`` 等字面值（D2.1）
+    - ``triggered_by``: ``"api"`` / ``"cli"`` / ``"mcp"`` / ``"scheduler"``
+      等字面值（D2.1）
     - ``params``: trigger 時的 PipelineOptions JSON（force / bank_code / year /
       month / from_stage / to_stage）
     - ``current_stage``: 當前正在執行的階段名稱（ingest/decrypt/parse/classify/notify）

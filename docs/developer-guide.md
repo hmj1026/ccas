@@ -152,6 +152,8 @@ docker compose --profile dev-tools up
 docker compose exec backend uv run python -m ccas.pipeline --bank CTBC
 ```
 
+若 staging PDF 已清空，`--from parse --force` 會略過狀態為 `parsed` 的附件，不會將其覆寫為 `parse_failed`，並記錄警告；若需重新下載 PDF，請改從 `--from ingest` 執行。
+
 ### Docker 內執行測試
 
 ```bash
@@ -359,20 +361,25 @@ uv run python -m ccas.pipeline --force
 uv run python -m ccas.pipeline --from parse --to classify
 ```
 
+若 staging PDF 已清空，`--from parse --force` 會略過狀態為 `parsed` 的附件，不會將其覆寫為 `parse_failed`，並記錄警告；若需重新下載 PDF，請改從 `--from ingest` 執行。
+
 ### Agent CLI / MCP
 
 完整的 client 設定、人工安裝、委託 AI 安裝與排錯請見
 [`mcp-installation.md`](mcp-installation.md)。本節只保留 runtime 契約摘要。
 
-唯讀 agent 查詢可使用 ccas-agent（或 python -m ccas.cli），支援 JSON 與 table 輸出。
+唯讀 agent 查詢可使用 `ccas-agent`（本機 venv 入口為 `backend/.venv/bin/ccas-agent`，或 `python -m ccas.cli`），支援 JSON 與 table 輸出。
 查詢命令共用 ccas.services 安全投影，不會輸出 secrets，也不提供 Agent 寫入工具。
 另有本機維護命令 `ccas-agent reclassify-transactions`，依目前銀行規則預覽所有交易的
 `kind` 變更，預設只回報 `old_kind -> new_kind` 各轉換筆數、不寫入資料庫；加上
 `--apply` 才會寫入，並回報相同的轉換筆數。它不受 `AGENT_WRITE_ENABLED` 控制。
 `AGENT_WRITE_ENABLED=true` 目前仍不會啟用 Agent 寫入工具。
 
-MCP tools：`list_bills`、`get_bill`、`query_transactions`、`get_payment_due`、
-`budget_status`、`pipeline_status`。MCP 有兩個本機 adapter，共用 `create_server()`：
+MCP 預設暴露 6 個唯讀 tools：`list_bills`、`get_bill`、`query_transactions`、`get_payment_due`、
+`budget_status`、`pipeline_status`。若明確設定 `MCP_ENABLE_OPERATIONS=true`（預設 `false`），
+才額外暴露受控維運 tools：`gmail_auth_status`（唯讀，支援 `verify=true`）與
+`trigger_bank_pipeline`（單一銀行、須 `confirm=true`，寫入 `PipelineRun(triggered_by="mcp")`）。
+MCP 有兩個本機 adapter，共用 `create_server()`：
 Grok／Cursor 家族 host 首選 loopback Streamable HTTP（`ccas-mcp-http` 或
 `python -m ccas.mcp.http`，`http://127.0.0.1:8001/mcp`，Bearer = 既有 `API_TOKEN`）；
 仍能維持子行程的 host 才用 stdio（`ccas-mcp` 或 `python -m ccas.mcp`）。HTTP 不是

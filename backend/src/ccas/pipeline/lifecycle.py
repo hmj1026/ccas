@@ -1,19 +1,22 @@
 """Pipeline run 結果的單一權威來源（single outcome authority）。
 
-集中三件曾散落於 ``orchestrator.py`` / ``worker.py`` 的職責：
+CLI、MCP 與 RQ 各自負責啟動，進入 RUNNING 後共用執行與終態處理：
 
 - 將單一階段摘要換算為 ``ProgressReporter.stage_finished`` 需要的 (ok, fail)
 - 判定整個 run 應標記 SUCCEEDED 或 FAILED（含 classify 整批 rollback 偵測）
 - 將判定結果持久化至 ``pipeline_runs``（``LifecycleStore`` Protocol 抽象，
-  ``DbLifecycleStore`` 為 RQ worker 路徑實作，``InMemoryLifecycleStore`` 供測試）
+  ``DbLifecycleStore`` 用於資料庫，``InMemoryLifecycleStore`` 供測試）
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from uuid import uuid4
 
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,8 +28,37 @@ from ccas.storage.models import (
     PipelineRunTerminalReason,
 )
 
+if TYPE_CHECKING:
+    from ccas.pipeline.options import PipelineOptions
+    from ccas.pipeline.orchestrator import NotifyJob
+    from ccas.shared.progress import ProgressReporter
+
+logger = logging.getLogger(__name__)
+
 #: Type alias for any callable that returns an :class:`AsyncSession` instance.
 AsyncSessionFactory = Callable[[], AsyncSession]
+
+
+class TrackedPipelineRunner(Protocol):
+    """Callable shape matching ``ccas.pipeline.orchestrator.run_pipeline``."""
+
+    async def __call__(
+        self,
+        session: AsyncSession,
+        options: PipelineOptions | None = None,
+        progress_reporter: ProgressReporter | None = None,
+        *,
+        notify_job: NotifyJob,
+    ) -> PipelineSummary: ...
+
+
+@dataclass(frozen=True)
+class TrackedPipelineResult:
+    """Outcome of running a tracked synchronous pipeline execution."""
+
+    run_id: str
+    summary: PipelineSummary
+    lifecycle: LifecycleResult
 
 
 @dataclass(frozen=True)
@@ -118,11 +150,8 @@ class RunLifecycle:
         兩類失敗訊號：
         - classify 整批 rollback：以 ``counts['failed']`` 表示（無 errors），
           由 ``_classify_batch_failed`` 偵測，優先回傳明確訊息。
-        - 其他階段（ingest/decrypt/parse/notify）的錯誤：以 stage.errors 記錄並
-          聚合進 ``summary.failures``。此前 worker 只看 classify counts，使得
-          Gmail 分頁中途失敗等情形 failed_count 維持 0 卻仍被標 SUCCEEDED，
-          N 封郵件靜默遺漏。改為只要有任一階段失敗即標 FAILED（對齊 CLI 以
-          ``summary.failures`` 非空 exit 1 的語意）。
+        - 資料階段的 stage.errors：即使 failed_count 為 0 仍標記 FAILED，
+          例如 Gmail 分頁中途失敗。notify 錯誤不影響整個 run 的終態。
         """
         if RunLifecycle._classify_batch_failed(summary):
             return "classify 階段整批 commit 失敗，分類結果已 rollback"
@@ -249,3 +278,107 @@ class DbLifecycleStore:
             update(PipelineRun).where(PipelineRun.id == run_id).values(**values)
         )
         await session.commit()
+
+
+async def run_tracked_pipeline(
+    session_factory: AsyncSessionFactory,
+    options: PipelineOptions,
+    *,
+    triggered_by: str,
+    notify_job: NotifyJob,
+    pipeline_runner: TrackedPipelineRunner | None = None,
+    before_start: Callable[[AsyncSession], Awaitable[None]] | None = None,
+    start_lock: asyncio.Lock | None = None,
+) -> TrackedPipelineResult:
+    """Create a ``PipelineRun``, mark it RUNNING, execute, and persist its outcome.
+
+    Holds *start_lock* (when provided) only across pre-flight checks, ``QUEUED``
+    insertion, and the ``RUNNING`` transition so concurrent callers fail fast
+    against the persisted ``RUNNING`` row instead of queueing behind execution.
+    """
+    if pipeline_runner is None:
+        from ccas.pipeline.orchestrator import run_pipeline
+
+        runner: TrackedPipelineRunner = run_pipeline
+    else:
+        runner = pipeline_runner
+
+    run_id = str(uuid4())
+    store = DbLifecycleStore(session_factory)
+
+    async def _create_and_start() -> None:
+        async with session_factory() as session:
+            if before_start is not None:
+                await before_start(session)
+            session.add(
+                PipelineRun(
+                    id=run_id,
+                    job_id=run_id,
+                    status=PipelineRunStatus.QUEUED,
+                    triggered_by=triggered_by,
+                    params=options.to_dict(),
+                    stage_summary=[],
+                )
+            )
+            await session.commit()
+        await store.persist_progress(run_id)
+
+    if start_lock is not None:
+        async with start_lock:
+            await _create_and_start()
+    else:
+        await _create_and_start()
+
+    return await execute_running_pipeline(
+        session_factory,
+        options,
+        run_id=run_id,
+        store=store,
+        pipeline_runner=runner,
+        notify_job=notify_job,
+    )
+
+
+async def execute_running_pipeline(
+    session_factory: AsyncSessionFactory,
+    options: PipelineOptions,
+    *,
+    run_id: str,
+    store: LifecycleStore,
+    pipeline_runner: TrackedPipelineRunner,
+    notify_job: NotifyJob,
+) -> TrackedPipelineResult:
+    """執行已標記 RUNNING 的單次嘗試。階段失敗仍回傳摘要，例外則原樣拋回。"""
+    from ccas.pipeline.progress import DbProgressReporter
+
+    try:
+        reporter = DbProgressReporter(run_id, session_factory)
+        async with session_factory() as session:
+            summary = await pipeline_runner(
+                session,
+                options,
+                progress_reporter=reporter,
+                notify_job=notify_job,
+            )
+    except BaseException as exc:
+        # Deliberately catch BaseException (including KeyboardInterrupt /
+        # CancelledError) so the run never leaks in RUNNING state.
+        try:
+            await store.persist_terminal(
+                run_id,
+                LifecycleResult.failed(
+                    f"{type(exc).__name__}: {exc}",
+                    terminal_reason=PipelineRunTerminalReason.WORKER_EXCEPTION,
+                ),
+            )
+        except Exception:
+            logger.error(
+                "Failed to mark pipeline run %s as failed",
+                run_id,
+                exc_info=True,
+            )
+        raise
+
+    lifecycle = RunLifecycle.classify(summary)
+    await store.persist_terminal(run_id, lifecycle)
+    return TrackedPipelineResult(run_id=run_id, summary=summary, lifecycle=lifecycle)

@@ -172,7 +172,8 @@ def create_app() -> FastAPI:
         """Readiness probe：實際探測 DB 與 Redis 連線。
 
         ``/health`` 維持純 liveness（process 起來即 200）；本端點供
-        docker healthcheck / 部署驗證使用，任一依賴失敗回 503。
+        docker healthcheck / 部署驗證使用，任一依賴失敗回 503，並於回應中
+        附帶 ``version``（``ccas.__version__``）以利部署與升級驗證。
         ``/api/health/ready`` 為反向代理 passthrough 別名（同 ``/api/health``）。
         """
         db_ok = True
@@ -199,6 +200,7 @@ def create_app() -> FastAPI:
             status_code=200 if ready else 503,
             content={
                 "status": "ok" if ready else "degraded",
+                "version": __version__,
                 "db": "ok" if db_ok else "error",
                 "redis": "ok" if redis_ok else "error",
             },

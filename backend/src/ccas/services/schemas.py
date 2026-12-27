@@ -21,6 +21,12 @@ from pydantic import (
 )
 
 from ccas.services.query_errors import AgentQueryError, QueryErrorKind
+from ccas.shared.schema_literals import (
+    BudgetScopeLiteral,
+    PipelineRunStatusLiteral,
+    PipelineStageLiteral,
+)
+from ccas.shared.validation import NormalizedBankCode
 
 
 def validate_billing_month(value: str) -> str:
@@ -205,7 +211,7 @@ class BudgetStatus(AgentModel):
     model_config = ConfigDict(extra="forbid")
 
     id: int
-    scope: Literal["monthly_total", "monthly_category", "monthly_bank"]
+    scope: BudgetScopeLiteral
     scope_ref: str | None
     amount: Money
     alert_threshold_percent: int = Field(ge=1, le=100)
@@ -236,7 +242,7 @@ class PipelineStatus(AgentModel):
 
     id: str
     job_id: str
-    status: Literal["queued", "running", "succeeded", "failed", "cancelled"]
+    status: PipelineRunStatusLiteral
     triggered_by: str
     params: dict[str, Any]
     current_stage: str | None
@@ -314,7 +320,7 @@ class ListBillsInput(BaseModel):
 
     month: BillingMonth | None = None
     year: int | None = Field(default=None, ge=2000, le=2099)
-    bank_code: str | None = None
+    bank_code: NormalizedBankCode | None = None
     status: Literal["all", "paid", "unpaid"] = "all"
     page: int = Field(default=1, ge=1)
     page_size: int = Field(default=20, ge=1, le=100)
@@ -335,7 +341,7 @@ class QueryTransactionsInput(BaseModel):
 
     month: BillingMonth | None = None
     year: int | None = Field(default=None, ge=2000, le=2099)
-    bank_code: str | None = None
+    bank_code: NormalizedBankCode | None = None
     category: str | None = None
     q: str | None = Field(default=None, min_length=2)
     sort: Literal[
@@ -361,6 +367,88 @@ class BudgetStatusInput(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    scope: Literal["monthly_total", "monthly_category", "monthly_bank"] | None = None
+    scope: BudgetScopeLiteral | None = None
     include_current_period: bool = False
     month: BillingMonth | None = None
+
+
+# --- Opt-in Operational Tool DTOs ---
+
+PipelineStageName = PipelineStageLiteral
+
+
+class GmailAuthStatus(AgentModel):
+    """Safe, non-secret Gmail OAuth connection and validity status."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    connected: bool
+    credential_valid: bool
+    email: str | None = None
+    granted_scopes: list[str] = Field(default_factory=list)
+    last_auth_error: str | None = None
+    last_auth_error_at: datetime | None = None
+
+
+class GmailAuthStatusResult(AgentModel):
+    """Envelope for gmail_auth_status tool result."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    data: GmailAuthStatus
+
+
+class GmailAuthStatusInput(BaseModel):
+    """Input parameters for gmail_auth_status."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    verify: bool = False
+
+
+class TriggerBankPipelineStage(AgentModel):
+    """Sanitized per-stage summary for a triggered bank pipeline run."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    stage: str
+    ok: int = Field(ge=0)
+    fail: int = Field(ge=0)
+    counts: dict[str, Annotated[int, Field(ge=0)]]
+    errors: list[str]
+
+
+class TriggerBankPipelineOutcome(AgentModel):
+    """Safe structured result of a synchronous single-bank pipeline run."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    bank_code: str
+    status: PipelineRunStatusLiteral
+    terminal_reason: str | None
+    total_seconds: float = Field(ge=0)
+    stages: list[TriggerBankPipelineStage]
+    error_message: str | None
+
+
+class TriggerBankPipelineResult(AgentModel):
+    """Envelope for trigger_bank_pipeline tool result."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    data: TriggerBankPipelineOutcome
+
+
+class TriggerBankPipelineInput(BaseModel):
+    """Input parameters for trigger_bank_pipeline (single bank, confirm required)."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    bank_code: NormalizedBankCode
+    from_stage: PipelineStageName | None = None
+    to_stage: PipelineStageName | None = None
+    force: bool = False
+    year: int | None = Field(default=None, ge=2000, le=2099)
+    month: int | None = Field(default=None, ge=1, le=12)
+    confirm: bool = False

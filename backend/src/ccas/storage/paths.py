@@ -15,6 +15,7 @@ import re
 from pathlib import Path
 
 _BANK_CODE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+BANK_CODE_MAX_LENGTH = 32  # BankConfig / BankSettings / BankSecret String(32)
 
 
 def _sanitize_bank_code(bank_code: str) -> str:
@@ -24,12 +25,16 @@ def _sanitize_bank_code(bank_code: str) -> str:
     return value
 
 
-def normalize_bank_code(bank_code: str, *, max_length: int | None = None) -> str:
+def normalize_bank_code(
+    bank_code: str, *, max_length: int | None = BANK_CODE_MAX_LENGTH
+) -> str:
     """Return the canonical upper-case bank code, or raise ``ValueError``.
 
     This is the single bank-code whitelist (``A-Z0-9_-``) shared by staging
-    paths and the encrypted bank credentials store. ``max_length`` lets a
-    caller bound the code to its storage column width.
+    paths, API/service schemas, and the encrypted bank credentials store.
+    ``max_length`` defaults to ``BANK_CODE_MAX_LENGTH`` (32) to match the
+    SQLite column width; pass ``None`` only when unbounded validation is
+    explicitly required.
     """
     value = _sanitize_bank_code(bank_code).upper()
     if not _BANK_CODE_RE.fullmatch(value) or (

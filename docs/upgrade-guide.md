@@ -14,7 +14,7 @@
 cd ~/ccas    # 你 docker-compose.yml 所在的目錄
 
 # 1) 修改 .env 的版本
-sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.19.0/' .env
+sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.20.0/' .env
 
 # 2) 拉新 image 並重啟
 docker compose -f docker-compose.yml pull
@@ -79,7 +79,7 @@ if uv run --directory backend --no-sync supervisorctl \
 fi
 
 git fetch --tags
-git checkout v0.19.0    # 改成目標 tag
+git checkout v0.20.0    # 改成目標 tag
 
 cd backend
 uv sync --frozen --extra supervisor
@@ -112,7 +112,7 @@ cd ..
 [`non-docker-agent-host.md`](non-docker-agent-host.md) 與
 [`non-docker-host-services.md`](non-docker-host-services.md)。
 `host-services.sh` 不會跑 alembic；有 schema 變更時先在 `backend/` 執行
-`uv run alembic upgrade head`。v0.19.0、v0.18.2 與 v0.18.1 無 schema 變更；v0.18.0 含資料庫 schema 變更（`bills.due_date` 可空、`merchant_corrections` 表、`transactions.parsed_merchant` 與補回的 `updated_at` trigger）；v0.17.0 含資料庫 schema 變更（`transactions.kind` 與 `bill_foreign_balances` 表）；v0.15.0 含資料庫 schema 變更（`bills` 表新增可空的 `min_payment` 與 `closing_date`）；v0.16.0、v0.15.3、v0.15.2、v0.15.1 與 v0.14.1 無 schema 變更。自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表；v0.15.0 新增帳單繳款摘要欄位）。
+`uv run alembic upgrade head`。v0.20.0 含資料庫 schema 變更（新增 `bank_secret_candidates` 表與其 `updated_at` trigger）；v0.19.0、v0.18.2 與 v0.18.1 無 schema 變更；v0.18.0 含資料庫 schema 變更（`bills.due_date` 可空、`merchant_corrections` 表、`transactions.parsed_merchant` 與補回的 `updated_at` trigger）；v0.17.0 含資料庫 schema 變更（`transactions.kind` 與 `bill_foreign_balances` 表）；v0.15.0 含資料庫 schema 變更（`bills` 表新增可空的 `min_payment` 與 `closing_date`）；v0.16.0、v0.15.3、v0.15.2、v0.15.1 與 v0.14.1 無 schema 變更。自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表；v0.15.0 新增帳單繳款摘要欄位）。
 
 升級後**不必**重跑 seed 命令，但重跑無害：已初始化的資料庫升級時沿用既有資料；只有
 全新資料庫（migration 後資料表為空）必須執行一次 `./scripts/host-services.sh bootstrap`。
@@ -134,6 +134,35 @@ CCAS 採 [SemVer](https://semver.org/)：
 | Major（`v0.x.x` → `v1.0.0`） | 可能 breaking change；release notes 會明示 | 升級前**閱讀 release notes**、備份 |
 
 每次 release 的詳細 changelog 見 [GitHub Releases](https://github.com/<owner>/ccas/releases)。
+
+---
+
+## v0.20.0（Minor）— 2026-12-27 — 維運與外部代理工具強化、多候選銀行密碼與解析深化
+
+**適用對象**：v0.19.0 升級至 v0.20.0。**含資料庫 schema 變更**；Docker 會在 backend 啟動時自動執行 alembic，非 Docker 須在 `backend/` 執行 `uv run alembic upgrade head`。升級前請**備份** `${CCAS_DATA_LOCATION}`（含 `master.key`）。建議所有 v0.19.0 部署升級。
+
+**資料庫（#312、#313）**：
+- 新增 `bank_secret_candidates` 資料表（Alembic `e5a1c8d3b9f2`）與 `bank_secret_candidates_updated_at_trigger`，供同一銀行儲存多組加密備用 PDF 密碼（降級將清空此資料表）。
+
+**多候選銀行密碼與 `ccas-agent decrypt-pdf`（#312、#313）**：
+- 設定頁 `/setup/secrets` 支援為各銀行新增與管理多組備用密碼；解密順序為 DB 主密碼（`bank_secrets`）→ DB 備用候選密碼（`bank_secret_candidates`）→ `.env` 主密碼與 `_LEGACY_N`。
+- 新增本機 CLI `ccas-agent decrypt-pdf`，於記憶體內以已存候選密碼解密外部 PDF，支援脫敏 `--text` 擷取與 `master.key` Fernet 加密 `--output` 落檔，永不輸出密碼明文或寫出明文 PDF（詳見 [`user-guide.md`](user-guide.md)）。
+
+**Gmail OAuth 失效狀態與即時驗證（#308、#313）**：
+- 持久化無敏感資訊的授權錯誤狀態 sidecar（`invalid_grant`／`token_invalid`／`refresh_failed`），`GET /api/setup/gmail/status` 回傳 `credential_valid`、`last_auth_error` 與 `last_auth_error_at`，新增 `POST /api/setup/gmail/verify` 供即時檢測 refresh token；設定頁新增授權過期橫幅與驗證／重新授權按鈕。
+
+**選用 MCP 維運工具（#311、#313）**：
+- 預設 `MCP_ENABLE_OPERATIONS=false` 行為不變，僅維持 6 個唯讀工具；如需讓外部代理呼叫 `gmail_auth_status` 與單銀行 `trigger_bank_pipeline`，請依 [`mcp-installation.md`](mcp-installation.md) 明確啟用 `MCP_ENABLE_OPERATIONS=true`。
+
+**Pipeline、健康檢查與解析修正（#307、#309、#310、#313、#315）**：
+- 手動 CLI 執行 `python -m ccas.pipeline` 會同步紀錄於 `pipeline_runs`（`triggered_by="cli"`），無須依賴 Redis／RQ。
+- `/health/ready` 與 `/api/health/ready` 回傳 `version` 欄位（200／503 皆回傳），`/health` 維持純 liveness。
+- Staging PDF 缺失時不再將已解析（`parsed`）帳單附件覆寫為 `parse_failed`；`backend/scripts/reimport.py` 於刪除帳單前會先確認目標 PDF 存在。
+- 玉山零結帳單判定改以精確 `Decimal` 保留外幣小數並驗證明細表完整性，避免外幣小額餘額帳單被誤略過。
+
+**內部重構與工程防呆（#314、#315、#316）**：
+- 7 家銀行 parser 共用未匹配列掃描；CLI／MCP／RQ 共用 tracked pipeline 執行；分離 Gmail 連線狀態查詢與 OAuth callback 設定。
+- 釘選 `backend/.python-version`（`3.14`）、動態驗證 SQLite `updated_at` trigger、統一 `bank_code` 輸入驗證（非法字元或超過 32 字元回傳 422）、全面強制 production 檔案改經 `atomic_write_bytes` 寫入、共用 `ccas.shared.schema_literals` 與前後端 ReDoS regex 同步檢查。
 
 ---
 

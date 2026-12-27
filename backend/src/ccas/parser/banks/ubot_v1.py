@@ -373,7 +373,6 @@ def _extract_transactions_real(
     negative amounts.
     """
     billing_year, billing_month_num = period.year, period.month
-    items: list[TransactionItem] = []
     scanner = StatementLineScanner(pages, _UBOT_UNMATCHED_ROW_POLICY)
     current_card: str | None = None
     last_page_index = -1
@@ -395,11 +394,8 @@ def _extract_transactions_real(
         item = _parse_ubot_real_transaction(
             match, billing_year, billing_month_num, current_card
         )
-        if item is not None:
-            scanner.consume(line_ctx.page_index, line_ctx.line_index)
-            items.append(item)
-    unmatched = scanner.unmatched_count()
-    return ExtractedTransactionRows.from_rows(items, unmatched_row_count=unmatched)
+        scanner.add(item, line_ctx)
+    return scanner.finish()
 
 
 def _parse_ubot_real_transaction(

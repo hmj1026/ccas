@@ -174,7 +174,7 @@ cp config/banks.example.yaml config/banks.yaml
    ```bash
    PDF_PASSWORD_TAISHIN_LEGACY_1=舊密碼
    ```
-   系統會依序嘗試主密碼 → legacy_1 → legacy_2 ...（最多 5 組），任一成功即完成解密。此機制適用於所有銀行，只需設定對應的 `PDF_PASSWORD_<BANK_CODE>_LEGACY_N` 環境變數。
+   系統會依序嘗試 DB 主密碼（`bank_secrets`）→ DB 備用候選密碼（`bank_secret_candidates`，依建立順序）→ `.env` 主密碼 → legacy_1 → legacy_2 ...（最多 5 組），任一成功即完成解密。此機制適用於所有銀行，只需在 `/setup/secrets` 設定密碼，或設定對應的 `PDF_PASSWORD_<BANK_CODE>_LEGACY_N` 環境變數。
 4. Gmail filter 會自動匹配寄件者 `webmaster@bhurecv.taishinbank.com.tw` 且主旨格式為「台新信用卡電子帳單 YYYY年M月」的郵件
 
 ### 新增台北富邦銀行設定
@@ -309,6 +309,8 @@ docker exec -it ccas-backend-1 uv run python -m ccas.pipeline --from decrypt --t
 
 Pipeline 階段順序：`ingest` → `decrypt` → `parse` → `classify` → `notify`
 
+若 staging PDF 已清空，`--from parse --force` 會略過已解析（`parsed`）的附件，不會將其覆寫為 `parse_failed`；若需重新下載並解析，請改從 `--from ingest` 執行。
+
 ## 8. 查看報表
 
 1. 開啟瀏覽器 http://localhost:5173
@@ -336,8 +338,30 @@ docker compose down
 ### 舊期帳單解密失敗
 - 若錯誤訊息顯示 `Invalid password (tried N candidates)`，表示所有候選密碼均無法解密
 - 部分銀行（如 TAISHIN）過去可能變更過密碼規則，舊帳單需要舊密碼
-- 在 `.env` 新增 `PDF_PASSWORD_<BANK_CODE>_LEGACY_1=舊密碼`，然後重跑 pipeline
-- 最多可設定 5 組 legacy 密碼（`_LEGACY_1` 到 `_LEGACY_5`）
+- 可在設定頁「PDF 密碼」（`/setup/secrets`）為該銀行新增多組加密備用密碼（例如證券對帳單），或在 `.env` 新增 `PDF_PASSWORD_<BANK_CODE>_LEGACY_1=舊密碼`（最多 `_LEGACY_1` 到 `_LEGACY_5`），然後重跑 pipeline
+
+### 以 `ccas-agent decrypt-pdf` 解密外部 PDF（本機 CLI）
+
+若需以已儲存的銀行 PDF 密碼在記憶體內解密外部 PDF（例如券商對帳單），可透過本機 CLI 入口 `backend/.venv/bin/ccas-agent`（或於 `backend/` 下執行 `uv run ccas-agent`）呼叫 `decrypt-pdf`：
+
+```bash
+# 指定單一銀行候選密碼（主 DB → 備用 DB → env / legacy）
+backend/.venv/bin/ccas-agent decrypt-pdf /path/to/statement.pdf --bank-code SINOPAC
+
+# 先嘗試指定銀行，再 fallback 其他已儲存密碼的銀行
+backend/.venv/bin/ccas-agent decrypt-pdf /path/to/statement.pdf --bank-code SINOPAC --all-stored
+
+# 在記憶體內擷取純文字（不寫出明文 PDF 到磁碟）
+backend/.venv/bin/ccas-agent decrypt-pdf /path/to/statement.pdf --all-stored --text
+
+# 輸出經 master.key（Fernet）加密的 PDF 檔（ADR-0003，絕不輸出明文 PDF）
+backend/.venv/bin/ccas-agent decrypt-pdf /path/to/statement.pdf --bank-code SINOPAC --output /path/to/statement.pdf.enc
+```
+
+- 必須至少指定 `--bank-code` 或 `--all-stored` 其中之一。
+- stdout 回傳單行 JSON（`unlocked`、`already_unencrypted`、`matched_bank_code`、`candidate_index`、`page_count`、`tried_banks`、`tried_count`；失敗且該銀行有設定 `pdf_password_rule` 時附上非機密的 `password_rule_hint`；加上 `--text` 或 `--output` 時才包含 `text` / `output_path` / `output_encrypted`）。
+- 退出碼：`0` 表示成功解開（含原本未加密的 PDF），`1` 表示所有候選密碼皆失敗，`2` 表示參數或檔案錯誤。
+- 安全保證：遵守 ADR-0001 與 ADR-0003，CLI 永不輸出或記錄任何密碼明文／密文，也不會將明文 PDF 寫入磁碟；`--output` 一律以 `master.key` Fernet 加密（權限 `0o600`）落檔。
 
 ### FUBON fetch 失敗
 

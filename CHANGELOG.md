@@ -9,6 +9,22 @@
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-27
+
+### 新增
+- **多候選銀行密碼與受控解密 CLI**：新增 `bank_secret_candidates` 資料表（Alembic `e5a1c8d3b9f2`，含 `updated_at` trigger）與 `/setup/secrets` 備用密碼管理；新增本機 `ccas-agent decrypt-pdf` CLI，以已存候選密碼於記憶體內解密外部 PDF，支援脫敏 `--text` 擷取與 `master.key` Fernet 加密 `--output` 落檔（#312、#313）。
+- **Gmail OAuth 失效狀態與即時驗證**：持久化無敏感資訊的授權狀態 sidecar（`0600`），`GET /api/setup/gmail/status` 回傳 `credential_valid`／`last_auth_error`／`last_auth_error_at`，新增 `POST /api/setup/gmail/verify` 即時檢測 refresh token，並於設定頁顯示授權過期橫幅與驗證／重新授權按鈕（#308、#313）。
+- **選用 MCP 維運工具**：預設維持 6 個唯讀工具且 `AGENT_WRITE_ENABLED` 語意不變；明確設定 `MCP_ENABLE_OPERATIONS=true` 時額外暴露 `gmail_auth_status` 與單銀行 `trigger_bank_pipeline`（須帶 `confirm=true`、防併發並紀錄 `triggered_by="mcp"`）（#311、#313）。
+- **CLI 執行追蹤與版本就緒檢查**：手動執行 `python -m ccas.pipeline` 同步紀錄至 `pipeline_runs`（`triggered_by="cli"`），無須 Redis／RQ；`/health/ready` 與 `/api/health/ready`（含 200／503）回傳 `version`（#309、#310、#313）。
+
+### 修正
+- **缺失 staging PDF 防護**：staging PDF 已清除時，重跑 parse 保留已解析（`parsed`）帳單附件並記錄無 PII 警告，不再覆寫為 `parse_failed`；`backend/scripts/reimport.py` 於目標 staging PDF 缺失時提前中止，避免誤刪帳單與消費交易（#307、#313）。
+- **玉山零結帳單精確餘額判斷**：摘要餘額改以精確 `Decimal` 保留外幣小數並檢查明細表完整性，避免臺幣為 0 但外幣仍有小額餘額的帳單被誤判為零結帳單而略過（#315）。
+
+### 變更
+- **內部重構**：7 家銀行 parser 共用未匹配列掃描與明細紀錄；CLI、MCP 與 RQ 共用 `execute_running_pipeline()` 生命週期與終態寫入；分離 Gmail 連線狀態查詢與 OAuth callback 設定（#315）。
+- **工程防呆與驗證強化**：新增 `backend/.python-version`（`3.14`）納入工具鏈同步檢查；`updated_at` trigger 契約改由 SQLite schema 動態推導；統一 `NormalizedBankCode` 輸入驗證、強制 production 檔案改經 `atomic_write_bytes` 寫入、收斂共用 `ccas.shared.schema_literals` 與前後端 ReDoS regex 同步檢查，並將測試中的 `MagicMock` Settings 替換為真實 `Settings`（#314、#316）。
+
 ## [0.19.0] - 2026-12-26
 
 ### 新增
@@ -335,7 +351,8 @@
 ### 新增
 - CCAS 首次正式發布：涵蓋 Gmail 帳單 PDF 抓取、解密、多銀行解析、交易分類、REST API、React 儀表板、Telegram Bot 通知與 Docker Compose 部署流程。
 
-[Unreleased]: https://github.com/hmj1026/ccas/compare/v0.19.0...develop
+[Unreleased]: https://github.com/hmj1026/ccas/compare/v0.20.0...develop
+[0.20.0]: https://github.com/hmj1026/ccas/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/hmj1026/ccas/compare/v0.18.2...v0.19.0
 [0.18.2]: https://github.com/hmj1026/ccas/compare/v0.18.1...v0.18.2
 [0.18.1]: https://github.com/hmj1026/ccas/compare/v0.18.0...v0.18.1

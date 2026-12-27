@@ -772,14 +772,12 @@ class TestIssue213TrailingMarkerAndJpySection:
 
 
 class TestIssue239ZeroBalanceAndMultiCurrency:
-    def test_parse_esun_summary_currency_rows_extracts_twd_and_foreign(self):
-        from ccas.parser.banks.esun_v1 import (
-            EsunSummaryCurrencyRow,
-            parse_esun_summary_currency_rows,
-        )
-
+    def test_summary_preserves_exact_balances_and_deduplicates_twd(self):
         text = "\n".join(
             [
+                "玉山 信用卡帳單",
+                "這是您 114年11月 信用卡帳單",
+                "2025/12/07 7.88%",
                 "繳款幣別 上期未繳餘額 本期新增款項 本期應繳總金額 本期最低應繳金額",
                 "TWD 0 −63 −63 0",
                 "JPY 0.00 6,000.00 6,000.00 3,500.00",
@@ -787,31 +785,11 @@ class TestIssue239ZeroBalanceAndMultiCurrency:
                 "TWD 0 −63 −63 0",
             ]
         )
-
-        rows = parse_esun_summary_currency_rows(text)
-
-        assert rows == (
-            EsunSummaryCurrencyRow(
-                currency="TWD",
-                carried_balance=Decimal("0"),
-                new_charges=Decimal("-63"),
-                total_due=Decimal("-63"),
-                min_payment=Decimal("0"),
-            ),
-            EsunSummaryCurrencyRow(
-                currency="JPY",
-                carried_balance=Decimal("0.00"),
-                new_charges=Decimal("6000.00"),
-                total_due=Decimal("6000.00"),
-                min_payment=Decimal("3500.00"),
-            ),
-            EsunSummaryCurrencyRow(
-                currency="USD",
-                carried_balance=Decimal("-10.50"),
-                new_charges=Decimal("25.00"),
-                total_due=Decimal("14.50"),
-                min_payment=Decimal("5.00"),
-            ),
+        parsed = _parse_synthetic_text(_make_parser(), text)
+        assert parsed.total_amount == -63
+        assert parsed.foreign_balances == (
+            ForeignCurrencyBalance("JPY", Decimal("6000.00"), Decimal("3500.00")),
+            ForeignCurrencyBalance("USD", Decimal("14.50"), Decimal("5.00")),
         )
 
     def test_twd_zero_with_nonzero_jpy_is_captured_without_transitional_finding(
@@ -998,13 +976,11 @@ class TestIssue239ZeroBalanceAndMultiCurrency:
         )
 
     def test_conflicting_duplicate_currency_summary_rows_are_excluded(self):
-        from ccas.parser.banks.esun_v1 import (
-            EsunSummaryCurrencyRow,
-            parse_esun_summary_currency_rows,
-        )
-
         text = "\n".join(
             [
+                "玉山 信用卡帳單",
+                "這是您 114年11月 信用卡帳單",
+                "2025/12/07 7.88%",
                 "繳款幣別 上期未繳餘額 本期新增款項 本期應繳總金額 本期最低應繳金額",
                 "TWD 0 500 500 500",
                 "JPY 0.00 6,000.00 6,000.00 3,500.00",
@@ -1014,23 +990,10 @@ class TestIssue239ZeroBalanceAndMultiCurrency:
             ]
         )
 
-        rows = parse_esun_summary_currency_rows(text)
-
-        assert rows == (
-            EsunSummaryCurrencyRow(
-                currency="TWD",
-                carried_balance=Decimal("0"),
-                new_charges=Decimal("500"),
-                total_due=Decimal("500"),
-                min_payment=Decimal("500"),
-            ),
-            EsunSummaryCurrencyRow(
-                currency="USD",
-                carried_balance=Decimal("0.00"),
-                new_charges=Decimal("12.34"),
-                total_due=Decimal("12.34"),
-                min_payment=Decimal("5.00"),
-            ),
+        parsed = _parse_synthetic_text(_make_parser(), text)
+        assert parsed.total_amount == 500
+        assert parsed.foreign_balances == (
+            ForeignCurrencyBalance("USD", Decimal("12.34"), Decimal("5.00")),
         )
 
     def test_table_parsed_transactions_still_count_foreign_txn_lines(self):

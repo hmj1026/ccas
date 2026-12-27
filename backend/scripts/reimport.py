@@ -6,11 +6,12 @@ Usage:
 
 流程：
 1. 確認 BankConfig + Categories 存在（警告但不中止）
-2. 清空 Bills + Transactions（保留 BankConfig, Categories, StagedAttachments）
-3. 重設 StagedAttachment.status: "parsed"/"parse_failed" → "decrypted"
-4. 執行 parse job（force=False，因已清空，不會衝突）
-5. 執行 classify job（全 NULL，直接分類）
-6. 輸出統計摘要
+2. 確認目標附件的 staged PDF 皆存在於磁碟（若有任何缺檔則中止，不清空既有資料）
+3. 清空 Bills + Transactions（保留 BankConfig, Categories, StagedAttachments）
+4. 重設 StagedAttachment.status: "parsed"/"parse_failed" → "decrypted"
+5. 執行 parse job（force=False，因已清空，不會衝突）
+6. 執行 classify job（全 NULL，直接分類）
+7. 輸出統計摘要
 """
 
 import argparse
@@ -31,7 +32,15 @@ from ccas.storage.models import (
     Bill,
     Category,
     StagedAttachment,
+    StagedAttachmentStatus,
     Transaction,
+)
+from ccas.storage.paths import resolve_staged_path
+
+_REIMPORT_STATUSES = (
+    StagedAttachmentStatus.PARSED,
+    StagedAttachmentStatus.PARSE_FAILED,
+    StagedAttachmentStatus.DECRYPTED,
 )
 
 
@@ -50,6 +59,34 @@ async def _check_prerequisites(session: AsyncSession, bank_code: str | None) -> 
     ).scalar_one()
     if cat_count == 0:
         print("  [警告] Categories 資料表為空，classify 結果將全為 NULL")
+
+
+async def find_missing_staged_pdfs(
+    session: AsyncSession,
+    staging_dir: str,
+    bank_code: str | None = None,
+) -> list[int]:
+    """回傳目標附件中缺少或無法存取 staged PDF 的附件 ID 清單。"""
+    stmt = select(StagedAttachment).where(
+        StagedAttachment.status.in_(_REIMPORT_STATUSES)
+    )
+    if bank_code:
+        stmt = stmt.where(StagedAttachment.bank_code == bank_code)
+    attachments = (await session.execute(stmt)).scalars().all()
+
+    missing_ids: list[int] = []
+    for att in attachments:
+        if att.staged_path is None:
+            missing_ids.append(att.id)
+            continue
+        try:
+            resolved = resolve_staged_path(staging_dir, att.staged_path)
+        except ValueError:
+            missing_ids.append(att.id)
+            continue
+        if not resolved.is_file():
+            missing_ids.append(att.id)
+    return missing_ids
 
 
 async def clear_bills_and_transactions(session: AsyncSession) -> tuple[int, int]:
@@ -112,60 +149,74 @@ def _parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-async def main(*, bank_code: str | None = None) -> None:
-    """執行 reimport 流程並輸出統計。"""
+async def main(*, bank_code: str | None = None) -> int:
+    """執行 reimport 流程並輸出統計，缺檔中止時回傳非零結束碼。"""
     settings = get_settings()
     engine = create_async_engine(settings.database_url, echo=False)
 
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
 
-    session_factory = async_sessionmaker(
-        engine, class_=AsyncSession, expire_on_commit=False
-    )
-
-    async with session_factory() as session:
-        print("Checking prerequisites...")
-        await _check_prerequisites(session, bank_code)
-
-        print("Clearing bills and transactions...")
-        bill_count, txn_count = await clear_bills_and_transactions(session)
-        print(f"  Deleted {bill_count} bill(s) and {txn_count} transaction(s)")
-
-        print("Resetting staged attachment statuses...")
-        reset_count = await reset_staged_statuses(session, bank_code)
-        print(f"  Reset {reset_count} attachment(s) to 'decrypted'")
-
-        print("Running parse job...")
-        options = PipelineOptions(bank_code=bank_code, force=False)
-        parse_summary = await run_parse_job(session, options)
-        print(
-            f"  Parsed: {parse_summary.parsed_count}, "
-            f"Skipped: {parse_summary.skipped_count}, "
-            f"Failed: {parse_summary.failed_count}"
-        )
-        if parse_summary.errors:
-            for err in parse_summary.errors:
-                print(f"  [Error] {err}")
-
-        print("Running classify job...")
-        classify_summary = await run_classify_job(session)
-        print(f"  Classified: {classify_summary.classified_count} transaction(s)")
-
-        # Final counts
-        final_bills = (
-            await session.execute(select(func.count()).select_from(Bill))
-        ).scalar_one()
-        final_txns = (
-            await session.execute(select(func.count()).select_from(Transaction))
-        ).scalar_one()
-        print(
-            f"Done. DB now has {final_bills} bill(s) and {final_txns} transaction(s)."
+        session_factory = async_sessionmaker(
+            engine, class_=AsyncSession, expire_on_commit=False
         )
 
-    await engine.dispose()
+        async with session_factory() as session:
+            print("Checking prerequisites...")
+            await _check_prerequisites(session, bank_code)
+
+            missing_ids = await find_missing_staged_pdfs(
+                session, settings.staging_dir, bank_code
+            )
+            if missing_ids:
+                print(
+                    f"  [錯誤] 發現 {len(missing_ids)} 筆目標附件缺少 staged PDF，"
+                    "已中止 reimport 且未清空既有帳單與交易。"
+                    "請改用 `--from ingest` 重新下載附件後再執行。"
+                )
+                return 1
+
+            print("Clearing bills and transactions...")
+            bill_count, txn_count = await clear_bills_and_transactions(session)
+            print(f"  Deleted {bill_count} bill(s) and {txn_count} transaction(s)")
+
+            print("Resetting staged attachment statuses...")
+            reset_count = await reset_staged_statuses(session, bank_code)
+            print(f"  Reset {reset_count} attachment(s) to 'decrypted'")
+
+            print("Running parse job...")
+            options = PipelineOptions(bank_code=bank_code, force=False)
+            parse_summary = await run_parse_job(session, options)
+            print(
+                f"  Parsed: {parse_summary.parsed_count}, "
+                f"Skipped: {parse_summary.skipped_count}, "
+                f"Failed: {parse_summary.failed_count}"
+            )
+            if parse_summary.errors:
+                for err in parse_summary.errors:
+                    print(f"  [Error] {err}")
+
+            print("Running classify job...")
+            classify_summary = await run_classify_job(session)
+            print(f"  Classified: {classify_summary.classified_count} transaction(s)")
+
+            # Final counts
+            final_bills = (
+                await session.execute(select(func.count()).select_from(Bill))
+            ).scalar_one()
+            final_txns = (
+                await session.execute(select(func.count()).select_from(Transaction))
+            ).scalar_one()
+            print(
+                f"Done. DB now has {final_bills} bill(s) and {final_txns} "
+                "transaction(s)."
+            )
+    finally:
+        await engine.dispose()
+    return 0
 
 
 if __name__ == "__main__":
     args = _parse_args()
-    asyncio.run(main(bank_code=args.bank))
+    raise SystemExit(asyncio.run(main(bank_code=args.bank)))

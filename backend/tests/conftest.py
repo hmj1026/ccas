@@ -32,25 +32,30 @@ def _pin_ocr_unavailable(
     )
 
 
+def build_test_settings(
+    *,
+    bank_credential_overrides: Mapping[tuple[str, str], str] | None = None,
+    pdf_password_overrides: Mapping[str, str] | None = None,
+    **overrides: Any,
+) -> Settings:
+    """Build real ``Settings`` independently of dotenv and host env.
+
+    ``bank_credential_overrides`` populates ``{BANK}_{KEY}`` login-credential
+    entries and ``pdf_password_overrides`` populates ``PDF_PASSWORD_{BANK}``
+    entries without touching the process environment.
+    """
+    values = {"api_token": "test-token", **overrides}
+    env: dict[str, str] = {
+        f"{bank_code}_{key}".upper(): value
+        for (bank_code, key), value in (bank_credential_overrides or {}).items()
+    }
+    for bank_code, password in (pdf_password_overrides or {}).items():
+        env[f"PDF_PASSWORD_{bank_code.upper()}"] = password
+    with patch.dict(os.environ, env, clear=True):
+        return Settings(_env_file=None, **values)
+
+
 @pytest.fixture
 def ingestion_settings_factory() -> Callable[..., Settings]:
-    """Build real Settings independently of dotenv and host env.
-
-    ``bank_credential_overrides`` feeds explicit credential values into the
-    Settings credential map for tests that previously stubbed that lookup.
-    """
-
-    def build(
-        *,
-        bank_credential_overrides: Mapping[tuple[str, str], str] | None = None,
-        **overrides: Any,
-    ) -> Settings:
-        values = {"api_token": "test-token", **overrides}
-        credential_env = {
-            f"{bank_code}_{key}".upper(): value
-            for (bank_code, key), value in (bank_credential_overrides or {}).items()
-        }
-        with patch.dict(os.environ, credential_env, clear=True):
-            return Settings(_env_file=None, **values)
-
-    return build
+    """Fixture wrapper around :func:`build_test_settings`."""
+    return build_test_settings

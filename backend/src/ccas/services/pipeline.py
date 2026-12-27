@@ -60,6 +60,22 @@ def _sanitize_pipeline_params(raw_params: Any) -> dict[str, Any]:
     return sanitized
 
 
+def _sanitize_stage_errors(fail: int, raw_errors: Any) -> list[str]:
+    """Replace raw stage error strings with fixed safe messages."""
+    errors: list[str] = []
+    if isinstance(raw_errors, list) and raw_errors:
+        for _ in raw_errors:
+            errors.append(
+                f"Stage processing failure ({fail} failed item(s)); "
+                "manual review and check required."
+            )
+    elif fail > 0:
+        errors.append(
+            f"Stage encountered {fail} failure(s); manual review and check required."
+        )
+    return errors
+
+
 def _sanitize_stage_summary(raw_summary: Any) -> list[PipelineStageSummary]:
     """Convert raw stage summaries into safe generic messages with accurate counts."""
     if not isinstance(raw_summary, list):
@@ -89,19 +105,7 @@ def _sanitize_stage_summary(raw_summary: Any) -> list[PipelineStageSummary]:
                     raise AgentQueryError(QueryErrorKind.PIPELINE_COUNTS_INVALID)
                 counts[k_str] = v
 
-        raw_errors = item.get("errors", [])
-        errors: list[str] = []
-        if isinstance(raw_errors, list) and raw_errors:
-            for _ in raw_errors:
-                errors.append(
-                    f"Stage processing failure ({fail} failed item(s)); "
-                    "manual review and check required."
-                )
-        elif fail > 0:
-            errors.append(
-                f"Stage encountered {fail} failure(s); "
-                "manual review and check required."
-            )
+        errors = _sanitize_stage_errors(fail, item.get("errors", []))
 
         try:
             results.append(

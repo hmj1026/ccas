@@ -348,7 +348,6 @@ def _extract_transactions_real(
     FX trailers and country codes after the NT amount.
     """
     closing_date = period.closing_date
-    items: list[TransactionItem] = []
     seen_interest = False
     scanner = StatementLineScanner(pages, _TAISHIN_UNMATCHED_ROW_POLICY)
     current_card: str | None = None
@@ -380,16 +379,16 @@ def _extract_transactions_real(
                 )
                 continue
             if not seen_interest:
-                items.append(
+                scanner.add(
                     TransactionItem(
                         trans_date=closing_date,
                         merchant="循環信用利息",
                         amount=interest_amount,
                         posting_date=closing_date,
                         card_last4=current_card,
-                    )
+                    ),
+                    line_ctx,
                 )
-                scanner.consume(page_index, line_index)
                 seen_interest = True
             continue
 
@@ -444,13 +443,8 @@ def _extract_transactions_real(
             page_index=page_index,
             line_index=line_index,
         )
-        if item is not None:
-            scanner.consume(page_index, line_index)
-            for consumed_index in merchant_line_indices:
-                scanner.consume(page_index, consumed_index)
-            items.append(item)
-    unmatched = scanner.unmatched_count()
-    return ExtractedTransactionRows.from_rows(items, unmatched_row_count=unmatched)
+        scanner.add(item, line_ctx, related_lines=merchant_line_indices)
+    return scanner.finish()
 
 
 def _parse_taishin_real_transaction(

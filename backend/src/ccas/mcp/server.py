@@ -1,9 +1,11 @@
-"""Official-SDK stdio MCP adapter for the read-only Agent query surface.
+"""Official-SDK stdio MCP adapter for the Agent query and opt-in operations surface.
 
-The service layer owns query semantics and Agent DTOs.  This module only owns
-MCP descriptors, input validation, wire envelopes, and process lifecycle.
-There are deliberately no mutation handlers in this change, including when
-``AGENT_WRITE_ENABLED`` is true.
+The service layer owns query/operation semantics and Agent DTOs.  This module
+only owns MCP descriptors, input validation, wire envelopes, and process
+lifecycle.  By default only the six read-only query tools are exposed,
+including when ``AGENT_WRITE_ENABLED`` is true.  Controlled operational tools
+(``gmail_auth_status``, ``trigger_bank_pipeline``) are exposed only when
+``MCP_ENABLE_OPERATIONS`` is explicitly enabled.
 """
 
 from __future__ import annotations
@@ -33,6 +35,7 @@ from ccas.config import get_settings
 from ccas.mcp import __version__
 from ccas.services.bills import get_bill, get_payment_due, list_bills
 from ccas.services.budgets import budget_status
+from ccas.services.operations import get_gmail_auth_status, trigger_bank_pipeline
 from ccas.services.pipeline import pipeline_status
 from ccas.services.query_errors import (
     AgentQueryError,
@@ -48,12 +51,16 @@ from ccas.services.schemas import (
     BudgetStatusResult,
     EmptyInput,
     GetBillInput,
+    GmailAuthStatusInput,
+    GmailAuthStatusResult,
     ListBillsInput,
     PaymentDueResult,
     PipelineStatusResult,
     QueryTransactionsInput,
     ServiceProjection,
     TransactionsPage,
+    TriggerBankPipelineInput,
+    TriggerBankPipelineResult,
     validate_billing_month,
 )
 from ccas.services.transactions import query_transactions
@@ -83,8 +90,20 @@ _CACHE_HINTS: Mapping[CacheableMethod, CacheHint] = {
 }
 
 
+_READ_ONLY_ANNOTATIONS = types.ToolAnnotations(
+    read_only_hint=True,
+    destructive_hint=False,
+    idempotent_hint=True,
+)
+_OPERATION_ANNOTATIONS = types.ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=False,
+    idempotent_hint=False,
+)
+
+
 class _ToolSpec:
-    """Static descriptor metadata for one Agent read tool."""
+    """Static descriptor metadata for one Agent MCP tool."""
 
     def __init__(
         self,
@@ -92,14 +111,16 @@ class _ToolSpec:
         description: str,
         input_model: type[BaseModel],
         output_model: type[BaseModel],
+        annotations: types.ToolAnnotations = _READ_ONLY_ANNOTATIONS,
     ) -> None:
         self.name = name
         self.description = description
         self.input_model = input_model
         self.output_model = output_model
+        self.annotations = annotations
 
 
-_TOOL_SPECS: tuple[_ToolSpec, ...] = (
+_READ_TOOL_SPECS: tuple[_ToolSpec, ...] = (
     _ToolSpec(
         "list_bills",
         "List CCAS bills with optional month, year, bank, payment-status, "
@@ -138,7 +159,26 @@ _TOOL_SPECS: tuple[_ToolSpec, ...] = (
         PipelineStatusResult,
     ),
 )
-_TOOL_BY_NAME = {spec.name: spec for spec in _TOOL_SPECS}
+_OPERATION_TOOL_SPECS: tuple[_ToolSpec, ...] = (
+    _ToolSpec(
+        "gmail_auth_status",
+        "Check Gmail OAuth connection and credential validity without exposing "
+        "tokens. Pass verify=true to actively probe refresh.",
+        GmailAuthStatusInput,
+        GmailAuthStatusResult,
+        _OPERATION_ANNOTATIONS,
+    ),
+    _ToolSpec(
+        "trigger_bank_pipeline",
+        "Trigger a synchronous single-bank CCAS pipeline run recorded in "
+        "pipeline_runs. Requires explicit confirm=true.",
+        TriggerBankPipelineInput,
+        TriggerBankPipelineResult,
+        _OPERATION_ANNOTATIONS,
+    ),
+)
+_READ_TOOL_BY_NAME = {spec.name: spec for spec in _READ_TOOL_SPECS}
+_OPERATION_TOOL_BY_NAME = {spec.name: spec for spec in _OPERATION_TOOL_SPECS}
 
 _JSON_MIME_TYPE = "application/json"
 _PIPELINE_STATUS_URI = "ccas://pipeline/status"
@@ -162,19 +202,19 @@ _COMPLETION_PAGE_SIZE = 100
 
 
 @cache
-def _tool_descriptor_cache() -> tuple[types.Tool, ...]:
-    """Build the descriptors once; `model_json_schema()` dominates this call.
+def _tool_descriptor_cache(enable_operations: bool) -> tuple[types.Tool, ...]:
+    """Build descriptors once per mode; `model_json_schema()` dominates this call.
 
     Measured at ~11 ms per build (two schema generations per tool), against
     ~2 µs for the resource and prompt descriptor lists, which is why only this
-    one is memoized. The inputs are module constants, so the result is fixed for
-    the process lifetime — the same assumption the `tools/list` cache hint
-    already encodes.
+    one is memoized. The inputs are module constants keyed by the opt-in
+    ``enable_operations`` flag, so each mode is fixed for the process lifetime —
+    the same assumption the `tools/list` cache hint already encodes.
     """
-    annotations = types.ToolAnnotations(
-        read_only_hint=True,
-        destructive_hint=False,
-        idempotent_hint=True,
+    specs = (
+        _READ_TOOL_SPECS + _OPERATION_TOOL_SPECS
+        if enable_operations
+        else _READ_TOOL_SPECS
     )
     return tuple(
         types.Tool(
@@ -182,15 +222,15 @@ def _tool_descriptor_cache() -> tuple[types.Tool, ...]:
             description=spec.description,
             input_schema=spec.input_model.model_json_schema(),
             output_schema=spec.output_model.model_json_schema(),
-            annotations=annotations,
+            annotations=spec.annotations,
         )
-        for spec in _TOOL_SPECS
+        for spec in specs
     )
 
 
-def _tool_descriptors() -> list[types.Tool]:
+def _tool_descriptors(*, enable_operations: bool = False) -> list[types.Tool]:
     """Return a fresh list over the shared, immutable-by-convention descriptors."""
-    return list(_tool_descriptor_cache())
+    return list(_tool_descriptor_cache(enable_operations))
 
 
 def _compact_json(payload: dict[str, Any]) -> str:
@@ -216,9 +256,16 @@ def _tool_error(payload: dict[str, Any]) -> types.CallToolResult:
     )
 
 
-async def _execute_tool(name: str, arguments: dict[str, Any]) -> ServiceProjection[Any]:
+async def _execute_tool(
+    name: str,
+    arguments: dict[str, Any],
+    *,
+    enable_operations: bool = False,
+) -> ServiceProjection[Any]:
     """Validate one tool's arguments and dispatch through shared services."""
-    spec = _TOOL_BY_NAME.get(name)
+    spec = _READ_TOOL_BY_NAME.get(name)
+    if spec is None and enable_operations:
+        spec = _OPERATION_TOOL_BY_NAME.get(name)
     if spec is None:
         raise MCPError(code=_METHOD_NOT_FOUND, message="Tool not found")
 
@@ -226,6 +273,15 @@ async def _execute_tool(name: str, arguments: dict[str, Any]) -> ServiceProjecti
         input_dto = spec.input_model.model_validate(arguments, strict=True)
     except ValidationError as exc:
         raise AgentQueryError(QueryErrorKind.INVALID_ARGUMENT) from exc
+
+    if name == "gmail_auth_status":
+        dto = input_dto
+        assert isinstance(dto, GmailAuthStatusInput)
+        return await get_gmail_auth_status(verify=dto.verify)
+    if name == "trigger_bank_pipeline":
+        dto = input_dto
+        assert isinstance(dto, TriggerBankPipelineInput)
+        return await trigger_bank_pipeline(get_session_factory(), **dto.model_dump())
 
     session_factory = get_session_factory()
     async with session_factory() as session:
@@ -260,9 +316,15 @@ async def _execute_tool(name: str, arguments: dict[str, Any]) -> ServiceProjecti
 
 
 async def _on_list_tools(
-    _ctx: ServerRequestContext[Any], _params: types.PaginatedRequestParams | None
+    _ctx: ServerRequestContext[Any],
+    _params: types.PaginatedRequestParams | None,
+    *,
+    enable_operations: bool = False,
 ) -> types.ListToolsResult:
-    return types.ListToolsResult(tools=_tool_descriptors(), result_type="complete")
+    return types.ListToolsResult(
+        tools=_tool_descriptors(enable_operations=enable_operations),
+        result_type="complete",
+    )
 
 
 async def _on_discover(
@@ -282,11 +344,18 @@ async def _on_discover(
 
 
 async def _on_call_tool(
-    _ctx: Any, params: types.CallToolRequestParams
+    _ctx: Any,
+    params: types.CallToolRequestParams,
+    *,
+    enable_operations: bool = False,
 ) -> types.CallToolResult:
     """Handle a valid MCP tools/call request with layered error mapping."""
     try:
-        projection = await _execute_tool(params.name, params.arguments or {})
+        projection = await _execute_tool(
+            params.name,
+            params.arguments or {},
+            enable_operations=enable_operations,
+        )
         payload_model = require_tool_result(projection)
         payload = payload_model.model_dump(mode="json")
         return types.CallToolResult(
@@ -713,14 +782,33 @@ def _guarded[P, R](
     return _run
 
 
-def create_server() -> Server[Any]:
-    """Create a fresh read-only MCP server instance."""
+def create_server(*, enable_operations: bool | None = None) -> Server[Any]:
+    """Create a fresh MCP server instance (read-only unless opted in)."""
+
+    def _ops_enabled() -> bool:
+        if enable_operations is not None:
+            return enable_operations
+        return get_settings().mcp_enable_operations
+
+    async def _list_tools_handler(
+        ctx: ServerRequestContext[Any], params: types.PaginatedRequestParams | None
+    ) -> types.ListToolsResult:
+        return await _on_list_tools(ctx, params, enable_operations=_ops_enabled())
+
+    async def _call_tool_handler(
+        ctx: Any, params: types.CallToolRequestParams
+    ) -> types.CallToolResult:
+        return await _on_call_tool(ctx, params, enable_operations=_ops_enabled())
+
     server = Server(
         "ccas-agent-mcp",
         version=__version__,
-        description="Read-only CCAS bill, transaction, budget, and pipeline queries.",
-        on_list_tools=_guarded("tools/list", _on_list_tools),
-        on_call_tool=_guarded("tools/call", _on_call_tool),
+        description=(
+            "CCAS bill, transaction, budget, and pipeline queries "
+            "(read-only by default; opt-in operations via MCP_ENABLE_OPERATIONS)."
+        ),
+        on_list_tools=_guarded("tools/list", _list_tools_handler),
+        on_call_tool=_guarded("tools/call", _call_tool_handler),
         on_list_resources=_guarded("resources/list", _on_list_resources),
         on_list_resource_templates=_guarded(
             "resources/templates/list", _on_list_resource_templates

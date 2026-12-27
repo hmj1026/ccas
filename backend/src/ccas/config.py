@@ -44,6 +44,7 @@ class Settings(BaseSettings):
         api_port: API 伺服器連接埠。
         mcp_http_host: Loopback Streamable HTTP MCP 綁定位址（啟動時才檢查）。
         mcp_http_port: Loopback Streamable HTTP MCP 連接埠。
+        mcp_enable_operations: 是否啟用受控的 MCP 維運工具（預設 False）。
         api_token: API 認證用 Bearer Token。
         redis_url: Redis 連線字串。
     """
@@ -93,6 +94,9 @@ class Settings(BaseSettings):
     # Reserved for the future Agent write-tool contract.  The current MCP and
     # CLI surfaces are read-only regardless of this setting.
     agent_write_enabled: bool = False
+    # Opt-in gate for controlled MCP operational tools (`gmail_auth_status`,
+    # `trigger_bank_pipeline`). Default false preserves the 6 read-only tools.
+    mcp_enable_operations: bool = False
     # Required (no default): preserves fail-fast at startup when API_TOKEN is
     # unset. SecretStr masks it in pydantic repr / model_dump; callers read the
     # plain value with ``.get_secret_value()``.

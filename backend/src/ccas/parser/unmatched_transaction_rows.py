@@ -1,13 +1,15 @@
-"""Single-pass tracking of statement lines and the date-led rows nobody consumed."""
+"""Collect text transactions and account for their source lines in a single scan."""
 
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from re import Pattern
 
+from ccas.parser.bill_summary import ExtractedTransactionRows
 from ccas.parser.pages import StatementPage
+from ccas.parser.result import TransactionItem
 
 IgnorableLine = Callable[[str], bool]
 
@@ -24,6 +26,15 @@ class StatementLine:
 
 
 @dataclass(frozen=True, slots=True)
+class StatementSpan:
+    """Half-open character range [start, end) within the scanner's page text."""
+
+    page_index: int
+    start: int
+    end: int
+
+
+@dataclass(frozen=True, slots=True)
 class UnmatchedRowPolicy:
     """Date-led candidate shapes and deliberately ignored line shapes."""
 
@@ -36,11 +47,11 @@ def _split_newlines(text: str) -> list[str]:
 
 
 class StatementLineScanner:
-    """One view of a statement's lines for both extraction and unmatched counting.
+    """Collect parsed transactions, intentional skips and unmatched lines together.
 
     The page text transform and line splitter are fixed at construction, so the
     ``(page_index, line_index)`` coordinates extraction consumes are the same
-    coordinates :meth:`unmatched_count` checks; they cannot drift apart.
+    coordinates :meth:`finish` checks; they cannot drift apart.
     """
 
     def __init__(
@@ -68,6 +79,8 @@ class StatementLineScanner:
         self._remaining = self._scan()
         self._candidates: set[tuple[int, int]] = set()
         self._consumed: set[tuple[int, int]] = set()
+        self._rows: list[TransactionItem] = []
+        self._skipped_foreign = 0
 
     @property
     def page_count(self) -> int:
@@ -124,27 +137,50 @@ class StatementLineScanner:
                 ) and not self._policy.ignorable_line(stripped):
                     self._candidates.add((page_index, index))
 
-    def consume(self, page_index: int, line_index: int) -> None:
-        self._consumed.add((page_index, line_index))
-
-    def consume_range(self, page_index: int, start_line: int, end_line: int) -> None:
-        for line_index in range(start_line, end_line + 1):
-            self._consumed.add((page_index, line_index))
-
-    def consume_text_span(self, page_index: int, start: int, end: int) -> None:
-        """Consume the lines a character span of :meth:`page_text` covers."""
-        if end < start:
-            return
-        starts = self._line_starts(page_index)
-        start_line = bisect_right(starts, max(start, 0)) - 1
-        end_line = bisect_right(starts, end) - 1
-        self.consume_range(page_index, start_line, end_line)
+    def _consume(self, source: StatementLine | StatementSpan) -> bool:
+        if isinstance(source, StatementLine):
+            self._consumed.add((source.page_index, source.line_index))
+            return True
+        if source.end <= source.start:
+            return False
+        starts = self._line_starts(source.page_index)
+        start_line = bisect_right(starts, max(source.start, 0)) - 1
+        stop_line = bisect_left(starts, source.end)
+        for line_index in range(start_line, stop_line):
+            self._consumed.add((source.page_index, line_index))
+        return True
 
     def is_consumed(self, page_index: int, line_index: int) -> bool:
         return (page_index, line_index) in self._consumed
 
-    def unmatched_count(self) -> int:
+    def add(
+        self,
+        item: TransactionItem | None,
+        source: StatementLine | StatementSpan,
+        *,
+        related_lines: Sequence[int] = (),
+    ) -> bool:
+        """Record a transaction and all its source lines only if parsing succeeded."""
+        if item is None or not self._consume(source):
+            return False
+        self._consumed.update((source.page_index, index) for index in related_lines)
+        self._rows.append(item)
+        return True
+
+    def skip(
+        self, source: StatementLine | StatementSpan, *, foreign: bool = False
+    ) -> None:
+        """Exclude a known non-transaction or an intentionally omitted foreign row."""
+        consumed = self._consume(source)
+        if consumed and foreign:
+            self._skipped_foreign += 1
+
+    def finish(self) -> ExtractedTransactionRows:
         """Finish the scan for span-based extractors and exclude late consumption."""
         for _ in self._remaining:
             pass
-        return len(self._candidates - self._consumed)
+        return ExtractedTransactionRows.from_rows(
+            self._rows,
+            skipped_foreign_txn_count=self._skipped_foreign,
+            unmatched_row_count=len(self._candidates - self._consumed),
+        )
