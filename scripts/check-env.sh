@@ -51,11 +51,17 @@ set -a
 source "$ENV_FILE"
 set +a
 
-# Helper: detect if a key was *explicitly* set in env file（即使值為空字串）。
-# 這個區分對 §3.3 "set 但為空" 與 §3.3.1 API_TOKEN 邏輯很重要。
+# Helper: detect if a key was *explicitly* set in env file or process env
+#（即使值為空字串）。Docker 啟動時 entrypoint 傳入空白 ENV_FILE、變數透過
+# docker-compose env_file/environment 注入 process env，因此兩者皆須檢查。
 is_explicitly_set_in_env_file() {
   local key="$1"
   grep -E "^[[:space:]]*${key}=" "$ENV_FILE" >/dev/null 2>&1
+}
+
+is_explicitly_set() {
+  local key="$1"
+  is_explicitly_set_in_env_file "$key" || [[ -n "${!key+x}" ]]
 }
 
 # Parse .env.example: extract KEY=VALUE lines (skip comments and blanks)
@@ -94,7 +100,7 @@ fi
 
 # CCAS_*_LOCATION 顯式空值偵測
 for var in CCAS_DATA_LOCATION CCAS_CONFIG_LOCATION CCAS_LOG_LOCATION; do
-  if is_explicitly_set_in_env_file "$var"; then
+  if is_explicitly_set "$var"; then
     if [[ -z "${!var:-}" ]]; then
       format_errors+=("$var 已在 .env 設定但為空字串；請填入路徑或註解該行使用預設值")
     fi
@@ -109,7 +115,7 @@ if [[ -n "${CCAS_PORT:-}" ]]; then
 fi
 
 # API_TOKEN：未設定 OK，顯式設空才報錯
-if is_explicitly_set_in_env_file "API_TOKEN"; then
+if is_explicitly_set "API_TOKEN"; then
   if [[ -z "${API_TOKEN:-}" ]]; then
     format_errors+=("API_TOKEN 已在 .env 顯式設為空字串；請註解該行讓 entrypoint 自動產生，或填入實際 token")
   elif [[ "${#API_TOKEN}" -lt 32 ]]; then
@@ -128,9 +134,9 @@ fi
 
 # A1：以 HTTPS 對外（PUBLIC_BASE_URL=https://…）卻顯式關閉 Secure cookie，
 # session cookie 可能在中間人攻擊下被竊。後端預設 API_COOKIE_SECURE=true（安全預設），
-# 故僅在「.env 顯式設為非 true」時阻斷啟動；未設定者沿用安全預設、不阻斷。
+# 故僅在「.env 或容器環境顯式設為非 true」時阻斷啟動；未設定者沿用安全預設、不阻斷。
 if [[ "${PUBLIC_BASE_URL:-}" =~ ^[Hh][Tt][Tt][Pp][Ss]:// ]]; then
-  if is_explicitly_set_in_env_file "API_COOKIE_SECURE" \
+  if is_explicitly_set "API_COOKIE_SECURE" \
     && [[ "${API_COOKIE_SECURE:-}" != "true" ]]; then
     format_errors+=(
       "PUBLIC_BASE_URL 為 https:// 但 API_COOKIE_SECURE 顯式設為非 true；HTTPS 部署不可關閉 Secure cookie（移除該行採用預設 true，或設為 true）"

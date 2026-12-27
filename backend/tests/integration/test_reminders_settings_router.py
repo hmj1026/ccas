@@ -411,3 +411,43 @@ class TestPushReminderTest:
             headers=auth_headers(),
         )
         assert resp.status_code == 404
+
+    async def test_telegram_failure_returns_safe_message_without_leaking_token(
+        self, client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        """P0-1: Test push failures never expose raw exception text or bot token."""
+        import httpx
+
+        bill = await _seed_bill(db_session)
+        secret_token = "123456789:AAH_secret-bot-token"
+        url = f"https://api.telegram.org/bot{secret_token}/sendMessage"
+        req = httpx.Request("POST", url)
+        failures = [
+            httpx.HTTPStatusError(
+                f"400 for url '{url}'",
+                request=req,
+                response=httpx.Response(400, request=req),
+            ),
+            httpx.ConnectError(f"connect failed for {url}", request=req),
+        ]
+
+        settings = get_settings()
+        with patch.multiple(
+            settings,
+            telegram_bot_token=SecretStr(secret_token),
+            telegram_chat_id="chat",
+        ):
+            for err in failures:
+                with patch(
+                    "ccas.api.routers.reminders_settings.send_message",
+                    new=AsyncMock(side_effect=err),
+                ):
+                    resp = await client.post(
+                        f"/api/reminders/{bill.id}/test",
+                        headers=auth_headers(),
+                    )
+                assert resp.status_code == 200
+                data = resp.json()["data"]
+                assert data["sent"] is False
+                assert secret_token not in data["detail"]
+                assert "api.telegram.org" not in data["detail"]

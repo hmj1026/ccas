@@ -5,36 +5,17 @@
 無命中時回傳固定分類值 ``未分類``。
 """
 
-import re
-
-from ccas.classifier.rules import ClassificationRule, RuleSet
+from ccas.classifier.rules import ClassificationRule, RuleSet, normalize
 from ccas.constants import DEFAULT_CATEGORY  # re-export for backward compat
 
-
-def normalize(text: str) -> str:
-    """正規化商家名稱。
-
-    處理：
-    1. 去除前後空白
-    2. 壓縮連續空白為單一空格
-    3. 轉為 ASCII 小寫（case-insensitive 比對）
-
-    Args:
-        text: 原始商家名稱。
-
-    Returns:
-        正規化後的字串。
-    """
-    stripped = text.strip()
-    collapsed = re.sub(r"\s+", " ", stripped)
-    return collapsed.lower()
+__all__ = ["DEFAULT_CATEGORY", "classify", "normalize"]
 
 
 def classify(merchant: str, rule_set: RuleSet) -> str:
     """根據 RuleSet 為商家名稱進行分類。
 
     比對規則：
-    - 關鍵字與商家名稱皆先正規化再做子字串比對
+    - 關鍵字於載入規則時預先正規化，商家名稱於比對時正規化一次再做子字串比對
     - 多個關鍵字命中時，取最長關鍵字
     - 長度相同時，取 rule_id 較小者
     - 無命中回傳 ``未分類``
@@ -49,10 +30,10 @@ def classify(merchant: str, rule_set: RuleSet) -> str:
     normalized_merchant = normalize(merchant)
 
     best: ClassificationRule | None = None
-    best_len = 0  # 快取目前最佳關鍵字長度，避免每輪重複 normalize(best.keyword)
+    best_len = 0
 
     for rule in rule_set.rules:
-        normalized_keyword = normalize(rule.keyword)
+        normalized_keyword = rule.normalized_keyword
         if normalized_keyword not in normalized_merchant:
             continue
         curr_len = len(normalized_keyword)

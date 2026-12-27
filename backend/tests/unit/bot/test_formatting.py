@@ -4,6 +4,8 @@
 """
 
 from datetime import date
+from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from ccas.bot.formatting import (
@@ -23,6 +25,7 @@ def _make_bill(
     due_date: date = date(2026, 4, 15),
     is_paid: bool = False,
     billing_month: str = "2026-03",
+    foreign_balances: list[object] | None = None,
 ) -> MagicMock:
     bill = MagicMock()
     bill.id = id
@@ -31,6 +34,7 @@ def _make_bill(
     bill.due_date = due_date
     bill.is_paid = is_paid
     bill.billing_month = billing_month
+    bill.foreign_balances = list(foreign_balances or ())
     return bill
 
 
@@ -138,3 +142,22 @@ class TestFormatPaid:
         result = format_paid_already(bill, BANK_NAMES)
         assert "#10" in result
         assert "已經是已繳" in result
+
+
+def test_formats_foreign_balances_for_dual_currency_bill():
+    bill = _make_bill(
+        id=9,
+        bank_code="CTBC",
+        total_amount=-63,
+        due_date=date.today(),
+        foreign_balances=[
+            SimpleNamespace(currency="JPY", total_amount=Decimal("6000.00")),
+            SimpleNamespace(currency="USD", total_amount=Decimal("12.34")),
+        ],
+    )
+    expected = "$-63 / JPY 6,000.00 / USD 12.34"
+    assert expected in format_status([bill], BANK_NAMES)
+    assert expected in format_upcoming([bill], BANK_NAMES)
+    assert expected in format_summary([bill], BANK_NAMES, "2026-03")
+    assert expected in format_paid_success(bill, BANK_NAMES)
+    assert expected in format_paid_already(bill, BANK_NAMES)

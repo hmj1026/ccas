@@ -101,7 +101,7 @@ def _same_pixels(left: Image.Image, right: Image.Image) -> bool:
 
 
 class TestEmbeddedBitmapRecognition:
-    def test_reads_the_bitmap_with_a_white_border_instead_of_the_page_render(self):
+    def test_reads_bitmap_with_white_border_and_deduplicates_identical_bitmaps(self):
         bitmap = _bitmap((5, 4, 20, 15), (30, 4, 50, 15))
         page = _page_with_bitmaps(bitmap)
 
@@ -124,26 +124,26 @@ class TestEmbeddedBitmapRecognition:
             Image.new("L", read.size, 255),
         )
 
-    def test_rows_sharing_a_byte_identical_bitmap_get_one_reading(self):
+        # Identical bitmaps across rows are read once.
         first = _bitmap((5, 4, 20, 15))
         second = _bitmap((5, 4, 20, 15))
         other = _bitmap((5, 4, 40, 15))
-        page = _page_with_bitmaps(first, other, second)
+        dedup_page = _page_with_bitmaps(first, other, second)
         readings = iter(["SHOP ONE", "SHOP TWO", "SHOP ONE AGAIN"])
 
-        with _fake_ocr(lambda image: next(readings)) as ocr:
-            result = _parse(page)
+        with _fake_ocr(lambda image: next(readings)) as dedup_ocr:
+            dedup_result = _parse(dedup_page)
 
-        assert [item.merchant for item in result.transactions] == [
+        assert [item.merchant for item in dedup_result.transactions] == [
             "SHOP ONE",
             "SHOP TWO",
             "SHOP ONE",
         ]
-        assert ocr.call_count == 2
+        assert dedup_ocr.call_count == 2
 
-    def test_empty_bordered_reading_falls_back_to_the_unpadded_bitmap(self):
+    def test_empty_bitmap_readings_fall_back_to_unpadded_then_page_render(self):
         bitmap = _bitmap((5, 4, 20, 15))
-        page = _page_with_bitmaps(bitmap)
+        unpadded_page = _page_with_bitmaps(bitmap)
 
         def reader(image: Any) -> str:
             if _is_pil(image) and image.size == bitmap.size:
@@ -151,49 +151,53 @@ class TestEmbeddedBitmapRecognition:
             return ""
 
         with _fake_ocr(reader) as ocr:
-            result = _parse(page)
+            unpadded_result = _parse(unpadded_page)
 
-        assert result.transactions[0].merchant == "UNPADDED SHOP"
+        assert unpadded_result.transactions[0].merchant == "UNPADDED SHOP"
         assert [call.args[0].size for call in ocr.call_args_list] == [
             (80, 40),
             (60, 20),
         ]
-        page.crop.assert_not_called()
+        unpadded_page.crop.assert_not_called()
 
-    def test_empty_bitmap_readings_fall_back_to_the_page_render(self):
-        page = _page_with_bitmaps(_bitmap((5, 4, 20, 15)))
+        render_page = _page_with_bitmaps(_bitmap((5, 4, 20, 15)))
+        with _fake_ocr(
+            lambda image: "" if _is_pil(image) else "RENDERED SHOP"
+        ) as render_ocr:
+            render_result = _parse(render_page)
 
-        with _fake_ocr(lambda image: "" if _is_pil(image) else "RENDERED SHOP") as ocr:
-            result = _parse(page)
+        assert render_result.transactions[0].merchant == "RENDERED SHOP"
+        assert render_ocr.call_count == 3
+        render_page.crop.assert_called_once_with((125.0, 100.0, 165.0, 110.0))
 
-        assert result.transactions[0].merchant == "RENDERED SHOP"
-        assert ocr.call_count == 3
-        page.crop.assert_called_once_with((125.0, 100.0, 165.0, 110.0))
-
-    def test_unreadable_shared_bitmap_is_read_once_and_each_row_keeps_its_render(self):
-        page = _page_with_bitmaps(_bitmap((5, 4, 20, 15)), _bitmap((5, 4, 20, 15)))
+    def test_unreadable_shared_bitmap_and_missing_bitmap_keep_row_renders(self):
+        shared_page = _page_with_bitmaps(
+            _bitmap((5, 4, 20, 15)), _bitmap((5, 4, 20, 15))
+        )
         renders = iter(["", "SECOND ROW RENDER"])
 
-        with _fake_ocr(lambda image: "" if _is_pil(image) else next(renders)) as ocr:
-            result = _parse(page)
+        with _fake_ocr(
+            lambda image: "" if _is_pil(image) else next(renders)
+        ) as shared_ocr:
+            shared_result = _parse(shared_page)
 
-        assert [item.merchant for item in result.transactions] == [
+        assert [item.merchant for item in shared_result.transactions] == [
             _PLACEHOLDER,
             "SECOND ROW RENDER",
         ]
-        bitmap_reads = [call for call in ocr.call_args_list if _is_pil(call.args[0])]
+        bitmap_reads = [
+            call for call in shared_ocr.call_args_list if _is_pil(call.args[0])
+        ]
         assert len(bitmap_reads) == 2
-        assert page.crop.call_count == 2
+        assert shared_page.crop.call_count == 2
 
-    def test_image_without_a_decodable_bitmap_keeps_the_page_render(self):
-        page = _page_with_bitmaps(None)
+        missing_page = _page_with_bitmaps(None)
+        with _fake_ocr(lambda image: "RENDERED SHOP") as missing_ocr:
+            missing_result = _parse(missing_page)
 
-        with _fake_ocr(lambda image: "RENDERED SHOP") as ocr:
-            result = _parse(page)
-
-        assert result.transactions[0].merchant == "RENDERED SHOP"
-        assert ocr.call_count == 1
-        page.crop.assert_called_once_with((125.0, 100.0, 165.0, 110.0))
+        assert missing_result.transactions[0].merchant == "RENDERED SHOP"
+        assert missing_ocr.call_count == 1
+        missing_page.crop.assert_called_once_with((125.0, 100.0, 165.0, 110.0))
 
     def test_unavailable_ocr_reads_nothing_and_keeps_the_placeholder(self):
         page = _page_with_bitmaps(_bitmap((5, 4, 20, 15)))
@@ -238,52 +242,66 @@ def _glyph_row(*parts: str, gap: int = 6) -> Image.Image:
 
 
 class TestDashGeometry:
-    def test_short_bar_between_glyphs_is_a_full_width_dash(self):
-        bitmap = _glyph_row("glyph", "dash", "glyph")
-
-        resolution = resolve_dashes("甲一乙", bitmap)
-
-        assert resolution == DashResolution("甲－乙", ambiguous=False)
-
-    def test_long_bar_stays_the_numeral_one(self):
-        bitmap = _glyph_row("glyph", "yi", "glyph")
-
-        assert resolve_dashes("甲一乙", bitmap) == DashResolution("甲一乙", False)
-
-    def test_each_bar_decides_its_own_token_in_order(self):
-        bitmap = _glyph_row("glyph", "yi", "glyph", "dash", "glyph")
-
-        assert resolve_dashes("統一店一號", bitmap).text == "統一店－號"
-
-    def test_bar_touching_a_glyph_leaves_the_text_ambiguous(self):
-        bitmap = _glyph_row("glyph", "+dash", "glyph")
-
-        assert resolve_dashes("甲一乙", bitmap) == DashResolution("甲一乙", True)
-
-    def test_token_and_bar_counts_that_differ_are_ambiguous(self):
-        bitmap = _glyph_row("glyph", "dash", "glyph", "dash", "glyph")
-
-        assert resolve_dashes("甲一乙丙", bitmap) == DashResolution("甲一乙丙", True)
-
-    def test_bar_of_neither_length_is_not_counted(self):
-        bitmap = _glyph_row("glyph", "long", "glyph")
-
-        assert resolve_dashes("甲一乙", bitmap) == DashResolution("甲一乙", True)
-
-    def test_bar_of_neither_length_beside_a_dash_leaves_the_text_ambiguous(self):
-        bitmap = _glyph_row("glyph", "long", "glyph", "dash", "glyph")
-
-        assert resolve_dashes("甲乙一丙", bitmap) == DashResolution("甲乙一丙", True)
-
-    def test_numeral_between_ascii_is_left_to_the_hyphen_rule(self):
-        bitmap = _glyph_row("glyph", "dash", "glyph")
-
-        assert resolve_dashes("A一B", bitmap) == DashResolution("A一B", False)
-
-    def test_text_without_the_numeral_is_untouched(self):
-        bitmap = _glyph_row("glyph", "dash", "glyph")
-
-        assert resolve_dashes("甲乙", bitmap) == DashResolution("甲乙", False)
+    def test_resolve_dashes_across_bar_geometries_and_ambiguity_rules(self):
+        cases = [
+            (
+                "short-bar-is-dash",
+                "甲一乙",
+                ("glyph", "dash", "glyph"),
+                DashResolution("甲－乙", ambiguous=False),
+            ),
+            (
+                "long-bar-stays-yi",
+                "甲一乙",
+                ("glyph", "yi", "glyph"),
+                DashResolution("甲一乙", ambiguous=False),
+            ),
+            (
+                "multiple-bars-in-order",
+                "統一店一號",
+                ("glyph", "yi", "glyph", "dash", "glyph"),
+                DashResolution("統一店－號", ambiguous=False),
+            ),
+            (
+                "touching-glyph-ambiguous",
+                "甲一乙",
+                ("glyph", "+dash", "glyph"),
+                DashResolution("甲一乙", ambiguous=True),
+            ),
+            (
+                "count-mismatch-ambiguous",
+                "甲一乙丙",
+                ("glyph", "dash", "glyph", "dash", "glyph"),
+                DashResolution("甲一乙丙", ambiguous=True),
+            ),
+            (
+                "unknown-length-not-counted",
+                "甲一乙",
+                ("glyph", "long", "glyph"),
+                DashResolution("甲一乙", ambiguous=True),
+            ),
+            (
+                "unknown-length-beside-dash-ambiguous",
+                "甲乙一丙",
+                ("glyph", "long", "glyph", "dash", "glyph"),
+                DashResolution("甲乙一丙", ambiguous=True),
+            ),
+            (
+                "between-ascii-untouched",
+                "A一B",
+                ("glyph", "dash", "glyph"),
+                DashResolution("A一B", ambiguous=False),
+            ),
+            (
+                "without-numeral-untouched",
+                "甲乙",
+                ("glyph", "dash", "glyph"),
+                DashResolution("甲乙", ambiguous=False),
+            ),
+        ]
+        for label, text, parts, expected in cases:
+            actual = resolve_dashes(text, _glyph_row(*parts))
+            assert actual == expected, f"case {label!r}: got {actual!r}"
 
     def test_bars_are_found_with_length_and_thickness(self):
         bitmap = _glyph_row("glyph", "dash", "glyph", "yi")
@@ -294,21 +312,16 @@ class TestDashGeometry:
 
 
 class TestDashRuleInParse:
-    def test_bitmap_reading_gets_the_dash_its_bar_shows(self):
-        page = _page_with_bitmaps(_glyph_row("glyph", "dash", "glyph"))
-
+    def test_dash_rule_applies_to_bitmap_reading_only(self):
+        bitmap_page = _page_with_bitmaps(_glyph_row("glyph", "dash", "glyph"))
         with _fake_ocr(lambda image: "甲一乙"):
-            result = _parse(page)
+            bitmap_result = _parse(bitmap_page)
+        assert bitmap_result.transactions[0].merchant == "甲－乙"
 
-        assert result.transactions[0].merchant == "甲－乙"
-
-    def test_render_reading_without_a_bitmap_is_unchanged(self):
-        page = _page_with_bitmaps(None)
-
+        render_page = _page_with_bitmaps(None)
         with _fake_ocr(lambda image: "甲一乙"):
-            result = _parse(page)
-
-        assert result.transactions[0].merchant == "甲一乙"
+            render_result = _parse(render_page)
+        assert render_result.transactions[0].merchant == "甲一乙"
 
 
 def _latin_row(letters: int) -> Image.Image:
@@ -332,84 +345,71 @@ def _latin_boxes(text_letters: str, *, offset: int = 0) -> list[OcrBox]:
 
 
 class TestTrailingLatinLetter:
-    def test_one_letter_more_than_the_blobs_drops_the_last_letter(self):
+    def test_trims_single_extra_trailing_letter_and_preceding_space(self):
         image = _latin_row(2)
-        boxes = _latin_boxes("ABC")
-        boxes[-1] = OcrBox("C", 36, image.width - 1)  # overlaps the second blob
+        tight_boxes = _latin_boxes("ABC")
+        tight_boxes[-1] = OcrBox("C", 36, image.width - 1)  # overlaps second blob
+        assert trim_extra_trailing_latin("甲ABC", tight_boxes, image) == "甲AB"
 
-        assert trim_extra_trailing_latin("甲ABC", boxes, image) == "甲AB"
+        spaced_boxes = _latin_boxes("AB") + [OcrBox("C", 38, image.width - 1)]
+        assert trim_extra_trailing_latin("甲AB C", spaced_boxes, image) == "甲AB"
 
-    def test_letters_one_pixel_apart_are_not_taken_for_one_letter(self):
-        image = Image.new("L", (60, 36), 255)
-        draw = ImageDraw.Draw(image)
+    def test_leaves_matching_or_ambiguous_trailing_latin_unchanged(self):
+        tight_1px_image = Image.new("L", (60, 36), 255)
+        draw = ImageDraw.Draw(tight_1px_image)
         draw.rectangle((2, 5, 21, 24), fill=0)
         for x in (26, 38, 47):  # the last two blobs are 1 px apart
             draw.rectangle((x, 10, x + 7, 24), fill=0)
-        boxes = [
-            OcrBox("甲", 2, 22),
-            OcrBox("A", 26, 34),
-            OcrBox("B", 38, 46),
-            OcrBox("C", 47, 55),
+
+        two_blob_image = _latin_row(2)
+        glyph_in_ink_boxes = [OcrBox("甲", 2, 28)] + _latin_boxes("ABC")[1:]
+        glyph_in_ink_boxes[-1] = OcrBox("C", 36, two_blob_image.width - 1)
+
+        cases = [
+            (
+                "one-px-apart-blobs",
+                "甲ABC",
+                [
+                    OcrBox("甲", 2, 22),
+                    OcrBox("A", 26, 34),
+                    OcrBox("B", 38, 46),
+                    OcrBox("C", 47, 55),
+                ],
+                tight_1px_image,
+            ),
+            ("matching-blobs", "甲ABC", _latin_boxes("ABC"), _latin_row(3)),
+            (
+                "two-extra-letters",
+                "甲ABC",
+                _latin_boxes("A") + [OcrBox("B", 26, 34), OcrBox("C", 28, 34)],
+                _latin_row(1),
+            ),
+            ("disagreeing-boxes", "甲ABC", _latin_boxes("AB"), two_blob_image),
+            ("latin-only-text", "ABC", _latin_boxes("ABC"), two_blob_image),
+            ("no-trailing-latin", "甲乙", _latin_boxes(""), two_blob_image),
+            (
+                "misplaced-letter-box",
+                "甲ABC",
+                [
+                    OcrBox("甲", 2, 22),
+                    OcrBox("A", 38, 39),
+                    OcrBox("B", 38, 46),
+                    OcrBox("C", 50, 58),
+                ],
+                _latin_row(3),
+            ),
+            ("glyph-box-inside-ink", "甲ABC", glyph_in_ink_boxes, two_blob_image),
+            ("no-boxes", "甲ABC", [], two_blob_image),
         ]
-
-        assert trim_extra_trailing_latin("甲ABC", boxes, image) == "甲ABC"
-
-    def test_letters_matching_the_blobs_are_kept(self):
-        image = _latin_row(3)
-
-        assert trim_extra_trailing_latin("甲ABC", _latin_boxes("ABC"), image) == "甲ABC"
-
-    def test_a_space_before_the_dropped_letter_goes_with_it(self):
-        image = _latin_row(2)
-        boxes = _latin_boxes("AB") + [OcrBox("C", 38, image.width - 1)]
-
-        assert trim_extra_trailing_latin("甲AB C", boxes, image) == "甲AB"
-
-    def test_two_letters_more_than_the_blobs_is_left_alone(self):
-        image = _latin_row(1)
-        boxes = _latin_boxes("A") + [OcrBox("B", 26, 34), OcrBox("C", 28, 34)]
-
-        assert trim_extra_trailing_latin("甲ABC", boxes, image) == "甲ABC"
-
-    def test_boxes_that_disagree_with_the_text_are_left_alone(self):
-        image = _latin_row(2)
-
-        assert trim_extra_trailing_latin("甲ABC", _latin_boxes("AB"), image) == "甲ABC"
-
-    def test_text_without_a_trailing_latin_run_after_other_script_is_untouched(self):
-        image = _latin_row(2)
-
-        assert trim_extra_trailing_latin("ABC", _latin_boxes("ABC"), image) == "ABC"
-        assert trim_extra_trailing_latin("甲乙", _latin_boxes(""), image) == "甲乙"
-
-    def test_misplaced_letter_box_does_not_hide_a_printed_letter(self):
-        # Tesseract stacked the first two letter boxes on the second blob, so
-        # the boxes cover two blobs; the ink after the glyph still shows three.
-        image = _latin_row(3)
-        boxes = [
-            OcrBox("甲", 2, 22),
-            OcrBox("A", 38, 39),
-            OcrBox("B", 38, 46),
-            OcrBox("C", 50, 58),
-        ]
-
-        assert trim_extra_trailing_latin("甲ABC", boxes, image) == "甲ABC"
-
-    def test_glyph_box_ending_inside_ink_is_left_alone(self):
-        image = _latin_row(2)
-        boxes = [OcrBox("甲", 2, 28)] + _latin_boxes("ABC")[1:]
-        boxes[-1] = OcrBox("C", 36, image.width - 1)
-
-        assert trim_extra_trailing_latin("甲ABC", boxes, image) == "甲ABC"
-
-    def test_no_boxes_is_left_alone(self):
-        assert trim_extra_trailing_latin("甲ABC", [], _latin_row(2)) == "甲ABC"
+        for label, text, boxes, image in cases:
+            actual = trim_extra_trailing_latin(text, boxes, image)
+            assert actual == text, f"case {label!r}: got {actual!r}"
 
 
 class TestTrailingLatinInParse:
-    def test_bitmap_reading_loses_a_letter_the_bitmap_does_not_have(self):
+    def test_trailing_latin_check_runs_only_for_bitmap_with_trailing_latin(self):
         bitmap = _latin_row(2)
-        page = _page_with_bitmaps(bitmap)
+        bitmap_page = _page_with_bitmaps(bitmap)
         # Boxes are in the coordinates of the bordered image tesseract read.
         boxes = _latin_boxes("AB", offset=10) + [OcrBox("C", 46, bitmap.width + 9)]
 
@@ -420,31 +420,29 @@ class TestTrailingLatinInParse:
                 return_value=boxes,
             ) as box_reader,
         ):
-            result = _parse(page)
+            result = _parse(bitmap_page)
 
         assert result.transactions[0].merchant == "甲AB"
         (call,) = box_reader.call_args_list
         assert call.args[0].size == (bitmap.width + 20, bitmap.height + 20)
 
-    def test_render_reading_is_not_checked(self):
-        page = _page_with_bitmaps(None)
-
+        # Render reading without a bitmap skips box check.
         with (
             _fake_ocr(lambda image: "甲ABC"),
-            patch("ccas.parser.banks.ctbc_v1.extract_boxes_from_image") as box_reader,
+            patch(
+                "ccas.parser.banks.ctbc_v1.extract_boxes_from_image"
+            ) as render_box_reader,
         ):
-            result = _parse(page)
+            render_result = _parse(_page_with_bitmaps(None))
+        assert render_result.transactions[0].merchant == "甲ABC"
+        render_box_reader.assert_not_called()
 
-        assert result.transactions[0].merchant == "甲ABC"
-        box_reader.assert_not_called()
-
-    def test_reading_without_a_trailing_latin_run_reads_no_boxes(self):
-        page = _page_with_bitmaps(_latin_row(2))
-
+        # Bitmap reading without trailing latin skips box check.
         with (
             _fake_ocr(lambda image: "甲乙"),
-            patch("ccas.parser.banks.ctbc_v1.extract_boxes_from_image") as box_reader,
+            patch(
+                "ccas.parser.banks.ctbc_v1.extract_boxes_from_image"
+            ) as cjk_box_reader,
         ):
-            _parse(page)
-
-        box_reader.assert_not_called()
+            _parse(_page_with_bitmaps(_latin_row(2)))
+        cjk_box_reader.assert_not_called()

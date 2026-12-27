@@ -47,6 +47,28 @@ class TestLoadOrCreate:
 
         assert first == second
 
+    def test_concurrent_load_or_create_returns_same_complete_key(
+        self, tmp_path: Path
+    ) -> None:
+        """P0-2: Parallel first-boot callers never read an empty/partial key."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        key_path = tmp_path / "secrets" / "master.key"
+
+        def _worker(_: int) -> bytes:
+            key = MasterKeyManager(key_path).load_or_create()
+            # Must always be a complete, valid Fernet key.
+            Fernet(key)
+            return key
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            keys = list(pool.map(_worker, range(8)))
+
+        assert len(set(keys)) == 1
+        assert len(keys[0]) == _FERNET_KEY_LEN
+        assert stat.S_IMODE(os.stat(key_path).st_mode) == 0o600
+        assert list(key_path.parent.glob(".*.tmp")) == []
+
 
 class TestEncryptDecrypt:
     def test_encrypt_then_decrypt_roundtrip_ascii(self, tmp_path: Path) -> None:

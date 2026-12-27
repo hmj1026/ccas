@@ -141,3 +141,12 @@ async def test_client_ip_falls_back_to_peer() -> None:
     request.headers = {}
     request.client = MagicMock(host="192.0.2.50")
     assert ratelimit.client_ip(request) == "192.0.2.50"
+
+
+async def test_redis_client_sets_socket_timeouts() -> None:
+    """P1-1: Rate-limiter Redis client configures connect/read timeouts."""
+    with patch("ccas.api.ratelimit.AsyncRedis") as redis_cls:
+        ratelimit._get_redis()
+    kwargs = redis_cls.from_url.call_args.kwargs
+    assert kwargs["socket_connect_timeout"] > 0
+    assert kwargs["socket_timeout"] > 0

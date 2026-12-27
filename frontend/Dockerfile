@@ -26,7 +26,7 @@ COPY src/ ./src/
 RUN pnpm build
 
 # Stage: production — nginx serves static files (non-root)
-FROM nginx:alpine AS production
+FROM nginx:1.27-alpine AS production
 LABEL org.opencontainers.image.title="ccas-frontend" \
       org.opencontainers.image.description="CCAS Frontend - React SPA served by nginx" \
       org.opencontainers.image.source="https://github.com/hmj1026/ccas"

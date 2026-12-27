@@ -168,6 +168,12 @@ test_token_idempotent() {
   local second_token="$API_TOKEN"
 
   [[ "$first_token" == "$second_token" ]] || fail "重啟後 token 不應改變"
+
+  # 前次啟動中斷留下的空檔 → 重新產生，而非匯出空 token
+  : > "${CCAS_DATA_DIR}/secrets/api-token"
+  unset API_TOKEN
+  bootstrap_api_token >/dev/null 2>&1
+  [[ "${#API_TOKEN}" -eq 64 ]] || fail "空的 api-token 檔未重新產生 (got '$API_TOKEN')"
   cleanup_sandbox
   pass "bootstrap_api_token: 冪等（重啟後 token 不變）"
 }
@@ -200,6 +206,9 @@ test_seed_config_copy_from_template() {
   local content
   content="$(<"${BANK_CONFIG_DIR}/banks.yaml")"
   [[ "$content" == "banks: [{template: true}]" ]] || fail "複製後內容不符 (got '$content')"
+  local perms
+  perms="$(stat -c '%a' "${BANK_CONFIG_DIR}/banks.yaml" 2>/dev/null || stat -f '%A' "${BANK_CONFIG_DIR}/banks.yaml")"
+  [[ "$perms" == "644" ]] || fail "seed 出的設定檔應為 0644 (got $perms)"
   cleanup_sandbox
   pass "seed_config_file: target 缺 + template 存在 → 複製"
 }
@@ -216,6 +225,76 @@ test_seed_config_both_missing() {
   pass "seed_config_file: 兩者皆無 → fail-fast"
 }
 
+test_token_version_bootstrap() {
+  new_sandbox
+  load_entrypoint_functions
+
+  bootstrap_api_token_version >/dev/null
+
+  local ver_file="${CCAS_DATA_DIR}/secrets/api-token-version"
+  [[ -f "$ver_file" ]] || fail "未產生 api-token-version 檔"
+  [[ "$(<"$ver_file")" == "1" ]] || fail "初始版本應為 1"
+  local perms
+  perms="$(stat -c '%a' "$ver_file" 2>/dev/null || stat -f '%A' "$ver_file")"
+  [[ "$perms" == "600" ]] || fail "api-token-version 權限不是 0600 (got $perms)"
+
+  # 既有版本不覆寫（模擬 rotate 後 v2）
+  printf '2' > "$ver_file"
+  bootstrap_api_token_version >/dev/null
+  [[ "$(<"$ver_file")" == "2" ]] || fail "既有 api-token-version 被覆寫"
+
+  cleanup_sandbox
+  pass "bootstrap_api_token_version: 首次寫 1 (0600) + 既有不覆寫"
+}
+
+test_token_concurrent_bootstrap_consistent() {
+  new_sandbox
+  local out1="${SANDBOX}/t1" out2="${SANDBOX}/t2"
+  (
+    load_entrypoint_functions
+    bootstrap_api_token >/dev/null
+    printf '%s' "$API_TOKEN" > "$out1"
+  ) &
+  local pid1=$!
+  (
+    load_entrypoint_functions
+    bootstrap_api_token >/dev/null
+    printf '%s' "$API_TOKEN" > "$out2"
+  ) &
+  local pid2=$!
+  wait "$pid1" "$pid2"
+
+  local t1 t2 disk
+  t1="$(<"$out1")"
+  t2="$(<"$out2")"
+  disk="$(<"${CCAS_DATA_DIR}/secrets/api-token")"
+  [[ "${#disk}" -eq 64 ]] || fail "併發建立 token 長度不為 64 (got ${#disk})"
+  [[ "$t1" == "$disk" && "$t2" == "$disk" ]] \
+    || fail "併發啟動容器取得不同 API_TOKEN (t1='$t1', t2='$t2', disk='$disk')"
+
+  cleanup_sandbox
+  pass "bootstrap_api_token: 併發啟動以 O_EXCL 保持跨容器 token 一致"
+}
+
+test_reload_guard_short_args_safe_under_set_u() {
+  new_sandbox
+  printf 'banks: []\n' > "${BANK_CONFIG_DIR}/banks.yaml"
+  printf 'registry: []\n' > "${BANK_CONFIG_DIR}/bank-code-registry.yaml"
+  printf 'categories: []\n' > "${BANK_CONFIG_DIR}/categories.yaml"
+
+  local out
+  out="$(UVICORN_RELOAD=1 SKIP_DB_BOOTSTRAP=1 \
+    API_TOKEN="$(openssl rand -hex 32)" \
+    EXAMPLE_FILE="${ROOT_DIR}/.env.example" \
+    bash "$ENTRYPOINT" printf 'short-arg-ok\n' 2>&1)" \
+    || fail "UVICORN_RELOAD=1 傳入少於 3 個參數不應失敗: $out"
+  printf '%s' "$out" | grep -Fq 'short-arg-ok' \
+    || fail "短參數 exec 輸出異常: $out"
+
+  cleanup_sandbox
+  pass "entrypoint: UVICORN_RELOAD=1 傳入短參數在 set -u 下不觸發 unbound variable"
+}
+
 # ------------------------------------------------------------------------------
 # Main
 # ------------------------------------------------------------------------------
@@ -225,8 +304,11 @@ test_token_env_already_set
 test_token_secrets_file_exists
 test_token_generate_new
 test_token_idempotent
+test_token_version_bootstrap
+test_token_concurrent_bootstrap_consistent
 test_seed_config_target_exists
 test_seed_config_copy_from_template
 test_seed_config_both_missing
+test_reload_guard_short_args_safe_under_set_u
 
 printf "\n${GREEN}All entrypoint tests passed.${NC}\n"

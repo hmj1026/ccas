@@ -53,3 +53,25 @@ async def test_run_cli_passes_open_session_to_job(
 
     assert isinstance(captured["session"], AsyncSession)
     assert "classified=1" in capsys.readouterr().out
+
+
+async def test_run_cli_disposes_engine_on_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    dispose_spy = AsyncMock(wraps=engine.dispose)
+    monkeypatch.setattr(reclassify, "get_session_factory", lambda: factory)
+    monkeypatch.setattr(
+        reclassify, "get_engine", lambda: SimpleNamespace(dispose=dispose_spy)
+    )
+    monkeypatch.setattr(
+        reclassify, "run_reclassify_job", AsyncMock(side_effect=RuntimeError("boom"))
+    )
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await reclassify._run_cli()
+
+    dispose_spy.assert_awaited_once()

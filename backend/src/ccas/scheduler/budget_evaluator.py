@@ -23,6 +23,7 @@ import logging
 from datetime import UTC, date, datetime
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.budget_assessment import assess_budgets
@@ -152,8 +153,21 @@ async def evaluate_budgets(
                     triggered_at=datetime.now(UTC),
                     notified=False,
                 )
-                session.add(alert)
-                await session.flush()
+                try:
+                    async with session.begin_nested():
+                        session.add(alert)
+                        await session.flush()
+                except IntegrityError:
+                    # Concurrent evaluator won the unique-index race for this
+                    # (budget_id, period, tier); skip so the batch continues.
+                    logger.info(
+                        "Concurrent budget alert already exists for budget_id=%d "
+                        "period=%s tier=%d; skipping duplicate",
+                        budget.id,
+                        period,
+                        tier,
+                    )
+                    continue
                 triggered.append((budget, alert))
 
     if not triggered:

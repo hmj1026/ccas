@@ -13,6 +13,7 @@ CRUD endpoints for ``classification_rules`` 表，加上即時規則測試端點
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -27,8 +28,13 @@ from ccas.api.schemas import (
     ClassificationRuleTestRequest,
     ClassificationRuleTestResponse,
     ClassificationRuleUpdateRequest,
+    _reject_redos_regex,
 )
-from ccas.classifier.user_rules import UserRule, UserRuleMatcher
+from ccas.classifier.user_rules import (
+    REGEX_BURN_IN_TIMEOUT_SECONDS,
+    UserRule,
+    UserRuleMatcher,
+)
 from ccas.storage.database import get_db_session
 from ccas.storage.models import (
     Category,
@@ -152,6 +158,23 @@ async def update_rule(
     if rule is None:
         raise HTTPException(status_code=404, detail=f"rule_id={rule_id} 不存在")
 
+    effective_pattern = body.pattern if body.pattern is not None else rule.pattern
+    effective_pattern_type = (
+        body.pattern_type
+        if body.pattern_type is not None
+        else (
+            rule.pattern_type.value
+            if isinstance(rule.pattern_type, PatternType)
+            else str(rule.pattern_type)
+        )
+    )
+    # 只在 pattern / 類型有變時檢查，否則既有的危險規則會連停用都被擋下。
+    if body.pattern is not None or body.pattern_type is not None:
+        try:
+            _reject_redos_regex(effective_pattern, effective_pattern_type)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     if body.pattern is not None:
         rule.pattern = body.pattern
     if body.pattern_type is not None:
@@ -197,10 +220,11 @@ async def test_rule(
 ) -> ApiResponse[ClassificationRuleTestResponse]:
     """以給定 pattern + pattern_type 測試 sample_text 是否命中（不寫 DB）。
 
-    重用 ``UserRuleMatcher`` 的同步 match 邏輯（fail-soft），確保預覽結果與 pipeline
-    classify 一致。此端點直接建構 matcher、不經 ``load()`` 期 burn-in；ReDoS 防護改由
-    request schema 把關（``schemas._NESTED_QUANTIFIER_RE`` 拒收危險 pattern、並對
-    pattern / sample_text 設長度上限）。
+    重用 ``UserRuleMatcher`` 的 match 邏輯（fail-soft），確保預覽結果與 pipeline
+    classify 一致。除 schema 層的 ``schemas._NESTED_QUANTIFIER_RE`` 啟發式拒收與
+    長度上限外，比對逾 ``REGEX_BURN_IN_TIMEOUT_SECONDS`` 時回 422。此逾時不能
+    中斷比對：``re`` 回溯期間持有 GIL，event loop 仍會被阻塞到比對結束，
+    真正的防線是上述啟發式與長度上限。
     """
     probe = UserRule(
         id=0,
@@ -210,5 +234,14 @@ async def test_rule(
         priority=0,
     )
     matcher = UserRuleMatcher([probe])
-    matched = await matcher.match(body.sample_text)
+    try:
+        matched = await asyncio.wait_for(
+            asyncio.to_thread(asyncio.run, matcher.match(body.sample_text)),
+            timeout=REGEX_BURN_IN_TIMEOUT_SECONDS,
+        )
+    except TimeoutError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail="規則比對逾時，可能含有複雜回溯的正規表達式，請簡化後重試",
+        ) from exc
     return ApiResponse(data=ClassificationRuleTestResponse(matches=matched is not None))

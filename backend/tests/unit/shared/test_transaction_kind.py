@@ -3,8 +3,6 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-import pytest
-
 from ccas.shared.payment_rows import TransactionKind, classify_transaction
 
 PAYMENT_ROWS = (
@@ -30,121 +28,89 @@ TAISHIN_NEGATIVE_SPENDING_ROWS = (
     "海外當地餐飲回饋金",
 )
 
+BALANCE_MOVEMENT_CASES = (
+    ("CATHAY", "ＣＵＢＥＡｐｐ轉帳繳款", -4061, TransactionKind.PAYMENT),
+    ("CATHAY", "ＣＵＢＥＡｐｐ轉帳繳款", 4061, TransactionKind.SPENDING),
+    ("CATHAY", "帳單分期轉出款", -30080, TransactionKind.INSTALLMENT_PRINCIPAL),
+    ("CATHAY", "帳單分期轉出款 01/06", -30080, TransactionKind.INSTALLMENT_PRINCIPAL),
+    ("CATHAY", "帳單分期轉出款", 30080, TransactionKind.SPENDING),
+    ("CATHAY", "帳單分期 04/12", 2774, TransactionKind.INSTALLMENT_PRINCIPAL),
+    ("CATHAY", "帳單分期 04/12", -2774, TransactionKind.SPENDING),
+    ("CATHAY", "帳單分期利息 04/12", 125, TransactionKind.SPENDING),
+    ("CATHAY", "商店甲", 156, TransactionKind.SPENDING),
+    ("CTBC", "帳單分期", 6226, TransactionKind.INSTALLMENT_PRINCIPAL),
+    ("CTBC", " 帳單分期\n", 6226, TransactionKind.INSTALLMENT_PRINCIPAL),
+    ("CTBC", "帳單分期本金", 6226, TransactionKind.INSTALLMENT_PRINCIPAL),
+    ("CTBC", "帳單分期", -6226, TransactionKind.SPENDING),
+    ("CTBC", "帳分利息", 150, TransactionKind.SPENDING),
+    ("CTBC", "帳單分期利息", 150, TransactionKind.SPENDING),
+    ("CTBC", "帳單分期利息 04/12", 150, TransactionKind.SPENDING),
+    ("CTBC", "退款-某商店", -109, TransactionKind.SPENDING),
+    ("CTBC", "商店甲", 109, TransactionKind.SPENDING),
+)
 
-@pytest.mark.parametrize(("bank_code", "merchant"), PAYMENT_ROWS)
-def test_known_negative_payment_rows_are_classified_as_payment(
-    bank_code: str, merchant: str
-) -> None:
-    assert classify_transaction(bank_code, merchant, -1) is TransactionKind.PAYMENT
+LEGACY_RULE_EDGE_CASES = (
+    ("CTBC", "帳單分期入帳", 100, TransactionKind.INSTALLMENT_PRINCIPAL),
+    ("CTBC", "帳單分期01/06", 100, TransactionKind.INSTALLMENT_PRINCIPAL),
+    ("CTBC", "帳單分期X", 100, TransactionKind.INSTALLMENT_PRINCIPAL),
+    ("CTBC", "帳單分期X\nY", 100, TransactionKind.INSTALLMENT_PRINCIPAL),
+    ("CTBC", "帳單分期利", 100, TransactionKind.SPENDING),
+    ("CTBC", "xx帳單分期", 100, TransactionKind.SPENDING),
+    ("CATHAY", "繳款", -100, TransactionKind.PAYMENT),
+    ("CATHAY", "帳單分期轉出款", -100, TransactionKind.INSTALLMENT_PRINCIPAL),
+    ("CATHAY", "帳單分期 04/12", 100, TransactionKind.INSTALLMENT_PRINCIPAL),
+    ("CATHAY", "帳單分期利息 04/12", 100, TransactionKind.SPENDING),
+    ("CATHAY", "a%b", -100, TransactionKind.SPENDING),
+    ("CATHAY", "a_b", -100, TransactionKind.SPENDING),
+)
 
 
-@pytest.mark.parametrize(("bank_code", "merchant"), PAYMENT_ROWS)
-def test_payment_classification_requires_matching_bank_and_negative_amount(
-    bank_code: str, merchant: str
-) -> None:
-    assert classify_transaction("CTBC", merchant, -1) is TransactionKind.SPENDING
-    assert classify_transaction(bank_code, merchant, 1) is TransactionKind.SPENDING
+def test_known_payment_rows_and_constraints() -> None:
+    for bank_code, merchant in PAYMENT_ROWS:
+        assert classify_transaction(bank_code, merchant, -1) is (
+            TransactionKind.PAYMENT
+        ), f"{bank_code}/{merchant!r} should be PAYMENT"
+        assert classify_transaction("CTBC", merchant, -1) is (
+            TransactionKind.SPENDING
+        ), f"wrong bank for {merchant!r} should be SPENDING"
+        assert classify_transaction(bank_code, merchant, 1) is (
+            TransactionKind.SPENDING
+        ), f"positive {bank_code}/{merchant!r} should be SPENDING"
+        assert classify_transaction(bank_code, f"{merchant} 備註", -1) is (
+            TransactionKind.SPENDING
+        ), f"longer wording {bank_code}/{merchant!r} should be SPENDING"
 
-
-@pytest.mark.parametrize(("bank_code", "merchant"), PAYMENT_ROWS)
-def test_longer_payment_wording_is_spending(bank_code: str, merchant: str) -> None:
-    assert classify_transaction(bank_code, f"{merchant} 備註", -1) is (
-        TransactionKind.SPENDING
-    )
-
-
-def test_unknown_bank_and_unknown_payment_wording_are_spending() -> None:
     assert classify_transaction("UNKNOWN", "本行自動扣繳", -1) is (
         TransactionKind.SPENDING
     )
     assert classify_transaction("CATHAY", "本行自動扣款", -1) is (
         TransactionKind.SPENDING
     )
-
-
-def test_esun_wording_without_fullwidth_exclamation_is_spending() -> None:
     assert classify_transaction("ESUN", "感謝您辦理本行自動轉帳繳款", -1) is (
         TransactionKind.SPENDING
     )
-
-
-@pytest.mark.parametrize("merchant", TAISHIN_NEGATIVE_SPENDING_ROWS)
-def test_taishin_negative_discount_and_reward_rows_remain_spending(
-    merchant: str,
-) -> None:
-    assert classify_transaction("TAISHIN", merchant, -1) is TransactionKind.SPENDING
-
-
-def test_surrounding_whitespace_is_trimmed_before_matching() -> None:
     assert classify_transaction("CATHAY", " \t本行自動扣繳\n", -1) is (
         TransactionKind.PAYMENT
     )
 
 
-@pytest.mark.parametrize(
-    ("merchant", "amount", "expected"),
-    (
-        ("ＣＵＢＥＡｐｐ轉帳繳款", -4061, TransactionKind.PAYMENT),
-        ("ＣＵＢＥＡｐｐ轉帳繳款", 4061, TransactionKind.SPENDING),
-        ("帳單分期轉出款", -30080, TransactionKind.INSTALLMENT_PRINCIPAL),
-        ("帳單分期轉出款 01/06", -30080, TransactionKind.INSTALLMENT_PRINCIPAL),
-        ("帳單分期轉出款", 30080, TransactionKind.SPENDING),
-        ("帳單分期 04/12", 2774, TransactionKind.INSTALLMENT_PRINCIPAL),
-        ("帳單分期 04/12", -2774, TransactionKind.SPENDING),
-        ("帳單分期利息 04/12", 125, TransactionKind.SPENDING),
-        ("商店甲", 156, TransactionKind.SPENDING),
-    ),
-)
-def test_cathay_balance_movement_rules(
-    merchant: str, amount: int, expected: TransactionKind
-) -> None:
-    assert classify_transaction("CATHAY", merchant, amount) is expected
+def test_taishin_negative_discount_and_reward_rows_remain_spending() -> None:
+    for merchant in TAISHIN_NEGATIVE_SPENDING_ROWS:
+        assert classify_transaction("TAISHIN", merchant, -1) is (
+            TransactionKind.SPENDING
+        ), f"taishin negative spending row {merchant!r}"
 
 
-@pytest.mark.parametrize(
-    ("merchant", "amount", "expected"),
-    (
-        ("帳單分期", 6226, TransactionKind.INSTALLMENT_PRINCIPAL),
-        (" 帳單分期\n", 6226, TransactionKind.INSTALLMENT_PRINCIPAL),
-        ("帳單分期本金", 6226, TransactionKind.INSTALLMENT_PRINCIPAL),
-        ("帳單分期", -6226, TransactionKind.SPENDING),
-        ("帳分利息", 150, TransactionKind.SPENDING),
-        ("帳單分期利息", 150, TransactionKind.SPENDING),
-        ("帳單分期利息 04/12", 150, TransactionKind.SPENDING),
-        ("退款-某商店", -109, TransactionKind.SPENDING),
-        ("商店甲", 109, TransactionKind.SPENDING),
-    ),
-)
-def test_ctbc_balance_movement_rules(
-    merchant: str, amount: int, expected: TransactionKind
-) -> None:
-    assert classify_transaction("CTBC", merchant, amount) is expected
+def test_bank_balance_movement_rules() -> None:
+    for bank_code, merchant, amount, expected in BALANCE_MOVEMENT_CASES:
+        actual = classify_transaction(bank_code, merchant, amount)
+        assert actual is expected, f"case ({bank_code!r}, {merchant!r}, {amount})"
 
 
-@pytest.mark.parametrize(
-    ("bank_code", "merchant", "amount", "expected"),
-    (
-        ("CTBC", "帳單分期入帳", 100, TransactionKind.INSTALLMENT_PRINCIPAL),
-        ("CTBC", "帳單分期01/06", 100, TransactionKind.INSTALLMENT_PRINCIPAL),
-        ("CTBC", "帳單分期X", 100, TransactionKind.INSTALLMENT_PRINCIPAL),
-        ("CTBC", "帳單分期X\nY", 100, TransactionKind.INSTALLMENT_PRINCIPAL),
-        ("CTBC", "帳單分期利", 100, TransactionKind.SPENDING),
-        ("CTBC", "xx帳單分期", 100, TransactionKind.SPENDING),
-        ("CATHAY", "繳款", -100, TransactionKind.PAYMENT),
-        ("CATHAY", "帳單分期轉出款", -100, TransactionKind.INSTALLMENT_PRINCIPAL),
-        ("CATHAY", "帳單分期 04/12", 100, TransactionKind.INSTALLMENT_PRINCIPAL),
-        ("CATHAY", "帳單分期利息 04/12", 100, TransactionKind.SPENDING),
-        ("CATHAY", "a%b", -100, TransactionKind.SPENDING),
-        ("CATHAY", "a_b", -100, TransactionKind.SPENDING),
-    ),
-)
-def test_classifier_preserves_legacy_rule_edges(
-    bank_code: str,
-    merchant: str,
-    amount: int,
-    expected: TransactionKind,
-) -> None:
-    assert classify_transaction(bank_code, merchant, amount) is expected
+def test_classifier_preserves_legacy_rule_edges() -> None:
+    for bank_code, merchant, amount, expected in LEGACY_RULE_EDGE_CASES:
+        actual = classify_transaction(bank_code, merchant, amount)
+        assert actual is expected, f"edge ({bank_code!r}, {merchant!r}, {amount})"
 
 
 def _source_violations(source: str) -> set[str]:

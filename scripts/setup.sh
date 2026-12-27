@@ -63,11 +63,12 @@ fi
 cd "$BACKEND_DIR"
 
 set -a
+# shellcheck disable=SC1090
 source "$ENV_FILE"
 set +a
 
 require_env "API_TOKEN" "缺少 API_TOKEN。請編輯 $ENV_FILE 後重試。"
-require_env "TELEGRAM_BOT_TOKEN" "缺少 TELEGRAM_BOT_TOKEN。請先向 BotFather 申請 token，再編輯 $ENV_FILE。"
+warn_env "TELEGRAM_BOT_TOKEN" "Telegram bot 與通知功能將停用（選填）。如需啟用請向 BotFather 申請 token 並編輯 $ENV_FILE。"
 warn_env "TELEGRAM_CHAT_ID" "notify stage 將無法發送 Telegram 通知，其他 stage 不受影響。執行 ./scripts/get-telegram-chat-id.sh 取得 chat ID。"
 warn_env "TELEGRAM_ALLOWED_CHAT_IDS" "Telegram Bot 命令功能將受限。執行 ./scripts/get-telegram-chat-id.sh 取得 chat ID（多個用逗號分隔）。"
 require_env "GMAIL_CREDENTIALS_PATH" "缺少 GMAIL_CREDENTIALS_PATH。請編輯 $ENV_FILE 後重試。"
@@ -79,17 +80,13 @@ require_file "$GMAIL_CREDENTIALS_PATH" "找不到 credentials.json：$GMAIL_CRED
 mkdir -p "$(dirname "$GMAIL_TOKEN_PATH")" "$STAGING_DIR"
 
 step "檢查系統相依性"
-command -v tesseract >/dev/null 2>&1 || fail "需要 tesseract OCR（解析 PDF 用）。請執行: brew install tesseract"
-TESSDATA_DIR="$(tesseract --print-parameters 2>/dev/null | grep -i TESSDATA_PREFIX | awk '{print $2}' || echo '/opt/homebrew/share/tessdata')"
-if [[ -z "$TESSDATA_DIR" || ! -f "${TESSDATA_DIR}/chi_tra.traineddata" ]]; then
-  # fallback check
-  if [[ ! -f "/opt/homebrew/share/tessdata/chi_tra.traineddata" ]]; then
-    fail "需要 Tesseract Traditional Chinese 語言包。請執行: brew install tesseract-lang"
-  fi
+command -v tesseract >/dev/null 2>&1 || fail "需要 tesseract OCR（解析 PDF 用）。macOS: brew install tesseract；Linux: apt-get install tesseract-ocr"
+if ! grep -Fxq "chi_tra" <<< "$(tesseract --list-langs 2>/dev/null || true)"; then
+  fail "需要 Tesseract Traditional Chinese 語言包 (chi_tra)。macOS: brew install tesseract-lang；Linux: apt-get install tesseract-ocr-chi-tra"
 fi
 
 step "安裝後端依賴"
-UV_CACHE_DIR="$UV_CACHE_DIR" uv sync
+UV_CACHE_DIR="$UV_CACHE_DIR" uv sync --frozen
 
 step "產生或確認 Gmail token"
 UV_CACHE_DIR="$UV_CACHE_DIR" uv run python -m ccas.tools.gmail_auth
@@ -112,6 +109,9 @@ step "寫入分類關鍵字（categories）到資料庫"
 UV_CACHE_DIR="$UV_CACHE_DIR" uv run python -m ccas.tools.categories \
   --config ../config/categories.yaml \
   --apply
+
+step "初始化 bank_settings 預設值"
+UV_CACHE_DIR="$UV_CACHE_DIR" uv run python -m ccas.tools.seed_bank_settings
 
 step "安裝 Git hooks"
 "$ROOT_DIR/scripts/setup-hooks.sh"

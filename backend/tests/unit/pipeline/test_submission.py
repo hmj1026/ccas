@@ -149,3 +149,26 @@ async def test_job_id_write_failure_does_not_mark_accepted_job_rejected(
     assert run.status == PipelineRunStatus.RUNNING
     assert run.terminal_reason is None
     assert run.job_id == run.id
+
+
+async def test_submission_runs_blocking_enqueue_off_event_loop_thread(
+    submission_db: tuple[AsyncSession, Path],
+) -> None:
+    """P1-1: queue.enqueue runs in a worker thread via asyncio.to_thread."""
+    import threading
+
+    session, _path = submission_db
+    loop_thread = threading.get_ident()
+    enqueue_threads: list[int] = []
+
+    class _ThreadRecordingQueue:
+        def enqueue(self, params: dict[str, Any], *, run_id: str) -> str:
+            enqueue_threads.append(threading.get_ident())
+            return "threaded-job"
+
+    result = await submit_pipeline(
+        session, _ThreadRecordingQueue(), {}, triggered_by="api"
+    )
+    assert result.job_id == "threaded-job"
+    assert len(enqueue_threads) == 1
+    assert enqueue_threads[0] != loop_thread

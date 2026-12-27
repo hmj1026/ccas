@@ -3,18 +3,14 @@
  *
  * 收集 format / start / end / bank / category / include_user_fields，
  * 觸發 GET /api/transactions/export 並讓瀏覽器下載 blob。
+ * 僅在對話框開啟時查詢 banks / categories，且重新開啟時重置殘留錯誤訊息。
  */
-import { useQuery } from '@tanstack/react-query'
 import { Download } from 'lucide-react'
 import { useState } from 'react'
-import { apiFetchBlob, apiGet } from '@/lib/api-client'
+import { useBanksQuery, useCategoriesQuery } from '@/hooks/use-reference-data'
+import { apiFetchBlob } from '@/lib/api-client'
 import { downloadBlob } from '@/lib/download'
-import type {
-  ApiResponse,
-  BankConfigItem,
-  CategoryKeywordItem,
-  ExportFormat,
-} from '@/lib/types'
+import type { ExportFormat } from '@/lib/types'
 import { Button } from '@/components/ui/button'
 import { SelectField } from '@/components/ui/select-field'
 import {
@@ -39,25 +35,20 @@ export function ExportDialog({
   const [includeUserFields, setIncludeUserFields] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [prevOpen, setPrevOpen] = useState(isOpen)
 
-  // Shares the React Query cache entry with FilterBar's bank dropdown.
-  const banksQuery = useQuery({
-    queryKey: ['settings', 'banks'],
-    queryFn: () =>
-      apiGet<ApiResponse<readonly BankConfigItem[]>>('/api/settings/banks'),
-    staleTime: 5 * 60 * 1000,
-  })
+  // 對話框重新開啟時重置上一次殘留的錯誤訊息。
+  if (isOpen !== prevOpen) {
+    setPrevOpen(isOpen)
+    if (isOpen) {
+      setError(null)
+    }
+  }
+
+  const banksQuery = useBanksQuery({ enabled: isOpen })
   const banks = banksQuery.data?.data ?? []
 
-  // Shares the React Query cache entry with FilterBar's category dropdown.
-  const categoriesQuery = useQuery({
-    queryKey: ['settings', 'categories'],
-    queryFn: () =>
-      apiGet<ApiResponse<readonly CategoryKeywordItem[]>>(
-        '/api/settings/categories',
-      ),
-    staleTime: 5 * 60 * 1000,
-  })
+  const categoriesQuery = useCategoriesQuery({ enabled: isOpen })
   // keyword→category 映射去重成不重複 category 名稱清單。
   const categories = Array.from(
     new Set((categoriesQuery.data?.data ?? []).map((c) => c.category)),
@@ -99,123 +90,123 @@ export function ExportDialog({
           <DialogTitle>匯出交易</DialogTitle>
         </DialogHeader>
         <form onSubmit={handleSubmit} className="space-y-3">
-        <SelectField
-          label="格式"
-          triggerClassName="h-auto rounded px-2 py-1"
-          value={format}
-          onValueChange={(v) => setFormat(v as ExportFormat)}
-          options={[
-            { value: 'csv', label: 'CSV' },
-            { value: 'xlsx', label: 'Excel (xlsx)' },
-          ]}
-        />
-
-        <div className="grid grid-cols-2 gap-3">
-          <label className="flex flex-col text-sm">
-            <span className="text-muted-foreground">起始日期</span>
-            <input
-              id="export-start"
-              type="date"
-              className="rounded border border-input bg-background px-2 py-1"
-              value={start}
-              onChange={(e) => setStart(e.target.value)}
-              aria-describedby="export-error"
-              aria-invalid={error !== null}
-            />
-          </label>
-          <label className="flex flex-col text-sm">
-            <span className="text-muted-foreground">結束日期</span>
-            <input
-              id="export-end"
-              type="date"
-              className="rounded border border-input bg-background px-2 py-1"
-              value={end}
-              min={start || undefined}
-              onChange={(e) => setEnd(e.target.value)}
-              aria-describedby="export-error"
-              aria-invalid={error !== null}
-            />
-          </label>
-        </div>
-
-        <div className="grid grid-cols-2 gap-3">
-          {banksQuery.isError ? (
-            // Fallback: keep export usable with manual bank code input.
-            <label className="flex flex-col text-sm">
-              <span className="text-muted-foreground">銀行</span>
-              <input
-                type="text"
-                className="rounded border border-input bg-background px-2 py-1"
-                value={bank}
-                onChange={(e) => setBank(e.target.value)}
-                placeholder="例：CTBC"
-                aria-label="銀行代碼（清單載入失敗，請手動輸入）"
-              />
-            </label>
-          ) : (
-            <SelectField
-              label="銀行"
-              triggerClassName="h-auto rounded px-2 py-1"
-              value={bank}
-              onValueChange={setBank}
-              options={[
-                { value: '', label: '全部銀行' },
-                ...banks.map((b) => ({
-                  value: b.bank_code,
-                  label: `${b.bank_name}（${b.bank_code}）`,
-                })),
-              ]}
-            />
-          )}
-          {categoriesQuery.isError ? (
-            // Fallback: keep export usable with manual category input.
-            <label className="flex flex-col text-sm">
-              <span className="text-muted-foreground">類別</span>
-              <input
-                type="text"
-                className="rounded border border-input bg-background px-2 py-1"
-                value={category}
-                onChange={(e) => setCategory(e.target.value)}
-                placeholder="例：餐飲"
-                aria-label="類別（清單載入失敗，請手動輸入）"
-              />
-            </label>
-          ) : (
-            <SelectField
-              label="類別"
-              triggerClassName="h-auto rounded px-2 py-1"
-              value={category}
-              onValueChange={setCategory}
-              options={[
-                { value: '', label: '全部分類' },
-                ...categories.map((c) => ({ value: c, label: c })),
-              ]}
-            />
-          )}
-        </div>
-
-        <label className="flex items-center gap-2 text-sm">
-          <input
-            type="checkbox"
-            checked={includeUserFields}
-            onChange={(e) => setIncludeUserFields(e.target.checked)}
+          <SelectField
+            label="格式"
+            triggerClassName="h-auto rounded px-2 py-1"
+            value={format}
+            onValueChange={(v) => setFormat(v as ExportFormat)}
+            options={[
+              { value: 'csv', label: 'CSV' },
+              { value: 'xlsx', label: 'Excel (xlsx)' },
+            ]}
           />
-          包含使用者欄位（手動覆寫 / tags / merchant_alias / note）
-        </label>
 
-        {/* 持續掛載的 live region：whole-form API 錯誤；min-h 避免 layout shift。 */}
-        <p
-          id="export-error"
-          role="alert"
-          className="min-h-4 text-xs text-destructive"
-        >
-          {error ?? ''}
-        </p>
+          <div className="grid grid-cols-2 gap-3">
+            <label className="flex flex-col text-sm">
+              <span className="text-muted-foreground">起始日期</span>
+              <input
+                id="export-start"
+                type="date"
+                className="rounded border border-input bg-background px-2 py-1"
+                value={start}
+                onChange={(e) => setStart(e.target.value)}
+                aria-describedby="export-error"
+                aria-invalid={error !== null}
+              />
+            </label>
+            <label className="flex flex-col text-sm">
+              <span className="text-muted-foreground">結束日期</span>
+              <input
+                id="export-end"
+                type="date"
+                className="rounded border border-input bg-background px-2 py-1"
+                value={end}
+                min={start || undefined}
+                onChange={(e) => setEnd(e.target.value)}
+                aria-describedby="export-error"
+                aria-invalid={error !== null}
+              />
+            </label>
+          </div>
 
-        <Button type="submit" disabled={busy} className="w-full">
-          <Download className="size-4" data-icon="inline-start" />
-          {busy ? '匯出中…' : '下載'}
-        </Button>
+          <div className="grid grid-cols-2 gap-3">
+            {banksQuery.isError ? (
+              // Fallback: keep export usable with manual bank code input.
+              <label className="flex flex-col text-sm">
+                <span className="text-muted-foreground">銀行</span>
+                <input
+                  type="text"
+                  className="rounded border border-input bg-background px-2 py-1"
+                  value={bank}
+                  onChange={(e) => setBank(e.target.value)}
+                  placeholder="例：CTBC"
+                  aria-label="銀行代碼（清單載入失敗，請手動輸入）"
+                />
+              </label>
+            ) : (
+              <SelectField
+                label="銀行"
+                triggerClassName="h-auto rounded px-2 py-1"
+                value={bank}
+                onValueChange={setBank}
+                options={[
+                  { value: '', label: '全部銀行' },
+                  ...banks.map((b) => ({
+                    value: b.bank_code,
+                    label: `${b.bank_name}（${b.bank_code}）`,
+                  })),
+                ]}
+              />
+            )}
+            {categoriesQuery.isError ? (
+              // Fallback: keep export usable with manual category input.
+              <label className="flex flex-col text-sm">
+                <span className="text-muted-foreground">類別</span>
+                <input
+                  type="text"
+                  className="rounded border border-input bg-background px-2 py-1"
+                  value={category}
+                  onChange={(e) => setCategory(e.target.value)}
+                  placeholder="例：餐飲"
+                  aria-label="類別（清單載入失敗，請手動輸入）"
+                />
+              </label>
+            ) : (
+              <SelectField
+                label="類別"
+                triggerClassName="h-auto rounded px-2 py-1"
+                value={category}
+                onValueChange={setCategory}
+                options={[
+                  { value: '', label: '全部分類' },
+                  ...categories.map((c) => ({ value: c, label: c })),
+                ]}
+              />
+            )}
+          </div>
+
+          <label className="flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              checked={includeUserFields}
+              onChange={(e) => setIncludeUserFields(e.target.checked)}
+            />
+            包含使用者欄位（手動覆寫 / tags / merchant_alias / note）
+          </label>
+
+          {/* 持續掛載的 live region：whole-form API 錯誤；min-h 避免 layout shift。 */}
+          <p
+            id="export-error"
+            role="alert"
+            className="min-h-4 text-xs text-destructive"
+          >
+            {error ?? ''}
+          </p>
+
+          <Button type="submit" disabled={busy} className="w-full">
+            <Download className="size-4" data-icon="inline-start" />
+            {busy ? '匯出中…' : '下載'}
+          </Button>
         </form>
       </DialogContent>
     </Dialog>

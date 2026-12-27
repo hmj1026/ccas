@@ -1,9 +1,10 @@
 /**
- * StagedAttachmentsWarning 測試 -- 驗證空結果不渲染、badge 呈現、展開互動。
+ * StagedAttachmentsWarning 測試 -- 空/載入不渲染、pagination.total 總數、
+ * 全警示狀態（含 decrypt_failed / manual_review_needed）與路由 <Link> 提示。
  */
 import { screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { StagedAttachmentsWarning } from '../staged-attachments-warning'
 import { renderWithProviders } from '@/test-utils'
 
@@ -12,6 +13,7 @@ vi.mock('@/lib/api-client', () => ({
 }))
 
 import { apiGet } from '@/lib/api-client'
+
 const mockApiGet = vi.mocked(apiGet)
 
 const EMPTY_RESPONSE = {
@@ -36,31 +38,64 @@ const WARN_RESPONSE = {
       created_at: '2026-03-16T00:00:00',
     },
     {
-      id: 3,
+      id: 2,
       bank_code: 'FUBON',
       bank_name: '富邦',
       status: 'fetch_credentials_missing',
       original_filename: 'fubon-2026-04.pdf',
       message_date: '2026-04-15T00:00:00',
-      error_reason:
-        'fetch_credentials_missing: 設定 FUBON_NATIONAL_ID 與 FUBON_ROC_BIRTHDAY',
+      error_reason: 'fetch_credentials_missing',
       source_type: 'web_fetch',
       created_at: '2026-04-16T00:00:00',
     },
     {
-      id: 2,
+      id: 3,
       bank_code: 'CTBC',
       bank_name: '中國信託',
-      status: 'failed',
+      status: 'decrypt_failed',
       original_filename: 'ctbc-2026-02.pdf',
+      message_date: '2026-02-20T00:00:00',
+      error_reason: 'wrong password',
+      source_type: 'attachment',
+      created_at: '2026-02-21T00:00:00',
+    },
+    {
+      id: 4,
+      bank_code: 'ESUN',
+      bank_name: '玉山',
+      status: 'failed',
+      original_filename: 'esun-2026-02.pdf',
       message_date: '2026-02-20T00:00:00',
       error_reason: 'download_error',
       source_type: 'attachment',
       created_at: '2026-02-21T00:00:00',
     },
+    {
+      id: 5,
+      bank_code: 'CATHAY',
+      bank_name: '國泰',
+      status: 'parse_failed',
+      original_filename: 'cathay-2026-02.pdf',
+      message_date: '2026-02-20T00:00:00',
+      error_reason: null,
+      source_type: 'attachment',
+      created_at: '2026-02-21T00:00:00',
+    },
+    {
+      id: 6,
+      bank_code: 'TAISHIN',
+      bank_name: '台新',
+      status: 'manual_review_needed',
+      original_filename: 'taishin-2026-02.pdf',
+      message_date: '2026-02-20T00:00:00',
+      error_reason: 'balance mismatch',
+      source_type: 'attachment',
+      created_at: '2026-02-21T00:00:00',
+    },
   ],
   message: '',
-  pagination: { page: 1, page_size: 100, total: 3, total_pages: 1 },
+  // total intentionally exceeds data.length to verify pagination.total is used.
+  pagination: { page: 1, page_size: 100, total: 12, total_pages: 1 },
 }
 
 beforeEach(() => {
@@ -68,87 +103,66 @@ beforeEach(() => {
 })
 
 describe('StagedAttachmentsWarning', () => {
-  it('renders nothing when there are no warning attachments', async () => {
-    mockApiGet.mockResolvedValue(EMPTY_RESPONSE)
-    const { container } = renderWithProviders(<StagedAttachmentsWarning />)
-    await waitFor(() => {
-      expect(mockApiGet).toHaveBeenCalled()
-    })
-    expect(container.firstChild).toBeNull()
-  })
-
-  it('renders nothing while loading', () => {
-    mockApiGet.mockReturnValue(new Promise(() => {}))
-    const { container } = renderWithProviders(<StagedAttachmentsWarning />)
-    expect(container.firstChild).toBeNull()
-  })
-
-  it('shows summary count and status breakdown when data present', async () => {
-    mockApiGet.mockResolvedValue(WARN_RESPONSE)
-    renderWithProviders(<StagedAttachmentsWarning />)
-
-    await waitFor(() => {
-      expect(screen.getByText(/需要注意的附件（3 筆）/)).toBeInTheDocument()
-    })
-    expect(screen.getByText(/連結已失效 1/)).toBeInTheDocument()
-    expect(screen.getByText(/未設定 FUBON 登入資料 1/)).toBeInTheDocument()
-    expect(screen.getByText(/下載失敗 1/)).toBeInTheDocument()
-  })
-
-  it('expands detail list on click and shows per-status hint', async () => {
-    const user = userEvent.setup()
-    mockApiGet.mockResolvedValue(WARN_RESPONSE)
-    renderWithProviders(<StagedAttachmentsWarning />)
-
-    const toggle = await screen.findByRole('button', {
-      name: /需要注意的附件/,
-    })
-    expect(toggle).toHaveAttribute('aria-expanded', 'false')
-    expect(toggle).toHaveAttribute(
-      'aria-controls',
-      'staged-attachments-panel',
+  it('renders nothing while loading or when empty and requests all warning statuses', async () => {
+    mockApiGet.mockReturnValueOnce(new Promise(() => {}))
+    const { container: loadingContainer, unmount } = renderWithProviders(
+      <StagedAttachmentsWarning />,
     )
-    // Panel exists even while collapsed so aria-controls always resolves.
-    const panel = document.getElementById('staged-attachments-panel')
-    expect(panel).not.toBeNull()
-    expect(panel).toHaveAttribute('hidden')
+    expect(loadingContainer.firstChild).toBeNull()
+    unmount()
 
-    await user.click(toggle)
-
-    expect(toggle).toHaveAttribute('aria-expanded', 'true')
-    expect(
-      document.getElementById('staged-attachments-panel'),
-    ).not.toHaveAttribute('hidden')
-    expect(screen.getAllByText('富邦')).toHaveLength(2)
-    expect(screen.getByText('fubon-2026-03.pdf')).toBeInTheDocument()
-    expect(screen.getByText('中國信託')).toBeInTheDocument()
-    expect(screen.getByText('ctbc-2026-02.pdf')).toBeInTheDocument()
-    expect(
-      screen.getByText(/下載連結已一次性使用過期/),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByText(/系統嘗試下載失敗/),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByText(
-        /設定 → 登入憑證.*FUBON_NATIONAL_ID 與 FUBON_ROC_BIRTHDAY；設定完成後，下一次 Ingestion 會自動重試/,
-      ),
-    ).toBeInTheDocument()
-  })
-
-  it('requests only warning statuses from the API', async () => {
-    mockApiGet.mockResolvedValue(EMPTY_RESPONSE)
-    renderWithProviders(<StagedAttachmentsWarning />)
-
+    mockApiGet.mockResolvedValueOnce(EMPTY_RESPONSE)
+    const { container } = renderWithProviders(<StagedAttachmentsWarning />)
     await waitFor(() => {
       expect(mockApiGet).toHaveBeenCalledWith(
         '/api/staged-attachments',
         expect.objectContaining({
           status:
-            'fetch_expired,fetch_credentials_missing,failed,parse_failed',
+            'fetch_expired,fetch_credentials_missing,decrypt_failed,failed,parse_failed,manual_review_needed',
           page_size: 100,
         }),
+        expect.any(Object),
       )
     })
+    expect(container.firstChild).toBeNull()
+  })
+
+  it('displays pagination.total count, expands details with links and per-status hints', async () => {
+    const user = userEvent.setup()
+    mockApiGet.mockResolvedValue(WARN_RESPONSE)
+    renderWithProviders(<StagedAttachmentsWarning />)
+
+    const toggle = await screen.findByRole('button', {
+      name: /需要注意的附件（12 筆）/,
+    })
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    expect(toggle).toHaveAttribute('aria-controls', 'staged-attachments-panel')
+    expect(document.getElementById('staged-attachments-panel')).toHaveAttribute(
+      'hidden',
+    )
+
+    expect(screen.getByText(/連結已失效 1/)).toBeInTheDocument()
+    expect(screen.getByText(/未設定 FUBON 登入資料 1/)).toBeInTheDocument()
+    expect(screen.getByText(/解密失敗 1/)).toBeInTheDocument()
+    expect(screen.getByText(/需人工確認 1/)).toBeInTheDocument()
+
+    await user.click(toggle)
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    expect(
+      document.getElementById('staged-attachments-panel'),
+    ).not.toHaveAttribute('hidden')
+
+    // Actionable hints use React Router <Link> elements.
+    expect(
+      screen.getByRole('link', { name: '設定 → 登入憑證' }),
+    ).toHaveAttribute('href', '/setup/login-credentials')
+    expect(screen.getByRole('link', { name: '設定 → PDF 密碼' })).toHaveAttribute(
+      'href',
+      '/setup/secrets',
+    )
+    expect(screen.getByText(/下載連結已一次性使用過期/)).toBeInTheDocument()
+    expect(screen.getByText(/系統嘗試下載失敗/)).toBeInTheDocument()
+    expect(screen.getByText(/PDF 解析失敗/)).toBeInTheDocument()
+    expect(screen.getByText(/帳單解析結果需人工確認/)).toBeInTheDocument()
   })
 })

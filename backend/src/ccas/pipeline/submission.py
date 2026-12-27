@@ -1,5 +1,6 @@
 """Own the committed run → queue → job-id submission lifecycle."""
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -90,7 +91,7 @@ async def submit_pipeline(
     await session.commit()
 
     try:
-        job_id = queue.enqueue(params, run_id=run_id)
+        job_id = await asyncio.to_thread(queue.enqueue, params, run_id=run_id)
     except Exception as exc:
         logger.exception("Pipeline enqueue failed (run_id=%s)", run_id)
         # Preserve each existing entry point's stored/public error text.

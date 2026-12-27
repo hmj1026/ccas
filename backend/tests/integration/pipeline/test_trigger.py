@@ -37,7 +37,7 @@ class TestPipelineTriggerEndpoint:
         mock_queue.enqueue.return_value = mock_job
 
         with (
-            patch("ccas.api.routers.pipeline.Redis"),
+            patch("ccas.api.routers.pipeline.Redis") as mock_redis_cls,
             patch("ccas.api.routers.pipeline.Queue", return_value=mock_queue),
         ):
             response = await client.post(
@@ -49,6 +49,9 @@ class TestPipelineTriggerEndpoint:
         body = response.json()
         assert body["success"] is True
         assert body["data"]["job_id"] == "test-job-123"
+        kwargs = mock_redis_cls.from_url.call_args.kwargs
+        assert kwargs["socket_connect_timeout"] > 0
+        assert kwargs["socket_timeout"] > 0
 
     @pytest.mark.asyncio
     async def test_trigger_requires_auth(self, client: AsyncClient):

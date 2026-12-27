@@ -115,19 +115,6 @@ export interface TrendItem {
   readonly total: number
 }
 
-/** 類別消費統計，用於圓餅圖分布。 */
-export interface CategoryItem {
-  readonly category: string
-  readonly total: number
-}
-
-/** 銀行消費統計，用於長條圖比較。 */
-export interface BankItem {
-  readonly bank_code: string
-  readonly bank_name: string | null
-  readonly total: number
-}
-
 // -- Bills --
 
 /** 雙幣卡帳單附屬之外幣應繳餘額（ADR-0004）。 */
@@ -137,13 +124,17 @@ export interface ForeignCurrencyBalance {
   readonly min_payment: string | null
 }
 
-/** 帳單記錄，包含付款狀態與 PDF 連結。 */
+/** 帳單記錄，包含付款狀態、最低應繳金額、結帳日與 PDF 連結。 */
 export interface BillItem {
   readonly id: number
   readonly bank_code: string
   readonly bank_name: string | null
   readonly billing_month: string
   readonly total_amount: number
+  /** 最低應繳金額；不一定每張帳單都能取得。 */
+  readonly min_payment?: number | null
+  /** 結帳日（`YYYY-MM-DD`）；不一定每張帳單都能取得。 */
+  readonly closing_date?: string | null
   /** `null`：銀行註明無需繳款的帳單，沒有繳費截止日且恆為已繳。 */
   readonly due_date: string | null
   readonly is_paid: boolean
@@ -207,21 +198,6 @@ export interface BankConfigItem {
   readonly is_active: boolean
 }
 
-/** 新增銀行設定請求。 */
-export interface BankConfigCreateRequest {
-  readonly bank_code: string
-  readonly bank_name: string
-  readonly gmail_filter: string
-  readonly active_parser_version?: string
-  readonly is_active?: boolean
-}
-
-/** 更新銀行設定請求（部分更新）。 */
-export interface BankConfigUpdateRequest {
-  readonly is_active?: boolean
-  readonly active_parser_version?: string
-}
-
 // -- Settings: Categories --
 
 /** 分類關鍵字規則，用於交易自動分類。 */
@@ -235,12 +211,6 @@ export interface CategoryKeywordItem {
 export interface CategoryKeywordCreateRequest {
   readonly keyword: string
   readonly category: string
-}
-
-/** 更新分類關鍵字請求（部分更新）。 */
-export interface CategoryKeywordUpdateRequest {
-  readonly keyword?: string
-  readonly category?: string
 }
 
 // -- Pipeline Operations --

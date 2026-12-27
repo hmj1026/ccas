@@ -4,19 +4,37 @@
  */
 import { Fragment, memo, useCallback, useMemo, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { ExternalLink, Check, Clock, ChevronLeft, ChevronRight, ChevronDown, ChevronUp } from 'lucide-react'
-import { useSearchParams } from 'react-router'
+import {
+  ExternalLink,
+  Check,
+  Clock,
+  ChevronLeft,
+  ChevronRight,
+  ChevronDown,
+  ChevronUp,
+} from 'lucide-react'
+import { Link, useSearchParams } from 'react-router'
 import { apiGet, apiPatch } from '@/lib/api-client'
-import type { ApiResponse, BillItem, PaginatedResponse, TransactionItem } from '@/lib/types'
+import type {
+  ApiResponse,
+  BillItem,
+  PaginatedResponse,
+  TransactionItem,
+} from '@/lib/types'
 import {
   cn,
   formatAmount,
   formatDate,
   formatDueDate,
   formatForeignBalanceAmount,
+  parsePositivePage,
 } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
-import { Collapsible, CollapsibleTrigger, CollapsiblePanel } from '@/components/ui/collapsible'
+import {
+  Collapsible,
+  CollapsibleTrigger,
+  CollapsiblePanel,
+} from '@/components/ui/collapsible'
 import { LoadingState, ErrorState, EmptyState } from '@/components/shared/states'
 import { FilterBar, type FilterBarParams } from '@/components/shared/filter-bar'
 import { StagedAttachmentsWarning } from '@/components/staged-attachments-warning'
@@ -34,7 +52,7 @@ function BillsPage() {
   const month = searchParams.get('month') ?? ''
   const bankCode = searchParams.get('bank_code') ?? ''
   const status = searchParams.get('status') ?? ''
-  const page = Number(searchParams.get('page') ?? '1')
+  const page = parsePositivePage(searchParams.get('page'))
 
   const filterValues = useMemo<FilterBarParams>(
     () => ({ year, month, bank: bankCode, status, category: '', q: '' }),
@@ -45,15 +63,19 @@ function BillsPage() {
 
   const { data, isLoading, error, refetch, isFetching } = useQuery({
     queryKey: ['bills', year, month, bankCode, status, page],
-    queryFn: () =>
-      apiGet<PaginatedResponse<BillItem>>('/api/bills', {
-        year: year ? Number(year) : undefined,
-        month: month || undefined,
-        bank_code: bankCode || undefined,
-        status: status || undefined,
-        page,
-        page_size: 20,
-      }),
+    queryFn: ({ signal }) =>
+      apiGet<PaginatedResponse<BillItem>>(
+        '/api/bills',
+        {
+          year: year ? Number(year) : undefined,
+          month: month || undefined,
+          bank_code: bankCode || undefined,
+          status: status || undefined,
+          page,
+          page_size: 20,
+        },
+        { signal },
+      ),
   })
 
   const togglePaid = useMutation({
@@ -63,6 +85,7 @@ function BillsPage() {
       setMutationError(null)
       queryClient.invalidateQueries({ queryKey: ['bills'] })
       queryClient.invalidateQueries({ queryKey: ['overview'] })
+      queryClient.invalidateQueries({ queryKey: ['reminders', 'settings'] })
     },
     onError: (err: Error) => setMutationError(err.message),
   })
@@ -79,7 +102,7 @@ function BillsPage() {
   function setPage(p: number) {
     setSearchParams((prev) => {
       const next = new URLSearchParams(prev)
-      if (p === 1) next.delete('page')
+      if (p <= 1) next.delete('page')
       else next.set('page', String(p))
       return next
     })
@@ -99,7 +122,9 @@ function BillsPage() {
         onChange={handleFilterChange}
         extra={
           pagination && (
-            <span className="text-sm text-muted-foreground">共 {pagination.total} 筆</span>
+            <span className="text-sm text-muted-foreground">
+              共 {pagination.total} 筆
+            </span>
           )
         }
       />
@@ -170,16 +195,31 @@ interface BillRowProps {
   readonly isPending: boolean
 }
 
-const BillRow = memo(function BillRow({ bill, onTogglePaid, isPending }: BillRowProps) {
+const BillRow = memo(function BillRow({
+  bill,
+  onTogglePaid,
+  isPending,
+}: BillRowProps) {
   const [isOpen, setIsOpen] = useState(false)
   const name = bill.bank_name ?? bill.bank_code
   const foreignBalances = bill.foreign_balances ?? []
   // 無需繳款的帳單沒有截止日，恆為已繳；後端拒絕將它標為未繳。
   const noPaymentDue = bill.due_date === null
 
-  const { data: txData, isLoading: txLoading } = useQuery({
+  const {
+    data: txData,
+    isLoading: txLoading,
+    error: txError,
+    refetch: txRefetch,
+    isFetching: txFetching,
+  } = useQuery({
     queryKey: ['bill-transactions', bill.id],
-    queryFn: () => apiGet<ApiResponse<TransactionItem[]>>(`/api/bills/${bill.id}/transactions`),
+    queryFn: ({ signal }) =>
+      apiGet<ApiResponse<TransactionItem[]>>(
+        `/api/bills/${bill.id}/transactions`,
+        undefined,
+        { signal },
+      ),
     enabled: isOpen,
     staleTime: 5 * 60_000,
   })
@@ -191,10 +231,13 @@ const BillRow = memo(function BillRow({ bill, onTogglePaid, isPending }: BillRow
           <div className="space-y-1">
             <p className="font-medium">{name}</p>
             <p className="text-sm text-muted-foreground">
-              {formatDate(bill.billing_month)} / 到期日: {formatDueDate(bill.due_date)}
+              {formatDate(bill.billing_month)} / 到期日:{' '}
+              {formatDueDate(bill.due_date)}
             </p>
             <div className="flex flex-wrap items-baseline gap-2">
-              <p className="text-lg font-bold">{formatAmount(bill.total_amount)}</p>
+              <p className="text-lg font-bold">
+                {formatAmount(bill.total_amount)}
+              </p>
               {foreignBalances.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1.5">
                   {foreignBalances.map((fb) => (
@@ -216,11 +259,17 @@ const BillRow = memo(function BillRow({ bill, onTogglePaid, isPending }: BillRow
                 <Button
                   variant="ghost"
                   size="icon"
-                  aria-label={isOpen ? `收起 ${name} 帳單明細` : `展開 ${name} 帳單明細`}
+                  aria-label={
+                    isOpen ? `收起 ${name} 帳單明細` : `展開 ${name} 帳單明細`
+                  }
                 />
               }
             >
-              {isOpen ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
+              {isOpen ? (
+                <ChevronUp className="size-4" />
+              ) : (
+                <ChevronDown className="size-4" />
+              )}
             </CollapsibleTrigger>
 
             {bill.pdf_url && (
@@ -242,7 +291,11 @@ const BillRow = memo(function BillRow({ bill, onTogglePaid, isPending }: BillRow
               disabled={isPending || noPaymentDue}
               onClick={() => onTogglePaid(bill.id, !bill.is_paid)}
               aria-label={
-                noPaymentDue ? '無需繳款的帳單維持已繳' : bill.is_paid ? '標記為未繳' : '標記為已繳'
+                noPaymentDue
+                  ? '無需繳款的帳單維持已繳'
+                  : bill.is_paid
+                    ? '標記為未繳'
+                    : '標記為已繳'
               }
             >
               {bill.is_paid ? (
@@ -270,18 +323,39 @@ const BillRow = memo(function BillRow({ bill, onTogglePaid, isPending }: BillRow
               <dt className="text-muted-foreground">應繳總額</dt>
               <dd className="font-bold">{formatAmount(bill.total_amount)}</dd>
               <dt className="text-muted-foreground">付款狀態</dt>
-              <dd className={cn('font-medium', bill.is_paid ? 'text-green-600' : 'text-amber-600')}>
+              <dd
+                className={cn(
+                  'font-medium',
+                  bill.is_paid ? 'text-green-600' : 'text-amber-600',
+                )}
+              >
                 {bill.is_paid ? '已繳' : '未繳'}
               </dd>
+              {bill.closing_date != null && (
+                <>
+                  <dt className="text-muted-foreground">結帳日</dt>
+                  <dd className="font-medium">{formatDate(bill.closing_date)}</dd>
+                </>
+              )}
+              {bill.min_payment != null && (
+                <>
+                  <dt className="text-muted-foreground">最低應繳金額</dt>
+                  <dd className="font-medium">{formatAmount(bill.min_payment)}</dd>
+                </>
+              )}
               {foreignBalances.map((fb) => (
                 <Fragment key={fb.currency}>
-                  <dt className="text-muted-foreground">外幣應繳（{fb.currency}）</dt>
+                  <dt className="text-muted-foreground">
+                    外幣應繳（{fb.currency}）
+                  </dt>
                   <dd className="font-bold">
                     {formatForeignBalanceAmount(fb.total_amount, fb.currency)}
                   </dd>
                   {fb.min_payment !== null && (
                     <>
-                      <dt className="text-muted-foreground">最低應繳（{fb.currency}）</dt>
+                      <dt className="text-muted-foreground">
+                        最低應繳（{fb.currency}）
+                      </dt>
                       <dd className="font-medium">
                         {formatForeignBalanceAmount(fb.min_payment, fb.currency)}
                       </dd>
@@ -293,6 +367,14 @@ const BillRow = memo(function BillRow({ bill, onTogglePaid, isPending }: BillRow
 
             {txLoading ? (
               <p className="text-sm text-muted-foreground">載入交易明細...</p>
+            ) : txError ? (
+              <ErrorState
+                message={
+                  txError instanceof Error ? txError.message : '載入交易明細失敗'
+                }
+                onRetry={() => txRefetch()}
+                isRetrying={txFetching}
+              />
             ) : txData?.data.length ? (
               <div className="overflow-x-auto rounded-md border border-border">
                 <table className="w-full text-sm">
@@ -308,14 +390,25 @@ const BillRow = memo(function BillRow({ bill, onTogglePaid, isPending }: BillRow
                   <tbody>
                     {txData.data.map((tx) => (
                       <tr key={tx.id} className="border-t border-border">
-                        <td className="px-3 py-1.5 whitespace-nowrap">{formatDate(tx.trans_date)}</td>
-                        <td className="px-3 py-1.5">{tx.merchant}</td>
+                        <td className="px-3 py-1.5 whitespace-nowrap">
+                          {formatDate(tx.trans_date)}
+                        </td>
+                        <td className="px-3 py-1.5">
+                          <Link
+                            to={`/transactions/${tx.id}`}
+                            className="rounded-sm hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                          >
+                            {tx.merchant}
+                          </Link>
+                        </td>
                         <td className="px-3 py-1.5">
                           {tx.category ? (
                             <span className="rounded-full bg-secondary px-2 py-0.5 text-xs">
                               {tx.category}
                             </span>
-                          ) : '-'}
+                          ) : (
+                            '-'
+                          )}
                         </td>
                         <td className="px-3 py-1.5">{tx.card_last4 ?? '-'}</td>
                         <td className="px-3 py-1.5 text-right whitespace-nowrap">

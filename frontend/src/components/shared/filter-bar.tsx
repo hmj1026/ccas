@@ -2,19 +2,18 @@
  * FilterBar -- 可組合的篩選列元件。
  *
  * 支援篩選維度：year / month / bank / status / category / search。
- * year 與 month 互斥：選其中一個會自動清除另一個。
- * 所有狀態透過 URL search params 管理，由呼叫端傳入 get/set。
+ * year 與 month 互斥：選其中一個會於單次批次更新中清除另一個。
+ * 僅針對 `show` 實際啟用的維度發起參考資料查詢，避免多餘網路請求。
  */
-import { useQuery } from '@tanstack/react-query'
 import { Search } from 'lucide-react'
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
-import { apiGet } from '@/lib/api-client'
+import { memo, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { SelectField } from '@/components/ui/select-field'
-import type {
-  ApiResponse,
-  BankConfigItem,
-  CategoryKeywordItem,
-} from '@/lib/types'
+import {
+  useBanksQuery,
+  useCategoriesQuery,
+  useYearsQuery,
+} from '@/hooks/use-reference-data'
+import type { FilterChangeHandler } from '@/lib/use-filter-params'
 
 /** FilterBar 所有可篩選維度的目前值。 */
 export interface FilterBarParams {
@@ -40,50 +39,10 @@ interface FilterBarProps {
   readonly show: readonly FilterKey[]
   /** 目前的篩選值 */
   readonly values: FilterBarParams
-  /** 變更某個維度時的 callback */
-  readonly onChange: (key: FilterKey, value: string) => void
+  /** 變更某個維度（或批次變更互斥維度）時的 callback */
+  readonly onChange: FilterChangeHandler
   /** 右側附加內容（例如按鈕） */
   readonly extra?: React.ReactNode
-}
-
-/**
- * 取得所有有交易資料的年度清單，供年度篩選下拉使用。
- * 快取 5 分鐘，避免頁面切換時重複請求。
- */
-function useYears() {
-  return useQuery({
-    queryKey: ['analytics', 'years'],
-    queryFn: () => apiGet<ApiResponse<readonly number[]>>('/api/analytics/years'),
-    staleTime: 5 * 60 * 1000,
-  })
-}
-
-/**
- * 取得所有啟用銀行清單，供銀行篩選下拉使用。
- * 快取 5 分鐘，避免頁面切換時重複請求。
- */
-function useBanks() {
-  return useQuery({
-    queryKey: ['settings', 'banks'],
-    queryFn: () => apiGet<ApiResponse<readonly BankConfigItem[]>>('/api/settings/banks'),
-    staleTime: 5 * 60 * 1000,
-  })
-}
-
-/**
- * 取得分類關鍵字清單，供分類篩選下拉使用。
- * 與其他頁面共用同一 cache key（`['settings', 'categories']`），避免重複請求。
- * 快取 5 分鐘，cache-key 風格對齊 useBanks()。
- */
-function useCategories() {
-  return useQuery({
-    queryKey: ['settings', 'categories'],
-    queryFn: () =>
-      apiGet<ApiResponse<readonly CategoryKeywordItem[]>>(
-        '/api/settings/categories',
-      ),
-    staleTime: 5 * 60 * 1000,
-  })
 }
 
 /**
@@ -92,7 +51,7 @@ function useCategories() {
  * 外部 value 變更（例如 URL params 重置）時自動同步。
  *
  * `minCommitLength`：非空值需達此長度才提交，避免送出後端會以 422 拒絕的過短查詢
- * （例如交易搜尋 q 的 min_length=2）。空字串永遠允許提交（用於清除篩選）。
+ * （例如交易搜尋 q 的 min_length=2），並於畫面顯示最短字數提示。空字串永遠允許提交。
  */
 function DebouncedInput({
   value: externalValue,
@@ -107,6 +66,7 @@ function DebouncedInput({
   const [localValue, setLocalValue] = useState(externalValue)
   const [prevExternalValue, setPrevExternalValue] = useState(externalValue)
   const committedRef = useRef(externalValue)
+  const hintId = useId()
 
   if (externalValue !== prevExternalValue) {
     setPrevExternalValue(externalValue)
@@ -116,6 +76,9 @@ function DebouncedInput({
   useEffect(() => {
     committedRef.current = externalValue
   }, [externalValue])
+
+  const trimmedLength = localValue.trim().length
+  const tooShort = trimmedLength > 0 && trimmedLength < minCommitLength
 
   function commit() {
     const trimmed = localValue.trim()
@@ -128,15 +91,30 @@ function DebouncedInput({
   }
 
   return (
-    <input
-      {...rest}
-      value={localValue}
-      onChange={(e) => setLocalValue(e.target.value)}
-      onBlur={commit}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter') commit()
-      }}
-    />
+    <div className="flex items-center gap-2">
+      <div className="relative">
+        <Search className="absolute left-2.5 top-2 size-4 text-muted-foreground" />
+        <input
+          {...rest}
+          value={localValue}
+          onChange={(e) => setLocalValue(e.target.value)}
+          onBlur={commit}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') commit()
+          }}
+          aria-describedby={tooShort ? hintId : undefined}
+        />
+      </div>
+      {tooShort && (
+        <span
+          id={hintId}
+          role="status"
+          className="text-xs text-muted-foreground"
+        >
+          請輸入至少 {minCommitLength} 個字
+        </span>
+      )}
+    </div>
   )
 }
 
@@ -149,39 +127,53 @@ function DebouncedInput({
  *
  * @param show - 要顯示的篩選維度陣列
  * @param values - 目前各維度的篩選值
- * @param onChange - 某維度值變更時的 callback
+ * @param onChange - 維度值變更時的 callback
  * @param extra - 右側附加內容（選填）
  */
-export const FilterBar = memo(function FilterBar({ show, values, onChange, extra }: FilterBarProps) {
-  const { data: yearsData } = useYears()
-  const { data: banksData } = useBanks()
+export const FilterBar = memo(function FilterBar({
+  show,
+  values,
+  onChange,
+  extra,
+}: FilterBarProps) {
+  const showYear = show.includes('year')
+  const showMonth = show.includes('month')
+  const showBank = show.includes('bank')
+  const showStatus = show.includes('status')
   const showCategory = show.includes('category')
-  const { data: categoriesData } = useCategories()
+  const showQuery = show.includes('q')
+
+  const { data: yearsData } = useYearsQuery({ enabled: showYear })
+  const { data: banksData } = useBanksQuery({ enabled: showBank })
+  const { data: categoriesData } = useCategoriesQuery({ enabled: showCategory })
 
   const years = yearsData?.data ?? []
   const banks = banksData?.data ?? []
   // 後端回傳 keyword→category 映射（多 keyword 可對同一 category），
   // 去重成不重複的 category 名稱清單供下拉使用。
   const categories = useMemo(
-    () => Array.from(new Set((categoriesData?.data ?? []).map((c) => c.category))),
+    () =>
+      Array.from(
+        new Set((categoriesData?.data ?? []).map((c) => c.category)),
+      ),
     [categoriesData],
   )
 
-  /** 選年度時清除月份（year 與 month 互斥）。 */
+  /** 選年度時以單次批次更新清除月份（year 與 month 互斥）。 */
   function handleYear(value: string) {
-    if (value) onChange('month', '')
-    onChange('year', value)
+    if (value) onChange({ month: '', year: value })
+    else onChange('year', '')
   }
 
-  /** 選月份時清除年度（month 與 year 互斥）。 */
+  /** 選月份時以單次批次更新清除年度（month 與 year 互斥）。 */
   function handleMonth(value: string) {
-    if (value) onChange('year', '')
-    onChange('month', value)
+    if (value) onChange({ year: '', month: value })
+    else onChange('month', '')
   }
 
   return (
     <div className="flex flex-wrap items-center gap-2">
-      {show.includes('year') && (
+      {showYear && (
         <SelectField
           aria-label="年度篩選"
           triggerClassName="h-8"
@@ -194,7 +186,7 @@ export const FilterBar = memo(function FilterBar({ show, values, onChange, extra
         />
       )}
 
-      {show.includes('month') && (
+      {showMonth && (
         <input
           type="month"
           value={values.month}
@@ -204,7 +196,7 @@ export const FilterBar = memo(function FilterBar({ show, values, onChange, extra
         />
       )}
 
-      {show.includes('bank') && (
+      {showBank && (
         <SelectField
           aria-label="銀行篩選"
           triggerClassName="h-8"
@@ -217,7 +209,7 @@ export const FilterBar = memo(function FilterBar({ show, values, onChange, extra
         />
       )}
 
-      {show.includes('status') && (
+      {showStatus && (
         <SelectField
           aria-label="付款狀態篩選"
           triggerClassName="h-8"
@@ -244,19 +236,16 @@ export const FilterBar = memo(function FilterBar({ show, values, onChange, extra
         />
       )}
 
-      {show.includes('q') && (
-        <div className="relative">
-          <Search className="absolute left-2.5 top-2 size-4 text-muted-foreground" />
-          <DebouncedInput
-            type="text"
-            placeholder="搜尋商家..."
-            value={values.q}
-            onCommit={(v) => onChange('q', v)}
-            minCommitLength={2}
-            className="h-8 w-44 rounded-lg border border-input bg-background pl-8 pr-3 text-sm"
-            aria-label="商家搜尋"
-          />
-        </div>
+      {showQuery && (
+        <DebouncedInput
+          type="text"
+          placeholder="搜尋商家..."
+          value={values.q}
+          onCommit={(v) => onChange('q', v)}
+          minCommitLength={2}
+          className="h-8 w-44 rounded-lg border border-input bg-background pl-8 pr-3 text-sm"
+          aria-label="商家搜尋"
+        />
       )}
 
       {extra && <div className="ml-auto flex items-center gap-2">{extra}</div>}

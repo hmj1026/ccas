@@ -62,67 +62,68 @@ describe('SetupAdminPage', () => {
     expect(screen.getByText('v1')).toBeInTheDocument()
   })
 
-  it('opens confirmation dialog when rotate button is clicked', async () => {
-    mockApiGet.mockResolvedValue({
-      success: true,
-      data: baseTokenInfo,
-      message: '',
-    })
+  it('keeps the one-time token on screen after rotate and forgets it on close', async () => {
+    // rotate 後舊 session 立即失效：任何 token-info refetch 都會得到 401。
+    mockApiGet
+      .mockResolvedValueOnce({ success: true, data: baseTokenInfo, message: '' })
+      .mockRejectedValue(new Error('401'))
+    mockApiPost
+      .mockRejectedValueOnce(new Error('寫入 token 失敗'))
+      .mockResolvedValueOnce({
+        success: true,
+        data: {
+          token: 'NEWTOKEN123456789012345678901234',
+          version: 2,
+          last4: '1234',
+        },
+        message: '',
+      })
 
     const user = userEvent.setup()
     renderWithProviders(<SetupAdminPage />)
+    const writeText = vi.spyOn(navigator.clipboard, 'writeText')
 
     await user.click(
       await screen.findByRole('button', { name: '產生新 token' }),
     )
+    // 確認前不得顯示明文。
+    expect(screen.queryByLabelText('新 token 明文')).not.toBeInTheDocument()
+    const confirm = screen.getByRole('button', { name: '確認產生新 token' })
+    await user.click(confirm)
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('寫入 token 失敗')
+    expect(screen.getByRole('dialog')).toContainElement(alert)
 
-    expect(
-      screen.getByRole('button', { name: '確認產生新 token' }),
-    ).toBeInTheDocument()
-    // pre-rotate dialog must NOT show plaintext yet
-    expect(
-      screen.queryByLabelText('新 token 明文'),
-    ).not.toBeInTheDocument()
-  })
-
-  it('shows new token + copy button after confirming rotate', async () => {
-    mockApiGet.mockResolvedValue({
-      success: true,
-      data: baseTokenInfo,
-      message: '',
-    })
-    mockApiPost.mockResolvedValue({
-      success: true,
-      data: {
-        token: 'NEWTOKEN123456789012345678901234',
-        version: 2,
-        last4: '1234',
-      },
-      message: '',
-    })
-
-    const user = userEvent.setup()
-    renderWithProviders(<SetupAdminPage />)
-
-    await user.click(
-      await screen.findByRole('button', { name: '產生新 token' }),
-    )
-    await user.click(
-      screen.getByRole('button', { name: '確認產生新 token' }),
+    await user.click(confirm)
+    const token = await screen.findByLabelText('新 token 明文')
+    expect(token).toHaveTextContent('NEWTOKEN123456789012345678901234')
+    expect(mockApiPost).toHaveBeenLastCalledWith(
+      '/api/setup/admin/token-rotate',
+      {},
     )
 
+    writeText.mockRejectedValueOnce(new Error('denied'))
+    const copy = screen.getByRole('button', { name: '複製到剪貼簿' })
+    await user.click(copy)
+    expect(await screen.findByText('複製失敗，請手動選取')).toBeInTheDocument()
+    await user.click(copy)
+    expect(await screen.findByText('已複製')).toBeInTheDocument()
+    expect(writeText).toHaveBeenLastCalledWith('NEWTOKEN123456789012345678901234')
+
+    // 沒有 refetch，摘要改由 rotate 回應更新，對話框仍在。
+    expect(mockApiGet).toHaveBeenCalledTimes(1)
+    expect(token).toBeInTheDocument()
+    expect(screen.getByText('v2')).toBeInTheDocument()
+
+    await user.keyboard('{Escape}')
     await waitFor(() =>
-      expect(mockApiPost).toHaveBeenCalledWith(
-        '/api/setup/admin/token-rotate',
-        {},
-      ),
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
     )
+    await user.click(screen.getByRole('button', { name: '產生新 token' }))
     expect(
-      await screen.findByLabelText('新 token 明文'),
-    ).toHaveTextContent('NEWTOKEN123456789012345678901234')
-    expect(
-      screen.getByRole('button', { name: '複製到剪貼簿' }),
+      await screen.findByRole('button', { name: '確認產生新 token' }),
     ).toBeInTheDocument()
+    expect(screen.queryByLabelText('新 token 明文')).not.toBeInTheDocument()
   })
 
   it('calls logout API and navigates to /login on logout button click', async () => {

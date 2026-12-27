@@ -40,23 +40,26 @@ step "驗證環境變數"
 
 # Source env
 set -a
+# shellcheck disable=SC1090
 source "$ENV_FILE"
 set +a
+
+API_PORT="${API_PORT:-8000}"
 
 # --- Backend setup ---
 cd "$BACKEND_DIR"
 
 step "確認後端依賴"
-UV_CACHE_DIR="$UV_CACHE_DIR" uv sync
+UV_CACHE_DIR="$UV_CACHE_DIR" uv sync --frozen
 
 step "套用資料庫 migration"
 UV_CACHE_DIR="$UV_CACHE_DIR" uv run alembic upgrade head
 
 # --- Start backend (background) ---
-step "啟動後端 API (port 8000)"
+step "啟動後端 API (port ${API_PORT})"
 UV_CACHE_DIR="$UV_CACHE_DIR" uv run uvicorn ccas.api.app:create_app \
   --host 127.0.0.1 \
-  --port 8000 \
+  --port "$API_PORT" \
   --factory \
   --reload &
 BACKEND_PID=$!
@@ -81,7 +84,7 @@ while true; do
   fi
 
   if [[ "$backend_ready" == "false" ]]; then
-    if curl -sf http://127.0.0.1:8000/health > /dev/null 2>&1; then
+    if curl -sf "http://127.0.0.1:${API_PORT}/health" > /dev/null 2>&1; then
       backend_ready=true
     fi
   fi
@@ -101,15 +104,18 @@ done
 
 if [[ "$backend_ready" == "true" && "$frontend_ready" == "true" ]]; then
   printf '\n[OK] 服務就緒\n'
-  printf '  Backend:  http://127.0.0.1:8000\n'
+  printf '  Backend:  http://127.0.0.1:%s\n' "$API_PORT"
   printf '  Frontend: http://localhost:5173\n'
   printf '  按 Ctrl+C 停止所有服務\n'
 else
   printf '\n[WARN] 部分服務未在 %d 秒內就緒：\n' "$HEALTH_TIMEOUT"
-  [[ "$backend_ready" == "false" ]] && printf '  - Backend (http://127.0.0.1:8000/health) 未回應\n'
+  [[ "$backend_ready" == "false" ]] && printf '  - Backend (http://127.0.0.1:%s/health) 未回應\n' "$API_PORT"
   [[ "$frontend_ready" == "false" ]] && printf '  - Frontend (http://localhost:5173) 未回應\n'
   printf '服務仍在運行中，請手動確認。\n'
 fi
 
-# Wait for either process to exit
-wait -n "$BACKEND_PID" "$FRONTEND_PID" 2>/dev/null || true
+# Wait for either process to exit (Bash 3.2 compatible; macOS /bin/bash lacks `wait -n`)
+while kill -0 "$BACKEND_PID" 2>/dev/null && kill -0 "$FRONTEND_PID" 2>/dev/null; do
+  sleep 1 &
+  wait $! 2>/dev/null || true
+done

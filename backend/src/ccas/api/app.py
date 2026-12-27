@@ -8,7 +8,7 @@ import logging
 from collections.abc import Awaitable
 from typing import cast
 
-from fastapi import Depends, FastAPI, Request, Response
+from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -17,8 +17,9 @@ from redis.exceptions import RedisError
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ccas import __version__
 from ccas.api.deps import verify_token
@@ -68,19 +69,35 @@ _CONTENT_SECURITY_POLICY = (
 _CSP_EXEMPT_PATHS = frozenset({"/docs", "/redoc", "/openapi.json"})
 
 
-class _SecurityHeadersMiddleware(BaseHTTPMiddleware):
-    def __init__(self, app, *, docs_enabled: bool = False) -> None:  # type: ignore[no-untyped-def]
-        super().__init__(app)
+_REDIS_READY_TIMEOUT_SECONDS = 2.0
+
+
+class _SecurityHeadersMiddleware:
+    """Pure ASGI middleware appending security headers to HTTP responses."""
+
+    def __init__(self, app: ASGIApp, *, docs_enabled: bool = False) -> None:
+        self.app = app
         self._docs_enabled = docs_enabled
 
-    async def dispatch(self, request: Request, call_next):  # type: ignore[override]
-        response: Response = await call_next(request)
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-        if not (self._docs_enabled and request.url.path in _CSP_EXEMPT_PATHS):
-            response.headers["Content-Security-Policy"] = _CONTENT_SECURITY_POLICY
-        return response
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        apply_csp = not (self._docs_enabled and path in _CSP_EXEMPT_PATHS)
+
+        async def send_with_security_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["X-Content-Type-Options"] = "nosniff"
+                headers["X-Frame-Options"] = "DENY"
+                headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+                if apply_csp:
+                    headers["Content-Security-Policy"] = _CONTENT_SECURITY_POLICY
+            await send(message)
+
+        await self.app(scope, receive, send_with_security_headers)
 
 
 def create_app() -> FastAPI:
@@ -184,7 +201,11 @@ def create_app() -> FastAPI:
             db_ok = False
 
         redis_ok = True
-        redis_client = AsyncRedis.from_url(settings_obj.redis_url)
+        redis_client = AsyncRedis.from_url(
+            settings_obj.redis_url,
+            socket_connect_timeout=_REDIS_READY_TIMEOUT_SECONDS,
+            socket_timeout=_REDIS_READY_TIMEOUT_SECONDS,
+        )
         try:
             # redis-py types ping() as ResponseT (Awaitable | raw) — narrow it
             # for the async client.

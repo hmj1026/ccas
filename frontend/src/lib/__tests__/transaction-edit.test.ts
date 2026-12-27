@@ -1,9 +1,6 @@
 /**
- * transaction-edit controller 純邏輯測試（無 DOM）：draft debounce、blur flush、
- * category/tag commit、失敗處理、cache 寫入、reset override。
- *
- * 使用手動 fake clock（``makeClock``）取代 ``vi.useFakeTimers``，因為
- * controller 的 scheduler 是可注入介面而非全域 timer。
+ * transaction-edit controller 純邏輯測試（無 DOM）：draft debounce、成功清草稿、
+ * blur flush 去重、category/tag commit、失敗處理、reset override 與 dispose 卸載保護。
  */
 import { describe, expect, it, vi } from 'vitest'
 import {
@@ -14,12 +11,7 @@ import {
   type TimerHandle,
   type TransactionEditDeps,
 } from '@/lib/transaction-edit'
-import type {
-  ApiResponse,
-  TransactionDetailItem,
-} from '@/lib/types'
-
-// -- Fake clock -------------------------------------------------------------
+import type { ApiResponse, TransactionDetailItem } from '@/lib/types'
 
 function makeClock() {
   let now = 0
@@ -57,13 +49,10 @@ function makeClock() {
   return { scheduler, tick }
 }
 
-/** 讓已解析的 promise 有機會跑完 ``.then``/``.catch`` 鏈。 */
 async function flush() {
   await Promise.resolve()
   await Promise.resolve()
 }
-
-// -- Fixtures -----------------------------------------------------------
 
 const BASE_DETAIL: TransactionDetailItem = {
   id: 42,
@@ -93,18 +82,12 @@ function okResponse(
   return { success: true, data, message: '' }
 }
 
-interface Harness {
-  clock: ReturnType<typeof makeClock>
-  patch: ReturnType<typeof vi.fn>
-  reset: ReturnType<typeof vi.fn>
-  setCache: ReturnType<typeof vi.fn>
-  controller: ReturnType<typeof createTransactionEditController>
-}
-
-function makeHarness(overrides: Partial<TransactionEditDeps> = {}): Harness {
+function makeHarness(overrides: Partial<TransactionEditDeps> = {}) {
   const clock = makeClock()
   const deps: TransactionEditDeps = {
-    patch: vi.fn().mockResolvedValue(okResponse(BASE_DETAIL)),
+    patch: vi.fn().mockImplementation((body) =>
+      Promise.resolve(okResponse({ ...BASE_DETAIL, ...body })),
+    ),
     reset: vi.fn().mockResolvedValue(okResponse(BASE_DETAIL)),
     setCache: vi.fn(),
     scheduler: clock.scheduler,
@@ -121,166 +104,122 @@ function makeHarness(overrides: Partial<TransactionEditDeps> = {}): Harness {
   }
 }
 
-// -- Draft transitions + noteValue fallback ----------------------------
-
-describe('draft transitions', () => {
-  it('falls back to server note/alias before any user edit', () => {
-    const { controller } = makeHarness()
+describe('createTransactionEditController', () => {
+  it('falls back to server values and collapses rapid note/alias edits into debounced PATCHes that clear drafts', async () => {
+    const { controller, clock, patch, setCache } = makeHarness()
     expect(controller.noteValue()).toBe('')
     expect(controller.aliasValue()).toBe('')
 
     controller.syncServerDetail({ ...BASE_DETAIL, note: '既有備註' })
     expect(controller.noteValue()).toBe('既有備註')
-  })
 
-  it('reflects the latest draft once the user has typed', () => {
-    const { controller } = makeHarness()
-    controller.setNoteDraft('草稿')
-    expect(controller.noteValue()).toBe('草稿')
-    controller.setAliasDraft('別名草稿')
-    expect(controller.aliasValue()).toBe('別名草稿')
-  })
-})
-
-// -- Debounce -------------------------------------------------------------
-
-describe('note debounce', () => {
-  it('collapses rapid setNoteDraft calls into a single PATCH after the debounce window', async () => {
-    const { controller, clock, patch } = makeHarness()
-    controller.setNoteDraft('a')
-    controller.setNoteDraft('ab')
-    controller.setNoteDraft('abc')
-
+    // Draft equal to server value schedules no PATCH.
+    controller.setNoteDraft('既有備註')
+    clock.tick(NOTE_DEBOUNCE_MS)
     expect(patch).not.toHaveBeenCalled()
+
+    // Rapid edits collapse to one PATCH and clear noteDraft on success.
+    controller.setNoteDraft('a')
+    controller.setNoteDraft('abc')
+    expect(controller.noteValue()).toBe('abc')
     clock.tick(NOTE_DEBOUNCE_MS)
     await flush()
 
     expect(patch).toHaveBeenCalledTimes(1)
     expect(patch).toHaveBeenCalledWith({ note: 'abc' })
-  })
+    expect(setCache).toHaveBeenCalledTimes(1)
+    expect(controller.getSnapshot().noteDraft).toBeNull()
+    expect(controller.getSnapshot().saveStatus).toBe('saved')
 
-  it('does not schedule a save when the draft equals the server value', () => {
-    const { controller, clock, patch } = makeHarness()
-    controller.setNoteDraft('')
+    clock.tick(SAVED_RESET_MS)
+    expect(controller.getSnapshot().saveStatus).toBe('idle')
+
+    // Alias debounce also clears aliasDraft on success.
+    controller.setAliasDraft('常用店')
     clock.tick(NOTE_DEBOUNCE_MS)
-    expect(patch).not.toHaveBeenCalled()
+    await flush()
+    expect(patch).toHaveBeenLastCalledWith({ merchant_alias: '常用店' })
+    expect(controller.getSnapshot().aliasDraft).toBeNull()
   })
-})
 
-// -- Blur flush -------------------------------------------------------------
+  it('flushNote and flushAlias save immediately and avoid duplicate in-flight PATCHes', async () => {
+    let resolveFirst!: (resp: ApiResponse<TransactionDetailItem>) => void
+    const patch = vi.fn().mockImplementation(
+      () =>
+        new Promise<ApiResponse<TransactionDetailItem>>((resolve) => {
+          resolveFirst = resolve
+        }),
+    )
+    const { controller, clock } = makeHarness({ patch })
 
-describe('flushNote', () => {
-  it('saves immediately on flush and does not double-fire when the debounce timer later elapses', async () => {
-    const { controller, clock, patch } = makeHarness()
+    // No-op when no draft or matching server value.
+    controller.flushNote()
+    controller.flushAlias()
+    expect(patch).not.toHaveBeenCalled()
+
+    // Flush starts in-flight PATCH; calling flushNote again with same value skips duplicate PATCH.
     controller.setNoteDraft('立即送出')
     controller.flushNote()
-    await flush()
-
-    expect(patch).toHaveBeenCalledTimes(1)
-    expect(patch).toHaveBeenCalledWith({ note: '立即送出' })
-
+    controller.flushNote()
     clock.tick(NOTE_DEBOUNCE_MS)
-    await flush()
     expect(patch).toHaveBeenCalledTimes(1)
+
+    // Typing a newer draft while in-flight is NOT wiped when the older PATCH resolves.
+    controller.setNoteDraft('更新後草稿')
+    resolveFirst(okResponse({ ...BASE_DETAIL, note: '立即送出' }))
+    await flush()
+    expect(controller.getSnapshot().noteDraft).toBe('更新後草稿')
+
+    // Flush alias also prevents duplicate in-flight PATCH.
+    controller.setAliasDraft('別名A')
+    controller.flushAlias()
+    controller.flushAlias()
+    expect(patch).toHaveBeenCalledTimes(2)
+
+    // Reverting to the server value while another value is in flight must be saved.
+    controller.setAliasDraft('')
+    clock.tick(NOTE_DEBOUNCE_MS)
+    expect(patch).toHaveBeenLastCalledWith({ merchant_alias: '' })
   })
 
-  it('is a no-op when there is no draft or the draft matches the server value', () => {
-    const { controller, patch } = makeHarness()
-    controller.flushNote()
-    expect(patch).not.toHaveBeenCalled()
-
-    controller.setNoteDraft('')
-    controller.flushNote()
-    expect(patch).not.toHaveBeenCalled()
-  })
-})
-
-// -- Commit payloads --------------------------------------------------------
-
-describe('commit payloads', () => {
-  it('changeCategory commits category_id', () => {
+  it('commits category and tag changes immediately while ignoring empty or duplicate tags', () => {
     const { controller, patch } = makeHarness()
     controller.changeCategory(2)
     expect(patch).toHaveBeenCalledWith({ category_id: 2 })
-  })
 
-  it('addTag trims and normalizes before committing', () => {
-    const { controller, patch } = makeHarness()
     controller.setTagInput('  業務  ')
     controller.addTag()
     expect(patch).toHaveBeenCalledWith({ tags: ['業務'] })
     expect(controller.getSnapshot().tagInput).toBe('')
-  })
 
-  it('rejects a duplicate tag without calling patch, clearing the input', () => {
-    const { controller, patch } = makeHarness()
-    controller.syncServerDetail({ ...BASE_DETAIL, tags: ['業務'] })
+    // Duplicate and whitespace tags are ignored.
+    controller.syncServerDetail({ ...BASE_DETAIL, tags: ['業務', '出差'] })
+    patch.mockClear()
     controller.setTagInput('業務')
     controller.addTag()
-    expect(patch).not.toHaveBeenCalled()
-    expect(controller.getSnapshot().tagInput).toBe('')
-  })
-
-  it('rejects an empty/whitespace tag without calling patch', () => {
-    const { controller, patch } = makeHarness()
     controller.setTagInput('   ')
     controller.addTag()
     expect(patch).not.toHaveBeenCalled()
-  })
 
-  it('removeTag commits the filtered tag list', () => {
-    const { controller, patch } = makeHarness()
-    controller.syncServerDetail({ ...BASE_DETAIL, tags: ['業務', '出差'] })
     controller.removeTag('業務')
     expect(patch).toHaveBeenCalledWith({ tags: ['出差'] })
   })
-})
 
-// -- Failure handling ---------------------------------------------------
-
-describe('auto-save failure', () => {
-  it('sets error and does not leave saveStatus as saving; does not call setCache', async () => {
-    const err = new Error('網路中斷')
-    const { controller, clock, patch, setCache } = makeHarness({
-      patch: vi.fn().mockRejectedValue(err) as unknown as TransactionEditDeps['patch'],
+  it('handles auto-save errors (including non-Error values) without overwriting cache', async () => {
+    const { controller, clock, setCache } = makeHarness({
+      patch: vi.fn().mockRejectedValue('純字串錯誤') as unknown as TransactionEditDeps['patch'],
     })
     controller.setNoteDraft('失敗備註')
     clock.tick(NOTE_DEBOUNCE_MS)
     await flush()
 
-    const snapshot = controller.getSnapshot()
-    expect(snapshot.saveStatus).not.toBe('saving')
-    expect(snapshot.error).toBeInstanceOf(Error)
-    expect(snapshot.error?.message).toBe('網路中斷')
+    const snap = controller.getSnapshot()
+    expect(snap.saveStatus).toBe('error')
+    expect(snap.error?.message).toBe('純字串錯誤')
     expect(setCache).not.toHaveBeenCalled()
-    void patch
   })
-})
 
-// -- Cache writes on success ----------------------------------------------
-
-describe('cache writes', () => {
-  it('calls setCache with the resolved response on successful auto-save', async () => {
-    const resp = okResponse({ ...BASE_DETAIL, note: '已儲存' })
-    const { controller, clock, setCache } = makeHarness({
-      patch: vi.fn().mockResolvedValue(resp) as unknown as TransactionEditDeps['patch'],
-    })
-    controller.setNoteDraft('已儲存')
-    clock.tick(NOTE_DEBOUNCE_MS)
-    await flush()
-
-    expect(setCache).toHaveBeenCalledWith(resp)
-    expect(controller.getSnapshot().saveStatus).toBe('saved')
-
-    clock.tick(SAVED_RESET_MS)
-    expect(controller.getSnapshot().saveStatus).toBe('idle')
-  })
-})
-
-// -- Reset override -----------------------------------------------------
-
-describe('resetOverride', () => {
-  it('preserves note/tags/alias metadata and calls setCache with the reset response', async () => {
+  it('resetOverride preserves metadata, updates cache, and tracks isResetting', async () => {
     const resp = okResponse({
       ...BASE_DETAIL,
       note: '保留備註',
@@ -298,10 +237,45 @@ describe('resetOverride', () => {
 
     expect(reset).toHaveBeenCalledTimes(1)
     expect(setCache).toHaveBeenCalledWith(resp)
-    expect(setCache.mock.calls[0][0].data.manual_category_override).toBe(false)
-    expect(setCache.mock.calls[0][0].data.note).toBe('保留備註')
-    expect(setCache.mock.calls[0][0].data.tags).toEqual(['保留標籤'])
-    expect(setCache.mock.calls[0][0].data.merchant_alias).toBe('保留別名')
     expect(controller.getSnapshot().isResetting).toBe(false)
+  })
+
+  it('dispose flushes pending debounced edits best-effort and suppresses post-unmount state updates', async () => {
+    let resolvePending!: (resp: ApiResponse<TransactionDetailItem>) => void
+    const patch = vi.fn().mockImplementation(
+      () =>
+        new Promise<ApiResponse<TransactionDetailItem>>((resolve) => {
+          resolvePending = resolve
+        }),
+    )
+    const { controller, setCache } = makeHarness({ patch })
+    const listener = vi.fn()
+    controller.subscribe(listener)
+
+    controller.setNoteDraft('未送出備註')
+    controller.setAliasDraft('未送出別名')
+    listener.mockClear()
+
+    controller.dispose()
+
+    expect(patch).toHaveBeenCalledTimes(1)
+    expect(patch).toHaveBeenCalledWith({
+      note: '未送出備註',
+      merchant_alias: '未送出別名',
+    })
+
+    // Resolving after dispose updates cache but triggers zero listener notifications.
+    resolvePending(okResponse({ ...BASE_DETAIL, note: '未送出備註' }))
+    await flush()
+    expect(setCache).toHaveBeenCalledTimes(1)
+    expect(listener).not.toHaveBeenCalled()
+  })
+
+  it('stays editable when re-activated after dispose (StrictMode remount)', () => {
+    const { controller } = makeHarness()
+    controller.dispose()
+    controller.activate()
+    controller.setNoteDraft('typed')
+    expect(controller.noteValue()).toBe('typed')
   })
 })

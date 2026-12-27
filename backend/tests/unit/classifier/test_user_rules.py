@@ -149,6 +149,39 @@ class TestUserRule:
         with pytest.raises(AttributeError):
             rule.pattern = "other"  # type: ignore[misc]
 
+    async def test_match_uses_pre_normalized_patterns(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        matcher = UserRuleMatcher(
+            [
+                UserRule(
+                    id=1,
+                    pattern="  EXACT  SHOP ",
+                    pattern_type=PatternType.EXACT,
+                    category_name="購物",
+                    priority=10,
+                ),
+                UserRule(
+                    id=2,
+                    pattern="  Star  Bucks ",
+                    pattern_type=PatternType.KEYWORD,
+                    category_name="餐飲",
+                    priority=5,
+                ),
+            ]
+        )
+        calls = 0
+        orig = user_rules.normalize
+
+        def _counting_normalize(text: str) -> str:
+            nonlocal calls
+            calls += 1
+            return orig(text)
+
+        monkeypatch.setattr(user_rules, "normalize", _counting_normalize)
+        assert await matcher.match("STAR BUCKS COFFEE") == "餐飲"
+        assert calls == 1
+
 
 def _make_rule(
     *,

@@ -316,3 +316,53 @@ async def test_verify_status_uses_verifier_and_reflects_sidecar(
     assert verified.last_auth_error == "invalid_grant"
     assert verified.last_auth_error_at is not None
     assert read_gmail_auth_error(token_path)[0] == "invalid_grant"
+
+
+async def test_authorize_prunes_expired_states_and_keeps_fresh(
+    service, db_session
+) -> None:
+    service.prepare_upload(json.dumps(_valid_credentials_payload()).encode())
+    now = datetime.now(UTC)
+    db_session.add_all(
+        [
+            GmailOAuthState(
+                state="expired-state",
+                code_verifier="v-old",
+                created_at=now - timedelta(hours=1),
+            ),
+            GmailOAuthState(
+                state="fresh-state",
+                code_verifier="v-new",
+                created_at=now - timedelta(minutes=1),
+            ),
+        ]
+    )
+    await db_session.commit()
+
+    result = await service.authorize(db_session)
+    assert isinstance(result, AuthorizeResult)
+    assert await db_session.get(GmailOAuthState, "expired-state") is None
+    assert await db_session.get(GmailOAuthState, "fresh-state") is not None
+    assert await db_session.get(GmailOAuthState, result.state) is not None
+
+
+async def test_callback_handles_missing_or_wrong_key_credentials(
+    service, db_session, authorization, tmp_path
+) -> None:
+    # Missing credentials file returns EXCHANGE_FAILED without crashing.
+    (tmp_path / "credentials.json").unlink()
+    outcome = await service.handle_callback(
+        db_session, "code", authorization.state, None
+    )
+    assert outcome.kind is CallbackKind.EXCHANGE_FAILED
+
+    # Master-key mismatch on credentials.json also returns EXCHANGE_FAILED.
+    service.prepare_upload(json.dumps(_valid_credentials_payload()).encode())
+    second = await service.authorize(db_session)
+    assert isinstance(second, AuthorizeResult)
+    other_manager = MasterKeyManager(tmp_path / "other.key")
+    (tmp_path / "credentials.json").write_text(
+        other_manager.encrypt(json.dumps(_valid_credentials_payload()))
+    )
+    outcome2 = await service.handle_callback(db_session, "code", second.state, None)
+    assert outcome2.kind is CallbackKind.EXCHANGE_FAILED

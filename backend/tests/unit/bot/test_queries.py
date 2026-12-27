@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncGenerator
 from datetime import date, timedelta
+from decimal import Decimal
 
 import pytest
 from sqlalchemy.ext.asyncio import (
@@ -15,6 +16,7 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
+from sqlalchemy.orm import attributes
 
 from ccas.bot.queries import (
     fetch_bill_by_id,
@@ -23,7 +25,13 @@ from ccas.bot.queries import (
     fetch_upcoming_bills,
 )
 from ccas.constants import DEFAULT_CATEGORY
-from ccas.storage.models import BankConfig, Base, Bill, Transaction
+from ccas.storage.models import (
+    BankConfig,
+    Base,
+    Bill,
+    BillForeignBalance,
+    Transaction,
+)
 from ccas.storage.queries import fetch_bank_names
 
 
@@ -98,9 +106,19 @@ class TestFetchBillsByMonth:
 
         assert [b.bank_code for b in bills] == ["CTBC", "ESUN"]
 
-    async def test_eager_loads_transactions(self, session: AsyncSession) -> None:
+    async def test_eager_loads_foreign_balances_without_transactions(
+        self, session: AsyncSession
+    ) -> None:
         bill = await _add_bill(
             session, bank_code="CTBC", billing_month="2026-06", due_date=date.today()
+        )
+        session.add(
+            BillForeignBalance(
+                bill_id=bill.id,
+                currency="JPY",
+                total_amount=Decimal("6000.00"),
+                min_payment=Decimal("600.00"),
+            )
         )
         await _add_transaction(session, bill_id=bill.id, amount=500, category="餐飲")
         await session.commit()
@@ -108,9 +126,10 @@ class TestFetchBillsByMonth:
 
         bills = await fetch_bills_by_month(session, "2026-06")
 
-        # selectinload 已預載，存取 .transactions 不會觸發 lazy IO error
         assert len(bills) == 1
-        assert len(bills[0].transactions) == 1
+        assert len(bills[0].foreign_balances) == 1
+        assert bills[0].foreign_balances[0].currency == "JPY"
+        assert "transactions" in attributes.instance_state(bills[0]).unloaded
 
     async def test_unpaid_filter_excludes_paid(self, session: AsyncSession) -> None:
         await _add_bill(

@@ -46,7 +46,7 @@ import {
 import { useFilterParams } from '@/lib/use-filter-params'
 
 const TREND_MONTHS_OPTIONS = [6, 12, 24] as const
-const FILTER_SHOW = ['year', 'month', 'bank'] as const
+const FILTER_SHOW = ['year', 'month'] as const
 
 function CategoryListWithCompare({
   data,
@@ -91,7 +91,6 @@ function InsightsPage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const year = searchParams.get('year') ?? ''
   const month = searchParams.get('month') ?? ''
-  const bankCode = searchParams.get('bank_code') ?? ''
   const trendMonths = Number(searchParams.get('trend_months') ?? '12')
   const yearMetric = (searchParams.get('year_metric') ?? 'total') as YearMetric
   const merchantPeriod = (searchParams.get('merchant_period') ??
@@ -104,12 +103,12 @@ function InsightsPage() {
     () => ({
       year,
       month,
-      bank: bankCode,
+      bank: '',
       status: '',
       category: '',
       q: '',
     }),
-    [year, month, bankCode],
+    [year, month],
   )
 
   const handleFilterChange = useFilterParams()

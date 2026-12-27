@@ -29,7 +29,7 @@ import asyncio
 import logging
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -125,6 +125,15 @@ class UserRule:
     category_name: str
     priority: int
     compiled_pattern: re.Pattern[str] | None = None
+    normalized_pattern: str = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        norm = (
+            normalize(self.pattern)
+            if self.pattern_type in (PatternType.KEYWORD, PatternType.EXACT)
+            else ""
+        )
+        object.__setattr__(self, "normalized_pattern", norm)
 
 
 class UserRuleMatcher:
@@ -201,9 +210,9 @@ class UserRuleMatcher:
 
     def _matches(self, rule: UserRule, normalized_merchant: str) -> bool:
         if rule.pattern_type == PatternType.KEYWORD:
-            return normalize(rule.pattern) in normalized_merchant
+            return rule.normalized_pattern in normalized_merchant
         if rule.pattern_type == PatternType.EXACT:
-            return normalize(rule.pattern) == normalized_merchant
+            return rule.normalized_pattern == normalized_merchant
         if rule.pattern_type == PatternType.REGEX:
             return self._regex_match(rule, normalized_merchant)
         return False

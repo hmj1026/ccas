@@ -23,28 +23,34 @@ from ccas.storage.models import Transaction
 
 logger = logging.getLogger(__name__)
 
+# Stay well below SQLite's conservative 999 SQLITE_MAX_VARIABLE_NUMBER bound.
+_UPDATE_CHUNK_SIZE = 500
+
 
 async def _flush_category_updates(
     session: AsyncSession,
     pending: dict[str, list[Transaction]],
 ) -> None:
-    """Apply accumulated category assignments as one UPDATE per category.
+    """Apply accumulated category assignments as chunked UPDATEs per category.
 
-    Batching turns N per-row UPDATEs into K statements (K = distinct
-    categories). ``synchronize_session=False`` skips identity-map
-    synchronization, so the loaded instances are patched manually via
-    ``set_committed_value`` — it updates the loaded value without marking
-    the instance dirty (no per-row UPDATE re-emitted at flush) — keeping
-    same-session reads of ``txn.category`` consistent with the DB.
+    Batching turns N per-row UPDATEs into ceil(N / _UPDATE_CHUNK_SIZE)
+    statements per distinct category while staying under SQLite's bind-parameter
+    limit. ``synchronize_session=False`` skips identity-map synchronization, so
+    the loaded instances are patched manually via ``set_committed_value`` — it
+    updates the loaded value without marking the instance dirty (no per-row
+    UPDATE re-emitted at flush) — keeping same-session reads of ``txn.category``
+    consistent with the DB.
     """
     for category, txns in pending.items():
-        stmt = (
-            update(Transaction)
-            .where(Transaction.id.in_([txn.id for txn in txns]))
-            .values(category=category)
-            .execution_options(synchronize_session=False)
-        )
-        await session.execute(stmt)
+        for start in range(0, len(txns), _UPDATE_CHUNK_SIZE):
+            chunk = txns[start : start + _UPDATE_CHUNK_SIZE]
+            stmt = (
+                update(Transaction)
+                .where(Transaction.id.in_([txn.id for txn in chunk]))
+                .values(category=category)
+                .execution_options(synchronize_session=False)
+            )
+            await session.execute(stmt)
         for txn in txns:
             set_committed_value(txn, "category", category)
 

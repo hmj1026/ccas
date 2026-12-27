@@ -4,13 +4,27 @@
 提供 RuleSet 作為分類引擎查詢的唯一來源。
 """
 
+import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.storage.models import Category
+
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+def normalize(text: str) -> str:
+    """正規化商家名稱或關鍵字。
+
+    處理：
+    1. 去除前後空白
+    2. 壓縮連續空白為單一空格
+    3. 轉為 ASCII 小寫（case-insensitive 比對）
+    """
+    return _WHITESPACE_RE.sub(" ", text.strip()).lower()
 
 
 @dataclass(frozen=True)
@@ -19,13 +33,18 @@ class ClassificationRule:
 
     Attributes:
         rule_id: categories 表的主鍵。
-        keyword: 比對用關鍵字（原始值，尚未正規化）。
+        keyword: 比對用關鍵字（原始值）。
         category: 對應的分類名稱。
+        normalized_keyword: 建構時預先正規化的關鍵字（避免每次比對重跑 regex）。
     """
 
     rule_id: int
     keyword: str
     category: str
+    normalized_keyword: str = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "normalized_keyword", normalize(self.keyword))
 
 
 @dataclass(frozen=True)

@@ -279,10 +279,12 @@ async def run_ingestion_job(
     settings = get_settings()
     summary = IngestionSummary()
 
-    credentials = load_credentials(
-        settings.gmail_credentials_path, settings.gmail_token_path
+    credentials = await asyncio.to_thread(
+        load_credentials,
+        settings.gmail_credentials_path,
+        settings.gmail_token_path,
     )
-    service = build_gmail_service(credentials)
+    service = await asyncio.to_thread(build_gmail_service, credentials)
 
     active_banks = await _fetch_active_banks(session, options)
     if not active_banks:

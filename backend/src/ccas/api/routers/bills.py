@@ -26,6 +26,7 @@ from ccas.services.bills import list_bills as service_list_bills
 from ccas.services.schemas import AgentBill
 from ccas.storage.database import get_db_session
 from ccas.storage.models import Bill, Transaction
+from ccas.storage.paths import resolve_staged_path
 from ccas.storage.queries import fetch_bank_names
 from ccas.storage.secrets import MasterKeyMismatchError
 from ccas.storage.statement_pdfs import InvalidStatementPdfError, read_statement_pdf
@@ -58,29 +59,21 @@ def _bill_read_to_bill_item(bill: BillRead) -> BillItem:
 
 
 def _resolve_bill_pdf_path(file_path: str, allowed_root: str) -> Path:
-    """解析並驗證帳單 PDF 路徑是否仍位於允許根目錄下。
+    """解析並驗證帳單 PDF 路徑是否仍位於允許根目錄下（共用 ``resolve_staged_path``）。
 
     若儲存路徑來自不同執行環境（例如本機匯入後改跑 Docker），
-    嘗試取末尾 bank_code/filename 兩段重新接到目前 staging_dir 下。
+    由 ``resolve_staged_path`` 依 ``bank_code/filename`` 白名單驗證並重新接到
+    目前 ``staging_dir`` 下。
     """
-    root_path = Path(allowed_root).resolve()
-    pdf_path = Path(file_path).resolve()
-
+    raw = Path(file_path)
+    # Normalize symlinked absolute prefixes (e.g. /var -> /private/var on macOS)
+    # while leaving relative paths untouched so resolve_staged_path resolves them
+    # strictly against allowed_root rather than CWD.
+    candidate = str(raw.resolve()) if raw.is_absolute() else file_path
     try:
-        pdf_path.relative_to(root_path)
-    except ValueError:
-        # Path was stored in a different environment
-        # (e.g., local absolute path in Docker).
-        # Rebase using the last two path components: {bank_code}/{filename}.
-        parts = pdf_path.parts
-        if len(parts) >= 2:
-            pdf_path = (root_path / parts[-2] / parts[-1]).resolve()
-        try:
-            pdf_path.relative_to(root_path)
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=403, detail="PDF 路徑不在允許範圍內"
-            ) from exc
+        pdf_path = resolve_staged_path(allowed_root, candidate)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail="PDF 路徑不在允許範圍內") from exc
 
     if not pdf_path.is_file():
         raise HTTPException(status_code=404, detail="PDF 檔案不存在")
@@ -154,7 +147,6 @@ async def update_bill(
         )
     bill.is_paid = body.is_paid
     await session.commit()
-    bill = await _get_bill_or_404(session, bill_id)
 
     native_bill = BillRead.from_bill(
         bill,

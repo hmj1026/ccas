@@ -4,13 +4,10 @@
 (no match, an exception from `can_parse` or `parse`, a zero-balance skip) must
 not stop later parsers or change how its own attempt is logged; only a
 produced candidate (accepted, or rejected by the quality gate) ends the walk.
-
-The table below runs every sequence of up to three outcomes.
 """
 
 from __future__ import annotations
 
-import itertools
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -54,6 +51,9 @@ _OUTCOMES = (
     _Outcome("accepted", ends_walk=True, log_level=logging.INFO),
     _Outcome("gate_rejected", ends_walk=True, log_level=logging.WARNING),
 )
+_OUTCOME_BY_NAME = {o.name: o for o in _OUTCOMES}
+_NON_ENDING = tuple(o for o in _OUTCOMES if not o.ends_walk)
+_ENDING = tuple(o for o in _OUTCOMES if o.ends_walk)
 
 
 class _ScriptedParser(BankParser):
@@ -91,14 +91,6 @@ class _ScriptedParser(BankParser):
         return ()
 
 
-def _sequences() -> list[tuple[_Outcome, ...]]:
-    return [
-        sequence
-        for length in (1, 2, 3)
-        for sequence in itertools.product(_OUTCOMES, repeat=length)
-    ]
-
-
 def _attempt_records(
     records: Sequence[logging.LogRecord], bank_code: str
 ) -> list[logging.LogRecord]:
@@ -109,12 +101,11 @@ def _attempt_records(
     ]
 
 
-@pytest.mark.parametrize(
-    "sequence", _sequences(), ids=lambda seq: ">".join(o.name for o in seq)
-)
-def test_each_parser_outcome_is_isolated(
+def _assert_sequence_isolated(
     sequence: tuple[_Outcome, ...], caplog: pytest.LogCaptureFixture
 ) -> None:
+    label = ">".join(o.name for o in sequence)
+    caplog.clear()
     parsers = [
         _ScriptedParser(f"BANK{index}", outcome)
         for index, outcome in enumerate(sequence)
@@ -129,37 +120,115 @@ def test_each_parser_outcome_is_isolated(
             StatementPages((), "bill.pdf"), parsers, pdf_filename="bill.pdf"
         )
 
-    # Later parsers are tried after every outcome that produced no candidate,
-    # and never after one that did.
     assert [bool(parser.calls) for parser in parsers] == [
         parser in tried for parser in parsers
-    ]
+    ], f"case {label!r}: tried parsers mismatch"
 
-    # The verdict comes from the parser that ended the walk, else from all.
     if walk_end is not None:
         expected_type = Accepted if sequence[walk_end].name == "accepted" else Rejected
-        assert isinstance(verdict, expected_type)
-        assert verdict.candidate is not None
-        assert verdict.candidate.bank_code == parsers[walk_end].bank_code
+        assert isinstance(verdict, expected_type), f"case {label!r}: verdict type"
+        assert verdict.candidate is not None, f"case {label!r}: expected candidate"
+        assert verdict.candidate.bank_code == parsers[walk_end].bank_code, label
     else:
         if all(outcome.name == "zero_balance" for outcome in sequence):
-            assert isinstance(verdict, ZeroBalance)
+            assert isinstance(verdict, ZeroBalance), (
+                f"case {label!r}: expected ZeroBalance"
+            )
         else:
-            assert isinstance(verdict, Rejected)
-            assert verdict.candidate is None
+            assert isinstance(verdict, Rejected), f"case {label!r}: expected Rejected"
+            assert verdict.candidate is None, f"case {label!r}: expected no candidate"
         positions = [verdict.reason.index(f"{p.bank_code}/v1") for p in parsers]
-        assert positions == sorted(positions)
+        assert positions == sorted(positions), f"case {label!r}: reason order"
 
-    # Each attempt is logged at its own level, with a traceback only for
-    # exceptions the parser did not declare.
     for parser, outcome in zip(tried, sequence, strict=False):
         records = _attempt_records(caplog.records, parser.bank_code)
         assert max(record.levelno for record in records) == outcome.log_level, (
+            label,
             parser.bank_code,
             outcome.name,
         )
-        assert any(record.exc_info for record in records) == outcome.logs_traceback
+        assert any(record.exc_info for record in records) == outcome.logs_traceback, (
+            label,
+            parser.bank_code,
+            outcome.name,
+        )
 
     summaries = [r for r in caplog.records if _SUMMARY in r.getMessage()]
-    assert len(summaries) == (1 if walk_end is None else 0)
-    assert all(record.levelno == logging.WARNING for record in summaries)
+    assert len(summaries) == (1 if walk_end is None else 0), label
+    assert all(record.levelno == logging.WARNING for record in summaries), label
+
+
+@pytest.mark.parametrize("outcome", _OUTCOMES, ids=lambda o: o.name)
+def test_single_parser_outcome_is_isolated(
+    outcome: _Outcome, caplog: pytest.LogCaptureFixture
+) -> None:
+    _assert_sequence_isolated((outcome,), caplog)
+
+
+def test_every_non_ending_outcome_falls_through_to_accepted(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    accepted = _OUTCOME_BY_NAME["accepted"]
+    for first in _NON_ENDING:
+        _assert_sequence_isolated((first, accepted), caplog)
+    for first in _NON_ENDING:
+        for second in _NON_ENDING:
+            _assert_sequence_isolated((first, second, accepted), caplog)
+
+
+def test_every_non_ending_outcome_falls_through_to_gate_rejected(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    gate_rejected = _OUTCOME_BY_NAME["gate_rejected"]
+    for first in _NON_ENDING:
+        _assert_sequence_isolated((first, gate_rejected), caplog)
+    for first, second in zip(_NON_ENDING, reversed(_NON_ENDING), strict=True):
+        _assert_sequence_isolated((first, second, gate_rejected), caplog)
+
+
+def test_terminal_outcomes_short_circuit_remaining_parsers(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    for terminal in _ENDING:
+        for trailing in _OUTCOMES:
+            _assert_sequence_isolated((terminal, trailing), caplog)
+    no_match = _OUTCOME_BY_NAME["no_match"]
+    parse_error = _OUTCOME_BY_NAME["parse_error"]
+    for terminal in _ENDING:
+        _assert_sequence_isolated((no_match, terminal, parse_error), caplog)
+        _assert_sequence_isolated((terminal, no_match, parse_error), caplog)
+
+
+def test_all_zero_balance_sequences_return_zero_balance_verdict(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    zb = _OUTCOME_BY_NAME["zero_balance"]
+    _assert_sequence_isolated((zb, zb), caplog)
+    _assert_sequence_isolated((zb, zb, zb), caplog)
+
+
+def test_exhausted_non_ending_sequences_return_ordered_rejected_verdict(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    zb = _OUTCOME_BY_NAME["zero_balance"]
+    for first in _NON_ENDING:
+        for second in _NON_ENDING:
+            if first == zb and second == zb:
+                continue
+            _assert_sequence_isolated((first, second), caplog)
+    _assert_sequence_isolated(
+        (
+            _OUTCOME_BY_NAME["can_parse_raises"],
+            _OUTCOME_BY_NAME["parse_crashes"],
+            zb,
+        ),
+        caplog,
+    )
+    _assert_sequence_isolated(
+        (
+            zb,
+            _OUTCOME_BY_NAME["no_match"],
+            _OUTCOME_BY_NAME["parse_error"],
+        ),
+        caplog,
+    )

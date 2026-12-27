@@ -1,71 +1,126 @@
 /**
- * ErrorBoundary 測試（R01）。
+ * ErrorBoundary 測試（R01）：一般例外 fallback、重試、sessionStorage 節流 chunk reload 與 resetKey 重置。
  */
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { useState } from 'react'
-import { describe, expect, it, vi } from 'vitest'
-import { ErrorBoundary } from '@/components/shared/error-boundary'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  CHUNK_RELOAD_STORAGE_KEY,
+  ErrorBoundary,
+} from '@/components/shared/error-boundary'
 
-function Boom(): never {
-  throw new Error('render 爆炸')
+function Boom({ message = 'render 爆炸' }: { readonly message?: string }): never {
+  throw new Error(message)
 }
 
-describe('ErrorBoundary', () => {
-  it('子樹 render 例外時顯示 fallback 而非白屏', () => {
-    // 抑制 React 對 boundary 攔截錯誤的 console.error 噪音
-    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
-    render(
-      <ErrorBoundary>
-        <Boom />
-      </ErrorBoundary>,
-    )
-    expect(screen.getByRole('alert')).toBeInTheDocument()
-    expect(screen.getByText('頁面發生錯誤')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '重試' })).toBeInTheDocument()
-    spy.mockRestore()
-  })
+let consoleSpy: ReturnType<typeof vi.spyOn>
 
-  it('正常子樹不顯示 fallback', () => {
-    render(
-      <ErrorBoundary>
+beforeEach(() => {
+  window.sessionStorage.clear()
+  consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+})
+
+afterEach(() => {
+  consoleSpy.mockRestore()
+  vi.restoreAllMocks()
+})
+
+describe('ErrorBoundary', () => {
+  it('renders children normally, shows fallback on error, and resets on retry or resetKey change', async () => {
+    const user = userEvent.setup()
+    const { rerender } = render(
+      <ErrorBoundary resetKey="/overview">
         <p>正常內容</p>
       </ErrorBoundary>,
     )
     expect(screen.getByText('正常內容')).toBeInTheDocument()
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-  })
 
-  it('按重試後子樹恢復正常時清除錯誤畫面', async () => {
-    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
-    const user = userEvent.setup()
-
-    function Flaky() {
-      const [ok, setOk] = useState(false)
-      if (!ok) {
-        // 第一次 render 拋錯，按鈕點擊後重置 boundary + 修好 child
-        return (
-          <>
-            <button type="button" onClick={() => setOk(true)}>
-              修好
-            </button>
-            <Boom />
-          </>
-        )
-      }
-      return <p>已恢復</p>
-    }
-
-    // 用一個外層 key 控制：重試重置 boundary 狀態
-    render(
-      <ErrorBoundary>
-        <Flaky />
+    // Throw on /overview -> fallback renders.
+    rerender(
+      <ErrorBoundary resetKey="/overview">
+        <Boom />
       </ErrorBoundary>,
     )
     expect(screen.getByRole('alert')).toBeInTheDocument()
+    expect(screen.getByText('頁面發生錯誤')).toBeInTheDocument()
+
+    // Clicking 重試 clears error (child still throws -> alert remains without crashing).
     await user.click(screen.getByRole('button', { name: '重試' }))
-    // 重試會清 error，但 Flaky 仍以 ok=false 重新掛載 → 仍是 alert（驗證 retry 不會崩潰）
     expect(screen.getByRole('alert')).toBeInTheDocument()
-    spy.mockRestore()
+
+    // Navigating to a new pathname (resetKey change) clears error and mounts new children.
+    rerender(
+      <ErrorBoundary resetKey="/bills">
+        <p>帳單頁內容</p>
+      </ErrorBoundary>,
+    )
+    expect(screen.getByText('帳單頁內容')).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('throttles automatic reload for chunk errors to at most once per 60s via sessionStorage', () => {
+    const reloadMock = vi.fn()
+    const originalLocation = window.location
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { ...originalLocation, reload: reloadMock },
+    })
+
+    try {
+      // First chunk error triggers reload and records timestamp.
+      const { unmount } = render(
+        <ErrorBoundary>
+          <Boom message="Failed to fetch dynamically imported module /assets/x.js" />
+        </ErrorBoundary>,
+      )
+      expect(reloadMock).toHaveBeenCalledTimes(1)
+      expect(window.sessionStorage.getItem(CHUNK_RELOAD_STORAGE_KEY)).toBeTruthy()
+      unmount()
+
+      // Second chunk error within cooldown does NOT reload again and shows fallback.
+      render(
+        <ErrorBoundary>
+          <Boom message="Loading chunk 42 failed" />
+        </ErrorBoundary>,
+      )
+      expect(reloadMock).toHaveBeenCalledTimes(1)
+      expect(screen.getByRole('alert')).toBeInTheDocument()
+    } finally {
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: originalLocation,
+      })
+    }
+  })
+
+  it('falls back to error UI without reloading when sessionStorage throws', () => {
+    const reloadMock = vi.fn()
+    const originalLocation = window.location
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { ...originalLocation, reload: reloadMock },
+    })
+    const getItemSpy = vi
+      .spyOn(Storage.prototype, 'getItem')
+      .mockImplementation(() => {
+        throw new Error('storage blocked')
+      })
+
+    try {
+      render(
+        <ErrorBoundary>
+          <Boom message="Importing a module script failed" />
+        </ErrorBoundary>,
+      )
+      expect(reloadMock).not.toHaveBeenCalled()
+      expect(screen.getByRole('alert')).toBeInTheDocument()
+    } finally {
+      getItemSpy.mockRestore()
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: originalLocation,
+      })
+    }
   })
 })

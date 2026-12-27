@@ -150,6 +150,6 @@ test.describe('Operations center', () => {
 
     // 2) 點開該列詳情 → 錯誤訊息呈現給使用者
     await failedRow.getByRole('button').first().click()
-    await expect(page.getByText('解析失敗：PDF 密碼錯誤')).toBeVisible()
+    await expect(page.getByRole('dialog').getByText('解析失敗：PDF 密碼錯誤')).toBeVisible()
   })
 })

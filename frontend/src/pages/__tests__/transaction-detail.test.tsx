@@ -1,30 +1,34 @@
 /**
  * Transaction detail 頁測試（bills-management-and-insights §9.8）：
- * 編輯 / debounce / 樂觀更新 / 失敗 revert。
+ * 狀態/錯誤/重試、安全返回導覽、分類/快取失效、note/alias debounce & blur、
+ * 標籤增刪、手動覆寫重置。
  */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import TransactionDetailPage from '../transaction-detail'
+import type { CategoryKeywordItem, TransactionDetailItem } from '@/lib/types'
 
-function renderDetail(initialEntry: string) {
+function renderDetail(initialEntries: readonly string[] = ['/transactions/42']) {
   const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    defaultOptions: {
+      queries: { retry: false, gcTime: 0 },
+      mutations: { retry: false },
+    },
   })
-  return render(
+  const view = render(
     <QueryClientProvider client={queryClient}>
-      <MemoryRouter initialEntries={[initialEntry]}>
+      <MemoryRouter initialEntries={[...initialEntries]}>
         <Routes>
-          <Route
-            path="transactions/:id"
-            element={<TransactionDetailPage />}
-          />
+          <Route path="transactions" element={<p>交易列表頁</p>} />
+          <Route path="transactions/:id" element={<TransactionDetailPage />} />
         </Routes>
       </MemoryRouter>
     </QueryClientProvider>,
   )
+  return { ...view, queryClient }
 }
 
 vi.mock('@/lib/api-client', () => ({
@@ -39,11 +43,11 @@ const mockApiGet = vi.mocked(apiGet)
 const mockApiPatch = vi.mocked(apiPatch)
 const mockApiDelete = vi.mocked(apiDelete)
 
-const BASE_DETAIL = {
+const BASE_DETAIL: TransactionDetailItem = {
   id: 42,
   bill_id: 7,
   trans_date: '2026-03-15',
-  posting_date: null,
+  posting_date: '2026-03-17',
   merchant: 'Starbucks',
   amount: 150,
   currency: 'TWD',
@@ -52,8 +56,8 @@ const BASE_DETAIL = {
   category: '餐飲',
   bank_code: 'CTBC',
   billing_month: '2026-03',
-  installment_current: null as number | null,
-  installment_total: null as number | null,
+  installment_current: null,
+  installment_total: null,
   note: null,
   manual_category_override: false,
   tags: [],
@@ -61,12 +65,12 @@ const BASE_DETAIL = {
   updated_at: '2026-03-16T10:00:00',
 }
 
-const CATEGORIES = [
+const CATEGORIES: CategoryKeywordItem[] = [
   { id: 1, keyword: '星巴克', category: '餐飲' },
   { id: 2, keyword: '購物-key', category: '購物' },
 ]
 
-function setupApi(detailOverrides: Partial<typeof BASE_DETAIL> = {}) {
+function setupApi(detailOverrides: Partial<TransactionDetailItem> = {}) {
   mockApiGet.mockImplementation((path: string) => {
     if (path === '/api/transactions/42') {
       return Promise.resolve({
@@ -82,64 +86,169 @@ function setupApi(detailOverrides: Partial<typeof BASE_DETAIL> = {}) {
   })
   mockApiPatch.mockImplementation((_path: string, body: unknown) => {
     void _path
-    const merged = { ...BASE_DETAIL, ...detailOverrides, ...(body as object) }
-    return Promise.resolve({ success: true, data: merged, message: '' })
-  })
-  mockApiDelete.mockImplementation(() => {
     return Promise.resolve({
       success: true,
-      data: {
-        ...BASE_DETAIL,
-        ...detailOverrides,
-        manual_category_override: false,
-      },
+      data: { ...BASE_DETAIL, ...detailOverrides, ...(body as object) },
       message: '',
     })
+  })
+  mockApiDelete.mockResolvedValue({
+    success: true,
+    data: {
+      ...BASE_DETAIL,
+      ...detailOverrides,
+      manual_category_override: false,
+    },
+    message: '',
   })
 }
 
 beforeEach(() => {
   vi.clearAllMocks()
   setupApi()
+  window.history.replaceState(null, '')
+})
+
+afterEach(() => {
+  vi.useRealTimers()
+  window.history.replaceState(null, '')
 })
 
 describe('TransactionDetailPage', () => {
-  it('renders detail and category select', async () => {
-    renderDetail('/transactions/42')
-    await waitFor(() => {
-      expect(screen.getByText('Starbucks')).toBeInTheDocument()
+  it('handles invalid id, loading, query error retry, and not-found retry states', async () => {
+    const user = userEvent.setup()
+
+    const { unmount: u1 } = renderDetail(['/transactions/abc'])
+    expect(screen.getByText('無效的交易 ID')).toBeInTheDocument()
+    u1()
+
+    mockApiGet.mockReturnValue(new Promise(() => {}))
+    const { unmount: u2 } = renderDetail()
+    expect(screen.getByText('載入中...')).toBeInTheDocument()
+    u2()
+
+    mockApiGet.mockImplementation((path: string) => {
+      if (path === '/api/settings/categories') {
+        return Promise.resolve({ success: true, data: CATEGORIES, message: '' })
+      }
+      return Promise.reject(new Error('讀取失敗'))
     })
-    expect(screen.getByLabelText('分類')).toBeInTheDocument()
-    expect(screen.getByText('自動分類')).toBeInTheDocument()
+    const { unmount: u3 } = renderDetail()
+    expect(await screen.findByText('讀取失敗')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: '重試' }))
+    await waitFor(() => {
+      expect(
+        mockApiGet.mock.calls.filter(([p]) => p === '/api/transactions/42')
+          .length,
+      ).toBeGreaterThanOrEqual(2)
+    })
+    u3()
+
+    mockApiGet.mockImplementation((path: string) => {
+      if (path === '/api/transactions/42') {
+        return Promise.resolve({ success: true, data: null, message: '' })
+      }
+      return Promise.resolve({ success: true, data: CATEGORIES, message: '' })
+    })
+    renderDetail()
+    expect(await screen.findByText('交易不存在')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: '重試' }))
+    await waitFor(() => {
+      expect(
+        mockApiGet.mock.calls.filter(([p]) => p === '/api/transactions/42')
+          .length,
+      ).toBeGreaterThanOrEqual(4)
+    })
   })
 
-  it('changing category triggers PUT with category_id', async () => {
+  it('renders detail metadata (alias, installment, null category) and navigates safely back to /transactions', async () => {
     const user = userEvent.setup()
-    renderDetail('/transactions/42')
-    await waitFor(() => {
-      expect(screen.getByText('Starbucks')).toBeInTheDocument()
+    setupApi({
+      merchant_alias: '常用咖啡',
+      installment_current: 3,
+      installment_total: 12,
+      category: null,
     })
+    renderDetail()
 
-    // 分類 is a SelectField (base-ui): open listbox + click option.
+    expect(await screen.findByText('Starbucks')).toBeInTheDocument()
+    expect(screen.getByText('別名：常用咖啡')).toBeInTheDocument()
+    expect(screen.getByText('分期 3/12')).toBeInTheDocument()
+    expect(screen.getByText('自動分類')).toBeInTheDocument()
+    expect(screen.getByText('未分類')).toBeInTheDocument()
+
+    // Direct entry (no history idx > 0) falls back to /transactions instead of leaving site.
+    await user.click(screen.getByRole('button', { name: '返回' }))
+    expect(await screen.findByText('交易列表頁')).toBeInTheDocument()
+  })
+
+  it('uses browser back when history idx > 0', async () => {
+    const user = userEvent.setup()
+    window.history.replaceState({ idx: 2 }, '')
+    renderDetail(['/transactions', '/transactions/42'])
+
+    expect(await screen.findByText('Starbucks')).toBeInTheDocument()
+    expect(screen.queryByText(/^分期 /)).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: '返回' }))
+    expect(await screen.findByText('交易列表頁')).toBeInTheDocument()
+  })
+
+  it('updates category via PATCH and invalidates related caches without losing detail', async () => {
+    const user = userEvent.setup()
+    const { queryClient } = renderDetail()
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries')
+
+    expect(await screen.findByText('Starbucks')).toBeInTheDocument()
     await user.click(screen.getByLabelText('分類'))
     await user.click(await screen.findByRole('option', { name: '購物' }))
+
     await waitFor(() => {
       expect(mockApiPatch).toHaveBeenCalledWith('/api/transactions/42', {
         category_id: 2,
       })
     })
+    expect(invalidateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ queryKey: ['transactions'] }),
+    )
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ['bill-transactions'],
+    })
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['insights'] })
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['analytics'] })
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['overview'] })
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['budgets'] })
   })
 
-  it('debounces note typing and PUTs once', async () => {
+  it('handles manual override reset success and failure', async () => {
+    setupApi({ manual_category_override: true, category: '購物' })
+    const user = userEvent.setup()
+    renderDetail()
+
+    expect(await screen.findByText('手動覆寫')).toBeInTheDocument()
+    await user.click(screen.getByLabelText('重置覆寫'))
+    await waitFor(() => {
+      expect(mockApiDelete).toHaveBeenCalledWith(
+        '/api/transactions/42/manual-override',
+      )
+    })
+
+    // Failure branch surfaces error alert.
+    setupApi({ manual_category_override: true, category: '購物' })
+    mockApiDelete.mockRejectedValueOnce(new Error('刪除失敗'))
+    const { unmount } = renderDetail()
+    const buttons = await screen.findAllByLabelText('重置覆寫')
+    await user.click(buttons[buttons.length - 1])
+    expect(await screen.findByRole('alert')).toHaveTextContent('刪除失敗')
+    unmount()
+  })
+
+  it('debounces and flushes note and merchant alias, showing saved status reset', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
-    renderDetail('/transactions/42')
-    await waitFor(() => {
-      expect(screen.getByLabelText('備註')).toBeInTheDocument()
-    })
-    const note = screen.getByLabelText('備註')
+    renderDetail()
+
+    const note = await screen.findByLabelText('備註')
     await user.type(note, '公司聚餐')
-    // before debounce window — no PUT yet
     expect(mockApiPatch).not.toHaveBeenCalled()
     vi.advanceTimersByTime(600)
     await waitFor(() => {
@@ -147,81 +256,64 @@ describe('TransactionDetailPage', () => {
         note: '公司聚餐',
       })
     })
-    vi.useRealTimers()
-  })
+    await waitFor(() => expect(screen.getByText(/已儲存/)).toBeInTheDocument())
+    vi.advanceTimersByTime(2100)
+    await waitFor(() =>
+      expect(screen.getByText('自動儲存（500ms）')).toBeInTheDocument(),
+    )
 
-  it('shows manual override badge and reset button when override is active', async () => {
-    setupApi({ manual_category_override: true, category: '購物' })
-    renderDetail('/transactions/42')
-    await waitFor(() => {
-      expect(screen.getByText('手動覆寫')).toBeInTheDocument()
-    })
-    expect(screen.getByLabelText('重置覆寫')).toBeInTheDocument()
-  })
-
-  it('reset button calls DELETE /manual-override', async () => {
-    setupApi({ manual_category_override: true, category: '購物' })
-    const user = userEvent.setup()
-    renderDetail('/transactions/42')
-    await waitFor(() => {
-      expect(screen.getByLabelText('重置覆寫')).toBeInTheDocument()
-    })
-    await user.click(screen.getByLabelText('重置覆寫'))
-    await waitFor(() => {
-      expect(mockApiDelete).toHaveBeenCalledWith(
-        '/api/transactions/42/manual-override',
-      )
-    })
-  })
-
-  it('adds tag and PUTs new tag list', async () => {
-    const user = userEvent.setup()
-    renderDetail('/transactions/42')
-    await waitFor(() => {
-      expect(screen.getByLabelText('新增標籤')).toBeInTheDocument()
-    })
-    await user.type(screen.getByLabelText('新增標籤'), '業務{Enter}')
+    // Blur flushes alias immediately without waiting for debounce.
+    const alias = screen.getByLabelText('商家別名')
+    await user.type(alias, '常用店')
+    await user.tab()
     await waitFor(() => {
       expect(mockApiPatch).toHaveBeenCalledWith('/api/transactions/42', {
-        tags: ['業務'],
+        merchant_alias: '常用店',
       })
     })
   })
 
-  it('shows error and revert link when PUT fails', async () => {
-    mockApiPatch.mockRejectedValueOnce(new Error('boom'))
+  it('manages tags (add, remove, ignore duplicate/empty) and shows refresh action on save error', async () => {
+    setupApi({ tags: ['業務', '出差'] })
     const user = userEvent.setup()
-    renderDetail('/transactions/42')
-    await waitFor(() => {
-      expect(screen.getByLabelText('分類')).toBeInTheDocument()
-    })
-    await user.click(screen.getByLabelText('分類'))
-    await user.click(await screen.findByRole('option', { name: '購物' }))
-    await waitFor(() => {
-      expect(screen.getByText(/儲存失敗/)).toBeInTheDocument()
-    })
-    expect(screen.getByText('重新整理')).toBeInTheDocument()
-  })
+    renderDetail()
 
-  it('rejects invalid id', () => {
-    renderDetail('/transactions/abc')
-    expect(screen.getByText('無效的交易 ID')).toBeInTheDocument()
-  })
+    expect(await screen.findByLabelText('移除標籤 業務')).toBeInTheDocument()
 
-  it('shows installment info when present', async () => {
-    setupApi({ installment_current: 3, installment_total: 12 })
-    renderDetail('/transactions/42')
-    await waitFor(() => {
-      expect(screen.getByText('Starbucks')).toBeInTheDocument()
-    })
-    expect(screen.getByText('分期 3/12')).toBeInTheDocument()
-  })
+    // Duplicate & empty tags do not PATCH.
+    await user.type(screen.getByLabelText('新增標籤'), '業務{Enter}')
+    await user.click(screen.getByRole('button', { name: '新增' }))
+    expect(mockApiPatch).not.toHaveBeenCalled()
 
-  it('hides installment info when absent', async () => {
-    renderDetail('/transactions/42')
+    // Add a new tag.
+    await user.type(screen.getByLabelText('新增標籤'), '報帳{Enter}')
     await waitFor(() => {
-      expect(screen.getByText('Starbucks')).toBeInTheDocument()
+      expect(mockApiPatch).toHaveBeenCalledWith('/api/transactions/42', {
+        tags: ['業務', '出差', '報帳'],
+      })
     })
-    expect(screen.queryByText(/^分期 /)).not.toBeInTheDocument()
+
+    // Remove a tag.
+    await user.click(screen.getByLabelText('移除標籤 業務'))
+    await waitFor(() => {
+      expect(mockApiPatch).toHaveBeenCalledWith('/api/transactions/42', {
+        tags: ['出差', '報帳'],
+      })
+    })
+
+    // PATCH failure displays error alert with working refresh button.
+    mockApiPatch.mockRejectedValueOnce(new Error('網路中斷'))
+    await user.type(screen.getByLabelText('備註'), '失敗備註')
+    await user.tab()
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('儲存失敗')
+    expect(alert).toHaveTextContent('網路中斷')
+    await user.click(screen.getByRole('button', { name: '重新整理' }))
+    await waitFor(() => {
+      expect(
+        mockApiGet.mock.calls.filter(([p]) => p === '/api/transactions/42')
+          .length,
+      ).toBeGreaterThanOrEqual(2)
+    })
   })
 })

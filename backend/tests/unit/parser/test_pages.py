@@ -37,6 +37,7 @@ def _pdf_with_image(
     image_dict: dict[str, object],
     data: bytes,
     *,
+    filename: str = "mask.pdf",
     stream_filter: pikepdf.Name = pikepdf.Name.FlateDecode,
 ) -> Path:
     pdf = pikepdf.new()
@@ -53,7 +54,7 @@ def _pdf_with_image(
         Contents=content,
     )
     pdf.pages.append(pikepdf.Page(page))
-    path = tmp_path / "mask.pdf"
+    path = tmp_path / filename
     pdf.save(path)
     return path
 
@@ -68,86 +69,94 @@ def _ink_pattern(bitmap: Image.Image) -> tuple[str, ...]:
     )
 
 
-@pytest.mark.parametrize(
-    ("decode", "ink_bit"),
-    [(None, 0), ([0, 1], 0), ([1, 0], 1)],
-    ids=["default-decode", "zero-paints", "one-paints"],
-)
-def test_image_mask_bitmap_returns_ink_dark_on_white(
-    tmp_path: Path, decode: list[int] | None, ink_bit: int
-) -> None:
-    image_dict: dict[str, object] = {
-        "/Width": 6,
-        "/Height": 3,
-        "/ImageMask": True,
-        "/BitsPerComponent": 1,
-    }
-    if decode is not None:
-        image_dict["/Decode"] = pikepdf.Array(decode)
-    path = _pdf_with_image(tmp_path, image_dict, _packed_rows(ink_bit))
-
-    with open_statement_pages(path) as pages:
-        (image,) = pages[0].images
-        bitmap = image_mask_bitmap(image)
-
-    assert bitmap is not None
-    assert _ink_pattern(bitmap) == _MASK_PATTERN
-    assert set(bitmap.tobytes()) == {0, 255}
-
-
-def test_image_mask_bitmap_ignores_images_that_are_not_masks(tmp_path: Path) -> None:
-    gray = bytes([0, 128, 255] * 6)
-    path = _pdf_with_image(
-        tmp_path,
-        {
+def test_image_mask_bitmap_returns_ink_dark_on_white(tmp_path: Path) -> None:
+    cases: list[tuple[str, list[int] | None, int]] = [
+        ("default-decode", None, 0),
+        ("zero-paints", [0, 1], 0),
+        ("one-paints", [1, 0], 1),
+    ]
+    for label, decode, ink_bit in cases:
+        image_dict: dict[str, object] = {
             "/Width": 6,
             "/Height": 3,
-            "/ColorSpace": pikepdf.Name.DeviceGray,
-            "/BitsPerComponent": 8,
-        },
-        gray,
-    )
+            "/ImageMask": True,
+            "/BitsPerComponent": 1,
+        }
+        if decode is not None:
+            image_dict["/Decode"] = pikepdf.Array(decode)
+        path = _pdf_with_image(
+            tmp_path,
+            image_dict,
+            _packed_rows(ink_bit),
+            filename=f"{label}.pdf",
+        )
 
-    with open_statement_pages(path) as pages:
-        (image,) = pages[0].images
-        assert image_mask_bitmap(image) is None
+        with open_statement_pages(path) as pages:
+            (image,) = pages[0].images
+            bitmap = image_mask_bitmap(image)
+
+        assert bitmap is not None, f"case {label!r}: expected decoded bitmap"
+        assert _ink_pattern(bitmap) == _MASK_PATTERN, (
+            f"case {label!r}: pattern mismatch"
+        )
+        assert set(bitmap.tobytes()) == {0, 255}, (
+            f"case {label!r}: expected 0/255 pixels"
+        )
 
 
-@pytest.mark.parametrize(
-    "stream_filter",
-    [pikepdf.Name.JBIG2Decode, pikepdf.Name.JPXDecode, pikepdf.Name.CCITTFaxDecode],
-    ids=["jbig2", "jpx", "ccitt"],
-)
-def test_image_mask_bitmap_with_a_filter_that_does_not_yield_raw_bits_is_none(
-    tmp_path: Path, stream_filter: pikepdf.Name
+def test_image_mask_bitmap_returns_none_for_invalid_or_unsupported_images(
+    tmp_path: Path,
 ) -> None:
-    # The stream is long enough to pass for bit rows if it were read undecoded.
-    path = _pdf_with_image(
-        tmp_path,
-        {"/Width": 6, "/Height": 3, "/ImageMask": True, "/BitsPerComponent": 1},
-        _packed_rows(0),
-        stream_filter=stream_filter,
-    )
-
-    with open_statement_pages(path) as pages:
-        (image,) = pages[0].images
-        assert image_mask_bitmap(image) is None
-
-
-def test_image_mask_bitmap_without_stream_is_none() -> None:
     assert image_mask_bitmap({"x0": 125.0, "width": 40.0, "top": 1.0}) is None
 
-
-def test_image_mask_bitmap_with_truncated_data_is_none(tmp_path: Path) -> None:
-    path = _pdf_with_image(
-        tmp_path,
-        {"/Width": 6, "/Height": 3, "/ImageMask": True, "/BitsPerComponent": 1},
-        b"\x00",
-    )
-
-    with open_statement_pages(path) as pages:
-        (image,) = pages[0].images
-        assert image_mask_bitmap(image) is None
+    invalid_cases: list[tuple[str, dict[str, object], bytes, pikepdf.Name]] = [
+        (
+            "non-mask-grayscale",
+            {
+                "/Width": 6,
+                "/Height": 3,
+                "/ColorSpace": pikepdf.Name.DeviceGray,
+                "/BitsPerComponent": 8,
+            },
+            bytes([0, 128, 255] * 6),
+            pikepdf.Name.FlateDecode,
+        ),
+        (
+            "jbig2",
+            {"/Width": 6, "/Height": 3, "/ImageMask": True, "/BitsPerComponent": 1},
+            _packed_rows(0),
+            pikepdf.Name.JBIG2Decode,
+        ),
+        (
+            "jpx",
+            {"/Width": 6, "/Height": 3, "/ImageMask": True, "/BitsPerComponent": 1},
+            _packed_rows(0),
+            pikepdf.Name.JPXDecode,
+        ),
+        (
+            "ccitt",
+            {"/Width": 6, "/Height": 3, "/ImageMask": True, "/BitsPerComponent": 1},
+            _packed_rows(0),
+            pikepdf.Name.CCITTFaxDecode,
+        ),
+        (
+            "truncated-data",
+            {"/Width": 6, "/Height": 3, "/ImageMask": True, "/BitsPerComponent": 1},
+            b"\x00",
+            pikepdf.Name.FlateDecode,
+        ),
+    ]
+    for label, image_dict, data, stream_filter in invalid_cases:
+        path = _pdf_with_image(
+            tmp_path,
+            image_dict,
+            data,
+            filename=f"{label}.pdf",
+            stream_filter=stream_filter,
+        )
+        with open_statement_pages(path) as pages:
+            (image,) = pages[0].images
+            assert image_mask_bitmap(image) is None, f"case {label!r}: expected None"
 
 
 def test_pdfplumber_import_is_confined_to_page_adapter() -> None:
@@ -167,9 +176,8 @@ def test_pdfplumber_import_is_confined_to_page_adapter() -> None:
                 module == "pdfplumber" or module.startswith("pdfplumber.")
                 for module in imported_modules
             )
-            if imports_pdfplumber:
-                if source_path != allowed_module:
-                    violations.append(str(source_path.relative_to(production_root)))
+            if imports_pdfplumber and source_path != allowed_module:
+                violations.append(str(source_path.relative_to(production_root)))
 
     assert violations == []
 
@@ -190,14 +198,17 @@ def test_v1_unit_tests_do_not_patch_pdfplumber_open() -> None:
                 if isinstance(node.func, ast.Attribute)
                 else ""
             )
-            if function_name == "patch" and isinstance(node.args[0], ast.Constant):
-                if node.args[0].value == "pdfplumber.open":
-                    violations.append(f"{source_path.name}:{node.lineno}")
+            if (
+                function_name == "patch"
+                and isinstance(node.args[0], ast.Constant)
+                and node.args[0].value == "pdfplumber.open"
+            ):
+                violations.append(f"{source_path.name}:{node.lineno}")
 
     assert violations == []
 
 
-def test_statement_pages_are_read_only() -> None:
+def test_statement_pages_and_mock_page_protocol() -> None:
     pages = StatementPages((), "statement.pdf")
 
     assert len(pages) == 0
@@ -205,10 +216,7 @@ def test_statement_pages_are_read_only() -> None:
     with pytest.raises(FrozenInstanceError):
         pages.source_name = "changed.pdf"  # type: ignore[misc]
 
-
-def test_mock_page_only_exposes_statement_page_protocol() -> None:
     page = make_mock_page("fixture text")
-
     assert page.text() == "fixture text"
     assert not hasattr(page, "extract_text")
     assert not hasattr(page, "extract_tables")

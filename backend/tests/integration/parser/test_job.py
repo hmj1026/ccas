@@ -189,7 +189,11 @@ class TestSuccessfulParse:
             assert bills[0].billing_month == "2026-03"
             assert bills[0].total_amount == 5000
             assert bills[0].due_date == date(2026, 4, 15)
-            assert bills[0].file_path == str(staged_pdf)
+            from ccas.storage.paths import staged_path_for_storage
+
+            assert bills[0].file_path == staged_path_for_storage(
+                str(staging_root), staged_pdf
+            )
             assert bills[0].parse_method == "rules"
             assert bills[0].parse_confidence == 1.0
             assert bills[0].needs_review is False

@@ -21,6 +21,7 @@ from uuid import uuid4
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ccas.pipeline.progress import retry_on_sqlite_lock
 from ccas.pipeline.summary import PipelineSummary, StageSummary
 from ccas.storage.models import (
     PipelineRun,
@@ -225,27 +226,45 @@ class DbLifecycleStore:
         self._session_factory = session_factory
 
     async def persist_progress(self, run_id: str) -> None:
-        async with self._session_factory() as session:
-            await self._set_pipeline_run_status(
-                session,
-                run_id,
-                PipelineRunStatus.RUNNING,
-                started_at=datetime.now(UTC),
-                completed_at=None,
-                error_message=None,
-                terminal_reason=None,
-            )
+        started_at = datetime.now(UTC)
+
+        async def _write() -> None:
+            async with self._session_factory() as session:
+                await self._set_pipeline_run_status(
+                    session,
+                    run_id,
+                    PipelineRunStatus.RUNNING,
+                    started_at=started_at,
+                    completed_at=None,
+                    error_message=None,
+                    terminal_reason=None,
+                )
+
+        await retry_on_sqlite_lock(
+            _write,
+            op_name="persist_progress",
+            log_extra={"run_id": run_id},
+        )
 
     async def persist_terminal(self, run_id: str, result: LifecycleResult) -> None:
-        async with self._session_factory() as session:
-            await self._set_pipeline_run_status(
-                session,
-                run_id,
-                result.status,
-                completed_at=datetime.now(UTC),
-                error_message=result.error_message,
-                terminal_reason=result.terminal_reason,
-            )
+        completed_at = datetime.now(UTC)
+
+        async def _write() -> None:
+            async with self._session_factory() as session:
+                await self._set_pipeline_run_status(
+                    session,
+                    run_id,
+                    result.status,
+                    completed_at=completed_at,
+                    error_message=result.error_message,
+                    terminal_reason=result.terminal_reason,
+                )
+
+        await retry_on_sqlite_lock(
+            _write,
+            op_name="persist_terminal",
+            log_extra={"run_id": run_id, "status": result.status.value},
+        )
 
     @staticmethod
     async def _set_pipeline_run_status(

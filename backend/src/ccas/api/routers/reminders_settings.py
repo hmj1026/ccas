@@ -17,6 +17,7 @@ import logging
 from datetime import date
 from typing import cast, get_args
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import field_validator
 from sqlalchemy import select
@@ -88,22 +89,18 @@ async def list_reminder_settings(
     """列出所有未付帳單與其提醒設定（無 row 時回預設值）。"""
     bank_names = await fetch_bank_names(session)
 
-    bills_stmt = (
-        select(Bill)
+    stmt = (
+        select(Bill, ReminderSetting)
+        .outerjoin(ReminderSetting, ReminderSetting.bill_id == Bill.id)
         .where(Bill.is_paid.is_(False), Bill.due_date.is_not(None))
         .order_by(Bill.due_date.asc(), Bill.bank_code)
     )
-    bills = (await session.execute(bills_stmt)).scalars().all()
-
-    settings_stmt = select(ReminderSetting)
-    settings_rows = (await session.execute(settings_stmt)).scalars().all()
-    by_bill_id = {row.bill_id: row for row in settings_rows}
+    rows = (await session.execute(stmt)).all()
 
     items: list[ReminderSettingItem] = []
-    for bill in bills:
+    for bill, setting in rows:
         if bill.due_date is None:  # excluded by the query; narrows the type
             continue
-        setting = by_bill_id.get(bill.id)
         if setting is not None:
             items.append(
                 ReminderSettingItem(
@@ -275,7 +272,13 @@ async def _push_test_telegram(session: AsyncSession, bill: Bill) -> tuple[bool, 
             settings.telegram_chat_id,
             text,
         )
+    except httpx.HTTPStatusError as exc:
+        logger.warning(
+            "Test reminder push failed: Telegram API status=%d",
+            exc.response.status_code,
+        )
+        return False, f"推播失敗（Telegram API 回應 {exc.response.status_code}）"
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Test reminder push failed: %s", exc)
-        return False, f"推播失敗：{exc}"
+        logger.warning("Test reminder push failed (%s): %s", type(exc).__name__, exc)
+        return False, "推播失敗，請稍後再試或檢查 Telegram 設定"
     return True, "已送出 Telegram 測試訊息"

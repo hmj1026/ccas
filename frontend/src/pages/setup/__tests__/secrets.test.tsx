@@ -105,30 +105,21 @@ describe('SetupSecretsPage', () => {
     await waitFor(() =>
       expect(screen.getByRole('status')).toHaveTextContent('已匯入 1'),
     )
+
+    mockApiPost.mockRejectedValueOnce(new Error('匯入失敗'))
+    await user.click(button)
+    expect(await screen.findByRole('alert')).toHaveTextContent('匯入失敗')
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
   })
 
-  it('hides import banner when no env-only entries', async () => {
-    mockApiGet.mockResolvedValue({
-      success: true,
-      data: [baseItems[0]!],
-      message: '',
-    })
-
-    renderWithProviders(<SetupSecretsPage />)
-
-    await waitFor(() => expect(screen.getByText('CTBC')).toBeInTheDocument())
-    expect(
-      screen.queryByRole('button', { name: '一鍵匯入 env 密碼' }),
-    ).not.toBeInTheDocument()
-  })
-
-  it('submits PUT when set-password form is completed', async () => {
+  it('sets a password, keeping errors in the dialog and clearing input on close', async () => {
     mockApiGet.mockResolvedValue({
       success: true,
       data: [baseItems[2]!],
       message: '',
     })
-    mockApiPut.mockResolvedValue({
+    mockApiPut.mockRejectedValueOnce(new Error('master.key 不符'))
+    mockApiPut.mockResolvedValueOnce({
       success: true,
       data: { bank_code: 'HSBC', effective_source: 'db' },
       message: '',
@@ -140,7 +131,24 @@ describe('SetupSecretsPage', () => {
     await user.click(
       await screen.findByRole('button', { name: '設定 HSBC 密碼' }),
     )
+    // 無 env-only 條目時不顯示匯入橫幅。
+    expect(
+      screen.queryByRole('button', { name: '一鍵匯入 env 密碼' }),
+    ).not.toBeInTheDocument()
+    await user.type(await screen.findByLabelText('HSBC 新密碼'), 'wrong-pw')
+    await user.click(screen.getByRole('button', { name: '儲存 HSBC 密碼' }))
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('master.key 不符')
+    expect(screen.getByRole('dialog')).toContainElement(alert)
+
+    await user.click(screen.getByRole('button', { name: '取消' }))
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
+    )
+    await user.click(screen.getByRole('button', { name: '設定 HSBC 密碼' }))
     const input = await screen.findByLabelText('HSBC 新密碼')
+    expect(input).toHaveValue('')
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     await user.type(input, 'super-secret-pw')
     await user.click(screen.getByRole('button', { name: '儲存 HSBC 密碼' }))
 
@@ -158,7 +166,8 @@ describe('SetupSecretsPage', () => {
       data: [baseItems[0]!],
       message: '',
     })
-    mockApiDelete.mockResolvedValue({
+    mockApiDelete.mockRejectedValueOnce(new Error('刪除失敗'))
+    mockApiDelete.mockResolvedValueOnce({
       success: true,
       data: { bank_code: 'CTBC', effective_source: 'none' },
       message: '',
@@ -170,13 +179,17 @@ describe('SetupSecretsPage', () => {
     await user.click(
       await screen.findByRole('button', { name: '刪除 CTBC DB 密碼' }),
     )
-    await user.click(
-      await screen.findByRole('button', { name: '確認刪除 CTBC' }),
-    )
+    const confirm = await screen.findByRole('button', { name: '確認刪除 CTBC' })
+    await user.click(confirm)
+    const alert = await screen.findByRole('alert')
+    expect(screen.getByRole('dialog')).toContainElement(alert)
+    expect(alert).toHaveTextContent('刪除失敗')
 
+    await user.click(confirm)
     await waitFor(() =>
-      expect(mockApiDelete).toHaveBeenCalledWith('/api/setup/secrets/CTBC'),
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
     )
+    expect(mockApiDelete).toHaveBeenLastCalledWith('/api/setup/secrets/CTBC')
   })
 
   it('adds, displays, and deletes extra password candidates without exposing secrets', async () => {
@@ -245,8 +258,16 @@ describe('SetupSecretsPage', () => {
     )
 
     await user.click(
-      screen.getByRole('button', { name: '刪除 CTBC 備用密碼 證券對帳單' }),
+      await screen.findByRole('button', {
+        name: '刪除 CTBC 備用密碼 證券對帳單',
+      }),
     )
+    // 先確認才刪除。
+    const confirm = await screen.findByRole('button', {
+      name: '確認刪除 CTBC 備用密碼 證券對帳單',
+    })
+    expect(mockApiDelete).not.toHaveBeenCalled()
+    await user.click(confirm)
     await waitFor(() =>
       expect(mockApiDelete).toHaveBeenCalledWith(
         '/api/setup/secrets/CTBC/candidates/7',

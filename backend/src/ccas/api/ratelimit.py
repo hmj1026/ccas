@@ -76,11 +76,18 @@ def _peer_is_trusted_proxy(request: Request) -> bool:
     return addr.is_loopback or addr.is_private or addr.is_link_local
 
 
+_REDIS_TIMEOUT_SECONDS = 1.0
+
+
 def _get_redis() -> AsyncRedis:
     """Return the process async Redis client (lazy singleton)."""
     global _redis
     if _redis is None:
-        _redis = AsyncRedis.from_url(get_settings().redis_url)
+        _redis = AsyncRedis.from_url(
+            get_settings().redis_url,
+            socket_connect_timeout=_REDIS_TIMEOUT_SECONDS,
+            socket_timeout=_REDIS_TIMEOUT_SECONDS,
+        )
     return _redis
 
 

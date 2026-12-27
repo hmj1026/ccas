@@ -1,7 +1,7 @@
 /**
  * 設定中心 layout（oauth-onboarding-ui §7）。
  *
- * 左側固定 sub-nav 含 4 子頁（Gmail / 銀行 / PDF 密碼 / API Token），
+ * 左側固定 sub-nav 含 5 子頁（Gmail / 銀行 / PDF 密碼 / 登入憑證 / API Token），
  * 右側 outlet 載入子頁內容。Layout 本身不需驗證（外層 AuthGuard 已套）。
  */
 import { Mail, Building2, KeyRound, Lock, ShieldCheck } from 'lucide-react'

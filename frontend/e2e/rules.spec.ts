@@ -143,7 +143,7 @@ test.describe('Classification rules settings page', () => {
     await expect(page.getByText('餐飲')).toBeVisible()
 
     // toggle off
-    await page.getByLabel('toggle 星巴克').click()
+    await page.getByLabel('切換 星巴克 啟用狀態').click()
     await expect.poll(() => state.rules[0].enabled).toBe(false)
   })
 
@@ -156,12 +156,11 @@ test.describe('Classification rules settings page', () => {
     await page.getByRole('button', { name: '新增規則' }).click()
 
     await expect(page.getByRole('dialog')).toBeVisible()
-    // 用 textbox role 精準鎖定 pattern 輸入框，避開同樣 aria-label 前綴的 pattern 欄位。
-    await page.getByRole('textbox', { name: 'pattern' }).fill('蝦皮')
+    await page.getByRole('textbox', { name: '比對條件' }).fill('蝦皮')
     await pickOption(page, '類別', '購物（蝦皮）')
 
     // 即時測試
-    await page.getByLabel('sample_text').fill('蝦皮商城 #001')
+    await page.getByLabel('測試商家名稱').fill('蝦皮商城 #001')
     await page.getByRole('button', { name: '測試' }).click()
     await expect(page.getByText('✓ 命中')).toBeVisible()
 
@@ -177,8 +176,8 @@ test.describe('Classification rules settings page', () => {
     await page.goto('/settings/rules')
 
     await page.getByRole('button', { name: '新增規則' }).click()
-    await pickOption(page, '類型', '正規表達式 (regex)')
-    await page.getByRole('textbox', { name: 'pattern' }).fill('(a+)+')
+    await pickOption(page, '類型', '正規表達式')
+    await page.getByRole('textbox', { name: '比對條件' }).fill('(a+)+')
 
     await expect(page.getByText(/nested quantifier/i)).toBeVisible()
   })

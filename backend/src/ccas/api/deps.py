@@ -5,6 +5,8 @@ import hmac
 import logging
 import re
 import secrets
+import stat
+import threading
 import time
 from dataclasses import dataclass
 from datetime import date
@@ -24,25 +26,65 @@ _MONTH_RE = re.compile(r"^\d{4}-(?:0[1-9]|1[0-2])$")
 _bearer_scheme = HTTPBearer(auto_error=False)
 
 
+# Thread-safe caches for on-disk secret files, keyed by
+# (path, mtime_ns, ino, size) so atomic rotation or in-place updates invalidate.
+_secret_cache_lock = threading.Lock()
+_api_token_cache: tuple[str, int, int, int, str] | None = None
+_api_token_version_cache: tuple[str, int, int, int, int] | None = None
+
+
+def invalidate_auth_caches() -> None:
+    """Drop in-memory token / version / session-secret caches immediately."""
+    global _api_token_cache, _api_token_version_cache, _session_secret_cache
+    with _secret_cache_lock:
+        _api_token_cache = None
+        _api_token_version_cache = None
+        _session_secret_cache = None
+
+
 def current_api_token() -> str:
     """Read the live API token, preferring the on-disk secrets file.
 
     The entrypoint writes ``secrets/api-token`` and the rotate endpoint
-    overwrites it; reading from the file each call avoids lru_cache from
-    pinning a stale value. Falls back to ``Settings.api_token`` (env-loaded)
+    overwrites it atomically. Cached per ``(path, mtime_ns, ino, size)`` to
+    avoid re-opening the file on every request while remaining immediately
+    fresh after rotation. Falls back to ``Settings.api_token`` (env-loaded)
     when the file is absent — covers dev/test runs that never go through the
     Docker entrypoint.
     """
+    global _api_token_cache
     settings = get_settings()
     path = settings.api_token_path
     try:
-        if path.is_file():
-            value = path.read_text().strip()
-            if value:
-                return value
+        st = path.stat()
+    except OSError:
+        return settings.api_token.get_secret_value()
+    if not stat.S_ISREG(st.st_mode):
+        return settings.api_token.get_secret_value()
+
+    path_str = str(path)
+    with _secret_cache_lock:
+        cached = _api_token_cache
+        if (
+            cached is not None
+            and cached[0] == path_str
+            and cached[1] == st.st_mtime_ns
+            and cached[2] == st.st_ino
+            and cached[3] == st.st_size
+        ):
+            return cached[4]
+
+    try:
+        value = path.read_text().strip()
     except OSError as exc:
         logger.warning("api_token_path read failed: %s", exc)
-    return settings.api_token.get_secret_value()
+        return settings.api_token.get_secret_value()
+    if not value:
+        return settings.api_token.get_secret_value()
+
+    with _secret_cache_lock:
+        _api_token_cache = (path_str, st.st_mtime_ns, st.st_ino, st.st_size, value)
+    return value
 
 
 def current_api_token_version() -> int:
@@ -50,17 +92,49 @@ def current_api_token_version() -> int:
 
     Used to validate session cookies against the live version: a rotate bumps
     this number, immediately invalidating cookies issued under prior versions.
+    Cached per ``(path, mtime_ns, ino, size)``.
     """
+    global _api_token_version_cache
     settings = get_settings()
     path = settings.api_token_version_path
     try:
-        if path.is_file():
-            raw = path.read_text().strip()
-            if raw:
-                return int(raw)
+        st = path.stat()
+    except OSError:
+        return 1
+    if not stat.S_ISREG(st.st_mode):
+        return 1
+
+    path_str = str(path)
+    with _secret_cache_lock:
+        cached = _api_token_version_cache
+        if (
+            cached is not None
+            and cached[0] == path_str
+            and cached[1] == st.st_mtime_ns
+            and cached[2] == st.st_ino
+            and cached[3] == st.st_size
+        ):
+            return cached[4]
+
+    try:
+        raw = path.read_text().strip()
+        if raw:
+            version = int(raw)
+        else:
+            return 1
     except (OSError, ValueError) as exc:
         logger.warning("api_token_version_path read failed: %s", exc)
-    return 1
+        return 1
+
+    with _secret_cache_lock:
+        _api_token_version_cache = (
+            path_str,
+            st.st_mtime_ns,
+            st.st_ino,
+            st.st_size,
+            version,
+        )
+    return version
 
 
 def is_valid_api_token(token: str | None) -> bool:
@@ -94,17 +168,23 @@ def _session_secret() -> bytes:
     global _session_secret_cache
     settings = get_settings()
     key_path = settings.master_key_manager.master_key_path
+    key_path_str = str(key_path)
     try:
         mtime = key_path.stat().st_mtime_ns
     except OSError:
         mtime = -1
-    cached = _session_secret_cache
-    if cached is not None and cached[0] == str(key_path) and cached[1] == mtime:
-        return cached[2]
-    master_key = settings.master_key_manager.load_or_create()
-    secret = hmac.new(master_key, _SESSION_SECRET_CONTEXT, hashlib.sha256).digest()
-    _session_secret_cache = (str(key_path), mtime, secret)
-    return secret
+    with _secret_cache_lock:
+        cached = _session_secret_cache
+        if cached is not None and cached[0] == key_path_str and cached[1] == mtime:
+            return cached[2]
+        master_key = settings.master_key_manager.load_or_create()
+        try:
+            mtime = key_path.stat().st_mtime_ns
+        except OSError:
+            mtime = -1
+        secret = hmac.new(master_key, _SESSION_SECRET_CONTEXT, hashlib.sha256).digest()
+        _session_secret_cache = (key_path_str, mtime, secret)
+        return secret
 
 
 def _session_signature(version: int, issued_at: int, token: str) -> str:
@@ -185,7 +265,7 @@ def is_valid_session_cookie(cookie_value: str | None) -> bool:
     return mac_ok and version_ok and age_ok
 
 
-def verify_token(
+async def verify_token(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Security(_bearer_scheme),
 ) -> str:

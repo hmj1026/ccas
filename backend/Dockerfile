@@ -6,14 +6,19 @@ FROM python:3.14-slim AS builder
 COPY --from=uv /uv /usr/local/bin/uv
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
-COPY src/ ./src/
 # ``fubon-llm`` extra installs the ``anthropic`` SDK so the documented
 # ``FUBON_CAPTCHA_FALLBACK_LLM=true`` recovery path is actually functional
 # in the stock production image. Without it, enabling the flag would
 # surface ``llm_fallback_unavailable`` at runtime (fail-loud) instead of
 # silently degrading to OCR-only.
+# Install third-party deps first so code-only edits reuse this heavy layer.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --no-editable --extra fubon-llm
+    uv sync --frozen --no-dev --no-install-project --extra fubon-llm
+COPY src/ ./src/
+# The cache mount keeps the ccas wheel from earlier builds and uv does not
+# notice source-only edits, so force a rebuild of the project itself.
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev --no-editable --extra fubon-llm --reinstall-package ccas
 # ddddocr ships its ONNX models inside the wheel (~76 MB), so no remote
 # preload is required at build time — the prior EasyOCR preload step was
 # removed via fix-fubon-captcha-solver-accuracy.
@@ -27,6 +32,8 @@ COPY --from=uv /uv /usr/local/bin/uv
 WORKDIR /app
 COPY --from=builder /app/.venv ./.venv
 COPY pyproject.toml uv.lock ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-install-project --group dev
 COPY src/ ./src/
 COPY alembic/ ./alembic/
 COPY alembic.ini ./
@@ -43,6 +50,8 @@ FROM python:3.14-slim AS production
 LABEL org.opencontainers.image.title="ccas-backend" \
       org.opencontainers.image.description="CCAS Backend API, worker, scheduler, and bot" \
       org.opencontainers.image.source="https://github.com/hmj1026/ccas"
+ENV UV_NO_SYNC=1 \
+    PATH="/app/.venv/bin:$PATH"
 RUN apt-get update -qq \
     && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-chi-tra fonts-wqy-zenhei \
     && rm -rf /var/lib/apt/lists/*
@@ -53,7 +62,6 @@ COPY --from=builder --chown=appuser:appgroup /app/.venv ./.venv
 COPY --chown=appuser:appgroup pyproject.toml uv.lock ./
 COPY --chown=appuser:appgroup alembic/ ./alembic/
 COPY --chown=appuser:appgroup alembic.ini ./
-COPY --chown=appuser:appgroup src/ ./src/
 # Image-internal entrypoint + env validation + default config templates（D12）
 # 終端使用者只持有 .env 與 volumes，repo `./scripts` 與 `./.env.example` 不再 host-mount。
 COPY --chown=appuser:appgroup --chmod=0755 docker-image/scripts/docker-entrypoint.sh /scripts/docker-entrypoint.sh
@@ -64,6 +72,6 @@ RUN mkdir -p /data /logs && chown appuser:appgroup /data /logs
 USER appuser
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')" || exit 1
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=5)" || exit 1
 ENTRYPOINT ["/scripts/docker-entrypoint.sh"]
-CMD ["uv", "run", "uvicorn", "ccas.api.app:create_app", "--host", "0.0.0.0", "--port", "8000", "--factory"]
+CMD ["uv", "run", "--no-sync", "uvicorn", "ccas.api.app:create_app", "--host", "0.0.0.0", "--port", "8000", "--factory"]

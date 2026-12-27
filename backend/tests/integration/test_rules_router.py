@@ -533,3 +533,66 @@ class TestReDoSValidation:
             },
         )
         assert resp.status_code == 422
+
+    async def test_update_blocks_two_step_keyword_to_regex_redos_bypass(
+        self, client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        """P0-3: Creating keyword '(a+)+' then PUT {pattern_type: 'regex'} -> 422."""
+        cat = await _seed_category(db_session, "風險")
+        created = await client.post(
+            "/api/rules",
+            headers=auth_headers(),
+            json={
+                "pattern": r"(a+)+",
+                "pattern_type": "keyword",
+                "category_id": cat.id,
+            },
+        )
+        assert created.status_code == 201
+        rule_id = created.json()["data"]["id"]
+
+        resp = await client.put(
+            f"/api/rules/{rule_id}",
+            headers=auth_headers(),
+            json={"pattern_type": "regex"},
+        )
+        assert resp.status_code == 422
+
+        # 既有的危險 regex（早於此檢查寫入）仍須能停用。
+        legacy = UserClassificationRule(
+            pattern=r"(b+)+", pattern_type=PatternType.REGEX, category_id=cat.id
+        )
+        db_session.add(legacy)
+        await db_session.commit()
+        resp = await client.put(
+            f"/api/rules/{legacy.id}", headers=auth_headers(), json={"enabled": False}
+        )
+        assert resp.status_code == 200
+        assert resp.json()["data"]["enabled"] is False
+
+    async def test_test_endpoint_times_out_slow_regex_with_422(
+        self, client: AsyncClient, monkeypatch
+    ) -> None:
+        """P0-3: POST /api/rules/test runs off-loop with timeout -> 422 on timeout."""
+        import time
+
+        from ccas.api.routers import rules as rules_router
+        from ccas.classifier import user_rules
+
+        def _slow_search(pattern, text):
+            time.sleep(0.2)
+            return None
+
+        monkeypatch.setattr(user_rules, "_re_search", _slow_search)
+        monkeypatch.setattr(rules_router, "REGEX_BURN_IN_TIMEOUT_SECONDS", 0.02)
+
+        resp = await client.post(
+            "/api/rules/test",
+            headers=auth_headers(),
+            json={
+                "pattern": r"^slow$",
+                "pattern_type": "regex",
+                "sample_text": "slow",
+            },
+        )
+        assert resp.status_code == 422

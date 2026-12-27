@@ -6,8 +6,6 @@ import logging
 import re
 from datetime import date
 
-import pytest
-
 from ccas.parser.banks.cathay_v1 import _ROW_LAYOUT as _CATHAY_ROW_LAYOUT
 from ccas.parser.refund_utils import parse_amount_cell
 from ccas.parser.transaction_rows import (
@@ -50,106 +48,127 @@ def test_header_matches_any_declared_requirement_group() -> None:
     assert not is_transaction_table([], _LAYOUT)
 
 
-def test_table_dates_are_completed_across_billing_year_boundary() -> None:
-    item = parse_table_row(
-        ["12/28", "12/30", "1234", "商店", "100"],
-        2026,
-        1,
-        _LAYOUT,
-        _LOGGER,
-    )
-    assert item is not None
-    assert item.trans_date == date(2025, 12, 28)
-    assert item.posting_date == date(2025, 12, 30)
+def test_parse_table_row_valid_shapes_dates_and_refunds() -> None:
+    cases = [
+        (
+            "year-boundary",
+            ["12/28", "12/30", "1234", "商店", "100"],
+            2026,
+            1,
+            date(2025, 12, 28),
+            date(2025, 12, 30),
+            "商店",
+            100,
+        ),
+        (
+            "three-cell",
+            ["03/01", "三欄商店", "100"],
+            2026,
+            3,
+            date(2026, 3, 1),
+            None,
+            "三欄商店",
+            100,
+        ),
+        (
+            "western-full-date",
+            ["2025/12/28", "商店", "100"],
+            2026,
+            3,
+            date(2025, 12, 28),
+            None,
+            "商店",
+            100,
+        ),
+        (
+            "roc-full-date",
+            ["115/03/05", "商店", "100"],
+            2026,
+            3,
+            date(2026, 3, 5),
+            None,
+            "商店",
+            100,
+        ),
+        (
+            "refund-sign",
+            ["03/01", "03/02", "1234", "退款－某商店", "120"],
+            2026,
+            3,
+            date(2026, 3, 1),
+            date(2026, 3, 2),
+            "退款－某商店",
+            -120,
+        ),
+    ]
+    for (
+        label,
+        row,
+        year,
+        month,
+        expected_trans,
+        expected_posting,
+        expected_merchant,
+        expected_amount,
+    ) in cases:
+        item = parse_table_row(row, year, month, _LAYOUT, _LOGGER)
+        assert item is not None, f"case {label!r}: expected parsed item"
+        assert item.trans_date == expected_trans, f"case {label!r}: trans_date"
+        assert item.posting_date == expected_posting, f"case {label!r}: posting_date"
+        assert item.merchant == expected_merchant, f"case {label!r}: merchant"
+        assert item.amount == expected_amount, f"case {label!r}: amount"
 
 
-def test_three_cell_table_row_shape_is_supported() -> None:
-    item = parse_table_row(["03/01", "三欄商店", "100"], 2026, 3, _LAYOUT, _LOGGER)
+def test_parse_table_row_invalid_inputs_emit_warnings(caplog) -> None:
+    cases = [
+        ("too-few-cells", ["03/01", "商店"], _LAYOUT, "跳過欄位不足的交易行"),
+        (
+            "unparseable-amount",
+            ["03/01", "商店", "not-an-amount"],
+            _LAYOUT,
+            "跳過無法解析的交易行",
+        ),
+        (
+            "ctbc-no-full-date-fallback",
+            ["115/03/05", "商店", "100"],
+            _CTBC_DATE_LAYOUT,
+            "跳過無法解析交易日的行",
+        ),
+        (
+            "unparseable-date",
+            ["not-date", "03/02", "1234", "商店", "120"],
+            _LAYOUT,
+            "跳過無法解析交易日的行",
+        ),
+    ]
+    for label, row, layout, expected_warning in cases:
+        caplog.clear()
+        cells: list[str | None] = list(row)
+        with caplog.at_level(logging.WARNING, logger=_LOGGER.name):
+            item = parse_table_row(cells, 2026, 3, layout, _LOGGER)
 
-    assert item is not None
-    assert item.trans_date == date(2026, 3, 1)
-    assert item.merchant == "三欄商店"
-    assert item.amount == 100
-
-
-def test_too_few_table_cells_emit_warning(caplog) -> None:
-    with caplog.at_level(logging.WARNING, logger=_LOGGER.name):
-        item = parse_table_row(["03/01", "商店"], 2026, 3, _LAYOUT, _LOGGER)
-
-    assert item is None
-    assert "跳過欄位不足的交易行" in caplog.text
-
-
-def test_unparseable_table_amount_emits_warning(caplog) -> None:
-    with caplog.at_level(logging.WARNING, logger=_LOGGER.name):
-        item = parse_table_row(
-            ["03/01", "商店", "not-an-amount"], 2026, 3, _LAYOUT, _LOGGER
-        )
-
-    assert item is None
-    assert "跳過無法解析的交易行" in caplog.text
-
-
-@pytest.mark.parametrize(
-    ("raw_date", "expected_date"),
-    [
-        ("2025/12/28", date(2025, 12, 28)),
-        ("115/03/05", date(2026, 3, 5)),
-    ],
-)
-def test_table_full_date_fallback_accepts_western_and_roc_dates(
-    raw_date: str, expected_date: date
-) -> None:
-    item = parse_table_row([raw_date, "商店", "100"], 2026, 3, _LAYOUT, _LOGGER)
-
-    assert item is not None
-    assert item.trans_date == expected_date
+        assert item is None, f"case {label!r}: expected None"
+        assert expected_warning in caplog.text, f"case {label!r}: missing warning"
 
 
-def test_ctbc_layout_does_not_fallback_to_full_table_dates(caplog) -> None:
-    with caplog.at_level(logging.WARNING, logger=_LOGGER.name):
-        item = parse_table_row(
-            ["115/03/05", "商店", "100"], 2026, 3, _CTBC_DATE_LAYOUT, _LOGGER
-        )
+def test_text_transaction_parsers_apply_refund_sign_rule() -> None:
+    full_pattern = _LAYOUT.full_text_pattern
+    assert full_pattern is not None
+    full_match = full_pattern.fullmatch("2026/03/01 2026/03/02 退款－某商店 120")
+    assert full_match is not None
+    full_item = parse_text_transaction(full_match, 2026, 3, _LAYOUT, _LOGGER)
+    assert full_item is not None
+    assert full_item.amount == -120
 
-    assert item is None
-    assert "跳過無法解析交易日的行" in caplog.text
-
-
-def test_refund_merchant_forces_a_negative_amount() -> None:
-    item = parse_table_row(
-        ["03/01", "03/02", "1234", "退款－某商店", "120"],
-        2026,
-        3,
-        _LAYOUT,
-        _LOGGER,
-    )
-    assert item is not None
-    assert item.amount == -120
-
-
-def test_standard_text_row_uses_shared_refund_sign_rule() -> None:
-    pattern = _LAYOUT.full_text_pattern
-    assert pattern is not None
-    match = pattern.fullmatch("2026/03/01 2026/03/02 退款－某商店 120")
-    assert match is not None
-    item = parse_text_transaction(match, 2026, 3, _LAYOUT, _LOGGER)
-    assert item is not None
-    assert item.amount == -120
-
-
-def test_simple_text_transaction_is_parsed_and_refund_is_negative() -> None:
-    pattern = _LAYOUT.simple_text_pattern
-    assert pattern is not None
-    match = pattern.fullmatch("2026/03/01 退款－某商店 120")
-    assert match is not None
-
-    item = parse_simple_text_transaction(match, 2026, 3, _LAYOUT, _LOGGER)
-
-    assert item is not None
-    assert item.trans_date == date(2026, 3, 1)
-    assert item.merchant == "退款－某商店"
-    assert item.amount == -120
+    simple_pattern = _LAYOUT.simple_text_pattern
+    assert simple_pattern is not None
+    simple_match = simple_pattern.fullmatch("2026/03/01 退款－某商店 120")
+    assert simple_match is not None
+    simple_item = parse_simple_text_transaction(simple_match, 2026, 3, _LAYOUT, _LOGGER)
+    assert simple_item is not None
+    assert simple_item.trans_date == date(2026, 3, 1)
+    assert simple_item.merchant == "退款－某商店"
+    assert simple_item.amount == -120
 
 
 def test_legacy_text_parser_falls_back_to_simple_pattern_and_transforms_text() -> None:
@@ -176,8 +195,8 @@ def test_legacy_text_parser_falls_back_to_simple_pattern_and_transforms_text() -
     assert transformed_texts == [raw_text, raw_text]
 
 
-def test_cathay_special_row_hook_parses_supported_shape() -> None:
-    row: list[str | None] = [
+def test_cathay_special_row_hook_valid_and_invalid_dates(caplog) -> None:
+    valid_row: list[str | None] = [
         "03/01",
         "03/05",
         "商店",
@@ -187,9 +206,7 @@ def test_cathay_special_row_hook_parses_supported_shape() -> None:
         "x",
         "y",
     ]
-
-    item = parse_table_row(row, 2026, 3, _CATHAY_ROW_LAYOUT, _LOGGER)
-
+    item = parse_table_row(valid_row, 2026, 3, _CATHAY_ROW_LAYOUT, _LOGGER)
     assert item is not None
     assert item.trans_date == date(2026, 3, 1)
     assert item.posting_date == date(2026, 3, 5)
@@ -197,22 +214,7 @@ def test_cathay_special_row_hook_parses_supported_shape() -> None:
     assert item.amount == 100
     assert item.card_last4 == "1234"
 
-
-def test_unparseable_table_date_emits_shared_warning(caplog) -> None:
-    with caplog.at_level(logging.WARNING, logger=_LOGGER.name):
-        item = parse_table_row(
-            ["not-date", "03/02", "1234", "商店", "120"],
-            2026,
-            3,
-            _LAYOUT,
-            _LOGGER,
-        )
-    assert item is None
-    assert "跳過無法解析交易日的行" in caplog.text
-
-
-def test_special_row_with_invalid_date_is_skipped_with_shared_warning(caplog) -> None:
-    row: list[str | None] = [
+    invalid_row: list[str | None] = [
         "02/30",
         "02/30",
         "商店",
@@ -222,9 +224,7 @@ def test_special_row_with_invalid_date_is_skipped_with_shared_warning(caplog) ->
         "x",
         "y",
     ]
-
     with caplog.at_level(logging.WARNING, logger=_LOGGER.name):
-        item = parse_table_row(row, 2026, 3, _CATHAY_ROW_LAYOUT, _LOGGER)
-
-    assert item is None
+        skipped = parse_table_row(invalid_row, 2026, 3, _CATHAY_ROW_LAYOUT, _LOGGER)
+    assert skipped is None
     assert "跳過無法解析的交易行" in caplog.text

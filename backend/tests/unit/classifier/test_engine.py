@@ -101,3 +101,27 @@ class TestClassify:
     def test_blank_merchant_returns_default(self, merchant: str) -> None:
         rules = RuleSet(rules=(self._make_rule(1, "星巴克", "餐飲"),))
         assert classify(merchant, rules) == DEFAULT_CATEGORY
+
+    def test_classify_uses_pre_normalized_rule_keywords(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ccas.classifier import engine as engine_mod
+
+        rules = RuleSet(
+            rules=(
+                self._make_rule(1, "  Star  BUCKS  ", "餐飲"),
+                self._make_rule(2, "AMAZON", "購物"),
+            )
+        )
+        calls = 0
+        orig = engine_mod.normalize
+
+        def _counting_normalize(text: str) -> str:
+            nonlocal calls
+            calls += 1
+            return orig(text)
+
+        monkeypatch.setattr(engine_mod, "normalize", _counting_normalize)
+        assert classify("STAR BUCKS TAIPEI", rules) == "餐飲"
+        # Only merchant is normalized during classify(); rules were pre-normalized.
+        assert calls == 1

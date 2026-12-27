@@ -61,8 +61,8 @@ class TestRunPaymentRemindersSync:
 
     def test_reraises_on_failure(self):
         env = _run_reminders(side_effect=RuntimeError("reminder boom"))
-        # 失敗發生在 dispose 之前 → engine 未被 dispose
-        env["engine"].dispose.assert_not_awaited()
+        # P0-8: 即使失敗仍須於 finally dispose engine，避免綁定已關閉 loop 的連線殘留
+        env["engine"].dispose.assert_awaited_once()
 
 
 def _run_budget(result=None, side_effect=None):
@@ -98,4 +98,4 @@ class TestRunBudgetEvaluatorSync:
 
     def test_reraises_on_failure(self):
         env = _run_budget(side_effect=RuntimeError("budget boom"))
-        env["engine"].dispose.assert_not_awaited()
+        env["engine"].dispose.assert_awaited_once()

@@ -11,9 +11,7 @@ on:
     types: [closed]
     branches: [master]
 
-permissions:
-  contents: write
-  actions: write
+permissions: {}
 
 concurrency:
   group: release-tag
@@ -24,6 +22,10 @@ jobs:
     name: Tag Release
     if: github.event.pull_request.merged == true && startsWith(github.event.pull_request.title, 'Release v')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: write
     steps:
       - uses: actions/checkout@v6
         with:

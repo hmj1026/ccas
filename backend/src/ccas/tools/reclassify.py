@@ -15,10 +15,13 @@ from ccas.storage.database import get_engine, get_session_factory
 
 
 async def _run_cli() -> None:
+    engine = get_engine()
     session_factory = get_session_factory()
-    async with session_factory() as session:
-        summary = await run_reclassify_job(session)
-    await get_engine().dispose()
+    try:
+        async with session_factory() as session:
+            summary = await run_reclassify_job(session)
+    finally:
+        await engine.dispose()
     print(
         f"重跑分類完成: classified={summary.classified_count}"
         f" skipped={summary.skipped_count}"

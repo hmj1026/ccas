@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 
 _MODEL_ID: str = "claude-sonnet-4-6"
 _MAX_TOKENS: int = 16
+_DEFAULT_TIMEOUT_SECONDS: float = 15.0
 _PROMPT: str = (
     "This is a 4-digit numeric captcha image. Reply with exactly 4 digits, "
     "nothing else."
@@ -54,12 +55,17 @@ class CaptchaLlmRejectedError(CaptchaLlmError):
     """
 
 
-async def solve_with_llm(jpeg_bytes: bytes, *, api_key: str) -> str:
+async def solve_with_llm(
+    jpeg_bytes: bytes,
+    *,
+    api_key: str,
+    timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+) -> str:
     """Ask Claude Vision to read a 4-digit captcha.
 
     Raises:
         CaptchaLlmUnavailableError: SDK missing or API call failed before
-            a response was received (auth / network / outage).
+            a response was received (auth / network / outage / timeout).
         CaptchaLlmRejectedError: API replied but the content does not
             match ``^\\d{4}$``.
     """
@@ -70,29 +76,32 @@ async def solve_with_llm(jpeg_bytes: bytes, *, api_key: str) -> str:
             "anthropic SDK not installed; install with 'pip install ccas[fubon-llm]'"
         ) from exc
 
-    client = anthropic.AsyncAnthropic(api_key=api_key)
     b64 = base64.b64encode(jpeg_bytes).decode("ascii")
     try:
-        response = await client.messages.create(
-            model=_MODEL_ID,
-            max_tokens=_MAX_TOKENS,
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
+        async with anthropic.AsyncAnthropic(api_key=api_key, timeout=timeout) as client:
+            response = await asyncio.wait_for(
+                client.messages.create(
+                    model=_MODEL_ID,
+                    max_tokens=_MAX_TOKENS,
+                    messages=[
                         {
-                            "type": "image",
-                            "source": {
-                                "type": "base64",
-                                "media_type": "image/jpeg",
-                                "data": b64,
-                            },
-                        },
-                        {"type": "text", "text": _PROMPT},
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "image",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": "image/jpeg",
+                                        "data": b64,
+                                    },
+                                },
+                                {"type": "text", "text": _PROMPT},
+                            ],
+                        }
                     ],
-                }
-            ],
-        )
+                ),
+                timeout=timeout,
+            )
     except asyncio.CancelledError:
         # Never swallow cancellation — must propagate so callers can
         # tear down the async task tree cleanly.

@@ -30,8 +30,11 @@ services:
     volumes:
       - ./backend/src:/app/src
       - ./backend/alembic:/app/alembic
+      - ./scripts:/scripts:ro
+      - ./.env.example:/app/.env.example:ro
     environment:
       LOG_LEVEL: DEBUG
+    entrypoint: ["/scripts/docker-entrypoint.sh"]
 
   scheduler:
     build:
@@ -39,8 +42,11 @@ services:
     volumes:
       - ./backend/src:/app/src
       - ./backend/alembic:/app/alembic
+      - ./scripts:/scripts:ro
+      - ./.env.example:/app/.env.example:ro
     environment:
       LOG_LEVEL: DEBUG
+    entrypoint: ["/scripts/docker-entrypoint.sh"]
 
   bot:
     build:
@@ -48,8 +54,11 @@ services:
     volumes:
       - ./backend/src:/app/src
       - ./backend/alembic:/app/alembic
+      - ./scripts:/scripts:ro
+      - ./.env.example:/app/.env.example:ro
     environment:
       LOG_LEVEL: DEBUG
+    entrypoint: ["/scripts/docker-entrypoint.sh"]
 
   frontend:
     build:

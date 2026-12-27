@@ -103,23 +103,6 @@ describe('SetupLoginCredentialsPage', () => {
     )
   })
 
-  it('hides import banner when no env-only entries', async () => {
-    mockApiGet.mockResolvedValue({
-      success: true,
-      data: [baseItems[0]!],
-      message: '',
-    })
-
-    renderWithProviders(<SetupLoginCredentialsPage />)
-
-    await waitFor(() =>
-      expect(screen.getByText('NATIONAL_ID')).toBeInTheDocument(),
-    )
-    expect(
-      screen.queryByRole('button', { name: '一鍵匯入 env 憑證' }),
-    ).not.toBeInTheDocument()
-  })
-
   it('submits PUT to the composite path when set-credential form completes', async () => {
     mockApiGet.mockResolvedValue({
       success: true,
@@ -150,6 +133,9 @@ describe('SetupLoginCredentialsPage', () => {
     await user.click(
       await screen.findByRole('button', { name: '設定 FUBON NATIONAL_ID' }),
     )
+    expect(
+      screen.queryByRole('button', { name: '一鍵匯入 env 憑證' }),
+    ).not.toBeInTheDocument()
     const input = await screen.findByLabelText('FUBON NATIONAL_ID 新憑證值')
     await user.type(input, 'A123456789')
     await user.click(

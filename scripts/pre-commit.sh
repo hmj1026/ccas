@@ -3,7 +3,7 @@ set -euo pipefail
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 
-STAGED_FILES=$(git diff --cached --name-only --diff-filter=d)
+STAGED_FILES=$(git -c core.quotepath=false diff --cached --name-only --diff-filter=d)
 
 if [ -z "$STAGED_FILES" ]; then
     exit 0
@@ -37,7 +37,7 @@ while IFS= read -r file; do
         backend/*.py)
             BACKEND_PY_FILES+=("$file")
             ;;
-        frontend/*.ts|frontend/*.tsx)
+        frontend/*.ts|frontend/*.tsx|frontend/*.js|frontend/*.mjs|frontend/*.cjs)
             FRONTEND_TS_FILES+=("$file")
             ;;
     esac
@@ -102,7 +102,7 @@ if [ ${#FRONTEND_TS_FILES[@]} -gt 0 ]; then
         cd "$REPO_ROOT/frontend"
 
         echo "-> eslint (staged files)"
-        if ! npx eslint "${REL_TS_FILES[@]}"; then
+        if ! pnpm exec eslint "${REL_TS_FILES[@]}"; then
             EXIT_CODE=1
         fi
 

@@ -284,7 +284,9 @@ class GmailConnectionService:
             return AuthorizeError.NO_CREDENTIALS
         try:
             payload = read_token_payload(self._credentials_path, self._manager)
-        except json.JSONDecodeError:
+        except FileNotFoundError:
+            return AuthorizeError.NO_CREDENTIALS
+        except json.JSONDecodeError, MasterKeyMismatchError:
             return AuthorizeError.INVALID_CREDENTIALS
         extracted = _extract_oauth_client(payload)
         client_id = extracted[0] if extracted else None
@@ -293,11 +295,16 @@ class GmailConnectionService:
 
         verifier, challenge = _gen_pkce()
         state_token = secrets.token_urlsafe(32)
+        now = self._now()
+        cutoff = now - self._config.state_ttl
+        await session.execute(
+            delete(GmailOAuthState).where(GmailOAuthState.created_at < cutoff)
+        )
         session.add(
             GmailOAuthState(
                 state=state_token,
                 code_verifier=verifier,
-                created_at=self._now(),
+                created_at=now,
             )
         )
 
@@ -353,7 +360,8 @@ class GmailConnectionService:
         try:
             payload = read_token_payload(self._credentials_path, self._manager)
             extracted = _extract_oauth_client(payload)
-        except json.JSONDecodeError:
+        except FileNotFoundError, json.JSONDecodeError, MasterKeyMismatchError:
+            logger.warning("Gmail credentials.json unreadable during OAuth callback")
             extracted = None
         client_id, client_secret = extracted if extracted else (None, None)
         if client_id is None or client_secret is None:

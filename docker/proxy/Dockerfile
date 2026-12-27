@@ -4,7 +4,7 @@
 # nginx.conf 內建於 image 內（不依賴 host 掛載），保證任何使用者 pull 即得一致 routing。
 # Non-root user (UID 1001) 沿用 docker-deploy.md 既有慣例。
 
-FROM nginx:alpine AS production
+FROM nginx:1.27-alpine AS production
 
 LABEL org.opencontainers.image.title="ccas-proxy" \
       org.opencontainers.image.description="CCAS reverse proxy - single ingress nginx for backend (/api) and frontend (/)" \

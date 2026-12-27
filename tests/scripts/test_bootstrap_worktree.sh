@@ -45,7 +45,7 @@ fi
 EXPECTED="$TMP/expected.log"
 LINKED_FRONTEND="$(cd "$TMP/linked/frontend" && pwd -P)"
 LINKED_BACKEND="$(cd "$TMP/linked/backend" && pwd -P)"
-printf 'pnpm install --frozen-lockfile @ %s/frontend\nuv sync @ %s/backend\n' \
+printf 'pnpm install --frozen-lockfile @ %s/frontend\nuv sync --frozen @ %s/backend\n' \
     "${LINKED_FRONTEND%/frontend}" "${LINKED_BACKEND%/backend}" > "$EXPECTED"
 if ! diff -u "$EXPECTED" "$TMP/commands.log"; then
     echo 'FAIL: bootstrap must install frontend and backend dependencies in order' >&2
@@ -81,7 +81,7 @@ if BOOTSTRAP_LOG="$TMP/commands.log" FAIL_COMMAND=uv PATH="$TMP/bin:$PATH" \
     echo 'FAIL: bootstrap must stop after a failing step' >&2
     exit 1
 fi
-if ! grep -Fq 'Worktree bootstrap step failed: backend dependencies (uv sync)' "$TMP/output"; then
+if ! grep -Fq 'Worktree bootstrap step failed: backend dependencies (uv sync --frozen)' "$TMP/output"; then
     echo 'FAIL: bootstrap failure must name its step' >&2
     cat "$TMP/output" >&2
     exit 1
