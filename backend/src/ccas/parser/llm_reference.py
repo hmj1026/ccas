@@ -207,12 +207,15 @@ class BillLlmReference:
         except ImportError as exc:
             raise RuntimeError("anthropic SDK is not installed") from exc
 
-        client = anthropic.AsyncAnthropic(api_key=api_key)
-        response = await client.messages.create(
-            model=_MODEL_ID,
-            max_tokens=_MAX_TOKENS,
-            messages=[{"role": "user", "content": prompt}],
-        )
+        async with anthropic.AsyncAnthropic(
+            api_key=api_key,
+            timeout=self.timeout_provider(),
+        ) as client:
+            response = await client.messages.create(
+                model=_MODEL_ID,
+                max_tokens=_MAX_TOKENS,
+                messages=[{"role": "user", "content": prompt}],
+            )
         for block in response.content:
             if getattr(block, "type", None) == "text":
                 return str(getattr(block, "text", ""))

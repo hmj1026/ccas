@@ -41,88 +41,62 @@ describe('SettingsPage', () => {
     expect(screen.getByText('餐飲')).toBeInTheDocument()
   })
 
-  it('creates a new category keyword', async () => {
+  it('creates a keyword with Enter and rejects blank fields', async () => {
     const user = userEvent.setup()
-    mockApiPost.mockResolvedValue({
-      success: true,
-      data: { id: 2, keyword: 'uber', category: '交通' },
-      message: '',
-    })
-
+    mockApiPost
+      .mockRejectedValueOnce(new Error('關鍵字已存在'))
+      .mockResolvedValueOnce({
+        success: true,
+        data: { id: 2, keyword: 'uber', category: '交通' },
+        message: '',
+      })
     renderWithProviders(<SettingsPage />)
 
-    await waitFor(() => {
-      expect(screen.getByText('starbucks')).toBeInTheDocument()
-    })
+    const keyword = await screen.findByLabelText('新增關鍵字')
+    await user.type(keyword, 'uber{Enter}')
+    expect(screen.getByRole('alert')).toHaveTextContent('請輸入關鍵字與分類名稱')
+    expect(mockApiPost).not.toHaveBeenCalled()
 
-    await user.type(screen.getByLabelText('新增關鍵字'), 'uber')
-    await user.type(screen.getByLabelText('新增分類'), '交通')
+    await user.type(screen.getByLabelText('新增分類'), '交通{Enter}')
+    expect(await screen.findByText('關鍵字已存在')).toBeInTheDocument()
+    expect(keyword).toHaveValue('uber')
+
     await user.click(screen.getByLabelText('新增分類規則'))
-
-    expect(mockApiPost).toHaveBeenCalledWith('/api/settings/categories', {
+    await waitFor(() => expect(keyword).toHaveValue(''))
+    expect(mockApiPost).toHaveBeenLastCalledWith('/api/settings/categories', {
       keyword: 'uber',
       category: '交通',
     })
   })
 
-  it('deletes a category keyword after confirming in the dialog', async () => {
+  it('deletes only after confirmation and shows API failures', async () => {
     const user = userEvent.setup()
-    mockApiDelete.mockResolvedValue({ success: true, data: null, message: '' })
-
+    mockApiDelete
+      .mockRejectedValueOnce(new Error('刪除分類失敗'))
+      .mockResolvedValueOnce({ success: true, data: null, message: '' })
     renderWithProviders(<SettingsPage />)
 
-    await waitFor(() => {
-      expect(screen.getByText('starbucks')).toBeInTheDocument()
-    })
-
-    await user.click(screen.getByLabelText('刪除 starbucks'))
-
-    // Confirmation dialog opens; no DELETE before confirming.
-    expect(mockApiDelete).not.toHaveBeenCalled()
-    const dialog = await screen.findByRole('dialog')
-    expect(dialog).toHaveTextContent('不影響歷史交易分類')
-
-    await user.click(screen.getByRole('button', { name: '確認刪除' }))
-
-    expect(mockApiDelete).toHaveBeenCalledWith('/api/settings/categories/1')
-  })
-
-  it('does not delete when the confirmation dialog is cancelled', async () => {
-    const user = userEvent.setup()
-    mockApiDelete.mockResolvedValue({ success: true, data: null, message: '' })
-
-    renderWithProviders(<SettingsPage />)
-
-    await waitFor(() => {
-      expect(screen.getByText('starbucks')).toBeInTheDocument()
-    })
-
-    await user.click(screen.getByLabelText('刪除 starbucks'))
-    await screen.findByRole('dialog')
+    const deleteButton = await screen.findByLabelText('刪除 starbucks')
+    await user.click(deleteButton)
+    expect(await screen.findByRole('dialog')).toHaveTextContent(
+      '不影響歷史交易分類',
+    )
     await user.click(screen.getByRole('button', { name: '取消' }))
-
     await waitFor(() => {
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
     })
     expect(mockApiDelete).not.toHaveBeenCalled()
-  })
 
-  it('shows error banner when category deletion fails', async () => {
-    const user = userEvent.setup()
-    mockApiDelete.mockRejectedValue(new Error('刪除分類失敗'))
+    await user.click(deleteButton)
+    await user.click(await screen.findByRole('button', { name: '確認刪除' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('刪除分類失敗')
 
-    renderWithProviders(<SettingsPage />)
-
+    await user.click(deleteButton)
+    await user.click(await screen.findByRole('button', { name: '確認刪除' }))
     await waitFor(() => {
-      expect(screen.getByText('starbucks')).toBeInTheDocument()
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     })
-
-    await user.click(screen.getByLabelText('刪除 starbucks'))
-    await screen.findByRole('dialog')
-    await user.click(screen.getByRole('button', { name: '確認刪除' }))
-
-    const alert = await screen.findByRole('alert')
-    expect(alert).toHaveTextContent('刪除分類失敗')
+    expect(mockApiDelete).toHaveBeenLastCalledWith('/api/settings/categories/1')
   })
 
   it('shows empty state when no categories', async () => {

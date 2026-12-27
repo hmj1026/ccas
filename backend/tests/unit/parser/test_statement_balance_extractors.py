@@ -109,9 +109,8 @@ _DUPLICATE_SUMMARY_ROWS = {
 }
 
 
-@pytest.mark.parametrize(
-    ("bank", "summary_row", "expected"),
-    [
+def test_bank_parsers_extract_statement_balance() -> None:
+    cases = (
         (
             "TAISHIN",
             "上期應繳總額 1,000\n-已繳退款總額 1,200\n"
@@ -145,56 +144,44 @@ _DUPLICATE_SUMMARY_ROWS = {
             StatementBalance(80, 73, 0, None),
         ),
         (
+            "FUBON",
+            "前期應繳總額 - 繳(退)金額 調整 本期新增 本期應繳總額 最低應繳 循環本金\n"
+            "1,000 0 50 -700 250 25 0\n",
+            StatementBalance(1000, -750),
+        ),
+        (
             "ESUN",
             "繳款幣別 上期未繳餘額 本期新增款項 本期應繳總金額 本期最低應繳金額\n"
             "TWD 80 73 153 40\n",
             StatementBalance(80, 73, 0, None),
         ),
-    ],
-)
-def test_bank_parser_extracts_statement_balance(
-    bank: str, summary_row: str, expected: StatementBalance
-) -> None:
-    parser_type, common_text = _COMMON[bank]
-
-    result = _parse_text(parser_type(), common_text + summary_row)
-
-    assert result.statement_balance == expected
-    assert result.billing_month == "2026-03"
-    assert result.due_date == date(2026, 4, 15)
+    )
+    for bank, summary_row, expected in cases:
+        parser_type, common_text = _COMMON[bank]
+        result = _parse_text(parser_type(), common_text + summary_row)
+        assert result.statement_balance == expected, f"bank={bank}"
+        assert result.billing_month == "2026-03", f"bank={bank}"
+        assert result.due_date == date(2026, 4, 15), f"bank={bank}"
 
 
-@pytest.mark.parametrize(
-    ("payments", "expected_carried"),
-    [
-        ("", 100),
-        ("上期付款金額已收到，謝謝！ -20\n", 80),
+def test_ubot_extracts_received_payment_lines() -> None:
+    parser_type, common_text = _COMMON["UBOT"]
+    cases = (
+        ("NT$ 100", "", 100),
+        ("NT$ 100", "上期付款金額已收到，謝謝！ -20\n", 80),
         (
+            "NT$ 100",
             "上期付款金額已收到，謝謝！ -10\n上期付款金額已收到，謝謝！ -20\n",
             70,
         ),
-    ],
-)
-def test_ubot_extracts_zero_one_or_multiple_received_payment_lines(
-    payments: str, expected_carried: int
-) -> None:
-    parser_type, common_text = _COMMON["UBOT"]
-    text = common_text.replace("NT$ 60", "NT$ 100")
-    text += f"上期金額 100\n{payments}"
-
-    result = _parse_text(parser_type(), text)
-
-    assert result.statement_balance == StatementBalance(expected_carried, None)
-
-
-def test_ubot_payment_line_date_can_precede_received_amount() -> None:
-    parser_type, common_text = _COMMON["UBOT"]
-    text = common_text.replace("NT$ 60", "NT$ 80")
-    text += "上期金額 100\n上期付款金額已收到 113/05/10 -20\n"
-
-    result = _parse_text(parser_type(), text)
-
-    assert result.statement_balance == StatementBalance(80, None)
+        ("NT$ 80", "上期付款金額已收到 113/05/10 -20\n", 80),
+    )
+    for total_token, payments, expected_carried in cases:
+        text = common_text.replace("NT$ 60", total_token) + f"上期金額 100\n{payments}"
+        result = _parse_text(parser_type(), text)
+        assert result.statement_balance == StatementBalance(expected_carried, None), (
+            f"payments={payments!r}"
+        )
 
 
 def test_ubot_received_payment_without_amount_invalidates_statement_balance(
@@ -211,48 +198,29 @@ def test_ubot_received_payment_without_amount_invalidates_statement_balance(
     assert "無法解析" in caplog.text
 
 
-@pytest.mark.parametrize("bank", tuple(_COMMON))
 def test_different_duplicate_bank_summary_rows_are_rejected(
-    bank: str, caplog: pytest.LogCaptureFixture
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    parser_type, common_text = _COMMON[bank]
-    first, second, _expected = _DUPLICATE_SUMMARY_ROWS[bank]
-
-    result = _parse_text(parser_type(), common_text + first + second)
-
-    assert result.statement_balance is None
-    assert f"{bank} 2026-03 摘要列出現 2 筆" in caplog.text
-
-
-@pytest.mark.parametrize("bank", tuple(_COMMON))
-def test_identical_duplicate_bank_summary_rows_keep_balance(bank: str) -> None:
-    parser_type, common_text = _COMMON[bank]
-    first, _different, expected = _DUPLICATE_SUMMARY_ROWS[bank]
-
-    result = _parse_text(parser_type(), common_text + first + first)
-
-    assert result.statement_balance == expected
+    for bank, (parser_type, common_text) in _COMMON.items():
+        caplog.clear()
+        first, second, _expected = _DUPLICATE_SUMMARY_ROWS[bank]
+        result = _parse_text(parser_type(), common_text + first + second)
+        assert result.statement_balance is None, f"bank={bank}"
+        assert f"{bank} 2026-03 摘要列出現 2 筆" in caplog.text, f"bank={bank}"
 
 
-def test_fubon_summary_supports_negative_adjustment_and_new_charges() -> None:
-    parser_type, common_text = _COMMON["FUBON"]
-    text = common_text + (
-        "前期應繳總額 - 繳(退)金額 調整 本期新增 本期應繳總額 最低應繳 循環本金\n"
-        "1,000 0 50 -700 250 25 0\n"
-    )
-
-    result = _parse_text(parser_type(), text)
-
-    assert result.statement_balance == StatementBalance(1000, -750)
+def test_identical_duplicate_bank_summary_rows_keep_balance() -> None:
+    for bank, (parser_type, common_text) in _COMMON.items():
+        first, _different, expected = _DUPLICATE_SUMMARY_ROWS[bank]
+        result = _parse_text(parser_type(), common_text + first + first)
+        assert result.statement_balance == expected, f"bank={bank}"
 
 
-@pytest.mark.parametrize("bank", tuple(_COMMON))
 def test_missing_bank_summary_row_logs_warning_and_leaves_balance_absent(
-    bank: str, caplog: pytest.LogCaptureFixture
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    parser_type, common_text = _COMMON[bank]
-
-    result = _parse_text(parser_type(), common_text)
-
-    assert result.statement_balance is None
-    assert f"{bank} 2026-03 找不到摘要列" in caplog.text
+    for bank, (parser_type, common_text) in _COMMON.items():
+        caplog.clear()
+        result = _parse_text(parser_type(), common_text)
+        assert result.statement_balance is None, f"bank={bank}"
+        assert f"{bank} 2026-03 找不到摘要列" in caplog.text, f"bank={bank}"

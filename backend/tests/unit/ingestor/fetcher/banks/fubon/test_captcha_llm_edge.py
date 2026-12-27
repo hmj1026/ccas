@@ -14,6 +14,8 @@ from ccas.ingestor.fetcher.banks.fubon import captcha_llm
 def _fake_anthropic(response_content: list) -> MagicMock:
     fake = MagicMock()
     fake_client = MagicMock()
+    fake_client.__aenter__ = AsyncMock(return_value=fake_client)
+    fake_client.__aexit__ = AsyncMock(return_value=None)
     fake_response = MagicMock()
     fake_response.content = response_content
     fake_client.messages.create = AsyncMock(return_value=fake_response)
@@ -57,11 +59,14 @@ async def test_3_digit_rejected() -> None:
 async def test_cancelled_error_propagates() -> None:
     fake = MagicMock()
     fake_client = MagicMock()
+    fake_client.__aenter__ = AsyncMock(return_value=fake_client)
+    fake_client.__aexit__ = AsyncMock(return_value=None)
     fake_client.messages.create = AsyncMock(side_effect=asyncio.CancelledError())
     fake.AsyncAnthropic.return_value = fake_client
     with patch.dict(sys.modules, {"anthropic": fake}):
         with pytest.raises(asyncio.CancelledError):
             await captcha_llm.solve_with_llm(b"\xff\xd8\xff", api_key="sk-test")
+    fake_client.__aexit__.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -95,3 +100,22 @@ async def test_correct_model_and_max_tokens() -> None:
     kwargs = create_call.await_args.kwargs
     assert kwargs["model"] == "claude-sonnet-4-6"
     assert kwargs["max_tokens"] == 16
+    fake.AsyncAnthropic.return_value.__aexit__.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_timeout_raises_unavailable_and_closes_client() -> None:
+    async def _slow_create(**_kwargs: object) -> object:
+        await asyncio.sleep(1.0)
+        return MagicMock()
+
+    fake = _fake_anthropic([])
+    fake.AsyncAnthropic.return_value.messages.create = AsyncMock(
+        side_effect=_slow_create
+    )
+    with patch.dict(sys.modules, {"anthropic": fake}):
+        with pytest.raises(captcha_llm.CaptchaLlmUnavailableError):
+            await captcha_llm.solve_with_llm(
+                b"\xff\xd8\xff", api_key="sk-test", timeout=0.01
+            )
+    fake.AsyncAnthropic.return_value.__aexit__.assert_awaited_once()

@@ -23,11 +23,13 @@ function renderPage() {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
-  return render(
+  const invalidate = vi.spyOn(client, 'invalidateQueries')
+  const view = render(
     <QueryClientProvider client={client}>
       <SettingsRemindersPage />
     </QueryClientProvider>,
   )
+  return { ...view, invalidate }
 }
 
 const sampleItem = {
@@ -43,183 +45,140 @@ const sampleItem = {
   has_setting: false,
 }
 
+function mockItem(overrides: Partial<typeof sampleItem> = {}) {
+  mockedGet.mockResolvedValue({
+    success: true,
+    data: [{ ...sampleItem, ...overrides }],
+    message: '',
+  })
+}
+
 describe('SettingsRemindersPage', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    mockedPut.mockResolvedValue({ success: true, data: sampleItem, message: '' })
   })
 
-  it('renders empty state when no bills', async () => {
-    mockedGet.mockResolvedValueOnce({ success: true, data: [], message: '' })
-    renderPage()
-    await waitFor(() => {
-      expect(
-        screen.getByText('目前沒有未付帳單需要設定提醒'),
-      ).toBeInTheDocument()
-    })
-  })
-
-  it('renders bills with default settings hint', async () => {
-    mockedGet.mockResolvedValueOnce({
-      success: true,
-      data: [sampleItem],
-      message: '',
-    })
-    renderPage()
-    await waitFor(() => {
-      expect(screen.getByText(/中國信託/)).toBeInTheDocument()
-    })
+  it('renders bills with default hints, the empty state, and a load error', async () => {
+    mockItem()
+    const list = renderPage()
+    expect(await screen.findByText(/中國信託/)).toBeInTheDocument()
     expect(screen.getByText(/尚未自訂/)).toBeInTheDocument()
-    expect(screen.getByText(/3 天/)).toBeInTheDocument()
-  })
+    expect(screen.getByText('目前：3 天、1 天')).toBeInTheDocument()
+    list.unmount()
 
-  it('toggles enabled via checkbox -> PUT', async () => {
-    mockedGet.mockResolvedValue({
-      success: true,
-      data: [sampleItem],
-      message: '',
-    })
-    mockedPut.mockResolvedValue({
-      success: true,
-      data: { ...sampleItem, enabled: false, has_setting: true },
-      message: '',
-    })
+    mockedGet.mockResolvedValue({ success: true, data: [], message: '' })
+    const empty = renderPage()
+    expect(
+      await screen.findByText('目前沒有未付帳單需要設定提醒'),
+    ).toBeInTheDocument()
+    empty.unmount()
 
+    mockedGet.mockRejectedValue(new Error('提醒載入失敗'))
     renderPage()
-    const checkbox = await screen.findByLabelText('啟用')
-    await userEvent.click(checkbox)
-    await waitFor(() => {
-      expect(mockedPut).toHaveBeenCalledWith(
-        '/api/reminders/1/settings',
-        { enabled: false },
-      )
-    })
+    expect(await screen.findByText('提醒載入失敗')).toBeInTheDocument()
   })
 
-  it('changes channel via select -> PUT', async () => {
-    mockedGet.mockResolvedValue({
-      success: true,
-      data: [sampleItem],
-      message: '',
-    })
-    mockedPut.mockResolvedValue({
-      success: true,
-      data: { ...sampleItem, channel: 'both', has_setting: true },
-      message: '',
-    })
-
+  it('sends PUT for the enabled toggle and each channel choice', async () => {
+    mockItem()
     renderPage()
-    // 通知管道 is a SelectField (base-ui): open listbox + click option.
-    await userEvent.click(await screen.findByLabelText('通知管道'))
-    const listbox = await screen.findByRole('listbox')
-    await userEvent.click(
-      within(listbox).getByRole('option', { name: 'Telegram + Banner' }),
-    )
+
+    await userEvent.click(await screen.findByLabelText('啟用'))
     await waitFor(() => {
-      expect(mockedPut).toHaveBeenCalledWith(
-        '/api/reminders/1/settings',
-        { channel: 'both' },
-      )
+      expect(mockedPut).toHaveBeenCalledWith('/api/reminders/1/settings', {
+        enabled: false,
+      })
     })
+
+    for (const [option, channel] of [
+      ['Telegram + Banner', 'both'],
+      ['停用', 'none'],
+    ] as const) {
+      await waitFor(() => expect(screen.getByLabelText('通知管道')).toBeEnabled())
+      await userEvent.click(screen.getByLabelText('通知管道'))
+      const listbox = await screen.findByRole('listbox')
+      await userEvent.click(within(listbox).getByRole('option', { name: option }))
+      await waitFor(() => {
+        expect(mockedPut).toHaveBeenCalledWith('/api/reminders/1/settings', {
+          channel,
+        })
+      })
+    }
   })
 
-  it('offers a disable channel option -> PUT none', async () => {
-    mockedGet.mockResolvedValue({
-      success: true,
-      data: [sampleItem],
-      message: '',
-    })
-    mockedPut.mockResolvedValue({
-      success: true,
-      data: { ...sampleItem, channel: 'none', has_setting: true },
-      message: '',
-    })
-
-    renderPage()
-    await userEvent.click(await screen.findByLabelText('通知管道'))
-    const listbox = await screen.findByRole('listbox')
-    await userEvent.click(within(listbox).getByRole('option', { name: '停用' }))
-    await waitFor(() => {
-      expect(mockedPut).toHaveBeenCalledWith(
-        '/api/reminders/1/settings',
-        { channel: 'none' },
-      )
-    })
-  })
-
-  it('keeps due-day 0 and drops values above 30 on blur', async () => {
-    mockedGet.mockResolvedValue({
-      success: true,
-      data: [sampleItem],
-      message: '',
-    })
-    mockedPut.mockResolvedValue({
-      success: true,
-      data: { ...sampleItem, days_before: [5, 0], has_setting: true },
-      message: '',
-    })
-
+  it('validates days_before on blur instead of silently dropping bad input', async () => {
+    mockItem()
     renderPage()
     const input = await screen.findByDisplayValue('3,1')
-    await userEvent.clear(input)
-    await userEvent.type(input, '5,0,31')
-    await userEvent.tab() // blur
-    await waitFor(() => {
-      expect(mockedPut).toHaveBeenCalledWith(
-        '/api/reminders/1/settings',
-        { days_before: [5, 0] },
-      )
-    })
+
+    async function commit(value: string) {
+      await waitFor(() => expect(input).toBeEnabled())
+      await userEvent.clear(input)
+      if (value) await userEvent.type(input, value)
+      await userEvent.tab()
+    }
+
+    for (const [value, error] of [
+      ['5,0,31', '天數須介於 0 至 30 之間'],
+      ['3,abc', '請輸入 0 至 30 的整數'],
+    ] as const) {
+      await commit(value)
+      expect(screen.getByRole('alert')).toHaveTextContent(error)
+    }
+    // 與伺服器值相同時不送出。
+    await commit('3,1')
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(mockedPut).not.toHaveBeenCalled()
+
+    for (const [value, days] of [
+      ['7, 3 0,7', [7, 3, 0]],
+      ['', []],
+    ] as const) {
+      await commit(value)
+      await waitFor(() => {
+        expect(mockedPut, value).toHaveBeenCalledWith('/api/reminders/1/settings', {
+          days_before: days,
+        })
+      })
+    }
   })
 
-  it('test push button shows detail on success', async () => {
-    mockedGet.mockResolvedValue({
-      success: true,
-      data: [sampleItem],
-      message: '',
-    })
-    mockedPost.mockResolvedValue({
-      success: true,
-      data: {
-        sent: true,
-        channel: 'telegram',
-        detail: '已送出 Telegram 測試訊息',
-      },
-      message: '',
-    })
-
+  it('shows update failures and re-syncs the input with the server value', async () => {
+    mockItem()
+    mockedPut.mockRejectedValueOnce(new Error('更新提醒失敗'))
     renderPage()
-    const testBtn = await screen.findByRole('button', { name: /測試發送/ })
-    await userEvent.click(testBtn)
-    await waitFor(() => {
-      expect(mockedPost).toHaveBeenCalledWith('/api/reminders/1/test', {})
-    })
-    await waitFor(() => {
-      expect(screen.getByText(/已送出 Telegram/)).toBeInTheDocument()
-    })
+
+    await userEvent.click(await screen.findByLabelText('啟用'))
+    expect(await screen.findByRole('alert')).toHaveTextContent('更新提醒失敗')
+
+    mockItem({ days_before: [0], has_setting: true })
+    await userEvent.click(screen.getByLabelText('啟用'))
+    expect(await screen.findByDisplayValue('0')).toBeInTheDocument()
+    expect(screen.getByText('目前：到期當天')).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 
-  it('parses days_before input on blur', async () => {
-    mockedGet.mockResolvedValue({
-      success: true,
-      data: [sampleItem],
-      message: '',
-    })
-    mockedPut.mockResolvedValue({
-      success: true,
-      data: { ...sampleItem, days_before: [7, 3, 1], has_setting: true },
-      message: '',
-    })
+  it('reports test pushes and refreshes the overview banner', async () => {
+    mockItem()
+    mockedPost
+      .mockResolvedValueOnce({
+        success: true,
+        data: {
+          sent: true,
+          channel: 'telegram',
+          detail: '已送出 Telegram 測試訊息',
+        },
+        message: '',
+      })
+      .mockRejectedValueOnce(new Error('Telegram 未設定'))
+    const { invalidate } = renderPage()
 
-    renderPage()
-    const input = await screen.findByDisplayValue('3,1')
-    await userEvent.clear(input)
-    await userEvent.type(input, '7,3,1')
-    await userEvent.tab() // blur
-    await waitFor(() => {
-      expect(mockedPut).toHaveBeenCalledWith(
-        '/api/reminders/1/settings',
-        { days_before: [7, 3, 1] },
-      )
-    })
+    await userEvent.click(await screen.findByRole('button', { name: /測試發送/ }))
+    expect(await screen.findByText(/已送出 Telegram/)).toBeInTheDocument()
+    expect(mockedPost).toHaveBeenCalledWith('/api/reminders/1/test', {})
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['overview'] })
+
+    await userEvent.click(screen.getByRole('button', { name: /測試發送/ }))
+    expect(await screen.findByText('Telegram 未設定')).toBeInTheDocument()
   })
 })

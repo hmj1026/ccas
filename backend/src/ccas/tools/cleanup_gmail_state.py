@@ -42,11 +42,9 @@ async def _run_cli(database_url: str | None, max_age_hours: int) -> int:
         factory = async_sessionmaker(
             engine, class_=AsyncSession, expire_on_commit=False
         )
-        owns_engine = True
     else:
         engine = get_engine()
         factory = get_session_factory()
-        owns_engine = False
 
     try:
         async with factory() as session:
@@ -55,8 +53,7 @@ async def _run_cli(database_url: str | None, max_age_hours: int) -> int:
             )
             await session.commit()
     finally:
-        if owns_engine:
-            await engine.dispose()
+        await engine.dispose()
 
     print(f"[cleanup_gmail_state] removed={removed} rows older than {max_age_hours}h")
     return 0

@@ -29,11 +29,11 @@ async def fetch_bills_by_month(
         paid_filter: ``"all"`` / ``"unpaid"`` / ``"paid"``。
 
     Returns:
-        符合條件的 Bill 清單（含 eager-loaded transactions）。
+        符合條件的 Bill 清單（含 eager-loaded foreign_balances）。
     """
     stmt = (
         select(Bill)
-        .options(selectinload(Bill.transactions))
+        .options(selectinload(Bill.foreign_balances))
         .where(Bill.billing_month == billing_month)
         .order_by(Bill.bank_code)
     )
@@ -66,6 +66,7 @@ async def fetch_upcoming_bills(
     deadline = today + timedelta(days=days)
     stmt = (
         select(Bill)
+        .options(selectinload(Bill.foreign_balances))
         .where(
             Bill.is_paid.is_(False),
             Bill.due_date >= today,
@@ -90,7 +91,11 @@ async def fetch_bill_by_id(
     Returns:
         Bill 或 None（找不到時）。
     """
-    stmt = select(Bill).where(Bill.id == bill_id)
+    stmt = (
+        select(Bill)
+        .options(selectinload(Bill.foreign_balances))
+        .where(Bill.id == bill_id)
+    )
     result = await session.execute(stmt)
     return result.scalar_one_or_none()
 

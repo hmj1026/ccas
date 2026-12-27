@@ -86,7 +86,8 @@ describe('SetupBanksPage', () => {
       })
     })
 
-    renderWithProviders(<SetupBanksPage />)
+    const { queryClient } = renderWithProviders(<SetupBanksPage />)
+    const invalidate = vi.spyOn(queryClient, 'invalidateQueries')
 
     const toggle = await screen.findByRole('button', { name: '停用 CTBC' })
     await user.click(toggle)
@@ -101,6 +102,8 @@ describe('SetupBanksPage', () => {
         screen.getByRole('button', { name: '啟用 CTBC' }),
       ).toBeInTheDocument(),
     )
+    // 篩選列與操作中心共用的銀行參考資料也須更新。
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['settings', 'banks'] })
   })
 
   it('surfaces mutation error message when PUT fails', async () => {

@@ -19,12 +19,20 @@ from ccas.pipeline.submission import (
 logger = logging.getLogger(__name__)
 
 
+_REDIS_TIMEOUT_SECONDS = 5.0
+
+
 def trigger_pipeline_via_rq(opts: dict | None = None) -> str:
     """Submit through the shared lifecycle from APScheduler's sync thread."""
     from ccas.storage.database import get_engine, get_session_factory
 
     params = opts or {}
-    queue = RqPipelineQueue(Queue(connection=Redis.from_url(get_settings().redis_url)))
+    redis_client = Redis.from_url(
+        get_settings().redis_url,
+        socket_connect_timeout=_REDIS_TIMEOUT_SECONDS,
+        socket_timeout=_REDIS_TIMEOUT_SECONDS,
+    )
+    queue = RqPipelineQueue(Queue(connection=redis_client))
 
     async def _run() -> str:
         try:
@@ -45,6 +53,8 @@ def trigger_pipeline_via_rq(opts: dict | None = None) -> str:
     except Exception:
         logger.exception("Scheduler pipeline trigger failed (opts=%s)", params)
         raise
+    finally:
+        redis_client.close()
     logger.info("Pipeline job enqueued by scheduler: %s (opts=%s)", job_id, params)
     return job_id
 
@@ -55,11 +65,12 @@ def run_payment_reminders_sync() -> dict[str, int]:
     from ccas.storage.database import get_engine, get_session_factory
 
     async def _run() -> dict[str, int]:
-        session_factory = get_session_factory()
-        async with session_factory() as session:
-            result = await send_payment_reminders(session)
-        await get_engine().dispose()
-        return result
+        try:
+            session_factory = get_session_factory()
+            async with session_factory() as session:
+                return await send_payment_reminders(session)
+        finally:
+            await get_engine().dispose()
 
     try:
         result = asyncio.run(_run())
@@ -83,11 +94,12 @@ def run_budget_evaluator_sync() -> dict[str, int]:
     from ccas.storage.database import get_engine, get_session_factory
 
     async def _run() -> dict[str, int]:
-        session_factory = get_session_factory()
-        async with session_factory() as session:
-            result = await evaluate_budgets(session)
-        await get_engine().dispose()
-        return result
+        try:
+            session_factory = get_session_factory()
+            async with session_factory() as session:
+                return await evaluate_budgets(session)
+        finally:
+            await get_engine().dispose()
 
     try:
         result = asyncio.run(_run())

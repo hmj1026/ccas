@@ -27,11 +27,13 @@ from ccas.storage.models import (
     PipelineRunTerminalReason,
 )
 
-ALLOWED_PARAM_TYPES: dict[str, type] = {
+ALLOWED_PARAM_TYPES: dict[str, type | tuple[type, ...]] = {
     "force": bool,
     "bank_code": str,
     "year": int,
-    "month": str,
+    # PipelineOptions.month / PipelineTriggerRequest.month is int (1..12);
+    # also keep str compatibility for legacy stored params.
+    "month": (int, str),
     "from_stage": str,
     "to_stage": str,
 }
@@ -44,18 +46,22 @@ def _sanitize_pipeline_params(raw_params: Any) -> dict[str, Any]:
 
     sanitized: dict[str, Any] = {}
     for key, expected_type in ALLOWED_PARAM_TYPES.items():
-        if key in raw_params:
-            val = raw_params[key]
-            if expected_type is int:
-                if isinstance(val, int) and not isinstance(val, bool):
-                    sanitized[key] = val
-            elif expected_type is bool:
-                if isinstance(val, bool):
-                    sanitized[key] = val
-            elif isinstance(val, expected_type):
-                if isinstance(val, str) and contains_sensitive_data(val):
-                    val = sanitize_text(val)
+        if key not in raw_params:
+            continue
+        val = raw_params[key]
+        if expected_type is bool:
+            if isinstance(val, bool):
                 sanitized[key] = val
+        elif expected_type is int:
+            if isinstance(val, int) and not isinstance(val, bool):
+                sanitized[key] = val
+        elif isinstance(val, expected_type):
+            if isinstance(val, bool):
+                # Reject bool when int is part of an allowed type tuple.
+                continue
+            if isinstance(val, str) and contains_sensitive_data(val):
+                val = sanitize_text(val)
+            sanitized[key] = val
 
     return sanitized
 

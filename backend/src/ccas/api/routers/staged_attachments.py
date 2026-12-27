@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import cast, get_args
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,6 +22,7 @@ from ccas.api.schemas import (
 )
 from ccas.storage.database import get_db_session
 from ccas.storage.models import StagedAttachment
+from ccas.storage.paths import normalize_bank_code
 from ccas.storage.queries import fetch_bank_names
 
 router = APIRouter(prefix="/api/staged-attachments", tags=["staged-attachments"])
@@ -30,14 +31,24 @@ _ALLOWED_STATUSES: frozenset[str] = frozenset(get_args(StagedAttachmentStatusLit
 
 
 def _parse_status_csv(status_csv: str | None) -> list[str]:
-    """解析逗號分隔的 status filter 並驗證白名單。"""
+    """解析逗號分隔的 status filter 並驗證白名單；含未知值拋 422。"""
     if not status_csv:
         return []
     out: list[str] = []
+    invalid: list[str] = []
     for raw in status_csv.split(","):
         token = raw.strip()
-        if token and token in _ALLOWED_STATUSES:
+        if not token:
+            continue
+        if token in _ALLOWED_STATUSES:
             out.append(token)
+        else:
+            invalid.append(token)
+    if invalid:
+        raise HTTPException(
+            status_code=422,
+            detail=f"不支援的 status 值：{', '.join(invalid)}",
+        )
     return out
 
 
@@ -76,6 +87,14 @@ async def list_staged_attachments(
     排序：``message_date DESC, id DESC``（最新訊息優先）。
     """
     statuses = _parse_status_csv(status)
+    normalized_bank_code: str | None = None
+    if bank_code is not None:
+        try:
+            normalized_bank_code = normalize_bank_code(bank_code)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422, detail=f"無效的 bank_code：{bank_code}"
+            ) from exc
     bank_names = await fetch_bank_names(session)
 
     stmt = select(StagedAttachment).order_by(
@@ -84,8 +103,8 @@ async def list_staged_attachments(
     )
     if statuses:
         stmt = stmt.where(StagedAttachment.status.in_(statuses))
-    if bank_code is not None:
-        stmt = stmt.where(StagedAttachment.bank_code == bank_code)
+    if normalized_bank_code is not None:
+        stmt = stmt.where(StagedAttachment.bank_code == normalized_bank_code)
 
     total = (
         await session.execute(select(func.count()).select_from(stmt.subquery()))

@@ -30,8 +30,10 @@ case "$SERVICE" in
     exec "$UV_BIN" run --no-sync python -m ccas.scheduler
     ;;
   api)
+    API_PORT="$("$UV_BIN" run --no-sync python -c \
+      'from ccas.config import get_settings; print(get_settings().api_port)')"
     exec "$UV_BIN" run --no-sync uvicorn ccas.api.app:create_app \
-      --factory --host 127.0.0.1 --port 8000
+      --factory --host 127.0.0.1 --port "$API_PORT"
     ;;
   mcp-http)
     MCP_HTTP_PORT="$("$UV_BIN" run --no-sync python -c \

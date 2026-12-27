@@ -62,6 +62,23 @@ class TestStageStarted:
         await reporter.stage_item_done("parse", 1)
         assert session.execute.await_count == 2
 
+    async def test_retries_on_database_locked_then_succeeds(self):
+        locked = _FakeSession()
+        locked.commit = AsyncMock(side_effect=_locked_error())
+        good = _FakeSession()
+        sessions = iter([locked, good])
+        reporter = DbProgressReporter(
+            "run-1", cast(AsyncSessionFactory, lambda: next(sessions))
+        )
+
+        with patch(
+            "ccas.pipeline.progress.asyncio.sleep", new_callable=AsyncMock
+        ) as sleep:
+            await reporter.stage_started("parse", 5)
+
+        sleep.assert_awaited_once()
+        good.commit.assert_awaited_once()
+
 
 class TestStageItemDone:
     """stage_item_done 的 250ms 節流行為。"""

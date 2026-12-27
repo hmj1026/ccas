@@ -143,6 +143,16 @@ supervisord_quote() {
   printf '"%s"' "$value"
 }
 
+xml_escape() {
+  # sed, not ${value//x/...}: bash 5.2+ expands & in the replacement string.
+  printf '%s' "$1" | sed \
+    -e 's/&/\&amp;/g' \
+    -e 's/</\&lt;/g' \
+    -e 's/>/\&gt;/g' \
+    -e 's/"/\&quot;/g' \
+    -e "s/'/\\&apos;/g"
+}
+
 require_runtime() {
   if [[ -z "$UV_BIN" ]]; then
     die "uv is not on PATH; run uv sync --frozen from backend/ after installing uv"
@@ -298,7 +308,8 @@ service_label() {
 render_systemd_unit() {
   local service="$1"
   local template="${SYSTEMD_TEMPLATE_DIR}/ccas-${service}.service.in"
-  local output="${SYSTEMD_USER_DIR}/$(service_unit_name "$service")"
+  local output
+  output="${SYSTEMD_USER_DIR}/$(service_unit_name "$service")"
   local root backend runner uv
   root="$(sed_replacement "$(systemd_quote "$ROOT_DIR")")"
   backend="$(sed_replacement "$(systemd_quote "$BACKEND_DIR")")"
@@ -319,14 +330,15 @@ render_systemd_unit() {
 render_launchd_agent() {
   local service="$1"
   local template="${LAUNCHD_TEMPLATE_DIR}/com.ccas.${service}.plist.in"
-  local output="${LAUNCHD_USER_DIR}/$(service_label "$service").plist"
+  local output
+  output="${LAUNCHD_USER_DIR}/$(service_label "$service").plist"
   local root backend runner uv home label
-  root="$(sed_replacement "$ROOT_DIR")"
-  backend="$(sed_replacement "$BACKEND_DIR")"
-  runner="$(sed_replacement "$RUNNER")"
-  uv="$(sed_replacement "$UV_BIN")"
-  home="$(sed_replacement "$HOME")"
-  label="$(sed_replacement "$(service_label "$service")")"
+  root="$(sed_replacement "$(xml_escape "$ROOT_DIR")")"
+  backend="$(sed_replacement "$(xml_escape "$BACKEND_DIR")")"
+  runner="$(sed_replacement "$(xml_escape "$RUNNER")")"
+  uv="$(sed_replacement "$(xml_escape "$UV_BIN")")"
+  home="$(sed_replacement "$(xml_escape "$HOME")")"
+  label="$(sed_replacement "$(xml_escape "$(service_label "$service")")")"
 
   [[ -f "$template" ]] || die "missing launchd template: $template"
   mkdir -p "$LAUNCHD_USER_DIR" "$HOME/Library/Logs"
@@ -400,7 +412,6 @@ supervisord_daemon_is_running() {
 }
 
 supervisord_ensure_daemon() {
-  local attempt
   render_supervisord_config
   if supervisord_daemon_is_running; then
     return
@@ -410,7 +421,7 @@ supervisord_ensure_daemon() {
     -c "$SUPERVISORD_CONF" >/dev/null 2>&1 \
     || die "failed to start supervisord; inspect $SUPERVISORD_LOG"
 
-  for attempt in 1 2 3 4 5 6 7 8 9 10; do
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
     supervisord_daemon_is_running && return
     sleep 1
   done
@@ -435,6 +446,14 @@ heartbeat_path() {
     cd "$BACKEND_DIR"
     "$UV_BIN" run --no-sync python -c \
       'from pathlib import Path; from ccas.config import get_settings; p=get_settings().scheduler_heartbeat_path; print(p if p.is_absolute() else Path.cwd() / p)'
+  )
+}
+
+api_port() {
+  (
+    cd "$BACKEND_DIR"
+    "$UV_BIN" run --no-sync python -c \
+      'from ccas.config import get_settings; print(get_settings().api_port)'
   )
 }
 
@@ -473,8 +492,9 @@ systemd_install() {
 
 launchd_install() {
   local service="$1"
-  local label="$(service_label "$service")"
-  local plist="${LAUNCHD_USER_DIR}/${label}.plist"
+  local label plist
+  label="$(service_label "$service")"
+  plist="${LAUNCHD_USER_DIR}/${label}.plist"
   render_launchd_agent "$service"
   launchctl bootout "gui/${USER_ID}" "$plist" 2>/dev/null || true
   launchctl bootstrap "gui/${USER_ID}" "$plist"
@@ -484,7 +504,8 @@ launchd_install() {
 
 systemd_uninstall() {
   local service="$1"
-  local unit="$(service_unit_name "$service")"
+  local unit
+  unit="$(service_unit_name "$service")"
   systemctl --user disable --now "$unit" 2>/dev/null || true
   rm -f "${SYSTEMD_USER_DIR}/${unit}"
   systemctl --user daemon-reload
@@ -504,8 +525,9 @@ systemd_is_running() {
 
 launchd_uninstall() {
   local service="$1"
-  local label="$(service_label "$service")"
-  local plist="${LAUNCHD_USER_DIR}/${label}.plist"
+  local label plist
+  label="$(service_label "$service")"
+  plist="${LAUNCHD_USER_DIR}/${label}.plist"
   launchctl bootout "gui/${USER_ID}" "$plist" 2>/dev/null || true
   rm -f "$plist"
 }
@@ -587,13 +609,15 @@ service_is_running() {
 }
 
 smoke() {
-  local url="$1"
-  local heartbeat="$2"
+  local url=""
+  local heartbeat=""
   local service
   local code
   local port
+  local api_url
   local mcp_url
   if needs_redis; then
+    url="$(redis_url)" || die "cannot load CCAS settings; check API_TOKEN and .env"
     check_redis "$url"
   fi
   for service in "${SELECTED_SERVICES[@]}"; do
@@ -604,16 +628,19 @@ smoke() {
       --url "$url" --raw -Q >/dev/null
   fi
   if [[ "$TARGET" == all || "$TARGET" == scheduler ]]; then
+    heartbeat="$(heartbeat_path)" || die "cannot load scheduler heartbeat path; check API_TOKEN and .env"
     [[ -f "$heartbeat" ]] || die "scheduler heartbeat is missing: $heartbeat"
-    find "$heartbeat" -mmin -2 -print -quit | grep -q . \
+    [[ -n "$(find "$heartbeat" -mmin -2 -print -quit)" ]] \
       || die "scheduler heartbeat is older than two minutes: $heartbeat"
   fi
   if api_selected; then
     command -v curl >/dev/null 2>&1 || die "curl is required for the api readiness check"
+    port="$(api_port)" || die "cannot load API port; check API_TOKEN and .env"
+    api_url="http://127.0.0.1:${port}/health/ready"
     code="$(curl -s -o /dev/null -w '%{http_code}' \
-      'http://127.0.0.1:8000/health/ready' 2>/dev/null || printf '000')"
+      "$api_url" 2>/dev/null || printf '000')"
     [[ "$code" == 200 ]] \
-      || die "API readiness check failed (http_code=$code) at http://127.0.0.1:8000/health/ready"
+      || die "API readiness check failed (http_code=$code) at $api_url"
   fi
   if mcp_http_selected; then
     command -v curl >/dev/null 2>&1 || die "curl is required for the MCP HTTP auth check"
@@ -686,6 +713,6 @@ case "$ACTION" in
     ;;
   smoke)
     preflight
-    smoke "$(redis_url)" "$(heartbeat_path)"
+    smoke
     ;;
 esac

@@ -9,7 +9,7 @@ import { Link, useSearchParams } from 'react-router'
 import { apiGet, apiFetchBlob } from '@/lib/api-client'
 import { downloadBlob } from '@/lib/download'
 import type { PaginatedResponse, TransactionItem } from '@/lib/types'
-import { formatAmount, formatDate } from '@/lib/utils'
+import { formatAmount, formatDate, parsePositivePage } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { LoadingState, ErrorState, EmptyState } from '@/components/shared/states'
 import { FilterBar, type FilterBarParams } from '@/components/shared/filter-bar'
@@ -25,7 +25,7 @@ function TransactionsPage() {
   const bankCode = searchParams.get('bank_code') ?? ''
   const category = searchParams.get('category') ?? ''
   const q = searchParams.get('q') ?? ''
-  const page = Number(searchParams.get('page') ?? '1')
+  const page = parsePositivePage(searchParams.get('page'))
   const pageSize = 20
 
   const filterValues = useMemo<FilterBarParams>(
@@ -40,30 +40,36 @@ function TransactionsPage() {
 
   const { data, isLoading, error, refetch, isFetching } = useQuery({
     queryKey: ['transactions', year, month, bankCode, category, q, page],
-    queryFn: () =>
-      apiGet<PaginatedResponse<TransactionItem>>('/api/transactions', {
-        year: year ? Number(year) : undefined,
-        month: month || undefined,
-        bank_code: bankCode || undefined,
-        category: category || undefined,
-        q: q || undefined,
-        page,
-        page_size: pageSize,
-      }),
+    queryFn: ({ signal }) =>
+      apiGet<PaginatedResponse<TransactionItem>>(
+        '/api/transactions',
+        {
+          year: year ? Number(year) : undefined,
+          month: month || undefined,
+          bank_code: bankCode || undefined,
+          category: category || undefined,
+          q: q || undefined,
+          page,
+          page_size: pageSize,
+        },
+        { signal },
+      ),
   })
 
   /**
    * 下載目前篩選條件的交易記錄為 CSV 檔案。
-   * 動態產生帶篩選條件的檔名（含月份或年度）。
+   * `year`/`month` 沿用清單的帳單月份語意（非交易日），`bank_code` 轉成 `bank`，
+   * 對齊後端 `GET /api/transactions/export` 契約。
    */
   async function handleExportCsv() {
     setExportError(null)
     setIsExporting(true)
     try {
       const blob = await apiFetchBlob('/api/transactions/export', {
+        format: 'csv',
         year: year ? Number(year) : undefined,
         month: month || undefined,
-        bank_code: bankCode || undefined,
+        bank: bankCode || undefined,
         category: category || undefined,
         q: q || undefined,
       })
@@ -72,7 +78,9 @@ function TransactionsPage() {
         `transactions${month ? `-${month}` : year ? `-${year}` : ''}.csv`,
       )
     } catch (err) {
-      setExportError(err instanceof Error ? err.message : 'CSV 匯出失敗，請稍後再試')
+      setExportError(
+        err instanceof Error ? err.message : 'CSV 匯出失敗，請稍後再試',
+      )
     } finally {
       setIsExporting(false)
     }
@@ -86,7 +94,7 @@ function TransactionsPage() {
   function updatePage(p: number) {
     setSearchParams((prev) => {
       const next = new URLSearchParams(prev)
-      if (p === 1) next.delete('page')
+      if (p <= 1) next.delete('page')
       else next.set('page', String(p))
       return next
     })
@@ -108,7 +116,10 @@ function TransactionsPage() {
       </div>
 
       {exportError ? (
-        <div role="alert" className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">
+        <div
+          role="alert"
+          className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive"
+        >
           {exportError}
         </div>
       ) : null}
@@ -147,7 +158,9 @@ function TransactionsPage() {
               <tbody>
                 {data.data.map((tx) => (
                   <tr key={tx.id} className="tr-list border-t border-border">
-                    <td className="px-3 py-2 whitespace-nowrap">{formatDate(tx.trans_date)}</td>
+                    <td className="px-3 py-2 whitespace-nowrap">
+                      {formatDate(tx.trans_date)}
+                    </td>
                     <td className="px-3 py-2">
                       <Link
                         to={`/transactions/${tx.id}`}

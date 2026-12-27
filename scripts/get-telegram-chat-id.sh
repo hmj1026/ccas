@@ -23,7 +23,7 @@ else
   if [[ ! -f "$ENV_FILE" ]]; then
     fail "找不到 $ENV_FILE，且未提供 BOT_TOKEN 參數。用法：$0 [BOT_TOKEN]"
   fi
-  TOKEN="$(grep -E '^TELEGRAM_BOT_TOKEN=' "$ENV_FILE" | head -1 | cut -d= -f2-)"
+  TOKEN="$(grep -E '^TELEGRAM_BOT_TOKEN=' "$ENV_FILE" | head -1 | cut -d= -f2- || true)"
   TOKEN="${TOKEN//\"/}"  # strip quotes
   TOKEN="${TOKEN//\'/}"
   if [[ -z "$TOKEN" ]]; then
@@ -34,14 +34,17 @@ fi
 # --- Call getUpdates ---
 printf '正在查詢 Telegram Bot API...\n'
 
-response=$(curl -sf "https://api.telegram.org/bot${TOKEN}/getUpdates" 2>&1) || {
-  # Check if it's an auth error
-  if echo "$response" | jq -e '.ok == false' >/dev/null 2>&1; then
-    desc=$(echo "$response" | jq -r '.description // "unknown error"')
-    fail "Telegram API 錯誤：$desc"
-  fi
-  fail "無法連線 Telegram API。請確認網路連線及 bot token 是否正確。"
-}
+# Pass URL via stdin (-K -) so the bot token never appears in process args (`ps`),
+# and omit `-f` so Telegram's JSON error body on 401/404 is preserved for jq.
+curl_rc=0
+response=$(printf 'url = "https://api.telegram.org/bot%s/getUpdates"\n' "$TOKEN" \
+  | curl -sS --max-time 15 -K - 2>&1) || curl_rc=$?
+if [[ "$curl_rc" -ne 0 ]]; then
+  fail "無法連線 Telegram API：$response"
+fi
+if ! echo "$response" | jq -e 'type == "object" and has("ok")' >/dev/null 2>&1; then
+  fail "Telegram API 回傳非預期格式。請確認網路連線及 bot token 是否正確。"
+fi
 
 api_ok=$(echo "$response" | jq -r '.ok')
 if [[ "$api_ok" != "true" ]]; then

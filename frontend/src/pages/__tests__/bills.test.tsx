@@ -1,9 +1,10 @@
 /**
- * Bills 頁面測試 -- 載入、篩選、分頁、付款狀態切換與手風琴展開明細。
+ * Bills 頁面測試 -- 載入/空態/錯誤重試、篩選與無效 page 防護、付款切換（含 reminders 快取失效）、
+ * 手風琴明細（結帳日、最低應繳金額、交易商家連結、明細查詢錯誤與重試）、外幣餘額與無需繳款。
  */
 import { screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import BillsPage from '../bills'
 import { renderWithProviders } from '@/test-utils'
 
@@ -13,6 +14,7 @@ vi.mock('@/lib/api-client', () => ({
 }))
 
 import { apiGet, apiPatch } from '@/lib/api-client'
+
 const mockApiGet = vi.mocked(apiGet)
 const mockApiPatch = vi.mocked(apiPatch)
 
@@ -25,6 +27,8 @@ const MOCK_BILLS_RESPONSE = {
       bank_name: '中國信託',
       billing_month: '2026-03',
       total_amount: 25000,
+      min_payment: 2500,
+      closing_date: '2026-03-31',
       due_date: '2026-04-15',
       is_paid: false,
       pdf_url: 'https://example.com/bill.pdf',
@@ -32,12 +36,7 @@ const MOCK_BILLS_RESPONSE = {
     },
   ],
   message: '',
-  pagination: {
-    page: 1,
-    page_size: 20,
-    total: 1,
-    total_pages: 1,
-  },
+  pagination: { page: 1, page_size: 20, total: 1, total_pages: 1 },
 }
 
 const MOCK_TRANSACTIONS_RESPONSE = {
@@ -64,7 +63,16 @@ const MOCK_TRANSACTIONS_RESPONSE = {
 const MOCK_YEARS = { success: true, data: [2026, 2025], message: '' }
 const MOCK_BANKS = {
   success: true,
-  data: [{ id: 1, bank_code: 'CTBC', bank_name: '中國信託', gmail_filter: '', active_parser_version: 'v1', is_active: true }],
+  data: [
+    {
+      id: 1,
+      bank_code: 'CTBC',
+      bank_name: '中國信託',
+      gmail_filter: '',
+      active_parser_version: 'v1',
+      is_active: true,
+    },
+  ],
   message: '',
 }
 const MOCK_STAGED_EMPTY = {
@@ -74,205 +82,169 @@ const MOCK_STAGED_EMPTY = {
   pagination: { page: 1, page_size: 100, total: 0, total_pages: 0 },
 }
 
-beforeEach(() => {
-  vi.clearAllMocks()
+function setupMocks(overrides?: {
+  readonly bills?: unknown
+  readonly transactions?: () => Promise<unknown>
+}) {
   mockApiGet.mockImplementation((path: string) => {
     if (path === '/api/analytics/years') return Promise.resolve(MOCK_YEARS)
     if (path === '/api/settings/banks') return Promise.resolve(MOCK_BANKS)
     if (path === '/api/staged-attachments') return Promise.resolve(MOCK_STAGED_EMPTY)
-    if (path === '/api/bills/1/transactions') return Promise.resolve(MOCK_TRANSACTIONS_RESPONSE)
-    return Promise.resolve(MOCK_BILLS_RESPONSE)
+    if (path.endsWith('/transactions')) {
+      return overrides?.transactions
+        ? overrides.transactions()
+        : Promise.resolve(MOCK_TRANSACTIONS_RESPONSE)
+    }
+    return Promise.resolve(overrides?.bills ?? MOCK_BILLS_RESPONSE)
   })
+}
+
+beforeEach(() => {
+  vi.clearAllMocks()
+  setupMocks()
 })
 
 describe('BillsPage', () => {
-  it('shows loading state initially', () => {
-    mockApiGet.mockReturnValue(new Promise(() => {}))
-    renderWithProviders(<BillsPage />)
+  it('renders loading, bill list with total count & PDF link, and empty state', async () => {
+    mockApiGet.mockReturnValueOnce(new Promise(() => {}))
+    const { unmount: u1 } = renderWithProviders(<BillsPage />)
     expect(screen.getByText('載入中...')).toBeInTheDocument()
-  })
+    u1()
 
-  it('renders bill list', async () => {
-    renderWithProviders(<BillsPage />)
-
-    await waitFor(() => {
-      expect(screen.getByText('中國信託')).toBeInTheDocument()
-    })
+    setupMocks()
+    const { unmount: u2 } = renderWithProviders(<BillsPage />)
+    expect(await screen.findByText('中國信託')).toBeInTheDocument()
     expect(screen.getByText('$25,000')).toBeInTheDocument()
     expect(screen.getByText('PDF')).toBeInTheDocument()
-  })
+    expect(screen.getByText('共 1 筆')).toBeInTheDocument()
+    expect(mockApiGet).not.toHaveBeenCalledWith(
+      '/api/bills/1/transactions',
+      undefined,
+      expect.any(Object),
+    )
+    u2()
 
-  it('shows total count', async () => {
+    setupMocks({
+      bills: {
+        ...MOCK_BILLS_RESPONSE,
+        data: [],
+        pagination: { ...MOCK_BILLS_RESPONSE.pagination, total: 0 },
+      },
+    })
     renderWithProviders(<BillsPage />)
-    await waitFor(() => {
-      expect(screen.getByText('共 1 筆')).toBeInTheDocument()
-    })
+    expect(await screen.findByText('沒有符合條件的帳單')).toBeInTheDocument()
   })
 
-  it('shows empty state when no bills', async () => {
-    mockApiGet.mockImplementation((path: string) => {
-      if (path === '/api/analytics/years') return Promise.resolve(MOCK_YEARS)
-      if (path === '/api/settings/banks') return Promise.resolve(MOCK_BANKS)
-      if (path === '/api/staged-attachments') return Promise.resolve(MOCK_STAGED_EMPTY)
-      return Promise.resolve({ ...MOCK_BILLS_RESPONSE, data: [], pagination: { ...MOCK_BILLS_RESPONSE.pagination, total: 0 } })
+  it('forwards status/year filters, guards invalid URL page, and paginates multi-page results', async () => {
+    const user = userEvent.setup()
+    setupMocks({
+      bills: {
+        ...MOCK_BILLS_RESPONSE,
+        pagination: { page: 1, page_size: 20, total: 50, total_pages: 3 },
+      },
     })
-
-    renderWithProviders(<BillsPage />)
-
-    await waitFor(() => {
-      expect(screen.getByText('沒有符合條件的帳單')).toBeInTheDocument()
-    })
-  })
-
-  it('passes status filter to API', async () => {
     renderWithProviders(<BillsPage />, {
-      initialEntries: ['/bills?status=unpaid'],
+      initialEntries: ['/bills?status=unpaid&year=2025&page=-2'],
     })
 
-    await waitFor(() => {
-      expect(mockApiGet).toHaveBeenCalledWith(
-        '/api/bills',
-        expect.objectContaining({ status: 'unpaid' }),
-      )
-    })
-  })
-
-  it('passes year filter to API', async () => {
-    renderWithProviders(<BillsPage />, {
-      initialEntries: ['/bills?year=2025'],
-    })
-
-    await waitFor(() => {
-      expect(mockApiGet).toHaveBeenCalledWith(
-        '/api/bills',
-        expect.objectContaining({ year: 2025 }),
-      )
-    })
-  })
-
-  it('shows pagination controls when multiple pages', async () => {
-    mockApiGet.mockImplementation((path: string) => {
-      if (path === '/api/analytics/years') return Promise.resolve(MOCK_YEARS)
-      if (path === '/api/settings/banks') return Promise.resolve(MOCK_BANKS)
-      if (path === '/api/staged-attachments') return Promise.resolve(MOCK_STAGED_EMPTY)
-      return Promise.resolve({ ...MOCK_BILLS_RESPONSE, pagination: { page: 1, page_size: 20, total: 50, total_pages: 3 } })
-    })
-
-    renderWithProviders(<BillsPage />)
-
-    await waitFor(() => {
-      expect(screen.getByText('1 / 3')).toBeInTheDocument()
-    })
+    expect(await screen.findByText('1 / 3')).toBeInTheDocument()
+    expect(mockApiGet).toHaveBeenCalledWith(
+      '/api/bills',
+      expect.objectContaining({ status: 'unpaid', year: 2025, page: 1 }),
+      expect.any(Object),
+    )
     expect(screen.getByLabelText('上一頁')).toBeDisabled()
-    expect(screen.getByLabelText('下一頁')).not.toBeDisabled()
+
+    await user.click(screen.getByLabelText('下一頁'))
+    await waitFor(() => {
+      expect(mockApiGet).toHaveBeenCalledWith(
+        '/api/bills',
+        expect.objectContaining({ page: 2 }),
+        expect.any(Object),
+      )
+    })
   })
 
-  it('toggles paid status on button click', async () => {
+  it('toggles paid status, invalidates bills/overview/reminders caches, and surfaces errors', async () => {
     const user = userEvent.setup()
-    mockApiPatch.mockResolvedValue({
-      success: true,
-      data: { ...MOCK_BILLS_RESPONSE.data[0], is_paid: true },
-      message: '',
-    })
+    mockApiPatch
+      .mockResolvedValueOnce({
+        success: true,
+        data: { ...MOCK_BILLS_RESPONSE.data[0], is_paid: true },
+        message: '',
+      })
+      .mockRejectedValueOnce(new Error('更新付款狀態失敗'))
 
-    renderWithProviders(<BillsPage />)
+    const { queryClient } = renderWithProviders(<BillsPage />)
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries')
+
+    expect(await screen.findByText('中國信託')).toBeInTheDocument()
+    await user.click(screen.getByLabelText('標記為已繳'))
 
     await waitFor(() => {
-      expect(screen.getByText('中國信託')).toBeInTheDocument()
-    })
-
-    const toggleButton = screen.getByLabelText('標記為已繳')
-    await user.click(toggleButton)
-
-    expect(mockApiPatch).toHaveBeenCalledWith('/api/bills/1', { is_paid: true })
-  })
-
-  it('shows error banner when toggling paid status fails', async () => {
-    const user = userEvent.setup()
-    mockApiPatch.mockRejectedValue(new Error('更新付款狀態失敗'))
-
-    renderWithProviders(<BillsPage />)
-
-    await waitFor(() => {
-      expect(screen.getByText('中國信託')).toBeInTheDocument()
+      expect(mockApiPatch).toHaveBeenCalledWith('/api/bills/1', { is_paid: true })
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['bills'] })
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['overview'] })
+      expect(invalidateSpy).toHaveBeenCalledWith({
+        queryKey: ['reminders', 'settings'],
+      })
     })
 
     await user.click(screen.getByLabelText('標記為已繳'))
-
-    const alert = await screen.findByRole('alert')
-    expect(alert).toHaveTextContent('更新付款狀態失敗')
+    expect(await screen.findByRole('alert')).toHaveTextContent('更新付款狀態失敗')
   })
 
-  it('does not fetch transactions until expanded', async () => {
-    renderWithProviders(<BillsPage />)
-
-    await waitFor(() => expect(screen.getByText('中國信託')).toBeInTheDocument())
-
-    expect(mockApiGet).not.toHaveBeenCalledWith('/api/bills/1/transactions')
-  })
-
-  it('expands bill row and shows transactions on chevron click', async () => {
+  it('expands bill row with closing_date, min_payment, merchant detail links, and collapses cleanly', async () => {
     const user = userEvent.setup()
     renderWithProviders(<BillsPage />)
 
-    await waitFor(() => expect(screen.getByText('中國信託')).toBeInTheDocument())
-
-    const expandButton = screen.getByLabelText('展開 中國信託 帳單明細')
-    await user.click(expandButton)
-
-    await waitFor(() => {
-      expect(screen.getByText('Starbucks')).toBeInTheDocument()
-    })
-    expect(screen.getByText('餐飲')).toBeInTheDocument()
-    expect(mockApiGet).toHaveBeenCalledWith('/api/bills/1/transactions')
-  })
-
-  it('collapses bill row on second chevron click', async () => {
-    const user = userEvent.setup()
-    renderWithProviders(<BillsPage />)
-
-    await waitFor(() => expect(screen.getByText('中國信託')).toBeInTheDocument())
-
+    expect(await screen.findByText('中國信託')).toBeInTheDocument()
     await user.click(screen.getByLabelText('展開 中國信託 帳單明細'))
-    await waitFor(() => expect(screen.getByText('Starbucks')).toBeInTheDocument())
+
+    expect(await screen.findByText('Starbucks')).toBeInTheDocument()
+    expect(screen.getByText('結帳日')).toBeInTheDocument()
+    expect(screen.getByText('2026/03/31')).toBeInTheDocument()
+    expect(screen.getByText('最低應繳金額')).toBeInTheDocument()
+    expect(screen.getByText('$2,500')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Starbucks' })).toHaveAttribute(
+      'href',
+      '/transactions/101',
+    )
+    expect(screen.getByText('餐飲')).toBeInTheDocument()
 
     await user.click(screen.getByLabelText('收起 中國信託 帳單明細'))
-
-    await waitFor(() => {
-      expect(screen.getByLabelText('展開 中國信託 帳單明細')).toBeInTheDocument()
-    })
+    expect(screen.getByLabelText('展開 中國信託 帳單明細')).toBeInTheDocument()
   })
 
-  it('shows empty state when bill has no transactions', async () => {
+  it('shows error state with retry when bill transactions query fails, and empty copy when empty', async () => {
     const user = userEvent.setup()
-    mockApiGet.mockImplementation((path: string) => {
-      if (path === '/api/analytics/years') return Promise.resolve(MOCK_YEARS)
-      if (path === '/api/settings/banks') return Promise.resolve(MOCK_BANKS)
-      if (path === '/api/staged-attachments') return Promise.resolve(MOCK_STAGED_EMPTY)
-      if (path === '/api/bills/1/transactions')
+    let failFirst = true
+    setupMocks({
+      transactions: () => {
+        if (failFirst) {
+          failFirst = false
+          return Promise.reject(new Error('明細查詢失敗'))
+        }
         return Promise.resolve({ success: true, data: [], message: '' })
-      return Promise.resolve(MOCK_BILLS_RESPONSE)
+      },
     })
 
     renderWithProviders(<BillsPage />)
-    await waitFor(() => expect(screen.getByText('中國信託')).toBeInTheDocument())
-
+    expect(await screen.findByText('中國信託')).toBeInTheDocument()
     await user.click(screen.getByLabelText('展開 中國信託 帳單明細'))
 
-    await waitFor(() => {
-      expect(screen.getByText('此帳單無交易明細')).toBeInTheDocument()
-    })
+    // Must render ErrorState instead of misleading "此帳單無交易明細".
+    expect(await screen.findByText('明細查詢失敗')).toBeInTheDocument()
+    expect(screen.queryByText('此帳單無交易明細')).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: '重試' }))
+    expect(await screen.findByText('此帳單無交易明細')).toBeInTheDocument()
   })
 
-  it('renders multi-currency foreign balances in list row and expanded detail view', async () => {
+  it('renders multi-currency foreign balances when present and omits them for TWD-only bills', async () => {
     const user = userEvent.setup()
-    mockApiGet.mockImplementation((path: string) => {
-      if (path === '/api/analytics/years') return Promise.resolve(MOCK_YEARS)
-      if (path === '/api/settings/banks') return Promise.resolve(MOCK_BANKS)
-      if (path === '/api/staged-attachments') return Promise.resolve(MOCK_STAGED_EMPTY)
-      if (path === '/api/bills/2/transactions')
-        return Promise.resolve({ success: true, data: [], message: '' })
-      return Promise.resolve({
+    setupMocks({
+      bills: {
         ...MOCK_BILLS_RESPONSE,
         data: [
           {
@@ -286,76 +258,42 @@ describe('BillsPage', () => {
             pdf_url: null,
             created_at: '2026-03-20T10:00:00Z',
             foreign_balances: [
-              {
-                currency: 'JPY',
-                total_amount: '6000.00',
-                min_payment: '3500.00',
-              },
+              { currency: 'JPY', total_amount: '6000.00', min_payment: '3500.00' },
             ],
           },
         ],
-      })
+      },
     })
 
-    renderWithProviders(<BillsPage />)
-
-    await waitFor(() => {
-      expect(screen.getByText('玉山銀行')).toBeInTheDocument()
-    })
+    const { unmount } = renderWithProviders(<BillsPage />)
+    expect(await screen.findByText('玉山銀行')).toBeInTheDocument()
     expect(screen.getByText('$-63')).toBeInTheDocument()
     expect(screen.getByText('JPY 6,000.00')).toBeInTheDocument()
 
     await user.click(screen.getByLabelText('展開 玉山銀行 帳單明細'))
-
-    await waitFor(() => {
-      expect(screen.getByText('外幣應繳（JPY）')).toBeInTheDocument()
-    })
+    expect(await screen.findByText('外幣應繳（JPY）')).toBeInTheDocument()
     expect(screen.getByText('最低應繳（JPY）')).toBeInTheDocument()
     expect(screen.getByText('JPY 3,500.00')).toBeInTheDocument()
-  })
+    unmount()
 
-  it('renders TWD-only bill with empty foreign_balances without foreign balance labels', async () => {
-    const user = userEvent.setup()
-    mockApiGet.mockImplementation((path: string) => {
-      if (path === '/api/analytics/years') return Promise.resolve(MOCK_YEARS)
-      if (path === '/api/settings/banks') return Promise.resolve(MOCK_BANKS)
-      if (path === '/api/staged-attachments') return Promise.resolve(MOCK_STAGED_EMPTY)
-      if (path === '/api/bills/1/transactions') return Promise.resolve(MOCK_TRANSACTIONS_RESPONSE)
-      return Promise.resolve({
+    // TWD-only bill with empty foreign_balances hides foreign labels.
+    setupMocks({
+      bills: {
         ...MOCK_BILLS_RESPONSE,
-        data: [
-          {
-            ...MOCK_BILLS_RESPONSE.data[0],
-            foreign_balances: [],
-          },
-        ],
-      })
+        data: [{ ...MOCK_BILLS_RESPONSE.data[0], foreign_balances: [] }],
+      },
     })
-
     renderWithProviders(<BillsPage />)
-
-    await waitFor(() => {
-      expect(screen.getByText('中國信託')).toBeInTheDocument()
-    })
-    expect(screen.getByText('$25,000')).toBeInTheDocument()
-
+    expect(await screen.findByText('中國信託')).toBeInTheDocument()
     await user.click(screen.getByLabelText('展開 中國信託 帳單明細'))
-
-    await waitFor(() => {
-      expect(screen.getByText('Starbucks')).toBeInTheDocument()
-    })
+    expect(await screen.findByText('Starbucks')).toBeInTheDocument()
     expect(screen.queryByText(/外幣應繳/)).not.toBeInTheDocument()
-    expect(screen.queryByText(/最低應繳/)).not.toBeInTheDocument()
   })
 
-  it('shows 無需繳款 for a bill without a due date and keeps it settled', async () => {
+  it('shows 無需繳款 and disables paid toggle for bills without a due date', async () => {
     const user = userEvent.setup()
-    mockApiGet.mockImplementation((path: string) => {
-      if (path === '/api/analytics/years') return Promise.resolve(MOCK_YEARS)
-      if (path === '/api/settings/banks') return Promise.resolve(MOCK_BANKS)
-      if (path === '/api/staged-attachments') return Promise.resolve(MOCK_STAGED_EMPTY)
-      if (path === '/api/bills/1/transactions') return Promise.resolve(MOCK_TRANSACTIONS_RESPONSE)
-      return Promise.resolve({
+    setupMocks({
+      bills: {
         ...MOCK_BILLS_RESPONSE,
         data: [
           {
@@ -365,20 +303,18 @@ describe('BillsPage', () => {
             is_paid: true,
           },
         ],
-      })
+      },
     })
 
     renderWithProviders(<BillsPage />)
-
-    await waitFor(() => expect(screen.getByText('中國信託')).toBeInTheDocument())
-    expect(screen.getByText(/到期日: 無需繳款/)).toBeInTheDocument()
-    const toggle = screen.getByLabelText('無需繳款的帳單維持已繳')
-    expect(toggle).toBeDisabled()
+    expect(await screen.findByText(/到期日: 無需繳款/)).toBeInTheDocument()
+    expect(screen.getByLabelText('無需繳款的帳單維持已繳')).toBeDisabled()
 
     await user.click(screen.getByLabelText('展開 中國信託 帳單明細'))
-    await waitFor(() => expect(screen.getByText('Starbucks')).toBeInTheDocument())
-    const dueTerm = screen.getByText('繳費截止日')
-    expect(dueTerm.nextElementSibling).toHaveTextContent('無需繳款')
+    expect(await screen.findByText('Starbucks')).toBeInTheDocument()
+    expect(screen.getByText('繳費截止日').nextElementSibling).toHaveTextContent(
+      '無需繳款',
+    )
     expect(document.body).not.toHaveTextContent(/Invalid Date|null/)
     expect(mockApiPatch).not.toHaveBeenCalled()
   })

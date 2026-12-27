@@ -31,25 +31,21 @@ AGENT_INPUT_MODELS = (
 )
 
 
-def test_public_error_preserves_safe_bill_identity_message() -> None:
+def test_public_error_bill_identity_safe_and_sanitized() -> None:
     payload = public_query_error(AgentQueryError(QueryErrorKind.BILL_NOT_FOUND, id=42))
     assert payload == {"code": "resource_not_found", "message": "Bill #42 not found."}
 
-
-@pytest.mark.parametrize(
-    "identity", ["4111111111111111", "999999999999999999999999999999"]
-)
-def test_public_error_sanitizes_sensitive_numeric_bill_template(identity: str) -> None:
-    payload = public_query_error(
-        AgentQueryError(QueryErrorKind.BILL_NOT_FOUND, id=identity)
-    )
-    assert set(payload) == {"code", "message"}
-    assert payload["code"] == "resource_not_found"
-    assert identity not in payload["message"]
-    assert payload["message"].strip()
+    for identity in ("4111111111111111", "999999999999999999999999999999"):
+        sanitized = public_query_error(
+            AgentQueryError(QueryErrorKind.BILL_NOT_FOUND, id=identity)
+        )
+        assert set(sanitized) == {"code", "message"}, f"identity={identity!r}"
+        assert sanitized["code"] == "resource_not_found"
+        assert identity not in sanitized["message"], f"leaked {identity!r}"
+        assert sanitized["message"].strip()
 
 
-def test_agent_input_defaults_match_tool_contracts() -> None:
+def test_agent_input_defaults_and_explicit_budget_month() -> None:
     bills = ListBillsInput()
     transactions = QueryTransactionsInput()
     budget = BudgetStatusInput()
@@ -63,33 +59,29 @@ def test_agent_input_defaults_match_tool_contracts() -> None:
     assert budget.scope is None
     assert budget.include_current_period is False
     assert EmptyInput().model_dump() == {}
+    assert BudgetStatusInput(month="2026-03").model_dump()["month"] == "2026-03"
 
 
-def test_agent_input_json_schemas_forbid_extra_properties() -> None:
+def test_agent_inputs_forbid_extra_properties() -> None:
     for model in AGENT_INPUT_MODELS:
-        assert model.model_json_schema()["additionalProperties"] is False
+        assert model.model_json_schema()["additionalProperties"] is False, (
+            model.__name__
+        )
 
-
-@pytest.mark.parametrize(
-    ("model", "kwargs"),
-    [
+    extra_cases: tuple[tuple[type[Any], dict[str, Any]], ...] = (
         (ListBillsInput, {"unexpected": "value"}),
         (GetBillInput, {"bill_id": 1, "unexpected": "value"}),
         (QueryTransactionsInput, {"unexpected": "value"}),
         (EmptyInput, {"unexpected": "value"}),
         (BudgetStatusInput, {"unexpected": "value"}),
-    ],
-)
-def test_agent_inputs_reject_extra_properties(
-    model: Any, kwargs: dict[str, Any]
-) -> None:
-    with pytest.raises(ValidationError):
-        model(**kwargs)
+    )
+    for model, kwargs in extra_cases:
+        with pytest.raises(ValidationError):
+            model(**kwargs)
 
 
-@pytest.mark.parametrize(
-    ("model", "kwargs"),
-    [
+def test_agent_inputs_reject_invalid_bounds_and_formats() -> None:
+    cases: tuple[tuple[type[Any], dict[str, Any]], ...] = (
         (GetBillInput, {"bill_id": 0}),
         (ListBillsInput, {"year": 1999}),
         (ListBillsInput, {"year": 2100}),
@@ -102,78 +94,49 @@ def test_agent_inputs_reject_extra_properties(
         (QueryTransactionsInput, {"q": "x"}),
         (QueryTransactionsInput, {"sort": "date_desc"}),
         (BudgetStatusInput, {"scope": "weekly"}),
-    ],
-)
-def test_agent_inputs_reject_invalid_bounds_and_formats(
-    model: Any, kwargs: dict[str, Any]
-) -> None:
-    with pytest.raises(ValidationError):
-        model(**kwargs)
+    )
+    for model, kwargs in cases:
+        with pytest.raises(ValidationError):
+            model(**kwargs)
 
 
-@pytest.mark.parametrize(
-    ("model", "kwargs"),
-    [
+def test_agent_inputs_use_strict_integer_and_boolean_types() -> None:
+    cases: tuple[tuple[type[Any], dict[str, Any]], ...] = (
         (ListBillsInput, {"year": True}),
         (ListBillsInput, {"page": "1"}),
         (GetBillInput, {"bill_id": "1"}),
         (QueryTransactionsInput, {"page_size": False}),
         (BudgetStatusInput, {"include_current_period": 1}),
-    ],
-)
-def test_agent_inputs_use_strict_integer_and_boolean_types(
-    model: Any, kwargs: dict[str, Any]
-) -> None:
-    with pytest.raises(ValidationError):
-        model(**kwargs)
+    )
+    for model, kwargs in cases:
+        with pytest.raises(ValidationError):
+            model(**kwargs)
 
 
-@pytest.mark.parametrize("value", ["-1234", "0", "12.50"])
-def test_money_preserves_twd_decimal_strings(value: str) -> None:
-    money = Money(currency="TWD", value=value)
+def test_money_valid_and_invalid_values() -> None:
+    for value in ("-1234", "0", "12.50"):
+        money = Money(currency="TWD", value=value)
+        assert money.currency == "TWD"
+        assert money.value == value
+        assert money.model_dump(mode="json") == {"currency": "TWD", "value": value}
 
-    assert money.currency == "TWD"
-    assert money.value == value
-    assert money.model_dump(mode="json") == {"currency": "TWD", "value": value}
-
-
-def test_budget_input_accepts_explicit_billing_month() -> None:
-    assert BudgetStatusInput(month="2026-03").model_dump()["month"] == "2026-03"
-
-
-@pytest.mark.parametrize(
-    "kwargs",
-    [
+    invalid_cases: tuple[dict[str, Any], ...] = (
         {"currency": "USD", "value": "10"},
         {"currency": "TWD", "value": "1e3"},
         {"currency": "TWD", "value": "NaN"},
         {"currency": "TWD", "value": 1.5},
-    ],
-)
-def test_money_rejects_non_twd_scientific_and_float_values(
-    kwargs: dict[str, Any],
-) -> None:
-    with pytest.raises(ValidationError):
-        Money(**kwargs)
+    )
+    for kwargs in invalid_cases:
+        with pytest.raises(ValidationError):
+            Money(**kwargs)
 
 
-def test_settings_agent_write_enabled_defaults_to_false(
+def test_settings_agent_write_enabled_env_default_and_override(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("API_TOKEN", "test-token")
     monkeypatch.delenv("AGENT_WRITE_ENABLED", raising=False)
+    assert Settings(_env_file=None).agent_write_enabled is False
 
-    settings = Settings(_env_file=None)
-
-    assert settings.agent_write_enabled is False
-
-
-def test_settings_agent_write_enabled_reads_true_from_environment(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("API_TOKEN", "test-token")
     monkeypatch.setenv("AGENT_WRITE_ENABLED", "true")
-
-    settings = Settings(_env_file=None)
-
-    assert settings.agent_write_enabled is True
+    assert Settings(_env_file=None).agent_write_enabled is True

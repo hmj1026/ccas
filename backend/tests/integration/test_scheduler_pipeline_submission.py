@@ -73,20 +73,23 @@ def _mock_scheduler_queue(
     *,
     job_id: str,
     enqueue_error: Exception | None = None,
-) -> MagicMock:
+) -> tuple[MagicMock, MagicMock, MagicMock]:
     queue = MagicMock()
     if enqueue_error is None:
         queue.enqueue.return_value = SimpleNamespace(id=job_id)
     else:
         queue.enqueue.side_effect = enqueue_error
 
+    redis_client = MagicMock()
+    from_url = MagicMock(return_value=redis_client)
+
     monkeypatch.setattr(
         "ccas.scheduler.jobs.get_settings",
         lambda: SimpleNamespace(redis_url="redis://test.invalid/0"),
     )
-    monkeypatch.setattr("ccas.scheduler.jobs.Redis.from_url", lambda _url: object())
+    monkeypatch.setattr("ccas.scheduler.jobs.Redis.from_url", from_url)
     monkeypatch.setattr("ccas.scheduler.jobs.Queue", lambda **_kwargs: queue)
-    return queue
+    return queue, redis_client, from_url
 
 
 async def _saved_runs(
@@ -102,7 +105,7 @@ async def test_scheduler_enqueue_failure_persists_failed_run_and_disposes_engine
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     queue_error = RedisError("scheduler queue unavailable")
-    _mock_scheduler_queue(
+    _queue, redis_client, from_url = _mock_scheduler_queue(
         monkeypatch,
         job_id="unused-job",
         enqueue_error=queue_error,
@@ -122,6 +125,10 @@ async def test_scheduler_enqueue_failure_persists_failed_run_and_disposes_engine
     assert runs[0].triggered_by == "scheduler"
     assert runs[0].params == {"force": True, "bank_code": "CTBC"}
     assert _scheduler_database.disposal_probe.dispose_calls == 1
+    # P0-8 & P1-1: Redis client has timeouts and is always closed on failure.
+    assert from_url.call_args.kwargs["socket_connect_timeout"] > 0
+    assert from_url.call_args.kwargs["socket_timeout"] > 0
+    redis_client.close.assert_called_once()
 
 
 async def test_scheduler_submission_persists_queued_run_after_rq_accepts_job(
@@ -129,7 +136,9 @@ async def test_scheduler_submission_persists_queued_run_after_rq_accepts_job(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     opts = {"force": False, "bank_code": "ESUN", "year": 2026, "month": 6}
-    queue = _mock_scheduler_queue(monkeypatch, job_id="rq-scheduler-job-123")
+    queue, redis_client, from_url = _mock_scheduler_queue(
+        monkeypatch, job_id="rq-scheduler-job-123"
+    )
 
     returned_job_id = await asyncio.to_thread(trigger_pipeline_via_rq, opts)
 
@@ -142,13 +151,18 @@ async def test_scheduler_submission_persists_queued_run_after_rq_accepts_job(
     assert runs[0].job_id == returned_job_id
     assert runs[0].id == queue.enqueue.call_args.kwargs["run_id"]
     assert _scheduler_database.disposal_probe.dispose_calls == 1
+    assert from_url.call_args.kwargs["socket_connect_timeout"] > 0
+    assert from_url.call_args.kwargs["socket_timeout"] > 0
+    redis_client.close.assert_called_once()
 
 
 async def test_scheduler_default_submission_has_unscoped_params(
     _scheduler_database: _SchedulerDatabase,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    queue = _mock_scheduler_queue(monkeypatch, job_id="rq-scheduler-default-123")
+    queue, redis_client, _from_url = _mock_scheduler_queue(
+        monkeypatch, job_id="rq-scheduler-default-123"
+    )
 
     returned_job_id = await asyncio.to_thread(trigger_pipeline_via_rq)
 
@@ -158,3 +172,4 @@ async def test_scheduler_default_submission_has_unscoped_params(
     assert runs[0].params == {}
     assert queue.enqueue.call_args.args[1] == {}
     assert _scheduler_database.disposal_probe.dispose_calls == 1
+    redis_client.close.assert_called_once()

@@ -33,25 +33,19 @@ async def get_overview(
 ):
     """取得指定月份的摘要卡片資料與即將到期帳單。"""
     if month is None:
-        today = date.today()
-        current_month = today.strftime("%Y-%m")
-        # 確認當月是否有帳單，無則 fallback 最近有資料月份
-        has_current = (
+        current_month = date.today().strftime("%Y-%m")
+        # 單次查詢：當月有帳單則優先選當月，否則 fallback 最近有資料月份。
+        resolved = (
             await session.execute(
-                select(Bill.id).where(Bill.billing_month == current_month).limit(1)
+                select(Bill.billing_month)
+                .order_by(
+                    case((Bill.billing_month == current_month, 0), else_=1),
+                    Bill.billing_month.desc(),
+                )
+                .limit(1)
             )
         ).scalar_one_or_none()
-        if has_current is not None:
-            month = current_month
-        else:
-            latest = (
-                await session.execute(
-                    select(Bill.billing_month)
-                    .order_by(Bill.billing_month.desc())
-                    .limit(1)
-                )
-            ).scalar_one_or_none()
-            month = latest or current_month
+        month = resolved or current_month
     bank_names = await fetch_bank_names(session)
 
     # 月份摘要：SQL 聚合，避免將整月帳單載入記憶體再於 Python 加總。

@@ -2,10 +2,11 @@
  * Active budget alerts banner (bills-management-and-insights §12.4)。
  *
  * 顯示當月未確認的預算超支警示，每筆 alert 含 acknowledge 按鈕。
- * 若無 alert 則不渲染。
+ * 僅停用送出中的單筆按鈕，並呈現確認失敗的錯誤訊息。若無 alert 則不渲染。
  */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, X } from 'lucide-react'
+import { useState } from 'react'
 import { apiGet, apiPost } from '@/lib/api-client'
 import type { ApiResponse, BudgetAlertItem, BudgetScope } from '@/lib/types'
 import { formatAmount } from '@/lib/utils'
@@ -28,11 +29,15 @@ function describeAlert(alert: BudgetAlertItem): string {
 
 export function BudgetAlertBanner() {
   const queryClient = useQueryClient()
+  const [ackError, setAckError] = useState<string | null>(null)
+
   const { data } = useQuery({
     queryKey: ['budgets', 'alerts', 'active'],
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       apiGet<ApiResponse<readonly BudgetAlertItem[]>>(
         '/api/budgets/alerts/active',
+        undefined,
+        { signal },
       ),
   })
 
@@ -42,15 +47,23 @@ export function BudgetAlertBanner() {
         `/api/budgets/alerts/${alertId}/acknowledge`,
         {},
       ),
+    onMutate: () => {
+      setAckError(null)
+    },
     onSuccess: () => {
       queryClient.invalidateQueries({
         queryKey: ['budgets', 'alerts', 'active'],
       })
     },
+    onError: (err: Error) => {
+      setAckError(err.message || '確認警示失敗，請稍後再試')
+    },
   })
 
   const alerts = data?.data ?? []
   if (alerts.length === 0) return null
+
+  const pendingAlertId = ackMutation.isPending ? ackMutation.variables : undefined
 
   return (
     <div
@@ -61,6 +74,11 @@ export function BudgetAlertBanner() {
         <AlertTriangle className="size-4" />
         預算超支警示
       </div>
+      {ackError && (
+        <p className="text-xs text-destructive" role="status">
+          {ackError}
+        </p>
+      )}
       <ul className="space-y-1 text-sm text-orange-900 dark:text-orange-200">
         {alerts.map((alert) => (
           <li
@@ -72,7 +90,7 @@ export function BudgetAlertBanner() {
               variant="ghost"
               size="sm"
               onClick={() => ackMutation.mutate(alert.id)}
-              disabled={ackMutation.isPending}
+              disabled={pendingAlertId === alert.id}
               aria-label={`確認已知曉：${describeAlert(alert)}`}
             >
               <X className="size-4" data-icon="inline-start" />

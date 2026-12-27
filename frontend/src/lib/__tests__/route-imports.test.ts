@@ -1,6 +1,5 @@
 /**
- * route-imports 測試 -- 呼叫每個 dynamic import 工廠並等待 chunk 解析，
- * 確保每個工廠函式本體都被執行且對應頁面模組可載入。
+ * route-imports 測試 -- 驗證所有導出皆為 dynamic import 工廠且能成功解析為模組物件。
  */
 import { describe, expect, it } from 'vitest'
 import * as routeImports from '@/lib/route-imports'
@@ -12,17 +11,18 @@ const factories = Object.entries(routeImports) as ReadonlyArray<
 >
 
 describe('route-imports', () => {
-  it('exports only factory functions', () => {
+  it('exports only dynamic import factories that resolve to non-empty module objects', async () => {
     expect(factories.length).toBeGreaterThan(0)
-    for (const [, factory] of factories) {
-      expect(typeof factory).toBe('function')
+    const modules = await Promise.all(
+      factories.map(async ([, factory]) => {
+        expect(typeof factory).toBe('function')
+        return factory()
+      }),
+    )
+    for (const mod of modules) {
+      expect(mod).toBeTruthy()
+      expect(typeof mod).toBe('object')
+      expect(Object.keys(mod).length).toBeGreaterThan(0)
     }
-  })
-
-  it.each(factories)('factory %s resolves to a module object', async (_name, factory) => {
-    const mod = await factory()
-    expect(mod).toBeTruthy()
-    expect(typeof mod).toBe('object')
-    expect(Object.keys(mod).length).toBeGreaterThan(0)
   })
 })

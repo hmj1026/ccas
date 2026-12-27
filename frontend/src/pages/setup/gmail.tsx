@@ -5,13 +5,13 @@
  * 1. 上傳 credentials.json
  * 2. 顯示 redirect URI 提示 + 「授權 Google」按鈕
  * 3. 跳轉 Google 完成授權後，由後端 callback 303 redirect 回 ?status=connected
- * 4. 已連線狀態：顯示授權 scopes、提供 revoke
+ * 4. 已連線狀態：顯示授權 scopes、提供驗證與解除連線
  *
  * 設計取捨：
  * - credentials 狀態不暴露於 status API；以 useState 持有「本次 session 上傳成功」
  *   的旗標，重整頁面後若已 connected 直接跳到 step 4，否則回到 step 1。
- * - 使用 useQuery polling（refetchInterval=5000）等待 callback 完成；connected 後
- *   停止輪詢避免噪音。
+ * - 使用 useQuery polling（refetchInterval=5000）等待 callback 完成；已連線、
+ *   查詢失敗或分頁隱藏時停止輪詢避免噪音。
  */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -22,9 +22,9 @@ import {
   RefreshCw,
   Upload,
 } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router'
-import { apiGet, apiPost } from '@/lib/api-client'
+import { apiGet, apiPost, apiPostFormData } from '@/lib/api-client'
 import type {
   ApiResponse,
   GmailAuthorizeUrl,
@@ -53,13 +53,22 @@ function GmailSetupPage() {
   const [uploadError, setUploadError] = useState('')
   const [authorizeError, setAuthorizeError] = useState('')
   const [verifyError, setVerifyError] = useState('')
+  const [revokeError, setRevokeError] = useState('')
+  const [revokeOpen, setRevokeOpen] = useState(false)
 
   const statusQuery = useQuery({
     queryKey: STATUS_QUERY_KEY,
-    queryFn: () =>
-      apiGet<ApiResponse<GmailConnectionStatus>>('/api/setup/gmail/status'),
-    refetchInterval: (query) =>
-      query.state.data?.data.connected ? false : 5000,
+    queryFn: ({ signal }) =>
+      apiGet<ApiResponse<GmailConnectionStatus>>(
+        '/api/setup/gmail/status',
+        undefined,
+        { signal },
+      ),
+    refetchInterval: (query) => {
+      if (query.state.status === 'error') return false
+      return query.state.data?.data.connected ? false : 5000
+    },
+    refetchIntervalInBackground: false,
   })
 
   const callbackStatus = searchParams.get('status')
@@ -74,30 +83,21 @@ function GmailSetupPage() {
   }, [callbackStatus, queryClient, searchParams, setSearchParams])
 
   const uploadMutation = useMutation({
-    mutationFn: async (file: File) => {
+    mutationFn: ({ file }: { file: File; onResetInput: () => void }) => {
       const form = new FormData()
       form.append('file', file)
-      const response = await fetch('/api/setup/gmail/credentials', {
-        method: 'POST',
-        body: form,
-        credentials: 'include',
-      })
-      if (!response.ok) {
-        const body = (await response.json().catch(() => null)) as
-          | { detail?: string; message?: string }
-          | null
-        throw new Error(
-          body?.detail ?? body?.message ?? `HTTP ${response.status}`,
-        )
-      }
-      return (await response.json()) as ApiResponse<GmailCredentialsUploadResult>
+      return apiPostFormData<ApiResponse<GmailCredentialsUploadResult>>(
+        '/api/setup/gmail/credentials',
+        form,
+      )
     },
     onSuccess: () => {
       setUploadError('')
       setCredentialsUploaded(true)
     },
-    onError: (error: Error) => {
+    onError: (error: Error, { onResetInput }) => {
       setUploadError(error.message)
+      onResetInput()
     },
   })
 
@@ -138,7 +138,12 @@ function GmailSetupPage() {
       setCredentialsUploaded(false)
       setAuthorizeError('')
       setVerifyError('')
+      setRevokeError('')
+      setRevokeOpen(false)
       void queryClient.invalidateQueries({ queryKey: STATUS_QUERY_KEY })
+    },
+    onError: (error: Error) => {
+      setRevokeError(error.message)
     },
   })
 
@@ -146,7 +151,13 @@ function GmailSetupPage() {
     return <LoadingState message="讀取 Gmail 連線狀態..." />
   }
   if (statusQuery.isError) {
-    return <ErrorState message={(statusQuery.error as Error).message} />
+    return (
+      <ErrorState
+        message={(statusQuery.error as Error).message}
+        onRetry={() => void statusQuery.refetch()}
+        isRetrying={statusQuery.isRefetching}
+      />
+    )
   }
 
   const connected = statusQuery.data?.data.connected ?? false
@@ -171,8 +182,17 @@ function GmailSetupPage() {
         onReauthorize={() => authorizeMutation.mutate()}
         reauthorizing={authorizeMutation.isPending}
         authorizeError={authorizeError}
-        onRevoke={() => revokeMutation.mutate()}
+        revokeOpen={revokeOpen}
+        onRevokeOpenChange={(nextOpen) => {
+          setRevokeOpen(nextOpen)
+          if (!nextOpen) setRevokeError('')
+        }}
+        onRevoke={() => {
+          setRevokeError('')
+          revokeMutation.mutate()
+        }}
         revoking={revokeMutation.isPending}
+        revokeError={revokeError}
       />
     )
   }
@@ -190,7 +210,9 @@ function GmailSetupPage() {
           下載 credentials.json 後上傳於此。
         </p>
         <CredentialsUpload
-          onUpload={(file) => uploadMutation.mutate(file)}
+          onUpload={(file, onResetInput) =>
+            uploadMutation.mutate({ file, onResetInput })
+          }
           uploading={uploadMutation.isPending}
           error={uploadError}
           uploadedClientLast8={
@@ -240,7 +262,9 @@ function GmailSetupPage() {
           授權 Google
         </Button>
         {authorizeError ? (
-          <p className="text-sm text-destructive">{authorizeError}</p>
+          <p role="alert" className="text-sm text-destructive">
+            {authorizeError}
+          </p>
         ) : null}
       </StepCard>
     </div>
@@ -294,15 +318,18 @@ function CredentialsUpload({
   error,
   uploadedClientLast8,
 }: {
-  readonly onUpload: (file: File) => void
+  readonly onUpload: (file: File, onResetInput: () => void) => void
   readonly uploading: boolean
   readonly error: string
   readonly uploadedClientLast8: string | null
 }) {
+  const inputRef = useRef<HTMLInputElement>(null)
+
   return (
     <div className="space-y-2">
       <label className="inline-flex cursor-pointer items-center gap-2">
         <input
+          ref={inputRef}
           type="file"
           accept="application/json,.json"
           aria-label="上傳 credentials.json"
@@ -310,7 +337,13 @@ function CredentialsUpload({
           disabled={uploading}
           onChange={(event) => {
             const file = event.target.files?.[0]
-            if (file) onUpload(file)
+            if (file) {
+              onUpload(file, () => {
+                if (inputRef.current) {
+                  inputRef.current.value = ''
+                }
+              })
+            }
           }}
         />
         {uploading ? (
@@ -324,7 +357,11 @@ function CredentialsUpload({
           已儲存 credentials.json（client_id 末 8 字：{uploadedClientLast8}）
         </p>
       ) : null}
-      {error ? <p className="text-sm text-destructive">{error}</p> : null}
+      {error ? (
+        <p role="alert" className="text-sm text-destructive">
+          {error}
+        </p>
+      ) : null}
     </div>
   )
 }
@@ -347,8 +384,11 @@ function ConnectedView({
   onReauthorize,
   reauthorizing,
   authorizeError,
+  revokeOpen,
+  onRevokeOpenChange,
   onRevoke,
   revoking,
+  revokeError,
 }: {
   readonly email: string | null
   readonly scopes: readonly string[]
@@ -361,8 +401,11 @@ function ConnectedView({
   readonly onReauthorize: () => void
   readonly reauthorizing: boolean
   readonly authorizeError: string
+  readonly revokeOpen: boolean
+  readonly onRevokeOpenChange: (open: boolean) => void
   readonly onRevoke: () => void
   readonly revoking: boolean
+  readonly revokeError: string
 }) {
   const formattedErrorAt = lastAuthErrorAt
     ? formatAuthErrorTime(lastAuthErrorAt)
@@ -458,7 +501,7 @@ function ConnectedView({
           )}
           {verifyLabel}
         </Button>
-        <Dialog>
+        <Dialog open={revokeOpen} onOpenChange={onRevokeOpenChange}>
           <DialogTrigger
             render={
               <Button variant="outline" size="sm" aria-label="解除 Gmail 連線">
@@ -475,36 +518,44 @@ function ConnectedView({
                 credentials.json 並完成授權流程。
               </DialogDescription>
             </DialogHeader>
+            {revokeError ? (
+              <p
+                role="alert"
+                className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+              >
+                {revokeError}
+              </p>
+            ) : null}
             <DialogFooter>
               <DialogClose
                 render={
-                  <Button variant="outline" size="sm">
+                  <Button variant="outline" size="sm" type="button">
                     取消
                   </Button>
                 }
               />
-              <DialogClose
-                render={
-                  <Button
-                    variant="destructive"
-                    size="sm"
-                    onClick={onRevoke}
-                    disabled={revoking}
-                    aria-label="確認解除連線"
-                  >
-                    {revoking ? '解除中...' : '確認解除'}
-                  </Button>
-                }
-              />
+              <Button
+                variant="destructive"
+                size="sm"
+                onClick={onRevoke}
+                disabled={revoking}
+                aria-label="確認解除連線"
+              >
+                {revoking ? '解除中...' : '確認解除'}
+              </Button>
             </DialogFooter>
           </DialogContent>
         </Dialog>
       </div>
       {authorizeError && !credentialValid ? (
-        <p className="text-sm text-destructive">{authorizeError}</p>
+        <p role="alert" className="text-sm text-destructive">
+          {authorizeError}
+        </p>
       ) : null}
       {verifyError ? (
-        <p className="text-sm text-destructive">{verifyError}</p>
+        <p role="alert" className="text-sm text-destructive">
+          {verifyError}
+        </p>
       ) : null}
     </section>
   )

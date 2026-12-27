@@ -4,13 +4,13 @@
  * 提供：
  * - 永久顯示 master.key 備份警告 banner（不可關閉）
  * - 來源 badge：db（綠）/ env（黃）/ none（灰），DB 優先於 env
- * - 設定 / 刪除單一銀行密碼（dialog 確認）
+ * - 設定 / 刪除單一銀行主密碼與備用密碼（dialog 確認；錯誤顯示於 dialog 內，關閉清密碼）
  * - 一鍵將既有 env 密碼匯入 DB（adopt 既有部署）
  *
  * Response **不會**回傳明文；本頁也不要求使用者重複輸入即可看到密碼。
  */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, KeyRound, Plus, Trash2 } from 'lucide-react'
+import { KeyRound, Plus, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { apiDelete, apiGet, apiPost, apiPut } from '@/lib/api-client'
 import type {
@@ -18,20 +18,17 @@ import type {
   BankSecretCandidateInfo,
   BankSecretStatus,
   ImportFromEnvResult,
-  SecretSource,
 } from '@/lib/types'
 import { Button } from '@/components/ui/button'
-import {
-  Dialog,
-  DialogClose,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-  DialogTrigger,
-} from '@/components/ui/dialog'
 import { ErrorState, LoadingState } from '@/components/shared/states'
+import {
+  ConfirmDeleteDialog,
+  EncryptedSecretDialog,
+  EnvImportBanner,
+  MasterKeyBackupBanner,
+  SetupStatusBanners,
+  SourceBadge,
+} from './shared'
 
 const QUERY_KEY = ['setup', 'secrets'] as const
 
@@ -42,8 +39,12 @@ function SetupSecretsPage() {
 
   const secretsQuery = useQuery({
     queryKey: QUERY_KEY,
-    queryFn: () =>
-      apiGet<ApiResponse<readonly BankSecretStatus[]>>('/api/setup/secrets'),
+    queryFn: ({ signal }) =>
+      apiGet<ApiResponse<readonly BankSecretStatus[]>>(
+        '/api/setup/secrets',
+        undefined,
+        { signal },
+      ),
   })
 
   const importMutation = useMutation({
@@ -67,7 +68,13 @@ function SetupSecretsPage() {
 
   if (secretsQuery.isLoading) return <LoadingState message="讀取密碼設定..." />
   if (secretsQuery.isError) {
-    return <ErrorState message={(secretsQuery.error as Error).message} />
+    return (
+      <ErrorState
+        message={(secretsQuery.error as Error).message}
+        onRetry={() => void secretsQuery.refetch()}
+        isRetrying={secretsQuery.isRefetching}
+      />
+    )
   }
   const items = secretsQuery.data?.data ?? []
   const envOnlyCount = items.filter(
@@ -83,50 +90,15 @@ function SetupSecretsPage() {
         </p>
       </header>
 
-      <div
-        role="note"
-        className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-800 dark:text-amber-200"
-      >
-        <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-        <p>
-          備份提醒：密碼以 <code>master.key</code> 加密儲存。請定期完整備份{' '}
-          <code>${'{CCAS_DATA_LOCATION}'}</code> 目錄；遺失 master.key 將導致
-          所有 DB 密碼永久無法解密。
-        </p>
-      </div>
-
-      {mutationError ? (
-        <p
-          role="alert"
-          className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
-        >
-          {mutationError}
-        </p>
-      ) : null}
-      {importMessage ? (
-        <p
-          role="status"
-          className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-800 dark:text-emerald-200"
-        >
-          {importMessage}
-        </p>
-      ) : null}
-
-      {envOnlyCount > 0 ? (
-        <div className="flex flex-col gap-2 rounded-md border border-border bg-card p-3 sm:flex-row sm:items-center sm:justify-between">
-          <p className="text-sm">
-            偵測到 {envOnlyCount} 筆環境變數密碼尚未匯入 DB。是否一鍵加密匯入？
-          </p>
-          <Button
-            size="sm"
-            onClick={() => importMutation.mutate()}
-            disabled={importMutation.isPending}
-            aria-label="一鍵匯入 env 密碼"
-          >
-            {importMutation.isPending ? '匯入中...' : '一鍵匯入'}
-          </Button>
-        </div>
-      ) : null}
+      <MasterKeyBackupBanner subject="密碼" />
+      <SetupStatusBanners error={mutationError} notice={importMessage} />
+      <EnvImportBanner
+        count={envOnlyCount}
+        subject="密碼"
+        ariaLabel="一鍵匯入 env 密碼"
+        isPending={importMutation.isPending}
+        onImport={() => importMutation.mutate()}
+      />
 
       <ul className="space-y-2" aria-label="銀行密碼列表">
         {items.map((item) => (
@@ -138,7 +110,6 @@ function SetupSecretsPage() {
               setImportMessage('')
               void queryClient.invalidateQueries({ queryKey: QUERY_KEY })
             }}
-            onError={setMutationError}
           />
         ))}
       </ul>
@@ -149,11 +120,9 @@ function SetupSecretsPage() {
 function SecretRow({
   item,
   onChanged,
-  onError,
 }: {
   readonly item: BankSecretStatus
   readonly onChanged: () => void
-  readonly onError: (message: string) => void
 }) {
   const extraCandidates = item.extra_candidates ?? []
   return (
@@ -167,22 +136,33 @@ function SecretRow({
           ) : null}
         </div>
         <div className="flex flex-wrap gap-2">
-          <SetPasswordDialog
-            code={item.bank_code}
-            onSaved={onChanged}
-            onError={onError}
-          />
-          <AddCandidateDialog
-            code={item.bank_code}
-            onSaved={onChanged}
-            onError={onError}
-          />
+          <SetPasswordDialog code={item.bank_code} onSaved={onChanged} />
+          <AddCandidateDialog code={item.bank_code} onSaved={onChanged} />
           {item.has_db_secret ? (
-            <DeletePasswordDialog
-              code={item.bank_code}
-              hasEnvFallback={item.has_env_secret}
+            <ConfirmDeleteDialog
+              trigger={
+                <Button
+                  variant="destructive"
+                  size="sm"
+                  aria-label={`刪除 ${item.bank_code} DB 密碼`}
+                >
+                  <Trash2 className="size-3.5" data-icon="inline-start" />
+                  刪除 DB 條目
+                </Button>
+              }
+              title={`刪除 ${item.bank_code} 的 DB 密碼？`}
+              description={
+                item.has_env_secret
+                  ? `刪除後仍會 fallback 至環境變數 PDF_PASSWORD_${item.bank_code}，pipeline 解密不受影響。`
+                  : `刪除後該銀行將無 PDF 密碼可用，pipeline 解密階段會失敗。請先設定 env 或在 ${item.bank_code} 重新設定密碼。`
+              }
+              confirmAriaLabel={`確認刪除 ${item.bank_code}`}
+              onConfirm={() =>
+                apiDelete<ApiResponse<unknown>>(
+                  `/api/setup/secrets/${item.bank_code}`,
+                )
+              }
               onDeleted={onChanged}
-              onError={onError}
             />
           ) : null}
         </div>
@@ -198,7 +178,6 @@ function SecretRow({
               code={item.bank_code}
               candidate={candidate}
               onDeleted={onChanged}
-              onError={onError}
             />
           ))}
         </ul>
@@ -211,36 +190,37 @@ function CandidateRow({
   code,
   candidate,
   onDeleted,
-  onError,
 }: {
   readonly code: string
   readonly candidate: BankSecretCandidateInfo
   readonly onDeleted: () => void
-  readonly onError: (message: string) => void
 }) {
   const displayLabel = candidate.label || `備用密碼 #${candidate.id}`
-  const deleteMutation = useMutation({
-    mutationFn: () =>
-      apiDelete<ApiResponse<unknown>>(
-        `/api/setup/secrets/${code}/candidates/${candidate.id}`,
-      ),
-    onSuccess: onDeleted,
-    onError: (error: Error) => onError(error.message),
-  })
 
   return (
     <li className="flex items-center justify-between gap-2 rounded-md bg-muted/40 px-3 py-1.5 text-sm">
       <span className="text-foreground">{displayLabel}</span>
-      <Button
-        variant="ghost"
-        size="sm"
-        onClick={() => deleteMutation.mutate()}
-        disabled={deleteMutation.isPending}
-        aria-label={`刪除 ${code} 備用密碼 ${displayLabel}`}
-      >
-        <Trash2 className="size-3.5" data-icon="inline-start" />
-        刪除
-      </Button>
+      <ConfirmDeleteDialog
+        trigger={
+          <Button
+            variant="ghost"
+            size="sm"
+            aria-label={`刪除 ${code} 備用密碼 ${displayLabel}`}
+          >
+            <Trash2 className="size-3.5" data-icon="inline-start" />
+            刪除
+          </Button>
+        }
+        title={`刪除 ${code} 的備用密碼「${displayLabel}」？`}
+        description="刪除後此備用密碼將不再參與 PDF 解密嘗試；此動作無法復原。"
+        confirmAriaLabel={`確認刪除 ${code} 備用密碼 ${displayLabel}`}
+        onConfirm={() =>
+          apiDelete<ApiResponse<unknown>>(
+            `/api/setup/secrets/${code}/candidates/${candidate.id}`,
+          )
+        }
+        onDeleted={onDeleted}
+      />
     </li>
   )
 }
@@ -248,282 +228,90 @@ function CandidateRow({
 function AddCandidateDialog({
   code,
   onSaved,
-  onError,
 }: {
   readonly code: string
   readonly onSaved: () => void
-  readonly onError: (message: string) => void
 }) {
   const [label, setLabel] = useState('')
-  const [password, setPassword] = useState('')
-  const [open, setOpen] = useState(false)
-
-  const mutation = useMutation({
-    mutationFn: () =>
-      apiPost<ApiResponse<BankSecretCandidateInfo>>(
-        `/api/setup/secrets/${code}/candidates`,
-        { password, label },
-      ),
-    onSuccess: () => {
-      setLabel('')
-      setPassword('')
-      setOpen(false)
-      onSaved()
-    },
-    onError: (error: Error) => {
-      onError(error.message)
-    },
-  })
 
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
-      <DialogTrigger
-        render={
-          <Button
-            variant="outline"
-            size="sm"
-            aria-label={`新增 ${code} 備用密碼`}
-          >
-            <Plus className="size-3.5" data-icon="inline-start" />
-            新增備用密碼
-          </Button>
-        }
-      />
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>新增 {code} 的備用 PDF 密碼</DialogTitle>
-          <DialogDescription>
-            適用於同銀行不同類型檔案（如證券對帳單）。密碼會以{' '}
-            <code>master.key</code> 加密後儲存，不會回傳明文。
-          </DialogDescription>
-        </DialogHeader>
-        <form
-          className="space-y-3 py-2"
-          onSubmit={(event) => {
-            event.preventDefault()
-            if (password) mutation.mutate()
-          }}
+    <EncryptedSecretDialog
+      trigger={
+        <Button
+          variant="outline"
+          size="sm"
+          aria-label={`新增 ${code} 備用密碼`}
         >
-          <label className="block space-y-1 text-sm">
-            <span>標籤（選填）</span>
-            <input
-              type="text"
-              value={label}
-              maxLength={64}
-              placeholder="例如：證券對帳單"
-              onChange={(event) => setLabel(event.target.value)}
-              aria-label={`${code} 備用密碼標籤`}
-              className="block w-full rounded-md border border-input bg-background px-3 py-1.5 text-sm shadow-sm focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"
-            />
-          </label>
-          <label className="block space-y-1 text-sm">
-            <span>備用密碼</span>
-            <input
-              type="password"
-              value={password}
-              onChange={(event) => setPassword(event.target.value)}
-              required
-              aria-label={`${code} 備用密碼`}
-              className="block w-full rounded-md border border-input bg-background px-3 py-1.5 text-sm shadow-sm focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"
-            />
-          </label>
-          <DialogFooter>
-            <DialogClose
-              render={
-                <Button variant="outline" size="sm" type="button">
-                  取消
-                </Button>
-              }
-            />
-            <Button
-              type="submit"
-              size="sm"
-              disabled={!password || mutation.isPending}
-              aria-label={`儲存 ${code} 備用密碼`}
-            >
-              {mutation.isPending ? '儲存中...' : '儲存'}
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-function SourceBadge({ source }: { readonly source: SecretSource }) {
-  const styles: Record<SecretSource, string> = {
-    db: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200',
-    env: 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200',
-    none: 'border-border bg-muted text-muted-foreground',
-  }
-  const label: Record<SecretSource, string> = {
-    db: 'DB',
-    env: 'env',
-    none: '未設定',
-  }
-  return (
-    <span
-      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium ${styles[source]}`}
-      aria-label={`目前來源：${label[source]}`}
-      title="DB 優先於 env；DB 刪除後 env 仍生效則自動 fallback"
-    >
-      {label[source]}
-    </span>
+          <Plus className="size-3.5" data-icon="inline-start" />
+          新增備用密碼
+        </Button>
+      }
+      title={`新增 ${code} 的備用 PDF 密碼`}
+      description={
+        <>
+          適用於同銀行不同類型檔案（如證券對帳單）。密碼會以{' '}
+          <code>master.key</code> 加密後儲存，不會回傳明文。
+        </>
+      }
+      fieldLabel="備用密碼"
+      inputAriaLabel={`${code} 備用密碼`}
+      submitAriaLabel={`儲存 ${code} 備用密碼`}
+      extraField={
+        <label className="block space-y-1 text-sm">
+          <span>標籤（選填）</span>
+          <input
+            type="text"
+            value={label}
+            maxLength={64}
+            placeholder="例如：證券對帳單"
+            onChange={(event) => setLabel(event.target.value)}
+            aria-label={`${code} 備用密碼標籤`}
+            className="block w-full rounded-md border border-input bg-background px-3 py-1.5 text-sm shadow-sm focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"
+          />
+        </label>
+      }
+      onResetExtra={() => setLabel('')}
+      onSubmitValue={(password) =>
+        apiPost<ApiResponse<BankSecretCandidateInfo>>(
+          `/api/setup/secrets/${code}/candidates`,
+          { password, label },
+        )
+      }
+      onSaved={onSaved}
+    />
   )
 }
 
 function SetPasswordDialog({
   code,
   onSaved,
-  onError,
 }: {
   readonly code: string
   readonly onSaved: () => void
-  readonly onError: (message: string) => void
 }) {
-  const [password, setPassword] = useState('')
-  const [open, setOpen] = useState(false)
-
-  const mutation = useMutation({
-    mutationFn: (pw: string) =>
-      apiPut<ApiResponse<unknown>>(`/api/setup/secrets/${code}`, {
-        password: pw,
-      }),
-    onSuccess: () => {
-      setPassword('')
-      setOpen(false)
-      onSaved()
-    },
-    onError: (error: Error) => {
-      onError(error.message)
-    },
-  })
-
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
-      <DialogTrigger
-        render={
-          <Button variant="outline" size="sm" aria-label={`設定 ${code} 密碼`}>
-            <KeyRound className="size-3.5" data-icon="inline-start" />
-            設定密碼
-          </Button>
-        }
-      />
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>設定 {code} 的 PDF 密碼</DialogTitle>
-          <DialogDescription>
-            密碼會立即用 <code>master.key</code> 加密後儲存於 DB。
-            既有條目將被覆寫。
-          </DialogDescription>
-        </DialogHeader>
-        <form
-          className="space-y-3 py-2"
-          onSubmit={(event) => {
-            event.preventDefault()
-            if (password) mutation.mutate(password)
-          }}
-        >
-          <label className="block space-y-1 text-sm">
-            <span>新密碼</span>
-            <input
-              type="password"
-              value={password}
-              onChange={(event) => setPassword(event.target.value)}
-              required
-              autoFocus
-              aria-label={`${code} 新密碼`}
-              className="block w-full rounded-md border border-input bg-background px-3 py-1.5 text-sm shadow-sm focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"
-            />
-          </label>
-          <DialogFooter>
-            <DialogClose
-              render={
-                <Button variant="outline" size="sm" type="button">
-                  取消
-                </Button>
-              }
-            />
-            <Button
-              type="submit"
-              size="sm"
-              disabled={!password || mutation.isPending}
-              aria-label={`儲存 ${code} 密碼`}
-            >
-              {mutation.isPending ? '儲存中...' : '儲存'}
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-function DeletePasswordDialog({
-  code,
-  hasEnvFallback,
-  onDeleted,
-  onError,
-}: {
-  readonly code: string
-  readonly hasEnvFallback: boolean
-  readonly onDeleted: () => void
-  readonly onError: (message: string) => void
-}) {
-  const mutation = useMutation({
-    mutationFn: () =>
-      apiDelete<ApiResponse<unknown>>(`/api/setup/secrets/${code}`),
-    onSuccess: onDeleted,
-    onError: (error: Error) => onError(error.message),
-  })
-
-  return (
-    <Dialog>
-      <DialogTrigger
-        render={
-          <Button
-            variant="destructive"
-            size="sm"
-            aria-label={`刪除 ${code} DB 密碼`}
-          >
-            <Trash2 className="size-3.5" data-icon="inline-start" />
-            刪除 DB 條目
-          </Button>
-        }
-      />
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>刪除 {code} 的 DB 密碼？</DialogTitle>
-          <DialogDescription>
-            {hasEnvFallback
-              ? `刪除後仍會 fallback 至環境變數 PDF_PASSWORD_${code}，pipeline 解密不受影響。`
-              : `刪除後該銀行將無 PDF 密碼可用，pipeline 解密階段會失敗。請先設定 env 或在 ${code} 重新設定密碼。`}
-          </DialogDescription>
-        </DialogHeader>
-        <DialogFooter>
-          <DialogClose
-            render={
-              <Button variant="outline" size="sm">
-                取消
-              </Button>
-            }
-          />
-          <DialogClose
-            render={
-              <Button
-                variant="destructive"
-                size="sm"
-                onClick={() => mutation.mutate()}
-                disabled={mutation.isPending}
-                aria-label={`確認刪除 ${code}`}
-              >
-                {mutation.isPending ? '刪除中...' : '確認刪除'}
-              </Button>
-            }
-          />
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+    <EncryptedSecretDialog
+      trigger={
+        <Button variant="outline" size="sm" aria-label={`設定 ${code} 密碼`}>
+          <KeyRound className="size-3.5" data-icon="inline-start" />
+          設定密碼
+        </Button>
+      }
+      title={`設定 ${code} 的 PDF 密碼`}
+      description={
+        <>
+          密碼會立即用 <code>master.key</code> 加密後儲存於 DB。
+          既有條目將被覆寫。
+        </>
+      }
+      fieldLabel="新密碼"
+      inputAriaLabel={`${code} 新密碼`}
+      submitAriaLabel={`儲存 ${code} 密碼`}
+      onSubmitValue={(password) =>
+        apiPut<ApiResponse<unknown>>(`/api/setup/secrets/${code}`, { password })
+      }
+      onSaved={onSaved}
+    />
   )
 }
 

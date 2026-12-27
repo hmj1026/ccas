@@ -217,3 +217,45 @@ class TestInMemoryLifecycleStore:
 
         assert store.terminals["run-3"].status == PipelineRunStatus.SUCCEEDED
         assert store.terminals["run-3"].error_message is None
+
+
+class TestDbLifecycleStoreRetry:
+    """驗證 DbLifecycleStore 在 SQLite database is locked 時會重試。"""
+
+    async def test_persist_terminal_retries_on_database_locked(self):
+        from typing import cast
+        from unittest.mock import AsyncMock, patch
+
+        from sqlalchemy.exc import OperationalError
+
+        from ccas.pipeline.lifecycle import AsyncSessionFactory, DbLifecycleStore
+
+        class _SessionStub:
+            def __init__(self, *, locked: bool) -> None:
+                self.execute = AsyncMock()
+                self.commit = AsyncMock(
+                    side_effect=OperationalError(
+                        "UPDATE", {}, Exception("database is locked")
+                    )
+                    if locked
+                    else None
+                )
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc: object) -> bool:
+                return False
+
+        locked = _SessionStub(locked=True)
+        good = _SessionStub(locked=False)
+        sessions = iter([locked, good])
+        store = DbLifecycleStore(cast(AsyncSessionFactory, lambda: next(sessions)))
+
+        with patch(
+            "ccas.pipeline.progress.asyncio.sleep", new_callable=AsyncMock
+        ) as sleep:
+            await store.persist_terminal("run-9", LifecycleResult.failed("boom"))
+
+        sleep.assert_awaited_once()
+        good.commit.assert_awaited_once()

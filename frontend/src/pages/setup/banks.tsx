@@ -10,6 +10,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle } from 'lucide-react'
 import { useState } from 'react'
 import { apiGet, apiPut } from '@/lib/api-client'
+import { BANKS_QUERY_KEY } from '@/hooks/use-reference-data'
 import type { ApiResponse, SetupBankItem } from '@/lib/types'
 import { Button } from '@/components/ui/button'
 import { EmptyState, ErrorState, LoadingState } from '@/components/shared/states'
@@ -22,8 +23,12 @@ function SetupBanksPage() {
 
   const banksQuery = useQuery({
     queryKey: QUERY_KEY,
-    queryFn: () =>
-      apiGet<ApiResponse<readonly SetupBankItem[]>>('/api/setup/banks'),
+    queryFn: ({ signal }) =>
+      apiGet<ApiResponse<readonly SetupBankItem[]>>(
+        '/api/setup/banks',
+        undefined,
+        { signal },
+      ),
   })
 
   const toggleMutation = useMutation({
@@ -60,12 +65,19 @@ function SetupBanksPage() {
     },
     onSettled: () => {
       void queryClient.invalidateQueries({ queryKey: QUERY_KEY })
+      void queryClient.invalidateQueries({ queryKey: BANKS_QUERY_KEY })
     },
   })
 
   if (banksQuery.isLoading) return <LoadingState message="讀取銀行設定..." />
   if (banksQuery.isError) {
-    return <ErrorState message={(banksQuery.error as Error).message} />
+    return (
+      <ErrorState
+        message={(banksQuery.error as Error).message}
+        onRetry={() => void banksQuery.refetch()}
+        isRetrying={banksQuery.isRefetching}
+      />
+    )
   }
   const items = banksQuery.data?.data ?? []
   if (items.length === 0) {

@@ -53,7 +53,7 @@ export default defineConfig({
             return 'router'
           }
           if (
-            id.includes('node_modules/@radix-ui/') ||
+            id.includes('node_modules/@base-ui/') ||
             id.includes('node_modules/lucide-react/')
           ) {
             return 'ui'

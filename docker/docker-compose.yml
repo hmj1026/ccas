@@ -83,12 +83,12 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-    command: ["uv", "run", "rq", "worker", "--url", "${REDIS_URL:-redis://redis:6379/0}"]
+    command: ["uv", "run", "--no-sync", "rq", "worker", "--url", "${REDIS_URL:-redis://redis:6379/0}"]
     healthcheck:
       # rq info -u $REDIS_URL 連線 redis 列出 queue/worker 狀態；rc=0 即 redis
-      # 可達 + rq runtime 正常。`--raw -Q -j 1` 抑制 ANSI bar chart、限縮輸出。
+      # 可達 + rq runtime 正常。`--raw -Q` 抑制 ANSI bar chart、限縮輸出。
       # 注意：rq 2.x 已移除舊的 `--quiet` flag，不可再用。
-      test: ["CMD-SHELL", "uv run rq info -u $$REDIS_URL --raw -Q >/dev/null || exit 1"]
+      test: ["CMD-SHELL", "uv run --no-sync rq info -u $$REDIS_URL --raw -Q >/dev/null || exit 1"]
       interval: 30s
       timeout: 10s
       start_period: 20s
@@ -109,9 +109,11 @@ services:
       LOG_FILE_PREFIX: "ccas-scheduler"
       SKIP_DB_BOOTSTRAP: "1"
     depends_on:
+      backend:
+        condition: service_healthy
       redis:
         condition: service_healthy
-    command: ["uv", "run", "python", "-m", "ccas.scheduler"]
+    command: ["uv", "run", "--no-sync", "python", "-m", "ccas.scheduler"]
     healthcheck:
       # 檢查 scheduler 寫入的 heartbeat 檔最近 60s 內有更新；scheduler runtime 須負責寫入此檔
       test: ["CMD-SHELL", "test -f /data/scheduler-heartbeat && find /data/scheduler-heartbeat -mmin -1 | grep -q ."]
@@ -135,21 +137,21 @@ services:
       LOG_FILE_PREFIX: "ccas-bot"
       SKIP_DB_BOOTSTRAP: "1"
     depends_on:
+      backend:
+        condition: service_healthy
       redis:
         condition: service_healthy
-    command: ["uv", "run", "python", "-m", "ccas.bot"]
+    command: ["uv", "run", "--no-sync", "python", "-m", "ccas.bot"]
     healthcheck:
-      # 未設 TELEGRAM_BOT_TOKEN 時 bot 應 idle，healthcheck 直接視為 healthy；
-      # 已設時打 Telegram getMe API 驗證 token 有效。
+      # 本地存活檢查：驗證 PID 1 為 ccas.bot 進程，避免每分鐘輪詢外部 Telegram
+      # getMe API（1,440 次/日）或因短暫網路抖動誤判容器 unhealthy。
       test:
-        - "CMD-SHELL"
-        - |
-          if [ -z "$$TELEGRAM_BOT_TOKEN" ]; then
-            exit 0
-          fi
-          python -c "import os, urllib.request; urllib.request.urlopen(f\"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/getMe\", timeout=5).read()" || exit 1
+        - "CMD"
+        - "python"
+        - "-c"
+        - "from pathlib import Path; import sys; sys.exit(0 if b'ccas.bot' in Path('/proc/1/cmdline').read_bytes() else 1)"
       interval: 60s
-      timeout: 10s
+      timeout: 5s
       start_period: 15s
       retries: 3
     stop_grace_period: 10s
@@ -191,6 +193,8 @@ services:
     volumes:
       # bind mount，與 ${CCAS_DATA_LOCATION} 共用同一備份點（D8）
       - ${CCAS_DATA_LOCATION:-./data}/redis:/data
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:-}
     command: >
       redis-server
         --maxmemory ${REDIS_MAXMEMORY:-256mb}
@@ -198,10 +202,10 @@ services:
         --appendonly yes
         --requirepass "${REDIS_PASSWORD:-}"
     healthcheck:
-      # Empty password ⇒ requirepass "" disables auth; redis-cli -a "" still
-      # returns PONG (rc=0) in that mode, so one probe covers both setups.
-      # grep guards the authed mode: NOAUTH error replies must fail the check.
-      test: ["CMD-SHELL", 'redis-cli -a "${REDIS_PASSWORD:-}" --no-auth-warning ping | grep -q PONG']
+      # Pass password via REDISCLI_AUTH env (not interpolated into CMD-SHELL) to
+      # prevent shell quoting/injection issues when REDIS_PASSWORD contains quotes
+      # or `$`. When empty, unset REDISCLI_AUTH so redis-cli skips AUTH.
+      test: ["CMD-SHELL", 'if [ -n "$$REDISCLI_AUTH" ]; then redis-cli --no-auth-warning ping; else env -u REDISCLI_AUTH redis-cli ping; fi | grep -q PONG']
       interval: 5s
       timeout: 3s
       retries: 5

@@ -51,14 +51,19 @@ class DiffTests(unittest.TestCase):
             code = module().main(["diff", str(self.base), str(self.new), *extra])
         return code, out.getvalue()
 
-    def test_identical_snapshots_exit_zero(self):
+    def test_clean_diff_ignores_summary_and_ignored_keys(self):
         self.write(self.base, "a.json", record())
         self.write(self.new, "a.json", record())
+        (self.base / "_summary.json").write_text('{"DEMO": 1}', encoding="utf-8")
+        (self.new / "_summary.json").write_text('{"DEMO": 2}', encoding="utf-8")
 
         code, out = self.run_diff()
-
         self.assertEqual(code, 0)
         self.assertIn("0 of 1 files differ", out)
+
+        self.write(self.new, "a.json", record(statement_balance={"carried_balance": 5}))
+        code, _ = self.run_diff("--ignore-key", "statement_balance")
+        self.assertEqual(code, 0)
 
     def test_changed_value_is_grouped_by_field_and_counted(self):
         for name in ("a.json", "b.json"):
@@ -73,14 +78,6 @@ class DiffTests(unittest.TestCase):
         self.assertIn("2 of 3 files differ", out)
         self.assertIn("2 DEMO candidates[0].result.total_amount 100 -> 250", out)
 
-    def test_ignored_key_is_dropped_at_any_depth(self):
-        self.write(self.base, "a.json", record())
-        self.write(self.new, "a.json", record(statement_balance={"carried_balance": 5}))
-
-        code, _ = self.run_diff("--ignore-key", "statement_balance")
-
-        self.assertEqual(code, 0)
-
     def test_file_present_on_one_side_only_is_a_difference(self):
         self.write(self.base, "a.json", record())
         self.write(self.new, "a.json", record())
@@ -91,52 +88,39 @@ class DiffTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("only in new: DEMO/b.json", out)
 
-    def test_summary_file_is_not_compared(self):
-        self.write(self.base, "a.json", record())
-        self.write(self.new, "a.json", record())
-        (self.base / "_summary.json").write_text('{"DEMO": 1}', encoding="utf-8")
-        (self.new / "_summary.json").write_text('{"DEMO": 2}', encoding="utf-8")
+    def test_diff_errors_on_empty_baseline_or_unreadable_json(self):
+        with self.subTest("empty baseline"):
+            self.base.mkdir()
+            self.write(self.new, "a.json", record())
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code, _ = self.run_diff()
+            self.assertEqual(code, 2)
+            self.assertIn("no snapshot files", err.getvalue())
 
-        code, _ = self.run_diff()
+        with self.subTest("unreadable json"):
+            self.write(self.base, "a.json", record())
+            (self.new / "DEMO" / "a.json").write_text('{"bank": ', encoding="utf-8")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code, _ = self.run_diff()
+            self.assertEqual(code, 2)
+            self.assertIn("DEMO/a.json", err.getvalue())
 
-        self.assertEqual(code, 0)
-
-    def test_empty_baseline_is_an_error_not_a_clean_diff(self):
-        self.base.mkdir()
-        self.write(self.new, "a.json", record())
-
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            code, _ = self.run_diff()
-
-        self.assertEqual(code, 2)
-        self.assertIn("no snapshot files", err.getvalue())
-
-    def test_empty_object_appearing_is_a_difference(self):
-        self.write(self.base, "a.json", {"summary": {}})
-        self.write(self.new, "a.json", {})
-
-        code, out = self.run_diff()
-
-        self.assertEqual(code, 1)
-        self.assertIn("summary {} -> (absent)", out)
-
-    def test_list_losing_an_empty_object_is_a_difference(self):
-        self.write(self.base, "a.json", {"rows": [{"a": 1}, {}]})
-        self.write(self.new, "a.json", {"rows": [{"a": 1}]})
-
-        code, _ = self.run_diff()
-
-        self.assertEqual(code, 1)
-
-    def test_boolean_and_number_are_different_values(self):
-        self.write(self.base, "a.json", {"needs_review": False})
-        self.write(self.new, "a.json", {"needs_review": 0})
-
-        code, out = self.run_diff()
-
-        self.assertEqual(code, 1)
-        self.assertIn("needs_review false -> 0", out)
+    def test_structural_and_type_differences_are_detected(self):
+        cases = [
+            ("empty object", {"summary": {}}, {}, "summary {} -> (absent)"),
+            ("list losing empty object", {"rows": [{"a": 1}, {}]}, {"rows": [{"a": 1}]}, None),
+            ("bool vs int", {"needs_review": False}, {"needs_review": 0}, "needs_review false -> 0"),
+        ]
+        for label, left, right, expected in cases:
+            with self.subTest(label):
+                self.write(self.base, "a.json", left)
+                self.write(self.new, "a.json", right)
+                code, out = self.run_diff()
+                self.assertEqual(code, 1)
+                if expected is not None:
+                    self.assertIn(expected, out)
 
     def test_long_values_with_a_shared_prefix_stay_separate(self):
         prefix = ["x" * 200]
@@ -149,22 +133,10 @@ class DiffTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(sum("DEMO reasons" in line for line in out.splitlines()), 2)
 
-    def test_unreadable_snapshot_is_an_error_not_a_difference(self):
-        self.write(self.base, "a.json", record())
-        self.write(self.new, "a.json", record())
-        (self.new / "DEMO" / "a.json").write_text('{"bank": ', encoding="utf-8")
-
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            code, _ = self.run_diff()
-
-        self.assertEqual(code, 2)
-        self.assertIn("DEMO/a.json", err.getvalue())
-
 
 class RunTests(unittest.TestCase):
-    def test_staging_without_pdfs_is_an_error(self):
-        with tempfile.TemporaryDirectory() as tmp:
+    def test_run_refuses_invalid_inputs_and_unsafe_output_dirs(self):
+        with self.subTest("staging without pdfs"), tempfile.TemporaryDirectory() as tmp:
             staging = Path(tmp) / "staging"
             (staging / "DEMO").mkdir(parents=True)
             err = io.StringIO()
@@ -172,12 +144,10 @@ class RunTests(unittest.TestCase):
                 code = module().main(
                     ["run", "--staging", str(staging), "--out", str(Path(tmp) / "out")]
                 )
+            self.assertEqual(code, 2)
+            self.assertIn("no PDFs", err.getvalue())
 
-        self.assertEqual(code, 2)
-        self.assertIn("no PDFs", err.getvalue())
-
-    def test_output_inside_the_repository_is_refused(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self.subTest("output inside repo"), tempfile.TemporaryDirectory() as tmp:
             staging = self.staging(tmp)
             value = module()
             value.ROOT = (Path(tmp) / "repo").resolve()
@@ -185,13 +155,11 @@ class RunTests(unittest.TestCase):
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
                 code = value.run(staging, out, 1)
-
             self.assertEqual(code, 2)
             self.assertIn("outside the repository", err.getvalue())
             self.assertFalse(out.exists())
 
-    def test_output_directory_with_earlier_files_is_refused(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self.subTest("non-empty output dir"), tempfile.TemporaryDirectory() as tmp:
             staging = self.staging(tmp)
             out = Path(tmp) / "out"
             out.mkdir()
@@ -199,7 +167,6 @@ class RunTests(unittest.TestCase):
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
                 code = module().run(staging, out, 1, snapshot=parsed)
-
             self.assertEqual(code, 2)
             self.assertIn("not empty", err.getvalue())
 

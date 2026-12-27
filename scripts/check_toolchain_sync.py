@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Verify Python, Node, and pnpm versions stay aligned across config, Docker, and CI.
+"""Verify Python, Node, pnpm, and uv versions stay aligned across config, Docker, and CI.
 
 SSOT per toolchain:
 - Python X.Y: ``backend/pyproject.toml`` (``[project].requires-python``)
 - pnpm X.Y.Z: ``frontend/package.json`` (``packageManager``)
 - Node major N: ``frontend/Dockerfile`` (``FROM node:N-slim``)
+- uv X.Y: ``backend/Dockerfile`` (``FROM ghcr.io/astral-sh/uv:X.Y``)
 """
 
 import argparse
@@ -28,6 +29,16 @@ _PNPM_CI_RE = re.compile(
 _NODE_DOCKER_RE = re.compile(r"^\s*FROM\s+node:(\d+)(?:-[^\s]+)?\b", re.MULTILINE)
 _NODE_CI_RE = re.compile(r'^\s*node-version:\s*["\']?(\d+)["\']?\s*$', re.MULTILINE)
 _TYPES_NODE_RE = re.compile(r"^[~^>=<\s]*(\d+)\.")
+
+_UV_DOCKER_RE = re.compile(
+    r"^\s*FROM\s+ghcr\.io/astral-sh/uv:(\d+\.\d+(?:\.\d+)?)\b",
+    re.MULTILINE,
+)
+_UV_CI_BLOCK_RE = re.compile(
+    r"uses:\s*astral-sh/setup-uv@[^\n]+\n((?:[ \t]+(?:with:|[a-z_-]+:)[^\n]*\n)*)",
+    re.MULTILINE,
+)
+_UV_CI_VER_RE = re.compile(r'^\s+version:\s*["\']?([^"\'\s]+)["\']?\s*$', re.MULTILINE)
 
 
 def _check_python(root: Path, errors: list[str]) -> None:
@@ -166,12 +177,47 @@ def _check_node(root: Path, errors: list[str]) -> None:
         )
 
 
+def _check_uv(root: Path, errors: list[str]) -> None:
+    dockerfile_text = (root / "backend/Dockerfile").read_text(encoding="utf-8")
+    docker_versions = _UV_DOCKER_RE.findall(dockerfile_text)
+    if not docker_versions:
+        errors.append("backend/Dockerfile: no FROM ghcr.io/astral-sh/uv:<X.Y> stage found")
+        return
+    expected = docker_versions[0]
+    for found in docker_versions[1:]:
+        if found != expected:
+            errors.append(
+                f"backend/Dockerfile: uv:{found} disagrees with uv:{expected}"
+            )
+
+    ci_text = (root / ".github/workflows/ci.yaml").read_text(encoding="utf-8")
+    blocks = _UV_CI_BLOCK_RE.findall(ci_text)
+    if not blocks:
+        errors.append(".github/workflows/ci.yaml: no astral-sh/setup-uv entries found")
+        return
+    for block in blocks:
+        match = _UV_CI_VER_RE.search(block)
+        if not match:
+            errors.append(
+                f".github/workflows/ci.yaml: astral-sh/setup-uv missing version={expected!r} "
+                f"(SSOT: backend/Dockerfile uv:{expected})"
+            )
+            continue
+        found = match.group(1)
+        if found != expected:
+            errors.append(
+                f".github/workflows/ci.yaml: astral-sh/setup-uv version={found!r} disagrees "
+                f"with backend/Dockerfile uv:{expected}"
+            )
+
+
 def check(root: Path) -> list[str]:
     root = root.resolve()
     errors: list[str] = []
     _check_python(root, errors)
     _check_pnpm(root, errors)
     _check_node(root, errors)
+    _check_uv(root, errors)
     return errors
 
 

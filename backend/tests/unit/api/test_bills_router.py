@@ -95,6 +95,22 @@ class TestResolveBillPdfPath:
             _resolve_bill_pdf_path(local_path, str(docker_staging))
         assert exc_info.value.status_code == 404
 
+    def test_relative_path_resolves_against_staging_root_and_blocks_traversal(
+        self, tmp_path: Path
+    ):
+        """P1-4: Relative paths resolve under staging_dir; traversal/bad bank -> 403."""
+        staging = tmp_path / "staging"
+        pdf = staging / "CTBC" / "bill.pdf"
+        pdf.parent.mkdir(parents=True)
+        pdf.write_bytes(b"%PDF-1.4")
+
+        assert _resolve_bill_pdf_path("CTBC/bill.pdf", str(staging)) == pdf.resolve()
+
+        for bad in ("../../etc/passwd", "/other/bad!bank/bill.pdf"):
+            with pytest.raises(HTTPException) as exc_info:
+                _resolve_bill_pdf_path(bad, str(staging))
+            assert exc_info.value.status_code == 403
+
 
 @pytest.mark.parametrize("encrypted", [False, True])
 async def test_download_returns_decrypted_pdf_bytes(

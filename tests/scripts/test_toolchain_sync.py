@@ -129,6 +129,21 @@ class ToolchainSyncTests(unittest.TestCase):
         self.assertIn("backend/.python-version", errors[0])
         self.assertIn("3.14", errors[0])
 
+    def test_uv_ci_drift_and_missing_version_fail(self):
+        ci_path = self.root / ".github/workflows/ci.yaml"
+        original = ci_path.read_text(encoding="utf-8")
+
+        ci_path.write_text(original.replace('version: "0.14"', 'version: "0.10"', 1), encoding="utf-8")
+        errors = checker.check(self.root)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("astral-sh/setup-uv", errors[0])
+        self.assertIn("uv:0.14", errors[0])
+
+        ci_path.write_text(original.replace('          version: "0.14"\n', "", 1), encoding="utf-8")
+        errors = checker.check(self.root)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("missing version", errors[0])
+
 
 if __name__ == "__main__":
     unittest.main()

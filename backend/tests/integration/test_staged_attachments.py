@@ -190,19 +190,28 @@ async def test_response_excludes_internal_fields(
     assert "gmail_message_id" not in item
 
 
-async def test_invalid_status_silently_ignored(
+async def test_invalid_status_returns_422_and_bank_code_normalized(
     client: AsyncClient, db_session: AsyncSession
 ):
-    """不在白名單的 status 值應被忽略（視為沒指定該 token），不丟錯。
-
-    設計決策：單一使用者自託管場景，API 的容錯性優先於嚴格驗證；
-    若未來此 API 要開放給外部 client 使用，應改為 422 並同時更新本測試。
-    """
+    """P1-4: 未知 status 應回 422（不靜默查全表）；bank_code 走 normalize_bank_code。"""
     await _seed_attachments(db_session)
-    resp = await client.get(
-        "/api/staged-attachments?status=not_a_real_status",
-        headers=auth_headers(),
+
+    for bad_status in ("not_a_real_status", "failed,bogus"):
+        resp = await client.get(
+            f"/api/staged-attachments?status={bad_status}",
+            headers=auth_headers(),
+        )
+        assert resp.status_code == 422
+
+    # Lowercase bank_code normalized to CTBC
+    resp_ok = await client.get(
+        "/api/staged-attachments?bank_code=ctbc", headers=auth_headers()
     )
-    assert resp.status_code == 200
-    # 全部狀態皆非 not_a_real_status，實際條件為空 → 回傳全部
-    assert resp.json()["pagination"]["total"] == 6
+    assert resp_ok.status_code == 200
+    assert resp_ok.json()["pagination"]["total"] == 2
+
+    # Invalid bank_code rejected with 422
+    resp_bad_bank = await client.get(
+        "/api/staged-attachments?bank_code=bad!code", headers=auth_headers()
+    )
+    assert resp_bad_bank.status_code == 422

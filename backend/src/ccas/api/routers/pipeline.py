@@ -54,11 +54,18 @@ router = APIRouter(
 _redis_pool: Redis | None = None
 
 
+_REDIS_TIMEOUT_SECONDS = 5.0
+
+
 def get_redis_client() -> Redis:
     """回傳 process 級 Redis 連線單例（首次呼叫時建立）。"""
     global _redis_pool
     if _redis_pool is None:
-        _redis_pool = Redis.from_url(get_settings().redis_url)
+        _redis_pool = Redis.from_url(
+            get_settings().redis_url,
+            socket_connect_timeout=_REDIS_TIMEOUT_SECONDS,
+            socket_timeout=_REDIS_TIMEOUT_SECONDS,
+        )
     return _redis_pool
 
 

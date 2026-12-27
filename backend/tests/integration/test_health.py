@@ -44,6 +44,8 @@ async def test_health_ready_ok(client: AsyncClient):
     }
     mock_redis.ping.assert_awaited_once()
     mock_redis.aclose.assert_awaited_once()
+    assert redis_cls.from_url.call_args.kwargs["socket_connect_timeout"] > 0
+    assert redis_cls.from_url.call_args.kwargs["socket_timeout"] > 0
 
 
 async def test_api_health_ready_alias(client: AsyncClient):

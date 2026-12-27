@@ -94,6 +94,8 @@ class TestIngestDedupeStability:
                 run_state = {"run": 1, "n": 0}
 
                 async def fake_to_thread(fn, *args, **kwargs):
+                    if fn in (mock_load_creds, mock_build_service):
+                        return fn(*args, **kwargs)
                     run_state["n"] += 1
                     n = run_state["n"]
                     # First call in each run: search_messages
@@ -190,6 +192,8 @@ class TestIngestDedupeStability:
                 call_state = {"n": 0}
 
                 async def fake_to_thread(fn, *args, **kwargs):
+                    if fn in (mock_load_creds, mock_build_service):
+                        return fn(*args, **kwargs)
                     call_state["n"] += 1
                     if call_state["n"] == 1:
                         return [_message_with("att-NEW")]

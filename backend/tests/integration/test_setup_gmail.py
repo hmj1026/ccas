@@ -410,6 +410,37 @@ class TestCallback:
         rows = (await db_session.execute(select(GmailOAuthState))).scalars().all()
         assert all(r.state != "fail-state-1" for r in rows)
 
+    @respx.mock
+    async def test_callback_non_json_200_token_exchange_redirects_to_error(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        gmail_paths: tuple[Path, Path],
+    ) -> None:
+        """P1-1: Malformed non-JSON 200 token exchange redirects to status=error."""
+        creds_path, _ = gmail_paths
+        creds_path.write_text(json.dumps(_valid_credentials_payload()))
+        respx.post("https://oauth2.googleapis.com/token").mock(
+            return_value=Response(200, text="<html>not json</html>")
+        )
+        db_session.add(
+            GmailOAuthState(
+                state="bad-json-state",
+                code_verifier="verifier-bad-json",
+                created_at=datetime.now(UTC),
+            )
+        )
+        await db_session.commit()
+
+        resp = await client.get(
+            "/api/setup/gmail/callback",
+            params={"code": "some-code", "state": "bad-json-state"},
+            headers=auth_headers(),
+            follow_redirects=False,
+        )
+        assert resp.status_code == 303
+        assert "status=error" in resp.headers["location"]
+
 
 class TestStatus:
     async def test_status_redirect_uri_matches_authorize_request_and_revoke_response(

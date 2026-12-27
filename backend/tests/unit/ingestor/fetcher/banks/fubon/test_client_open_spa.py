@@ -70,3 +70,18 @@ async def test_open_spa_rejects_non_fubon_redirect() -> None:
         )
         with pytest.raises(errors.FubonRedirectError):
             await client.open_spa(serial_key=serial)
+
+
+@pytest.mark.asyncio
+async def test_open_spa_rejects_http_downgrade_redirect() -> None:
+    serial = "downgrade"
+    entry = f"https://fbmbill.taipeifubon.com.tw/{serial}"
+    async with FubonClient() as client, respx.mock() as mock:
+        mock.get(entry).mock(
+            return_value=httpx.Response(
+                302,
+                headers={"location": f"http://fbmbill.taipeifubon.com.tw/{serial}"},
+            )
+        )
+        with pytest.raises(errors.FubonRedirectError, match="scheme"):
+            await client.open_spa(serial_key=serial)

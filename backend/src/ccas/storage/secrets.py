@@ -5,8 +5,8 @@
 
 設計要點：
 - ``load_or_create`` 為冪等：首次呼叫產生新 key，其後皆讀既有檔。
-- 寫檔用 ``os.open(..., O_WRONLY | O_CREAT | O_EXCL, 0o600)`` 避免 race，
-  並在既有 dir 缺少時自動建立。
+- 寫檔先寫入同目錄 0600 暫存檔並 ``fsync``，再以 ``os.link`` 原子硬連結建立
+  避免 race，並在既有 dir 缺少時自動建立。
 - ``decrypt`` 在 master.key 不匹配時 raise ``MasterKeyMismatchError``，
   訊息明示「請確認 ${CCAS_DATA_LOCATION} 完整還原」，便於 operator 排查
   備份遺失情況（spec oauth-onboarding-ui §1.1 要求 fail-loud）。
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import os
+import tempfile
 import threading
 from pathlib import Path
 
@@ -54,28 +55,45 @@ class MasterKeyManager:
         self._fernet_lock = threading.Lock()
 
     def load_or_create(self) -> bytes:
-        """讀取既有 master.key；若不存在則產生新 key 並寫入 0600 檔。
+        """讀取既有 master.key；若不存在則產生新 key 並原子建立 0600 檔。
+
+        先寫入同目錄 0600 暫存檔並 ``fsync``，再以 ``os.link`` 原子硬連結至
+        目標路徑，避免多行程首次並發啟動時讀到空檔或半寫入檔；若競爭失敗
+        （``FileExistsError``）則讀取已完整寫入的目標檔。
 
         Returns:
             44-byte base64 url-safe encoded Fernet key。
         """
-        if self.master_key_path.exists():
+        try:
             return self.master_key_path.read_bytes()
+        except FileNotFoundError:
+            pass
 
         self.master_key_path.parent.mkdir(parents=True, exist_ok=True)
         key = Fernet.generate_key()
-        # O_EXCL 確保若 race 已被別的 process 建立，第二者直接 fail，
-        # 不會覆蓋已產生的 key（避免破壞既有加密資料）。
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        tmp = tempfile.NamedTemporaryFile(
+            dir=str(self.master_key_path.parent),
+            delete=False,
+            prefix=f".{self.master_key_path.name}.",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp.name)
         try:
-            fd = os.open(self.master_key_path, flags, 0o600)
-        except FileExistsError:
-            # 別的 process / call 在 exists() 與 open 之間搶先建立。
-            return self.master_key_path.read_bytes()
-        with os.fdopen(fd, "wb") as f:
-            f.write(key)
-        # 在某些 umask 下 0o600 仍可能變成其他位元；明確再 chmod 一次。
-        os.chmod(self.master_key_path, 0o600)
+            try:
+                os.chmod(tmp_path, 0o600)
+                tmp.write(key)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            finally:
+                tmp.close()
+            try:
+                os.link(tmp_path, self.master_key_path)
+            except FileExistsError:
+                # 另一個行程已先完成寫入並 link，讀取完整目標檔。
+                return self.master_key_path.read_bytes()
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
         logger.info(
             "已自動產生 master.key",
             extra={"path": str(self.master_key_path)},

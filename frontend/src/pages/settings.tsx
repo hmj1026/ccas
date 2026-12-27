@@ -1,14 +1,18 @@
 /**
- * Settings 頁面 -- 銀行設定與分類關鍵字管理。
+ * Settings 頁面 -- 分類關鍵字管理。
  */
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Plus, Trash2 } from 'lucide-react'
-import { useState } from 'react'
-import { apiGet, apiPost, apiDelete } from '@/lib/api-client'
+import { type FormEvent, useState } from 'react'
+import { apiDelete, apiPost } from '@/lib/api-client'
+import {
+  CATEGORIES_QUERY_KEY,
+  useCategoriesQuery,
+} from '@/hooks/use-reference-data'
 import type {
   ApiResponse,
-  CategoryKeywordItem,
   CategoryKeywordCreateRequest,
+  CategoryKeywordItem,
 } from '@/lib/types'
 import { Button } from '@/components/ui/button'
 import {
@@ -20,13 +24,13 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { LoadingState, ErrorState, EmptyState } from '@/components/shared/states'
+import { EmptyState, ErrorState, LoadingState } from '@/components/shared/states'
 
 // -- Category Keyword Section --
 
 /**
  * 分類關鍵字管理區塊。
- * 顯示現有關鍵字規則列表，並提供新增與刪除功能。
+ * 顯示現有關鍵字規則列表，並提供新增（支援 Enter 送出）與刪除功能。
  * 新增時驗證關鍵字與分類欄位均非空。
  */
 function CategoryKeywordSection() {
@@ -37,20 +41,15 @@ function CategoryKeywordSection() {
   const [pendingDelete, setPendingDelete] =
     useState<CategoryKeywordItem | null>(null)
 
-  const { data, isLoading, error } = useQuery({
-    queryKey: ['settings', 'categories'],
-    queryFn: () =>
-      apiGet<ApiResponse<readonly CategoryKeywordItem[]>>(
-        '/api/settings/categories',
-      ),
-  })
+  const { data, isLoading, error, refetch, isRefetching } =
+    useCategoriesQuery()
 
   const createCategory = useMutation({
     mutationFn: (body: CategoryKeywordCreateRequest) =>
       apiPost<ApiResponse<CategoryKeywordItem>>('/api/settings/categories', body),
     onSuccess: () => {
       setMutationError(null)
-      queryClient.invalidateQueries({ queryKey: ['settings', 'categories'] })
+      void queryClient.invalidateQueries({ queryKey: CATEGORIES_QUERY_KEY })
       setNewKeyword('')
       setNewCategory('')
     },
@@ -64,7 +63,7 @@ function CategoryKeywordSection() {
       ),
     onSuccess: () => {
       setMutationError(null)
-      queryClient.invalidateQueries({ queryKey: ['settings', 'categories'] })
+      void queryClient.invalidateQueries({ queryKey: CATEGORIES_QUERY_KEY })
     },
     onError: (err: Error) => setMutationError(err.message),
   })
@@ -73,7 +72,8 @@ function CategoryKeywordSection() {
    * 驗證欄位非空後送出新增分類關鍵字請求。
    * 任一欄位為空時顯示 inline 錯誤訊息，不送出請求。
    */
-  function handleAdd() {
+  function handleAdd(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
     if (!newKeyword.trim() || !newCategory.trim()) {
       setMutationError('請輸入關鍵字與分類名稱')
       return
@@ -85,7 +85,15 @@ function CategoryKeywordSection() {
   }
 
   if (isLoading) return <LoadingState />
-  if (error) return <ErrorState message={error.message} />
+  if (error) {
+    return (
+      <ErrorState
+        message={error.message}
+        onRetry={() => void refetch()}
+        isRetrying={isRefetching}
+      />
+    )
+  }
 
   return (
     <div className="space-y-3">
@@ -98,7 +106,7 @@ function CategoryKeywordSection() {
         </p>
       ) : null}
       {/* Add form */}
-      <div className="flex gap-2">
+      <form onSubmit={handleAdd} className="flex gap-2">
         <input
           type="text"
           placeholder="關鍵字"
@@ -122,16 +130,16 @@ function CategoryKeywordSection() {
           aria-label="新增分類"
         />
         <Button
+          type="submit"
           variant="outline"
           size="sm"
-          onClick={handleAdd}
           disabled={createCategory.isPending}
           aria-label="新增分類規則"
         >
           <Plus className="size-4" data-icon="inline-start" />
           新增
         </Button>
-      </div>
+      </form>
 
       {/* List */}
       {!data?.data.length ? (

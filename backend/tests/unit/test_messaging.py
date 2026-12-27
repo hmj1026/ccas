@@ -133,6 +133,44 @@ class TestSendMessageRetry:
             )
         assert transport.call_count == 4  # 1 initial + 3 retries
 
+    async def test_errors_never_leak_bot_token_in_message_or_request_url(self):
+        """P0-1: Neither HTTPStatusError nor ConnectError may expose bot_token."""
+        secret_token = "987654321:AAH_super-secret-token"
+
+        for status in (400, 500):
+            transport = _MockTransport([status])
+            with pytest.raises(httpx.HTTPStatusError) as exc_info:
+                await send_message(
+                    secret_token,
+                    "123",
+                    "hello",
+                    max_retries=0,
+                    base_delay=0,
+                    http_client=_make_client(transport),
+                )
+            assert secret_token not in str(exc_info.value)
+            assert secret_token not in str(exc_info.value.request.url)
+            assert exc_info.value.__cause__ is None
+
+        class _ConnectFailTransport(httpx.AsyncBaseTransport):
+            async def handle_async_request(
+                self, request: httpx.Request
+            ) -> httpx.Response:
+                raise httpx.ConnectError(f"failed {request.url}", request=request)
+
+        with pytest.raises(httpx.RequestError) as req_exc:
+            await send_message(
+                secret_token,
+                "123",
+                "hello",
+                max_retries=0,
+                base_delay=0,
+                http_client=httpx.AsyncClient(transport=_ConnectFailTransport()),
+            )
+        assert secret_token not in str(req_exc.value)
+        assert secret_token not in str(req_exc.value.request.url)
+        assert req_exc.value.__cause__ is None
+
 
 class TestRenderNewBillNotification:
     """新帳單通知 rendering 測試。"""

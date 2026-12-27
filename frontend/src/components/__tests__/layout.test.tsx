@@ -1,10 +1,12 @@
 /**
- * Layout 測試 -- 導覽連結、active 路由標記、行動選單開關、登出。
+ * Layout 測試 -- 導覽連結、active 路由標記（含 /settings end 精準比對）、
+ * 行動選單無障礙操作（Esc、inert、aria-expanded/controls、zh-TW 標籤）與登出清快取。
  */
 import { fireEvent, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import Layout from '../layout'
+import { logoutAndClearCache } from '@/lib/auth'
 import { renderWithProviders } from '@/test-utils'
 
 vi.mock('@/lib/api-client', () => ({
@@ -12,6 +14,7 @@ vi.mock('@/lib/api-client', () => ({
 }))
 
 import { apiDelete } from '@/lib/api-client'
+
 const mockApiDelete = vi.mocked(apiDelete)
 
 beforeEach(() => {
@@ -19,115 +22,129 @@ beforeEach(() => {
 })
 
 describe('Layout', () => {
-  it('renders all navigation groups and links', () => {
-    renderWithProviders(<Layout />, { initialEntries: ['/overview'] })
+  it('renders navigation groups and marks only the exact active route including /settings/* sub-pages', () => {
+    const { unmount } = renderWithProviders(<Layout />, {
+      initialEntries: ['/overview'],
+    })
 
     expect(screen.getByText('主要功能')).toBeInTheDocument()
     expect(screen.getByText('操作')).toBeInTheDocument()
     expect(screen.getByText('設定')).toBeInTheDocument()
-
-    expect(screen.getByRole('link', { name: '總覽' })).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: '交易' })).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: '消費分析' })).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: '帳單' })).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: '操作中心' })).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: '預算' })).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: '設定中心' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: '總覽' })).toHaveAttribute(
+      'aria-current',
+      'page',
+    )
+    expect(screen.getByRole('link', { name: '交易' })).not.toHaveAttribute(
+      'aria-current',
+    )
     expect(screen.getByRole('button', { name: '登出' })).toBeInTheDocument()
+    unmount()
+
+    // On /settings/budgets, 分類關鍵字 (/settings with end=true) must NOT be active.
+    renderWithProviders(<Layout />, { initialEntries: ['/settings/budgets'] })
+    expect(screen.getByRole('link', { name: '預算' })).toHaveAttribute(
+      'aria-current',
+      'page',
+    )
+    expect(screen.getByRole('link', { name: '分類關鍵字' })).not.toHaveAttribute(
+      'aria-current',
+    )
   })
 
-  it('marks the current route link as active', () => {
-    renderWithProviders(<Layout />, { initialEntries: ['/overview'] })
-    const active = screen.getByRole('link', { name: '總覽' })
-    expect(active).toHaveAttribute('aria-current', 'page')
-    // A non-active link carries no aria-current.
-    expect(
-      screen.getByRole('link', { name: '交易' }),
-    ).not.toHaveAttribute('aria-current')
-  })
-
-  it('opens the mobile menu and closes it via the overlay click', async () => {
+  it('handles mobile drawer open/close via Escape, close button, overlay, and nav click with proper a11y', async () => {
     const user = userEvent.setup()
-    renderWithProviders(<Layout />, { initialEntries: ['/overview'] })
-
-    // Only the sidebar X button matches before opening.
-    expect(
-      screen.getAllByRole('button', { name: 'Close navigation' }),
-    ).toHaveLength(1)
-
-    await user.click(screen.getByRole('button', { name: 'Open navigation' }))
-
-    // Overlay adds a second "Close navigation" control.
-    const closers = screen.getAllByRole('button', { name: 'Close navigation' })
-    expect(closers).toHaveLength(2)
-
-    // Overlay is rendered first in the DOM order.
-    await user.click(closers[0])
-    await waitFor(() => {
-      expect(
-        screen.getAllByRole('button', { name: 'Close navigation' }),
-      ).toHaveLength(1)
+    const { container } = renderWithProviders(<Layout />, {
+      initialEntries: ['/overview'],
     })
-  })
 
-  it('closes the mobile menu when Escape is pressed on the overlay', async () => {
-    const user = userEvent.setup()
-    renderWithProviders(<Layout />, { initialEntries: ['/overview'] })
+    const openBtn = screen.getByRole('button', { name: '開啟導覽選單' })
+    expect(openBtn).toHaveAttribute('aria-expanded', 'false')
+    expect(openBtn).toHaveAttribute('aria-controls', 'main-sidebar')
 
-    await user.click(screen.getByRole('button', { name: 'Open navigation' }))
-    const overlay = screen.getAllByRole('button', {
-      name: 'Close navigation',
-    })[0]
-    fireEvent.keyDown(overlay, { key: 'Escape' })
+    // Open -> document Escape closes and restores focus to open button.
+    await user.click(openBtn)
+    expect(openBtn).toHaveAttribute('aria-expanded', 'true')
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(openBtn).toHaveAttribute('aria-expanded', 'false')
+    expect(document.activeElement).toBe(openBtn)
 
-    await waitFor(() => {
-      expect(
-        screen.getAllByRole('button', { name: 'Close navigation' }),
-      ).toHaveLength(1)
-    })
-  })
+    // Open -> Tab wrap inside sidebar + close via sidebar X button.
+    await user.click(openBtn)
+    const closeBtn = screen.getByRole('button', { name: '關閉導覽選單' })
+    expect(document.activeElement).toBe(closeBtn)
+    fireEvent.keyDown(document, { key: 'Tab', shiftKey: true })
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: '登出' }))
+    fireEvent.keyDown(document, { key: 'Tab' })
+    expect(document.activeElement).toBe(closeBtn)
+    await user.click(closeBtn)
+    expect(openBtn).toHaveAttribute('aria-expanded', 'false')
 
-  it('closes the mobile menu via the sidebar X button', async () => {
-    const user = userEvent.setup()
-    renderWithProviders(<Layout />, { initialEntries: ['/overview'] })
+    // Open -> overlay click closes.
+    await user.click(openBtn)
+    const overlay = container.querySelector('[aria-hidden="true"].fixed') as HTMLElement
+    expect(overlay).not.toBeNull()
+    await user.click(overlay)
+    expect(openBtn).toHaveAttribute('aria-expanded', 'false')
 
-    await user.click(screen.getByRole('button', { name: 'Open navigation' }))
-    // [overlay, sidebar X button] — close via the trailing X button.
-    const closers = screen.getAllByRole('button', { name: 'Close navigation' })
-    await user.click(closers[closers.length - 1])
-
-    await waitFor(() => {
-      expect(
-        screen.getAllByRole('button', { name: 'Close navigation' }),
-      ).toHaveLength(1)
-    })
-  })
-
-  it('closes the mobile menu when a nav link is clicked', async () => {
-    const user = userEvent.setup()
-    renderWithProviders(<Layout />, { initialEntries: ['/overview'] })
-
-    await user.click(screen.getByRole('button', { name: 'Open navigation' }))
-    expect(
-      screen.getAllByRole('button', { name: 'Close navigation' }),
-    ).toHaveLength(2)
-
+    // Open -> clicking a nav link closes.
+    await user.click(openBtn)
     await user.click(screen.getByRole('link', { name: '交易' }))
-    await waitFor(() => {
-      expect(
-        screen.getAllByRole('button', { name: 'Close navigation' }),
-      ).toHaveLength(1)
-    })
+    expect(openBtn).toHaveAttribute('aria-expanded', 'false')
   })
 
-  it('calls the logout endpoint when 登出 is clicked', async () => {
+  it('marks collapsed sidebar inert on mobile viewports via matchMedia', async () => {
+    const listeners: Array<(e: MediaQueryListEvent) => void> = []
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn().mockReturnValue({
+        matches: false,
+        addEventListener: (_: string, fn: (e: MediaQueryListEvent) => void) =>
+          listeners.push(fn),
+        removeEventListener: vi.fn(),
+      }),
+    )
+
+    try {
+      const user = userEvent.setup()
+      renderWithProviders(<Layout />, { initialEntries: ['/overview'] })
+
+      const sidebar = document.getElementById('main-sidebar') as HTMLElement
+      expect(sidebar.hasAttribute('inert')).toBe(true)
+
+      await user.click(screen.getByRole('button', { name: '開啟導覽選單' }))
+      expect(sidebar.hasAttribute('inert')).toBe(false)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('logs out via /api/auth/session DELETE and clears sensitive React Query cache', async () => {
     mockApiDelete.mockResolvedValue({ success: true, data: null, message: '' })
     const user = userEvent.setup()
-    renderWithProviders(<Layout />, { initialEntries: ['/overview'] })
+    const { queryClient } = renderWithProviders(<Layout />, {
+      initialEntries: ['/overview'],
+    })
+
+    // Seed sensitive cached data before logout.
+    queryClient.setQueryData(['overview', '2026-03'], { total_spending: 99999 })
+    queryClient.setQueryData(['auth', 'session'], true)
+    const clearSpy = vi.spyOn(queryClient, 'clear')
+    const setDataSpy = vi.spyOn(queryClient, 'setQueryData')
 
     await user.click(screen.getByRole('button', { name: '登出' }))
     await waitFor(() => {
       expect(mockApiDelete).toHaveBeenCalledWith('/api/auth/session')
     })
+    await waitFor(() => {
+      expect(clearSpy).toHaveBeenCalledTimes(1)
+      expect(setDataSpy).toHaveBeenCalledWith(['auth', 'session'], false)
+      expect(queryClient.getQueryData(['overview', '2026-03'])).toBeUndefined()
+    })
+
+    // Direct helper logoutAndClearCache also clears cache even if API rejects.
+    mockApiDelete.mockRejectedValueOnce(new Error('network'))
+    queryClient.setQueryData(['bills'], [{ id: 1 }])
+    await expect(logoutAndClearCache(queryClient)).rejects.toThrow('network')
+    expect(queryClient.getQueryData(['bills'])).toBeUndefined()
   })
 })

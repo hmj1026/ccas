@@ -39,26 +39,48 @@ class WatchTests(unittest.TestCase):
                                 timeout=10, interval=1, **options)
         return result, calls, events
 
-    def test_merge_uses_full_sha_and_second_snapshot(self):
-        result, calls, _ = self.exercise([snapshot(), snapshot(),
-                                         {"state": "MERGED", "headRefOid": "a" * 40}], merge=True)
+    def test_merge_uses_full_sha_second_snapshot_and_expected_head(self):
+        merged = {"state": "MERGED", "headRefOid": "a" * 40}
+        result, calls, _ = self.exercise([snapshot(), snapshot(), merged], merge=True)
         self.assertEqual(result, 0)
         merge = next(c for c in calls if c[:3] == ["gh", "pr", "merge"])
         self.assertEqual(merge[merge.index("--match-head-commit") + 1], "a" * 40)
         self.assertEqual(sum(c[:3] == ["gh", "pr", "view"] for c in calls), 3)
 
-    def test_head_change_before_merge_is_blocked(self):
-        result, calls, _ = self.exercise([snapshot(), snapshot("b" * 40)], merge=True)
-        self.assertNotEqual(result, 0)
-        self.assertFalse(any(c[:3] == ["gh", "pr", "merge"] for c in calls))
-
-    def test_missing_gate_and_pending_checks_do_not_merge(self):
-        pending = snapshot(checks=[])
-        result, calls, events = self.exercise([pending, pending, snapshot(), snapshot(),
-                                             {"state": "MERGED", "headRefOid": "a" * 40}], merge=True)
+        result, calls, _ = self.exercise([snapshot(), snapshot(), merged],
+                                         merge=True, expected_head="a" * 40)
         self.assertEqual(result, 0)
-        self.assertEqual(sum("waiting" in e for e in events), 1)
-        self.assertEqual(calls[2][:3], ["gh", "pr", "view"])
+        self.assertTrue(any(c[:3] == ["gh", "pr", "merge"] for c in calls))
+
+    def test_unsafe_pre_merge_changes_and_short_sha_are_blocked(self):
+        cases = [
+            ("head changed before merge", [snapshot(), snapshot("b" * 40)]),
+            ("short sha", [snapshot("abc123")]),
+            ("check regressed before merge", [snapshot(), snapshot(checks=[])]),
+        ]
+        for label, states in cases:
+            with self.subTest(label):
+                result, calls, _ = self.exercise(states, merge=True)
+                self.assertNotEqual(result, 0)
+                self.assertFalse(any(c[:3] == ["gh", "pr", "merge"] for c in calls))
+
+    def test_missing_gate_and_pending_checks_wait_before_green_or_merge(self):
+        pending = snapshot(checks=[])
+        with self.subTest("wait then merge"):
+            result, calls, events = self.exercise(
+                [pending, pending, snapshot(), snapshot(),
+                 {"state": "MERGED", "headRefOid": "a" * 40}], merge=True)
+            self.assertEqual(result, 0)
+            self.assertEqual(sum("waiting" in e for e in events), 1)
+            self.assertEqual(calls[2][:3], ["gh", "pr", "view"])
+
+        with self.subTest("expected_head read-only waits then greens"):
+            result, calls, events = self.exercise(
+                [pending, snapshot()], expected_head="a" * 40)
+            self.assertEqual(result, 0)
+            self.assertTrue(events[0].startswith("waiting:"))
+            self.assertTrue(events[-1].startswith("green:"))
+            self.assertFalse(any("merge" in c for c in calls))
 
     def test_failed_check_reports_failed_steps_without_retry_or_cancel(self):
         failed = snapshot(checks=[{"name": "CI Gate", "status": "COMPLETED",
@@ -77,36 +99,12 @@ class WatchTests(unittest.TestCase):
             "name": "CI Gate", "status": "COMPLETED", "conclusion": "SKIPPED"}]), ["CI Gate"])
         self.assertNotEqual(state, "green")
 
-    def test_short_sha_is_rejected(self):
-        result, calls, _ = self.exercise([snapshot("abc123")], merge=True)
-        self.assertNotEqual(result, 0)
-        self.assertFalse(any("merge" in c for c in calls))
-
-    def test_check_regression_immediately_before_merge_is_blocked(self):
-        result, calls, _ = self.exercise([snapshot(), snapshot(checks=[])], merge=True)
-        self.assertNotEqual(result, 0)
-        self.assertFalse(any("merge" in c for c in calls))
-
-    def test_matching_expected_head_proceeds_to_merge(self):
-        result, calls, _ = self.exercise([snapshot(), snapshot(),
-                                         {"state": "MERGED", "headRefOid": "a" * 40}],
-                                        merge=True, expected_head="a" * 40)
-        self.assertEqual(result, 0)
-        self.assertTrue(any(c[:3] == ["gh", "pr", "merge"] for c in calls))
-
     def test_mismatching_expected_head_is_blocked_without_merge(self):
         result, calls, events = self.exercise([snapshot("b" * 40)], merge=True, expected_head="a" * 40)
         self.assertEqual(result, 1)
         self.assertTrue(events and events[0].startswith("blocked:"))
         self.assertIn("expected head", events[0])
         self.assertFalse(any(c[:3] == ["gh", "pr", "merge"] for c in calls))
-
-    def test_expected_head_with_unregistered_checks_waits_then_greens(self):
-        result, calls, events = self.exercise([snapshot(checks=[]), snapshot()], expected_head="a" * 40)
-        self.assertEqual(result, 0)
-        self.assertTrue(events[0].startswith("waiting:"))
-        self.assertTrue(events[-1].startswith("green:"))
-        self.assertFalse(any("merge" in c for c in calls))
 
     def test_cli_rejects_short_or_uppercase_head(self):
         script = str(ROOT / "scripts/watch_pr.py")

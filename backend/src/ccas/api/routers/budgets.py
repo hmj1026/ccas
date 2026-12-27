@@ -45,6 +45,7 @@ from ccas.storage.models import (
     BudgetScope,
     Category,
 )
+from ccas.storage.paths import normalize_bank_code
 
 router = APIRouter(prefix="/api/budgets", tags=["budgets"], route_class=AgentQueryRoute)
 
@@ -95,14 +96,14 @@ async def _validate_scope_ref(
     session: AsyncSession,
     scope: BudgetScopeLiteral,
     scope_ref: str | None,
-) -> None:
-    """Enforce scope_ref domain rules; raises HTTP 422 on violation."""
+) -> str | None:
+    """Validate and normalize scope_ref domain rules; raises HTTP 422 on violation."""
     if scope == "monthly_total":
         if scope_ref is not None:
             raise HTTPException(
                 status_code=422, detail="monthly_total 不得提供 scope_ref"
             )
-        return
+        return None
 
     if scope_ref is None or scope_ref.strip() == "":
         raise HTTPException(
@@ -115,11 +116,20 @@ async def _validate_scope_ref(
         result = await session.execute(cat_stmt)
         if result.scalar_one_or_none() is None:
             raise HTTPException(status_code=422, detail=f"未知 category：{scope_ref}")
-    elif scope == "monthly_bank":
-        bank_stmt = select(BankConfig.id).where(BankConfig.bank_code == scope_ref)
+        return scope_ref
+    if scope == "monthly_bank":
+        try:
+            normalized = normalize_bank_code(scope_ref)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422, detail=f"無效 bank_code：{scope_ref}"
+            ) from exc
+        bank_stmt = select(BankConfig.id).where(BankConfig.bank_code == normalized)
         result = await session.execute(bank_stmt)
         if result.scalar_one_or_none() is None:
-            raise HTTPException(status_code=422, detail=f"未知 bank_code：{scope_ref}")
+            raise HTTPException(status_code=422, detail=f"未知 bank_code：{normalized}")
+        return normalized
+    return scope_ref
 
 
 @router.get("", response_model=ApiResponse[list[BudgetItem]])
@@ -152,11 +162,11 @@ async def create_budget(
     session: AsyncSession = Depends(get_db_session),
 ) -> ApiResponse[BudgetItem]:
     """新增預算；scope/scope_ref 不一致 → 422。"""
-    await _validate_scope_ref(session, body.scope, body.scope_ref)
+    normalized_ref = await _validate_scope_ref(session, body.scope, body.scope_ref)
 
     b = Budget(
         scope=BudgetScope(body.scope),
-        scope_ref=body.scope_ref,
+        scope_ref=normalized_ref,
         amount_ntd=body.amount_ntd,
         alert_threshold_percent=body.alert_threshold_percent,
         enabled=body.enabled,
@@ -178,14 +188,20 @@ async def update_budget(
     if b is None:
         raise HTTPException(status_code=404, detail=f"budget_id={budget_id} 不存在")
 
-    if body.scope is not None or body.scope_ref is not None:
-        new_scope = body.scope or _scope_str(b.scope)
-        new_ref = body.scope_ref if body.scope_ref is not None else b.scope_ref
-        await _validate_scope_ref(session, new_scope, new_ref)
-        if body.scope is not None:
+    scope_provided = "scope" in body.model_fields_set and body.scope is not None
+    ref_provided = "scope_ref" in body.model_fields_set
+
+    if scope_provided or ref_provided:
+        new_scope = (
+            body.scope
+            if scope_provided and body.scope is not None
+            else _scope_str(b.scope)
+        )
+        new_ref = body.scope_ref if ref_provided else b.scope_ref
+        normalized_ref = await _validate_scope_ref(session, new_scope, new_ref)
+        if scope_provided and body.scope is not None:
             b.scope = BudgetScope(body.scope)
-        if body.scope_ref is not None:
-            b.scope_ref = body.scope_ref
+        b.scope_ref = normalized_ref
 
     if body.amount_ntd is not None:
         b.amount_ntd = body.amount_ntd

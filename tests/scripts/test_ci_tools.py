@@ -66,14 +66,23 @@ class PlanTests(unittest.TestCase):
         return load("ci_plan").classify(self.root, self.base, "HEAD")
 
     def test_only_documentation_uses_light_lane(self):
-        (self.root / "README.md").write_text("updated\n")
-        self.commit()
-        self.assertTrue(self.plan()["docs_only"])
+        with self.subTest("readme edit"):
+            (self.root / "README.md").write_text("updated\n")
+            self.commit()
+            self.assertTrue(self.plan()["docs_only"])
 
-    def test_changelog_alone_uses_light_lane(self):
-        (self.root / "CHANGELOG.md").write_text("# Changelog\n")
-        self.commit()
-        self.assertTrue(self.plan()["docs_only"])
+        with self.subTest("changelog only"):
+            self.git("reset", "--hard", self.base)
+            (self.root / "CHANGELOG.md").write_text("# Changelog\n")
+            self.commit()
+            self.assertTrue(self.plan()["docs_only"])
+
+        with self.subTest("rename between allowed docs"):
+            self.git("reset", "--hard", self.base)
+            (self.root / "docs").mkdir(exist_ok=True)
+            self.git("mv", "README.md", "docs/README.md")
+            self.commit()
+            self.assertTrue(self.plan()["docs_only"])
 
     def test_code_config_unknown_and_symlink_fail_closed(self):
         for filename in ["app.py", ".github/workflows/ci.yaml", "unknown.md"]:
@@ -97,12 +106,6 @@ class PlanTests(unittest.TestCase):
         self.commit()
         self.assertFalse(self.plan()["docs_only"])
 
-    def test_rename_between_allowed_documents_stays_light(self):
-        (self.root / "docs").mkdir()
-        self.git("mv", "README.md", "docs/README.md")
-        self.commit()
-        self.assertTrue(self.plan()["docs_only"])
-
     def test_missing_base_and_empty_diff_are_full(self):
         self.assertFalse(self.plan()["docs_only"])
         self.base = "0" * 40
@@ -118,54 +121,51 @@ class PlanTests(unittest.TestCase):
         errors = load("check_docs").check(self.root)
         self.assertTrue(any("GLOSSARY.md" in error for error in errors))
 
-    def test_links_resolve_relative_spaces_fragments_and_ignore_examples(self):
+    def test_valid_links_resolve_spaces_fragments_parens_and_ignore_examples(self):
         (self.root / "docs").mkdir()
         (self.root / "docs" / "with space.md").write_text("# Terms\n")
+        (self.root / "terms(v2).md").write_text("# Terms\n")
         (self.root / "README.md").write_text(
             "[terms](<docs/with space.md#terms>)\n"
             "[external](https://example.test/missing)\n"
+            "[parens](terms(v2).md)\n"
+            r"[escaped](terms\(v2\).md)" + "\n"
+            "Use `[example](missing.md)` as syntax.\n"
+            "Use ``[example](also-missing.md)`` with double ticks.\n"
             "```md\n[example](not-real.md)\n```\n"
         )
         self.commit()
         self.assertEqual(load("check_docs").check(self.root), [])
 
-    def test_document_symlink_is_not_read(self):
-        (self.root / "README.md").unlink()
-        (self.root / "README.md").symlink_to("/etc/passwd")
-        self.commit()
-        self.assertTrue(any("symlink" in error for error in load("check_docs").check(self.root)))
+    def test_symlinks_accept_tracked_in_repo_and_reject_unsafe_targets(self):
+        with self.subTest("tracked in-repo symlink accepted"):
+            (self.root / "AGENTS.md").write_text("[readme](README.md)\n")
+            (self.root / "CLAUDE.md").symlink_to("AGENTS.md")
+            self.commit()
+            self.assertEqual(load("check_docs").check(self.root), [])
 
-    def test_symlink_to_tracked_document_in_repository_is_accepted(self):
-        (self.root / "AGENTS.md").write_text("[readme](README.md)\n")
-        (self.root / "CLAUDE.md").symlink_to("AGENTS.md")
-        self.commit()
-        self.assertEqual(load("check_docs").check(self.root), [])
+        with self.subTest("outside target rejected"):
+            self.git("reset", "--hard", self.base)
+            (self.root / "README.md").unlink()
+            (self.root / "README.md").symlink_to("/etc/passwd")
+            self.commit()
+            self.assertTrue(any("symlink" in error for error in load("check_docs").check(self.root)))
 
-    def test_symlink_to_missing_untracked_or_non_file_target_is_rejected(self):
-        (self.root / "docs").mkdir()
-        (self.root / "docs" / "guide.md").write_text("guide\n")
-        (self.root / "missing.md").symlink_to("nowhere.md")
-        (self.root / "dir.md").symlink_to("docs")
-        self.commit()
-        (self.root / "untracked-target.md").write_text("local\n")
-        (self.root / "untracked.md").symlink_to("untracked-target.md")
-        self.git("add", "untracked.md")
-        self.git("-c", "core.hooksPath=/dev/null", "commit", "-qm", "link")
-        errors = load("check_docs").check(self.root)
-        for name in ["missing.md", "dir.md", "untracked.md"]:
-            with self.subTest(name=name):
-                self.assertTrue(any(error.startswith(f"{name}: symlink") for error in errors))
-
-    def test_parenthesized_links_and_inline_examples(self):
-        (self.root / "terms(v2).md").write_text("# Terms\n")
-        (self.root / "README.md").write_text(
-            "[terms](terms(v2).md)\n"
-            r"[escaped](terms\(v2\).md)" + "\n"
-            "Use `[example](missing.md)` as syntax.\n"
-            "Use ``[example](also-missing.md)`` with double ticks.\n"
-        )
-        self.commit()
-        self.assertEqual(load("check_docs").check(self.root), [])
+        with self.subTest("missing, dir, and untracked targets rejected"):
+            self.git("reset", "--hard", self.base)
+            (self.root / "docs").mkdir()
+            (self.root / "docs" / "guide.md").write_text("guide\n")
+            (self.root / "missing.md").symlink_to("nowhere.md")
+            (self.root / "dir.md").symlink_to("docs")
+            self.commit()
+            (self.root / "untracked-target.md").write_text("local\n")
+            (self.root / "untracked.md").symlink_to("untracked-target.md")
+            self.git("add", "untracked.md")
+            self.git("-c", "core.hooksPath=/dev/null", "commit", "-qm", "link")
+            errors = load("check_docs").check(self.root)
+            for name in ["missing.md", "dir.md", "untracked.md"]:
+                with self.subTest(name=name):
+                    self.assertTrue(any(error.startswith(f"{name}: symlink") for error in errors))
 
     def test_retired_opsx_command_rejected_in_live_docs_only(self):
         (self.root / "docs").mkdir()

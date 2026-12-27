@@ -184,3 +184,27 @@ async def test_reclassify_flush_failure_rolls_back_and_raises(caplog) -> None:
 
     session.rollback.assert_awaited_once()
     assert "1 筆" in caplog.text
+
+
+async def test_flush_chunks_large_category_in_clauses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ccas.classifier import job as job_mod
+
+    monkeypatch.setattr(job_mod, "_UPDATE_CHUNK_SIZE", 2)
+    session = AsyncMock()
+    txns = [_txn(i, f"M-{i}") for i in range(1, 6)]
+
+    await _flush_category_updates(session, {"餐飲": txns})
+
+    assert session.execute.await_count == 3
+    chunks = [
+        list(
+            next(
+                v for v in call.args[0].compile().params.values() if isinstance(v, list)
+            )
+        )
+        for call in session.execute.await_args_list
+    ]
+    assert chunks == [[1, 2], [3, 4], [5]]
+    assert all(t.category == "餐飲" for t in txns)

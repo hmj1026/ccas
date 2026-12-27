@@ -115,3 +115,25 @@ async def test_timeout_isolated_to_current_reference_call() -> None:
         await adapter.parse(bank_code="CTBC", source_text="bill", candidate=None)
         is None
     )
+
+
+async def test_request_closes_anthropic_client_with_timeout() -> None:
+    import sys
+    from unittest.mock import MagicMock, patch
+
+    fake = MagicMock()
+    fake_client = MagicMock()
+    fake_client.__aenter__ = AsyncMock(return_value=fake_client)
+    fake_client.__aexit__ = AsyncMock(return_value=None)
+    fake_response = MagicMock()
+    fake_response.content = [MagicMock(type="text", text="{}")]
+    fake_client.messages.create = AsyncMock(return_value=fake_response)
+    fake.AsyncAnthropic.return_value = fake_client
+
+    adapter = BillLlmReference(lambda: "sk-test", lambda: 12.5)
+    with patch.dict(sys.modules, {"anthropic": fake}):
+        text = await adapter._request("prompt", api_key="sk-test")
+
+    assert text == "{}"
+    fake.AsyncAnthropic.assert_called_once_with(api_key="sk-test", timeout=12.5)
+    fake_client.__aexit__.assert_awaited_once()

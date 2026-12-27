@@ -235,3 +235,118 @@ class TestInvalidFormat:
             "/api/transactions/export?format=pdf", headers=auth_headers()
         )
         assert resp.status_code == 422
+
+
+class TestExportHardeningAndSearch:
+    """P0-4 + search alignment (q filter, bank normalization, xlsx cleanup)."""
+
+    async def test_bank_normalization_and_q_filter_matches_transaction_list(
+        self, client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        bill = await _seed(
+            db_session,
+            bank_code="ESUN",
+            txns=[
+                (100, "ALPHA SHOP", "餐飲", "2026-05-10"),
+                (200, "BETA STORE", "餐飲", "2026-05-11"),
+                (300, "GAMMA MART", "餐飲", "2026-05-12"),
+            ],
+        )
+        from sqlalchemy import select
+
+        txns = (
+            (
+                await db_session.execute(
+                    select(Transaction)
+                    .where(Transaction.bill_id == bill.id)
+                    .order_by(Transaction.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        txns[1].merchant_alias = "常去咖啡"
+        txns[2].note = "公司報帳用"
+        await db_session.commit()
+
+        # Lowercase bank code normalized
+        resp = await client.get(
+            "/api/transactions/export?format=csv&bank=esun", headers=auth_headers()
+        )
+        assert resp.status_code == 200
+        assert "ALPHA SHOP" in resp.text
+
+        # month / year 依帳單月份篩選（month 優先），與交易清單相同，而非交易日。
+        for params, included in (
+            ("month=2026-05", True),
+            ("month=2026-04&year=2026", False),
+            ("year=2026", True),
+            ("year=2025", False),
+        ):
+            exported = await client.get(
+                f"/api/transactions/export?{params}", headers=auth_headers()
+            )
+            listed = await client.get(
+                f"/api/transactions?{params}", headers=auth_headers()
+            )
+            assert ("ALPHA SHOP" in exported.text) is included, params
+            assert bool(listed.json()["data"]) is included, params
+
+        # Invalid bank code -> 422
+        bad = await client.get(
+            "/api/transactions/export?format=csv&bank=bad!bank", headers=auth_headers()
+        )
+        assert bad.status_code == 422
+
+        # q 與交易清單一致：只比對商家，且 % 視為一般字元。
+        for q_val in ("ALPHA", "常去咖啡", "報帳", "%25%25"):
+            exported = await client.get(
+                f"/api/transactions/export?format=csv&q={q_val}",
+                headers=auth_headers(),
+            )
+            listed = await client.get(
+                f"/api/transactions?q={q_val}", headers=auth_headers()
+            )
+            assert exported.status_code == listed.status_code == 200
+            merchants = [t["merchant"] for t in listed.json()["data"]]
+            assert merchants == (["ALPHA SHOP"] if q_val == "ALPHA" else []), q_val
+            for name in ("ALPHA SHOP", "BETA STORE", "GAMMA MART"):
+                assert (name in exported.text) == (name in merchants), (q_val, name)
+
+    async def test_xlsx_cleans_up_0600_tempfile_on_save_error_and_uses_to_thread(
+        self, client: AsyncClient, db_session: AsyncSession, monkeypatch
+    ) -> None:
+        import asyncio
+        import os
+        import stat
+
+        await _seed(
+            db_session,
+            txns=[(100, "M1", "餐飲", "2026-05-10")],
+        )
+
+        observed_paths: list[str] = []
+        observed_modes: list[int] = []
+        to_thread_called = False
+
+        async def _spy_to_thread(fn, *args, **kwargs):
+            nonlocal to_thread_called
+            to_thread_called = True
+            path = args[0]
+            observed_paths.append(path)
+            observed_modes.append(stat.S_IMODE(os.stat(path).st_mode))
+            raise RuntimeError("save boom")
+
+        monkeypatch.setattr(asyncio, "to_thread", _spy_to_thread)
+
+        try:
+            await client.get(
+                "/api/transactions/export?format=xlsx", headers=auth_headers()
+            )
+        except RuntimeError:
+            pass
+
+        assert to_thread_called is True
+        assert observed_modes == [0o600]
+        assert len(observed_paths) == 1
+        assert not os.path.exists(observed_paths[0])

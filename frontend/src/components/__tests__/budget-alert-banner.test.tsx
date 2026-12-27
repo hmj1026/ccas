@@ -1,9 +1,9 @@
 /**
- * BudgetAlertBanner 測試 -- 空陣列不渲染、警示描述（含/不含 scope_ref）、acknowledge。
+ * BudgetAlertBanner 測試 -- 空陣列不渲染、警示描述、單筆按鈕停用與確認失敗錯誤呈現。
  */
 import { screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { BudgetAlertBanner } from '../budget-alert-banner'
 import { renderWithProviders } from '@/test-utils'
 import type { BudgetAlertItem } from '@/lib/types'
@@ -14,6 +14,7 @@ vi.mock('@/lib/api-client', () => ({
 }))
 
 import { apiGet, apiPost } from '@/lib/api-client'
+
 const mockApiGet = vi.mocked(apiGet)
 const mockApiPost = vi.mocked(apiPost)
 
@@ -52,53 +53,70 @@ beforeEach(() => {
 })
 
 describe('BudgetAlertBanner', () => {
-  it('renders nothing when there are no active alerts', async () => {
-    mockApiGet.mockResolvedValue(envelope([]))
-    const { container } = renderWithProviders(<BudgetAlertBanner />)
+  it('renders nothing when empty and renders both scope_ref and total alert descriptions when present', async () => {
+    mockApiGet.mockResolvedValueOnce(envelope([]))
+    const { container, unmount } = renderWithProviders(<BudgetAlertBanner />)
     await waitFor(() => {
-      expect(mockApiGet).toHaveBeenCalledWith('/api/budgets/alerts/active')
+      expect(mockApiGet).toHaveBeenCalledWith(
+        '/api/budgets/alerts/active',
+        undefined,
+        expect.any(Object),
+      )
     })
     expect(container.firstChild).toBeNull()
-  })
+    unmount()
 
-  it('renders alert descriptions for both scope_ref and total scopes', async () => {
-    mockApiGet.mockResolvedValue(envelope([CATEGORY_ALERT, TOTAL_ALERT]))
+    mockApiGet.mockResolvedValueOnce(envelope([CATEGORY_ALERT, TOTAL_ALERT]))
     renderWithProviders(<BudgetAlertBanner />)
-
-    await waitFor(() => {
-      expect(screen.getByText('預算超支警示')).toBeInTheDocument()
-    })
-    // scope_ref branch -> 類別「餐飲」
+    expect(await screen.findByText('預算超支警示')).toBeInTheDocument()
     expect(
       screen.getByText('類別「餐飲」：$5,000 / $4,000（125% 已達）'),
     ).toBeInTheDocument()
-    // no scope_ref branch -> 整月支出
     expect(
       screen.getByText('整月支出：$12,000 / $10,000（120% 已達）'),
     ).toBeInTheDocument()
-    expect(screen.getByRole('alert')).toBeInTheDocument()
   })
 
-  it('acknowledges an alert via apiPost when 已知曉 is clicked', async () => {
-    mockApiGet.mockResolvedValue(envelope([CATEGORY_ALERT]))
-    mockApiPost.mockResolvedValue({
-      success: true,
-      data: { acknowledged_id: 1 },
-      message: '',
-    })
+  it('disables only the active alert button while acknowledging', async () => {
+    let resolveAck!: (v: unknown) => void
+    mockApiGet.mockResolvedValue(envelope([CATEGORY_ALERT, TOTAL_ALERT]))
+    mockApiPost.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveAck = resolve
+      }),
+    )
+
     const user = userEvent.setup()
     renderWithProviders(<BudgetAlertBanner />)
+    const buttons = await screen.findAllByRole('button', { name: /確認已知曉/ })
+    expect(buttons).toHaveLength(2)
 
-    const ackButton = await screen.findByRole('button', {
-      name: /確認已知曉/,
-    })
-    await user.click(ackButton)
-
+    await user.click(buttons[0])
     await waitFor(() => {
-      expect(mockApiPost).toHaveBeenCalledWith(
-        '/api/budgets/alerts/1/acknowledge',
-        {},
-      )
+      expect(buttons[0]).toBeDisabled()
+      expect(buttons[1]).toBeEnabled()
     })
+    expect(mockApiPost).toHaveBeenCalledWith(
+      '/api/budgets/alerts/1/acknowledge',
+      {},
+    )
+
+    resolveAck({ success: true, data: { acknowledged_id: 1 }, message: '' })
+    await waitFor(() => {
+      expect(buttons[0]).toBeEnabled()
+    })
+  })
+
+  it('surfaces error message when acknowledge fails', async () => {
+    mockApiGet.mockResolvedValue(envelope([CATEGORY_ALERT]))
+    mockApiPost.mockRejectedValueOnce(new Error('確認失敗'))
+    const user = userEvent.setup()
+
+    renderWithProviders(<BudgetAlertBanner />)
+    await user.click(
+      await screen.findByRole('button', { name: /確認已知曉/ }),
+    )
+
+    expect(await screen.findByRole('status')).toHaveTextContent('確認失敗')
   })
 })

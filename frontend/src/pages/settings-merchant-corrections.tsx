@@ -1,17 +1,17 @@
 /**
  * Settings 子頁：商家名稱更正（ADR-0006）。
  *
- * 上方依銀行與關鍵字列出解析商家文字、交易筆數與目前的更正；輸入商家名稱後
+ * 上方依銀行與關鍵字（防抖搜尋）列出解析商家文字、交易筆數與目前的更正；輸入商家名稱後
  * 「套用並記住」，確認對話框顯示將更新的筆數。下方列出已保存的更正，刪除時
  * 交易還原為解析商家文字。成功後重新載入更正、交易與洞察資料，搜尋條件保留。
  */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ChevronLeft, ChevronRight, Trash2 } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { apiDelete, apiGet, apiPost, apiPut } from '@/lib/api-client'
+import { useBanksQuery } from '@/hooks/use-reference-data'
 import type {
   ApiResponse,
-  BankConfigItem,
   MerchantCorrectionApplyResult,
   MerchantCorrectionItem,
   MerchantTextItem,
@@ -38,6 +38,7 @@ const BASE = '/api/merchant-corrections'
 const PAGE_SIZE = 20
 /** 與後端 `q` 的 min_length 一致；更短的關鍵字不送出。 */
 const MIN_QUERY_LENGTH = 2
+const SEARCH_DEBOUNCE_MS = 300
 
 interface ApplyTarget {
   readonly text: MerchantTextItem
@@ -52,6 +53,7 @@ function SettingsMerchantCorrectionsPage() {
   const queryClient = useQueryClient()
   const [bankCode, setBankCode] = useState('')
   const [search, setSearch] = useState('')
+  const [debouncedSearch, setDebouncedSearch] = useState('')
   const [page, setPage] = useState(1)
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [applyTarget, setApplyTarget] = useState<ApplyTarget | null>(null)
@@ -60,38 +62,50 @@ function SettingsMerchantCorrectionsPage() {
   const [mutationError, setMutationError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
 
-  const q = search.trim().length >= MIN_QUERY_LENGTH ? search.trim() : ''
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(search)
+    }, SEARCH_DEBOUNCE_MS)
+    return () => window.clearTimeout(timer)
+  }, [search])
 
-  const banksQuery = useQuery({
-    queryKey: ['settings', 'banks'],
-    queryFn: () =>
-      apiGet<ApiResponse<readonly BankConfigItem[]>>('/api/settings/banks'),
-  })
+  const q =
+    debouncedSearch.trim().length >= MIN_QUERY_LENGTH
+      ? debouncedSearch.trim()
+      : ''
+
+  const banksQuery = useBanksQuery()
 
   const textsQuery = useQuery({
     queryKey: ['merchant-corrections', 'texts', bankCode, q, page],
-    queryFn: () =>
-      apiGet<PaginatedResponse<MerchantTextItem>>(`${BASE}/texts`, {
-        bank_code: bankCode || undefined,
-        q: q || undefined,
-        page,
-        page_size: PAGE_SIZE,
-      }),
+    queryFn: ({ signal }) =>
+      apiGet<PaginatedResponse<MerchantTextItem>>(
+        `${BASE}/texts`,
+        {
+          bank_code: bankCode || undefined,
+          q: q || undefined,
+          page,
+          page_size: PAGE_SIZE,
+        },
+        { signal },
+      ),
   })
 
   const correctionsQuery = useQuery({
     queryKey: ['merchant-corrections', 'list'],
-    queryFn: () =>
-      apiGet<ApiResponse<readonly MerchantCorrectionItem[]>>(BASE),
+    queryFn: ({ signal }) =>
+      apiGet<ApiResponse<readonly MerchantCorrectionItem[]>>(BASE, undefined, {
+        signal,
+      }),
   })
 
   function invalidateAffected() {
-    queryClient.invalidateQueries({ queryKey: ['merchant-corrections'] })
-    queryClient.invalidateQueries({ queryKey: ['transactions'] })
-    queryClient.invalidateQueries({ queryKey: ['insights'] })
-    queryClient.invalidateQueries({ queryKey: ['bill-transactions'] })
-    queryClient.invalidateQueries({ queryKey: ['overview'] })
-    queryClient.invalidateQueries({ queryKey: ['analytics'] })
+    void queryClient.invalidateQueries({ queryKey: ['merchant-corrections'] })
+    void queryClient.invalidateQueries({ queryKey: ['transactions'] })
+    void queryClient.invalidateQueries({ queryKey: ['insights'] })
+    void queryClient.invalidateQueries({ queryKey: ['bill-transactions'] })
+    void queryClient.invalidateQueries({ queryKey: ['overview'] })
+    void queryClient.invalidateQueries({ queryKey: ['analytics'] })
   }
 
   const applyMutation = useMutation({
@@ -210,7 +224,11 @@ function SettingsMerchantCorrectionsPage() {
         {textsQuery.isLoading ? (
           <LoadingState />
         ) : textsQuery.error ? (
-          <ErrorState message={textsQuery.error.message} />
+          <ErrorState
+            message={textsQuery.error.message}
+            onRetry={() => void textsQuery.refetch()}
+            isRetrying={textsQuery.isRefetching}
+          />
         ) : texts.length === 0 ? (
           <EmptyState message="找不到符合條件的解析商家文字" />
         ) : (
@@ -316,7 +334,11 @@ function SettingsMerchantCorrectionsPage() {
         {correctionsQuery.isLoading ? (
           <LoadingState />
         ) : correctionsQuery.error ? (
-          <ErrorState message={correctionsQuery.error.message} />
+          <ErrorState
+            message={correctionsQuery.error.message}
+            onRetry={() => void correctionsQuery.refetch()}
+            isRetrying={correctionsQuery.isRefetching}
+          />
         ) : corrections.length === 0 ? (
           <EmptyState message="尚未保存商家名稱更正。在上方輸入商家名稱後按「套用並記住」。" />
         ) : (

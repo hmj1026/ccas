@@ -675,3 +675,31 @@ class TestRunIngestionJob:
             await run_ingestion_job(session, options=None, reporter=None)
 
         session.rollback.assert_awaited_once()
+
+    async def test_credentials_and_service_run_in_worker_thread(self) -> None:
+        """load_credentials 與 build_gmail_service 經 asyncio.to_thread 執行。"""
+        import threading
+
+        loop_thread = threading.current_thread().ident
+        observed_threads: list[int | None] = []
+
+        def _fake_load(*_args, **_kwargs):
+            observed_threads.append(threading.current_thread().ident)
+            return MagicMock()
+
+        def _fake_build(_creds):
+            observed_threads.append(threading.current_thread().ident)
+            return MagicMock()
+
+        with (
+            patch("ccas.ingestor.job.load_credentials", side_effect=_fake_load),
+            patch("ccas.ingestor.job.build_gmail_service", side_effect=_fake_build),
+            patch(
+                "ccas.ingestor.job._fetch_active_banks",
+                new=AsyncMock(return_value=[]),
+            ),
+        ):
+            await run_ingestion_job(AsyncMock(), options=None, reporter=None)
+
+        assert len(observed_threads) == 2
+        assert all(tid != loop_thread for tid in observed_threads)

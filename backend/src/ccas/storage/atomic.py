@@ -98,13 +98,15 @@ def atomic_replace_via(
     producer: Callable[[Path], None],
     *,
     suffix: str = ".tmp",
+    mode: int | None = None,
 ) -> None:
     """Atomically replace *path* with output produced by *producer*.
 
     ``producer`` is handed a temp path (a sibling of *path* on the same
     filesystem) and must write the complete new contents there. On success the
-    temp file is ``os.replace``-d over *path*. Any leftover temp file is removed
-    in a ``finally`` block, including when ``producer`` or the rename raises --
+    temp file is chmod-ed (if *mode* is given), ``fsync``-ed, and
+    ``os.replace``-d over *path*. Any leftover temp file is removed in a
+    ``finally`` block, including when ``producer`` or the rename raises --
     the exception then propagates unchanged so the caller can fail the job.
 
     This is the right helper when a third-party library owns the actual write
@@ -116,6 +118,8 @@ def atomic_replace_via(
         producer: Callback that writes the full new contents to the given temp
             path.
         suffix: Temp file suffix (kept on the same dir for atomic rename).
+        mode: Optional permission bits to apply to the temp file before the
+            rename (e.g. ``0o600`` for secrets).
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = tempfile.NamedTemporaryFile(
@@ -128,6 +132,13 @@ def atomic_replace_via(
     tmp.close()
     try:
         producer(tmp_path)
+        if mode is not None:
+            os.chmod(tmp_path, mode)
+        fd = os.open(tmp_path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
         os.replace(tmp_path, path)
     finally:
         tmp_path.unlink(missing_ok=True)

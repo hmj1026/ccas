@@ -141,26 +141,25 @@ PINNED: dict[QueryErrorKind, tuple[str, str]] = {
 ID_KINDS = (K.BILL_NOT_FOUND, K.PIPELINE_RUN_NOT_FOUND)
 
 
-def test_every_kind_is_pinned():
+def test_every_kind_is_pinned_and_renders_code_text_and_needs_human() -> None:
     assert set(PINNED) | set(ID_KINDS) == set(QueryErrorKind)
 
+    for kind, (code, message) in PINNED.items():
+        error = AgentQueryError(kind)
+        assert (error.kind, error.code, error.message) == (
+            kind,
+            code,
+            message,
+        ), f"kind {kind!r}"
+        assert error.needs_human is (code == "needs_human"), f"kind {kind!r}"
+        expected: dict[str, object] = {"code": code, "message": message}
+        if code == "needs_human":
+            expected["needs_human"] = True
+        assert public_query_error(error) == expected, f"kind {kind!r}"
 
-@pytest.mark.parametrize("kind", list(PINNED))
-def test_kind_renders_pinned_code_text_and_needs_human(kind: QueryErrorKind):
-    code, message = PINNED[kind]
-    error = AgentQueryError(kind)
 
-    assert (error.kind, error.code, error.message) == (kind, code, message)
-    assert error.needs_human is (code == "needs_human")
-    expected: dict[str, object] = {"code": code, "message": message}
-    if code == "needs_human":
-        expected["needs_human"] = True
-    assert public_query_error(error) == expected
-
-
-@pytest.mark.parametrize(
-    ("kind", "ident", "expected"),
-    [
+def test_id_kinds_render_safe_ids() -> None:
+    cases: tuple[tuple[QueryErrorKind, int | str, str], ...] = (
         (K.BILL_NOT_FOUND, 123, "Bill #123 not found."),
         (K.BILL_NOT_FOUND, "123", "Bill #123 not found."),
         (K.PIPELINE_RUN_NOT_FOUND, 42, "Pipeline run #42 not found."),
@@ -169,37 +168,39 @@ def test_kind_renders_pinned_code_text_and_needs_human(kind: QueryErrorKind):
             999_999_999_999,
             "Pipeline run #999999999999 not found.",
         ),
-    ],
-)
-def test_id_kinds_render_safe_ids(
-    kind: QueryErrorKind, ident: int | str, expected: str
-):
-    error = AgentQueryError(kind, id=ident)
-    assert error.code == "resource_not_found"
-    assert public_query_error(error)["message"] == expected
+    )
+    for kind, ident, expected in cases:
+        error = AgentQueryError(kind, id=ident)
+        assert error.code == "resource_not_found", f"case ({kind!r}, {ident!r})"
+        assert public_query_error(error)["message"] == expected, (
+            f"case ({kind!r}, {ident!r})"
+        )
 
 
-@pytest.mark.parametrize(
-    "ident", ["missing", 4111111111111111, "4111111111111111", 10**12, -1, True, "12a"]
-)
-@pytest.mark.parametrize("kind", ID_KINDS)
-def test_unsafe_ids_fall_back_without_echo(kind: QueryErrorKind, ident: int | str):
-    message = public_query_error(AgentQueryError(kind, id=ident))["message"]
-    assert message == "The requested resource was not found."
-    assert str(ident) not in message
+def test_unsafe_ids_fall_back_without_echo() -> None:
+    unsafe_idents: tuple[int | str, ...] = (
+        "missing",
+        4111111111111111,
+        "4111111111111111",
+        10**12,
+        -1,
+        True,
+        "12a",
+    )
+    for kind in ID_KINDS:
+        for ident in unsafe_idents:
+            message = public_query_error(AgentQueryError(kind, id=ident))["message"]
+            assert message == "The requested resource was not found.", (
+                f"case ({kind!r}, {ident!r})"
+            )
+            assert str(ident) not in message, f"leaked {ident!r} for {kind!r}"
 
 
-def test_id_kind_requires_id():
+def test_constructor_enforces_kind_and_id_contract() -> None:
     with pytest.raises(TypeError):
         AgentQueryError(K.BILL_NOT_FOUND)
-
-
-def test_plain_kind_rejects_id():
     with pytest.raises(TypeError):
         AgentQueryError(K.INVALID_ARGUMENT, id=1)
-
-
-def test_only_kinds_are_accepted():
     with pytest.raises(TypeError):
         AgentQueryError("resource_not_found")  # type: ignore[arg-type]
 
@@ -208,7 +209,7 @@ class _Model(BaseModel):
     value: int
 
 
-def test_unexpected_validation_error_projects_invalid_data():
+def test_unexpected_validation_error_projects_invalid_data() -> None:
     with pytest.raises(ValidationError) as caught:
         _Model(value="x")  # type: ignore[arg-type]
 
@@ -219,7 +220,7 @@ def test_unexpected_validation_error_projects_invalid_data():
     }
 
 
-def test_unexpected_other_error_projects_query_failed_without_detail():
+def test_unexpected_other_error_projects_query_failed_without_detail() -> None:
     payload = public_unexpected_error(
         RuntimeError("SELECT * FROM secrets WHERE pw='x'")
     )

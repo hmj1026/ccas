@@ -425,3 +425,36 @@ async def test_login_credential_status_and_import(
     assert after[("FUBON", "NATIONAL_ID")] == "db"
     again = await bc.import_login_credentials_from_env(session, settings)
     assert again.imported == () and again.skipped_already_in_db == 1
+
+
+async def test_resolve_all_pdf_passwords_batches_db_queries(
+    session: AsyncSession, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from sqlalchemy import event
+
+    settings = _settings(monkeypatch, tmp_path, PDF_PASSWORD_UBOT="env-ubot")
+    for code in ("CTBC", "ESUN", "FUBON"):
+        await bc.store_pdf_password(session, settings, code, f"pw-{code}")
+        await bc.add_pdf_password_candidate(
+            session, settings, code, f"extra-{code}", label="alt"
+        )
+
+    queries: list[str] = []
+    sync_engine = session.bind.sync_engine  # type: ignore[union-attr]
+
+    @event.listens_for(sync_engine, "before_cursor_execute")
+    def _count(_conn, _cursor, statement, *_args):
+        queries.append(statement)
+
+    try:
+        resolved = await bc.resolve_all_pdf_passwords(session, settings)
+    finally:
+        event.remove(sync_engine, "before_cursor_execute", _count)
+
+    assert len(queries) == 2
+    assert resolved == [
+        ("CTBC", ("pw-CTBC", "extra-CTBC")),
+        ("ESUN", ("pw-ESUN", "extra-ESUN")),
+        ("FUBON", ("pw-FUBON", "extra-FUBON")),
+        ("UBOT", ("env-ubot",)),
+    ]
