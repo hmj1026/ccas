@@ -274,4 +274,163 @@ describe('SetupSecretsPage', () => {
       ),
     )
   })
+
+  it('renders broker display name, code, and plain-text rule hint', async () => {
+    const hint = '合成規則 <b>不可解析為HTML</b>'
+    mockApiGet.mockResolvedValue({
+      success: true,
+      data: [
+        {
+          bank_code: 'SYNTH_SEC',
+          has_db_secret: false,
+          has_env_secret: false,
+          effective_source: 'none' as const,
+          display_name: '合成證券',
+          password_rule_hint: hint,
+        },
+        baseItems[2]!,
+      ],
+      message: '',
+    })
+
+    renderWithProviders(<SetupSecretsPage />)
+
+    expect(await screen.findByText('合成證券')).toBeInTheDocument()
+    expect(screen.getByText('SYNTH_SEC')).toBeInTheDocument()
+    const hintEl = screen.getByText(hint)
+    expect(hintEl).toHaveClass('text-muted-foreground')
+    expect(hintEl.querySelector('b')).toBeNull()
+    expect(screen.getByText('HSBC')).toBeInTheDocument()
+  })
+
+  it('uses broker-specific delete and add-candidate wording without changing bank rows', async () => {
+    mockApiGet.mockResolvedValue({
+      success: true,
+      data: [
+        {
+          bank_code: 'SYNTH_SEC',
+          has_db_secret: true,
+          has_env_secret: false,
+          effective_source: 'db' as const,
+          display_name: '合成證券',
+          password_rule_hint: '合成規則',
+        },
+        {
+          bank_code: 'ENV_SEC',
+          has_db_secret: true,
+          has_env_secret: true,
+          effective_source: 'db' as const,
+          display_name: '備援證券',
+          password_rule_hint: '合成規則二',
+        },
+        baseItems[0]!,
+      ],
+      message: '',
+    })
+
+    const user = userEvent.setup()
+    renderWithProviders(<SetupSecretsPage />)
+
+    // Broker delete text (no env fallback)
+    await user.click(
+      await screen.findByRole('button', { name: '刪除 SYNTH_SEC DB 密碼' }),
+    )
+    const brokerDialog = await screen.findByRole('dialog')
+    expect(brokerDialog).toHaveTextContent('該券商')
+    expect(brokerDialog).toHaveTextContent('重新設定密碼前將無法開啟')
+    expect(brokerDialog).not.toHaveTextContent('該銀行')
+    expect(brokerDialog).not.toHaveTextContent('pipeline 解密階段會失敗')
+    await user.click(screen.getByRole('button', { name: '取消' }))
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
+    )
+
+    // Broker delete text (with env fallback)
+    await user.click(
+      screen.getByRole('button', { name: '刪除 ENV_SEC DB 密碼' }),
+    )
+    const brokerEnvDialog = await screen.findByRole('dialog')
+    expect(brokerEnvDialog).toHaveTextContent('PDF_PASSWORD_ENV_SEC')
+    expect(brokerEnvDialog).toHaveTextContent('對帳單解密不受影響')
+    expect(brokerEnvDialog).not.toHaveTextContent('pipeline 解密不受影響')
+    await user.click(screen.getByRole('button', { name: '取消' }))
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
+    )
+
+    // Broker add-candidate wording
+    await user.click(
+      screen.getByRole('button', { name: '新增 SYNTH_SEC 備用密碼' }),
+    )
+    const brokerCandDialog = await screen.findByRole('dialog')
+    expect(brokerCandDialog).not.toHaveTextContent('如證券對帳單')
+    expect(
+      screen.getByLabelText('SYNTH_SEC 備用密碼標籤'),
+    ).not.toHaveAttribute('placeholder', '例如：證券對帳單')
+    await user.click(screen.getByRole('button', { name: '取消' }))
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
+    )
+
+    // Bank row wording stays unchanged
+    await user.click(screen.getByRole('button', { name: '刪除 CTBC DB 密碼' }))
+    const bankDialog = await screen.findByRole('dialog')
+    expect(bankDialog).toHaveTextContent('該銀行將無 PDF 密碼可用')
+    expect(bankDialog).toHaveTextContent('pipeline 解密階段會失敗')
+    await user.click(screen.getByRole('button', { name: '取消' }))
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
+    )
+
+    await user.click(screen.getByRole('button', { name: '新增 CTBC 備用密碼' }))
+    const bankCandDialog = await screen.findByRole('dialog')
+    expect(bankCandDialog).toHaveTextContent('如證券對帳單')
+    expect(screen.getByLabelText('CTBC 備用密碼標籤')).toHaveAttribute(
+      'placeholder',
+      '例如：證券對帳單',
+    )
+  })
+
+  it('sets a password on a broker row using its code', async () => {
+    mockApiGet.mockResolvedValue({
+      success: true,
+      data: [
+        {
+          bank_code: 'SYNTH_SEC',
+          has_db_secret: false,
+          has_env_secret: false,
+          effective_source: 'none' as const,
+          display_name: '合成證券',
+          password_rule_hint: '合成規則',
+        },
+      ],
+      message: '',
+    })
+    mockApiPut.mockResolvedValue({
+      success: true,
+      data: { bank_code: 'SYNTH_SEC', effective_source: 'db' },
+      message: '',
+    })
+
+    const user = userEvent.setup()
+    renderWithProviders(<SetupSecretsPage />)
+
+    await user.click(
+      await screen.findByRole('button', { name: '設定 SYNTH_SEC 密碼' }),
+    )
+    await user.type(
+      await screen.findByLabelText('SYNTH_SEC 新密碼'),
+      'synth-pw',
+    )
+    await user.click(
+      screen.getByRole('button', { name: '儲存 SYNTH_SEC 密碼' }),
+    )
+
+    await waitFor(() =>
+      expect(mockApiPut).toHaveBeenCalledWith(
+        '/api/setup/secrets/SYNTH_SEC',
+        { password: 'synth-pw' },
+      ),
+    )
+  })
 })

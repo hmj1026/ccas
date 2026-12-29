@@ -2,16 +2,100 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator
+import logging
+import os
+from collections.abc import AsyncGenerator, AsyncIterator
 from pathlib import Path
 
 import pytest
-from httpx import AsyncClient
+import yaml
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ccas.config import get_settings
+from ccas.config import Settings, get_settings
 from ccas.storage.models import BankConfig, BankSecret, BankSecretCandidate
+from tests.conftest import build_test_settings
 from tests.integration.conftest import auth_headers
+
+
+@pytest.fixture
+def brokers_config_path(tmp_path: Path) -> Path:
+    """Isolated brokers.yaml path so tests never read repo config/brokers.yaml."""
+    return tmp_path / "brokers.yaml"
+
+
+@pytest.fixture
+async def client(
+    db_session: AsyncSession,
+    secrets_env: Path,
+    brokers_config_path: Path,
+) -> AsyncGenerator[AsyncClient]:
+    """FastAPI test client with isolated DB session and build_test_settings."""
+    from ccas.api.app import create_app
+    from ccas.storage.database import get_db_session
+
+    async def _override_db() -> AsyncIterator[AsyncSession]:
+        yield db_session
+
+    def _override_settings() -> Settings:
+        pdf_passwords = {
+            k.removeprefix("PDF_PASSWORD_"): v
+            for k, v in os.environ.items()
+            if k.startswith("PDF_PASSWORD_") and v
+        }
+        return build_test_settings(
+            master_key_path=str(secrets_env),
+            brokers_config_path=brokers_config_path,
+            pdf_password_overrides=pdf_passwords,
+        )
+
+    app = create_app()
+    app.dependency_overrides[get_db_session] = _override_db
+    app.dependency_overrides[get_settings] = _override_settings
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="https://test") as ac:
+        yield ac
+
+
+def _write_brokers_yaml(
+    path: Path,
+    *,
+    enabled: bool = False,
+    sources: list[dict[str, object]],
+) -> None:
+    path.write_text(
+        yaml.safe_dump(
+            {"enabled": enabled, "lookback_days": 120, "sources": sources},
+            allow_unicode=True,
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+
+def _make_broker_source(
+    *,
+    source_code: str = "SYNTH_SEC_MONTHLY",
+    enabled: bool = False,
+    broker_code: str = "SYNTH_SEC",
+    broker_name: str = "合成證券",
+    document_type: str = "monthly_statement",
+    gmail_filter: str = "from:noreply@broker.example subject:對帳單",
+    password_ref: str = "SYNTH_SEC",
+    password_rule_hint: str = "合成提示規則",
+) -> dict[str, object]:
+    return {
+        "source_code": source_code,
+        "enabled": enabled,
+        "broker_code": broker_code,
+        "broker_name": broker_name,
+        "document_type": document_type,
+        "content": "pdf",
+        "gmail_filter": gmail_filter,
+        "password_ref": password_ref,
+        "password_rule_hint": password_rule_hint,
+        "parser": "text_export",
+    }
 
 
 @pytest.fixture
@@ -471,3 +555,240 @@ class TestSecretCandidates:
         assert item["has_env_secret"] is True
         assert item["has_db_secret"] is False
         assert item["effective_source"] == "db"
+
+
+class TestBrokerSecrets:
+    async def test_missing_brokers_config_keeps_list_unchanged_without_extra_warning(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        brokers_config_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        assert not brokers_config_path.exists()
+        db_session.add(_make_config("CTBC"))
+        await db_session.commit()
+
+        with caplog.at_level(logging.WARNING):
+            resp = await client.get("/api/setup/secrets", headers=auth_headers())
+
+        assert resp.status_code == 200, resp.text
+        items = resp.json()["data"]
+        assert [i["bank_code"] for i in items] == ["CTBC"]
+        assert items[0]["display_name"] is None
+        assert items[0]["password_rule_hint"] is None
+        router_warnings = [
+            r
+            for r in caplog.records
+            if r.levelno >= logging.WARNING
+            and r.name == "ccas.api.routers.setup.secrets"
+        ]
+        assert router_warnings == []
+
+    async def test_disabled_global_and_source_still_listed_with_none_source(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        brokers_config_path: Path,
+    ) -> None:
+        _write_brokers_yaml(
+            brokers_config_path,
+            enabled=False,
+            sources=[
+                _make_broker_source(
+                    source_code="SYNTH_SEC_MONTHLY",
+                    enabled=False,
+                    password_ref="SYNTH_SEC",
+                    broker_name="合成證券",
+                    gmail_filter="from:synth@broker.example subject:合成月對帳單",
+                    password_rule_hint="測試規則提示",
+                )
+            ],
+        )
+        db_session.add(_make_config("CTBC"))
+        await db_session.commit()
+
+        resp = await client.get("/api/setup/secrets", headers=auth_headers())
+
+        assert resp.status_code == 200, resp.text
+        by_code = {i["bank_code"]: i for i in resp.json()["data"]}
+        assert set(by_code) == {"CTBC", "SYNTH_SEC"}
+        assert by_code["CTBC"]["display_name"] is None
+        assert by_code["CTBC"]["password_rule_hint"] is None
+        broker = by_code["SYNTH_SEC"]
+        assert broker["has_db_secret"] is False
+        assert broker["has_env_secret"] is False
+        assert broker["effective_source"] == "none"
+        assert broker["display_name"] == "合成證券"
+        assert broker["password_rule_hint"] == "測試規則提示"
+        assert "from:synth@broker.example" not in resp.text
+        assert "gmail_filter" not in resp.text
+
+    async def test_shared_password_ref_collapses_to_one_row_and_joins_distinct_values(
+        self,
+        client: AsyncClient,
+        brokers_config_path: Path,
+    ) -> None:
+        _write_brokers_yaml(
+            brokers_config_path,
+            enabled=False,
+            sources=[
+                _make_broker_source(
+                    source_code="SHARED_A",
+                    broker_code="ALPHA_SEC",
+                    broker_name="甲證券",
+                    password_ref="SHARED_SEC",
+                    password_rule_hint="規則一",
+                ),
+                _make_broker_source(
+                    source_code="SHARED_B",
+                    broker_code="BETA_SEC",
+                    broker_name="乙證券",
+                    password_ref="SHARED_SEC",
+                    password_rule_hint="規則二",
+                ),
+                _make_broker_source(
+                    source_code="SHARED_C",
+                    broker_code="ALPHA_SEC",
+                    broker_name="甲證券",
+                    password_ref="SHARED_SEC",
+                    password_rule_hint="規則一",
+                ),
+            ],
+        )
+
+        resp = await client.get("/api/setup/secrets", headers=auth_headers())
+
+        assert resp.status_code == 200, resp.text
+        items = resp.json()["data"]
+        assert [i["bank_code"] for i in items] == ["SHARED_SEC"]
+        assert items[0]["display_name"] == "甲證券、乙證券"
+        assert items[0]["password_rule_hint"] == "規則一；規則二"
+
+    async def test_conflicting_ref_with_inactive_bank_stays_plain_bank_row_and_warns(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        brokers_config_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        inactive_bank = _make_config("FUBON")
+        inactive_bank.is_active = False
+        db_session.add(inactive_bank)
+        await db_session.commit()
+        _write_brokers_yaml(
+            brokers_config_path,
+            enabled=False,
+            sources=[
+                _make_broker_source(
+                    source_code="FUBON_SEC_MONTHLY",
+                    broker_code="FUBON_SEC",
+                    broker_name="富邦合成證券",
+                    password_ref="FUBON",
+                    password_rule_hint="不應顯示的提示",
+                ),
+                _make_broker_source(
+                    source_code="OK_SEC_MONTHLY",
+                    broker_code="OK_SEC",
+                    broker_name="正常合成證券",
+                    password_ref="OK_SEC",
+                    password_rule_hint="正常提示",
+                ),
+            ],
+        )
+
+        with caplog.at_level(logging.WARNING):
+            resp = await client.get("/api/setup/secrets", headers=auth_headers())
+
+        assert resp.status_code == 200, resp.text
+        by_code = {i["bank_code"]: i for i in resp.json()["data"]}
+        assert by_code["FUBON"]["display_name"] is None
+        assert by_code["FUBON"]["password_rule_hint"] is None
+        assert by_code["OK_SEC"]["display_name"] == "正常合成證券"
+        assert by_code["OK_SEC"]["password_rule_hint"] == "正常提示"
+        warnings = [
+            r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING
+        ]
+        assert any("FUBON" in msg for msg in warnings)
+
+    async def test_invalid_brokers_config_returns_200_warns_and_keeps_stored_secrets(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        secrets_env: Path,
+        brokers_config_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        settings = build_test_settings(
+            master_key_path=str(secrets_env),
+            brokers_config_path=brokers_config_path,
+        )
+        cipher = settings.master_key_manager.encrypt("stored-broker-pw")
+        db_session.add(BankSecret(bank_code="STORED_SEC", encrypted_password=cipher))
+        await db_session.commit()
+        brokers_config_path.write_text(
+            "enabled: true\nsources: [not_a_mapping\n", encoding="utf-8"
+        )
+
+        with caplog.at_level(logging.WARNING):
+            resp = await client.get("/api/setup/secrets", headers=auth_headers())
+
+        assert resp.status_code == 200, resp.text
+        by_code = {i["bank_code"]: i for i in resp.json()["data"]}
+        assert list(by_code) == ["STORED_SEC"]
+        assert by_code["STORED_SEC"]["effective_source"] == "db"
+        assert by_code["STORED_SEC"]["display_name"] is None
+        assert by_code["STORED_SEC"]["password_rule_hint"] is None
+        assert "stored-broker-pw" not in resp.text
+        assert cipher not in resp.text
+        warnings = [
+            r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING
+        ]
+        assert any("brokers.yaml" in msg for msg in warnings)
+
+    async def test_put_for_listed_broker_ref_works_end_to_end_without_leaking(
+        self,
+        client: AsyncClient,
+        brokers_config_path: Path,
+    ) -> None:
+        _write_brokers_yaml(
+            brokers_config_path,
+            enabled=False,
+            sources=[
+                _make_broker_source(
+                    source_code="ALPHA_SEC_MONTHLY",
+                    broker_code="ALPHA_SEC",
+                    broker_name="合成甲證券",
+                    gmail_filter="from:alpha@broker.example subject:月對帳單",
+                    password_ref="ALPHA_SEC",
+                    password_rule_hint="規則提示",
+                )
+            ],
+        )
+
+        before = await client.get("/api/setup/secrets", headers=auth_headers())
+        assert before.status_code == 200, before.text
+        alpha_before = next(
+            i for i in before.json()["data"] if i["bank_code"] == "ALPHA_SEC"
+        )
+        assert alpha_before["effective_source"] == "none"
+
+        put_resp = await client.put(
+            "/api/setup/secrets/ALPHA_SEC",
+            json={"password": "synth-broker-password"},
+            headers=auth_headers(),
+        )
+        assert put_resp.status_code == 200, put_resp.text
+        assert "synth-broker-password" not in put_resp.text
+
+        after = await client.get("/api/setup/secrets", headers=auth_headers())
+        assert after.status_code == 200, after.text
+        alpha_after = next(
+            i for i in after.json()["data"] if i["bank_code"] == "ALPHA_SEC"
+        )
+        assert alpha_after["has_db_secret"] is True
+        assert alpha_after["effective_source"] == "db"
+        assert alpha_after["display_name"] == "合成甲證券"
+        assert alpha_after["password_rule_hint"] == "規則提示"
+        assert "synth-broker-password" not in after.text
+        assert "from:alpha@broker.example" not in after.text

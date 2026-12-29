@@ -543,13 +543,15 @@ export interface BankSecretCandidateInfo {
   readonly created_at: string
 }
 
-/** 單一銀行密碼狀態（`GET /api/setup/secrets`）。 */
+/** 單一銀行或券商密碼狀態（`GET /api/setup/secrets`）。 */
 export interface BankSecretStatus {
   readonly bank_code: string
   readonly has_db_secret: boolean
   readonly has_env_secret: boolean
   readonly effective_source: SecretSource
   readonly extra_candidates?: readonly BankSecretCandidateInfo[]
+  readonly display_name?: string | null
+  readonly password_rule_hint?: string | null
 }
 
 /** 由 env 匯入 DB 密碼的結果。 */
