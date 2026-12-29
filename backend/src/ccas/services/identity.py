@@ -13,12 +13,16 @@ from datetime import date
 
 from ccas.services.query_errors import AgentQueryError, QueryErrorKind
 
+# ``\b`` counts CJK characters as word characters, so it misses values printed right
+# after a Chinese label. ASCII letters still join a number: about 2% of random run ids
+# hold 13 digits in a row, and one match blocks the whole query result.
 # Matches full PAN (13 to 19 digits, possibly with separators like spaces or hyphens)
-PAN_REGEX = re.compile(r"\b(?:\d[ -]?){12,18}\d\b")
+PAN_REGEX = re.compile(r"(?<![\dA-Za-z_])(?:\d[ -]?){12,18}\d(?![\dA-Za-z_])")
 
-# Matches credential-labeled tokens/passwords/secrets
+# Matches credential-labeled tokens/passwords/secrets, also as the end of a longer
+# name such as ``client_secret``
 CREDENTIAL_REGEX = re.compile(
-    r"(?i)\b(?:password|passwd|token|session_secret|secret|bearer)\s*[:=]\s*\S+"
+    r"(?i)(?:password|passwd|token|session_secret|secret|bearer)\s*[:=]\s*\S+"
 )
 
 
