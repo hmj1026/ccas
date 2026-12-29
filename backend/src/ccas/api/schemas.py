@@ -463,6 +463,8 @@ class BankSecretStatus(BaseModel):
     has_env_secret: bool
     effective_source: PdfSecretSource
     extra_candidates: list[BankSecretCandidateInfo] = Field(default_factory=list)
+    display_name: str | None = None
+    password_rule_hint: str | None = None
 
 
 class BankSecretWriteRequest(BaseModel):

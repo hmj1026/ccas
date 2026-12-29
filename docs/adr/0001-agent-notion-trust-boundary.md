@@ -22,6 +22,7 @@ CCAS 目前是一套可獨立部署的本機系統：Gmail → 解密 → 解析
 3. **CCAS 是驗證／對帳來源，不是同步目標。** Agent 需要補漏、比對金額或解析結果時，可以呼叫 CCAS 的介面（見 `agent-mcp-interface`）取數，但取回的資料只用於「跟 Notion 對照」，不能拿去覆寫 Notion，CCAS 也不接受 Agent 拿 Notion 資料回頭覆寫自己的付款／解析狀態（除非透過使用者明確授權的寫入工具，且那些寫入工具只改 CCAS 自己的狀態，永不觸碰 Notion）。
 4. **兩邊不一致時，一律標示差異給人看，不擅自覆寫任一方。** 這是 Agent 端的行為約束，但 CCAS 這一側的介面設計必須支援「回傳足以讓 Agent 產生差異報告的結構化資料」（穩定的複合識別鍵，見 `reconciliation-identity`）。
 5. **Secrets 永不跨越這個邊界。** PDF 密碼、OAuth refresh token、session secret、完整卡號等，不論透過 MCP、CLI、或未來任何管道，都不得回傳給 Agent、寫進 Notion 或出現在聊天內容中。這是本決策的安全底線，任何未來的介面變更都不得放寬。
+   - **完整卡號的判定（2026-12-29，#331）**：13 到 19 位數字須通過卡號檢查碼（Luhn），或其中含有 Visa、Mastercard、JCB、銀聯、Discover、Amex、大來開頭且通過檢查碼的卡號，才視為完整卡號。這個判定（`contains_sensitive_data`）用於擋下查詢結果與 pipeline 狀態、拒絕商家名稱更正，以及省略密碼規則提示。先前不看檢查碼，含交易編號的商家名稱會讓整頁交易無法查詢。代價是檢查碼不符的卡號（例如 OCR 讀錯一位），以及其他發卡組織的卡號與別的數字相黏時，不會被擋下。輸出遮罩（`sanitize_text`、`redact_text`）不看檢查碼，仍遮掉所有這類數字。
 6. **連線分期：本機 stdio 保留；本機 loopback Streamable HTTP 為第二個真實 adapter；遠端 Streamable HTTP 仍待後續 ADR。** （1）**本機 stdio** 繼續提供：信任邊界主要靠「同機、host spawn 的行程內連線」；stdio 遵守 MCP 現行 wire contract，但不套用 HTTP OAuth authorization spec。（2）**本機 loopback Streamable HTTP**（`add-mcp-loopback-streamable-http`）：只聽 loopback、Bearer 使用既有 API token、並啟用 DNS rebinding 防護。這是本機常駐通道，不是公開遠端 MCP。Streamable HTTP 的 GET 可能用 SSE framing 推事件，那是現行 spec 的一部分，不是已 deprecated 的 HTTP+SSE。（3）**遠端**（非 loopback）Streamable HTTP 才需要 Origin 驗證與真正的 token／scope 授權模型，屬於後續 ADR 或本 ADR 的再修訂，不在本次決定中展開。新實作不得採用已 deprecated 的 HTTP+SSE transport（獨立 `/sse` + `/messages`）。
 
 ## Consequences

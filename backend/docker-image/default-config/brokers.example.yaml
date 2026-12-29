@@ -1,0 +1,83 @@
+# 複製為 brokers.yaml，填入實際寄件者並核對主旨後，再開啟全域與個別來源開關。
+# 啟用仍含 <...> 佔位符的來源會被拒絕。密碼請另存於 password_ref 指定的項目。
+# 多個寄件者請在 gmail_filter 中寫成 from:(a OR b)。
+# lookback_days 可由來源覆寫，0 表示不限制日期。
+enabled: false
+lookback_days: 120
+sources:
+  - source_code: YUANTA_SEC_MONTHLY
+    enabled: false
+    broker_code: YUANTA_SEC
+    broker_name: 元大證券
+    document_type: monthly_statement
+    content: pdf
+    gmail_filter: "from:<元大證券對帳單寄件者> subject:元大證券電子綜合月對帳單"
+    password_ref: YUANTA_SEC
+    password_rule_hint: "身分證字號（英文字母大寫）"
+    parser: text_export
+
+  - source_code: SINOPAC_SEC_MONTHLY
+    enabled: false
+    broker_code: SINOPAC_SEC
+    broker_name: 永豐金證券
+    document_type: monthly_statement
+    content: pdf
+    gmail_filter: "from:<永豐金證券對帳單寄件者> subject:證券月對帳單"
+    password_ref: SINOPAC_SEC
+    password_rule_hint: "身分證字號（英文字母大寫）"
+    parser: text_export
+
+  - source_code: SINOPAC_SEC_SUB_MONTHLY
+    enabled: false
+    broker_code: SINOPAC_SEC
+    broker_name: 永豐金證券
+    document_type: sub_brokerage_monthly
+    content: pdf
+    gmail_filter: "from:<永豐金證券對帳單寄件者> subject:複委託月對帳單"
+    password_ref: SINOPAC_SEC
+    password_rule_hint: "身分證字號（英文字母大寫）"
+    parser: text_export
+
+  - source_code: FUBON_SEC_SUB_MONTHLY
+    enabled: false
+    broker_code: FUBON_SEC
+    broker_name: 富邦證券
+    document_type: sub_brokerage_monthly
+    content: pdf
+    gmail_filter: "from:<富邦證券對帳單寄件者> subject:複委託月對帳單"
+    password_ref: FUBON_SEC
+    password_rule_hint: "身分證字號加生日月日"
+    parser: text_export
+
+  - source_code: FUBON_SEC_SUB_DAILY
+    enabled: false
+    broker_code: FUBON_SEC
+    broker_name: 富邦證券
+    document_type: sub_brokerage_daily
+    content: pdf
+    gmail_filter: "from:<富邦證券對帳單寄件者> subject:複委託日對帳單"
+    password_ref: FUBON_SEC
+    password_rule_hint: "身分證字號加生日月日"
+    parser: text_export
+
+  - source_code: CATHAY_SEC_DAILY
+    enabled: false
+    broker_code: CATHAY_SEC
+    broker_name: 國泰綜合證券
+    document_type: daily_statement
+    content: pdf
+    gmail_filter: "from:<國泰綜合證券對帳單寄件者> subject:國泰綜合證券日對帳單"
+    password_ref: CATHAY_SEC
+    password_rule_hint: "身分證字號（英文字母大寫）"
+    parser: text_export
+
+  - source_code: CATHAY_SEC_MONTHLY
+    enabled: false
+    broker_code: CATHAY_SEC
+    broker_name: 國泰綜合證券
+    document_type: notice
+    content: pdf
+    gmail_filter: "from:<國泰綜合證券對帳單寄件者> subject:國泰綜合證券月對帳單"
+    password_ref: CATHAY_SEC
+    password_rule_hint: "身分證字號（英文字母大寫）"
+    parser: text_export

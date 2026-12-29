@@ -458,3 +458,34 @@ async def test_resolve_all_pdf_passwords_batches_db_queries(
         ("FUBON", ("pw-FUBON", "extra-FUBON")),
         ("UBOT", ("env-ubot",)),
     ]
+
+
+async def test_list_pdf_password_status_includes_extra_codes_with_none_source(
+    session: AsyncSession, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    settings = _settings(monkeypatch, tmp_path, PDF_PASSWORD_ESUN="env-pw")
+    await bc.store_pdf_password(session, settings, "CTBC", "db-pw")
+
+    statuses = await bc.list_pdf_password_status(
+        session,
+        settings,
+        extra_codes=(" yuanta_sec ", "YUANTA_SEC", "CTBC", "ESUN"),
+    )
+
+    by_code = {s.bank_code: s for s in statuses}
+    assert [s.bank_code for s in statuses] == ["CTBC", "ESUN", "YUANTA_SEC"]
+    assert by_code["YUANTA_SEC"].has_db is False
+    assert by_code["YUANTA_SEC"].has_env is False
+    assert by_code["YUANTA_SEC"].effective_source == "none"
+    assert by_code["YUANTA_SEC"].extra_candidates == ()
+    assert by_code["CTBC"].effective_source == "db"
+    assert by_code["ESUN"].effective_source == "env"
+
+
+async def test_list_pdf_password_status_rejects_invalid_extra_code(
+    session: AsyncSession, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    settings = _settings(monkeypatch, tmp_path)
+
+    with pytest.raises(bc.InvalidBankCodeError):
+        await bc.list_pdf_password_status(session, settings, extra_codes=("BAD.CODE",))

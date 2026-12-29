@@ -22,6 +22,7 @@ from ccas.log import configure_logging
 from ccas.scheduler.jobs import (
     run_budget_evaluator_sync,
     run_payment_reminders_sync,
+    trigger_broker_collection_via_rq,
     trigger_pipeline_via_rq,
 )
 
@@ -64,7 +65,10 @@ def main() -> None:
 
     註冊的工作：
     - pipeline 觸發：每日午夜執行
+    - 券商對帳單收取：每日 00:30 執行
     - 付款提醒：每日早上 9 點執行
+    - 預算評估：每日 02:00 執行
+    - heartbeat：每 30 秒寫入
     """
     configure_logging()
     # misfire_grace_time: daily jobs may miss their slot when the host sleeps
@@ -82,6 +86,17 @@ def main() -> None:
         minute=0,
         id="daily_pipeline",
         name="Daily pipeline trigger",
+        replace_existing=True,
+    )
+
+    # 每日 00:30 觸發券商對帳單收取（關閉時直接略過，不連 Redis 或 DB）
+    scheduler.add_job(
+        trigger_broker_collection_via_rq,
+        "cron",
+        hour=0,
+        minute=30,
+        id="daily_broker_collection",
+        name="Daily broker statement collection",
         replace_existing=True,
     )
 
@@ -148,9 +163,11 @@ def main() -> None:
     # Surface executor exceptions (jobs that ran but raised) at error level.
     scheduler.add_listener(_on_job_error, EVENT_JOB_ERROR)
 
+    registered_job_ids = [job.id for job in scheduler.get_jobs()]
     logger.info(
-        "Starting scheduler with 4 jobs: daily_pipeline, "
-        "daily_payment_reminders, daily_budget_evaluator, scheduler_heartbeat"
+        "Starting scheduler with %d jobs: %s",
+        len(registered_job_ids),
+        ", ".join(registered_job_ids),
     )
     scheduler.start()
 

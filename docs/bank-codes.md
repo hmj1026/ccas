@@ -31,6 +31,23 @@
 | `CHANG_HWA` | `009` | 彰化銀行 | 尚未提供正式 parser | 可先配置 Gmail filter 與本地流程 |
 | `YUANTA` | `806` | 元大銀行 | 尚未提供正式 parser | 可先配置 Gmail filter 與本地流程 |
 
+## 券商代碼
+
+券商來源設定在 `config/brokers.yaml`，不使用上表的 `bank_code`，也不需登記到
+`config/bank-code-registry.yaml`。範例檔提供以下代碼，`broker_code` 與 `password_ref` 相同：
+
+| broker_code | 券商 | source_code | 文件 |
+|---|---|---|---|
+| `YUANTA_SEC` | 元大證券 | `YUANTA_SEC_MONTHLY` | 台股月對帳單 |
+| `SINOPAC_SEC` | 永豐金證券 | `SINOPAC_SEC_MONTHLY` | 台股月對帳單 |
+| `SINOPAC_SEC` | 永豐金證券 | `SINOPAC_SEC_SUB_MONTHLY` | 複委託月對帳單 |
+| `FUBON_SEC` | 富邦證券 | `FUBON_SEC_SUB_MONTHLY` | 複委託月對帳單 |
+| `FUBON_SEC` | 富邦證券 | `FUBON_SEC_SUB_DAILY` | 複委託日對帳單 |
+| `CATHAY_SEC` | 國泰綜合證券 | `CATHAY_SEC_DAILY` | 日對帳單 |
+| `CATHAY_SEC` | 國泰綜合證券 | `CATHAY_SEC_MONTHLY` | 月對帳單的 App 查看通知 |
+
+目前只擷取文字，沒有券商 parser。設定方式見[使用者操作手冊](user-guide.md#選用券商對帳單收取)。
+
 ## 已合併 / 停止發卡
 
 | 原銀行 / 品牌 | 現況 | 說明 |

@@ -1,16 +1,19 @@
 """In-memory PDF unlock helper for external statements (Issue #312).
 
-Follows ADR-0001 (never stores, logs, or returns any password) and ADR-0003
-(never writes plaintext PDF bytes to disk; optional ``--output`` is always
-Fernet-encrypted via ``write_statement_pdf``).
+For the ``decrypt-pdf`` path, follows ADR-0001 (never stores, logs, or returns
+any password) and ADR-0003 (never writes plaintext PDF bytes to disk; optional
+``--output`` is always Fernet-encrypted via ``write_statement_pdf``).
+``extract_pdf_text`` returns unmasked text, which can contain a password, and
+is for ADR-0007 encrypted storage only.
 """
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from io import BytesIO
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -20,7 +23,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.parser.base import InMemoryPdf
 from ccas.parser.pages import open_statement_pages
-from ccas.services.identity import contains_sensitive_data, sanitize_text
+from ccas.services.identity import contains_sensitive_data
+from ccas.services.redaction import load_redaction_secrets, redact_text
 from ccas.storage import bank_credentials
 from ccas.storage.models import BankConfig
 from ccas.storage.paths import normalize_bank_code
@@ -79,10 +83,39 @@ class ExternalDecryptResult:
         return payload
 
 
-def _extract_text_from_bytes(pdf_bytes: bytes, source_name: str) -> str:
-    """Extract and sanitize page text entirely from in-memory PDF bytes."""
-    with open_statement_pages(InMemoryPdf(pdf_bytes, source_name)) as pages:
-        return sanitize_text("\n".join(page.text() for page in pages))
+@dataclass(frozen=True)
+class UnlockedPdf:
+    """Decrypted PDF held only in memory."""
+
+    pdf_bytes: bytes = field(repr=False)
+    page_count: int
+
+
+def _serialize_unlocked_pdf(pdf: pikepdf.Pdf) -> UnlockedPdf:
+    buffer = BytesIO()
+    pdf.save(buffer)
+    return UnlockedPdf(pdf_bytes=buffer.getvalue(), page_count=len(pdf.pages))
+
+
+def unlock_pdf_bytes(data: bytes, candidates: Sequence[str]) -> UnlockedPdf | None:
+    """Try opening without a password, then in candidate order. Invalid PDFs raise."""
+    for password in chain(("",), candidates):
+        try:
+            pdf = pikepdf.open(BytesIO(data), password=password)
+        except pikepdf.PasswordError:
+            continue
+        with pdf:
+            return _serialize_unlocked_pdf(pdf)
+    return None
+
+
+def extract_pdf_text(data: bytes, source_name: str) -> str:
+    """Extract raw page text for encrypted storage under ADR-0007.
+
+    Callers must never log or return this text unmasked.
+    """
+    with open_statement_pages(InMemoryPdf(data, source_name)) as pages:
+        return "\n".join(page.text() for page in pages)
 
 
 def _derive_sqlite_path(database_url: str) -> Path | None:
@@ -131,24 +164,22 @@ def _finalize_unlocked_pdf(
     candidate_index: int | None,
     tried_banks: tuple[str, ...],
     tried_count: int,
-    extract_text: bool,
+    text_secrets: Sequence[str] | None,
     output_path: Path | None,
     master_key_manager: MasterKeyManager | None,
 ) -> ExternalDecryptResult:
-    buffer = BytesIO()
-    pdf.save(buffer)
-    page_count = len(pdf.pages)
-    decrypted_bytes = buffer.getvalue()
-
+    unlocked = _serialize_unlocked_pdf(pdf)
     text = (
-        _extract_text_from_bytes(decrypted_bytes, source_name) if extract_text else None
+        redact_text(extract_pdf_text(unlocked.pdf_bytes, source_name), text_secrets)
+        if text_secrets is not None
+        else None
     )
     output_path_str: str | None = None
     output_encrypted = False
     if output_path is not None:
         if master_key_manager is None:
             raise ValueError("master_key_manager is required when output_path is set")
-        write_statement_pdf(output_path, decrypted_bytes, master_key_manager)
+        write_statement_pdf(output_path, unlocked.pdf_bytes, master_key_manager)
         output_path_str = str(output_path)
         output_encrypted = True
 
@@ -157,7 +188,7 @@ def _finalize_unlocked_pdf(
         already_unencrypted=already_unencrypted,
         matched_bank_code=matched_bank_code,
         candidate_index=candidate_index,
-        page_count=page_count,
+        page_count=unlocked.page_count,
         tried_banks=tried_banks,
         tried_count=tried_count,
         text=text,
@@ -174,7 +205,7 @@ def _ensure_pdf_exists(file_path: Path) -> None:
 def _try_open_unencrypted(
     file_path: Path,
     *,
-    extract_text: bool,
+    text_secrets: Sequence[str] | None,
     output_path: Path | None,
     master_key_manager: MasterKeyManager | None,
 ) -> ExternalDecryptResult | None:
@@ -188,7 +219,7 @@ def _try_open_unencrypted(
                 candidate_index=None,
                 tried_banks=(),
                 tried_count=0,
-                extract_text=extract_text,
+                text_secrets=text_secrets,
                 output_path=output_path,
                 master_key_manager=master_key_manager,
             )
@@ -200,7 +231,7 @@ def _try_candidate_passwords(
     file_path: Path,
     bank_candidates: Sequence[tuple[str, Sequence[str]]],
     *,
-    extract_text: bool,
+    text_secrets: Sequence[str] | None,
     output_path: Path | None,
     master_key_manager: MasterKeyManager | None,
     password_rule_hint: str | None,
@@ -223,7 +254,7 @@ def _try_candidate_passwords(
                         candidate_index=idx,
                         tried_banks=tuple(tried_banks),
                         tried_count=tried_count,
-                        extract_text=extract_text,
+                        text_secrets=text_secrets,
                         output_path=output_path,
                         master_key_manager=master_key_manager,
                     )
@@ -254,14 +285,19 @@ def decrypt_external_pdf(
     Tries opening with no password first. On password failure, tries each bank's
     candidate passwords in order without ever logging or returning them. When
     ``output_path`` is set, writes Fernet ciphertext via ``write_statement_pdf``
-    (ADR-0003).
+    (ADR-0003). Extracted text is masked with the given candidates.
     """
     _validate_output_path(output_path, overwrite=overwrite)
     _ensure_pdf_exists(file_path)
+    text_secrets = (
+        [password for _code, candidates in bank_candidates for password in candidates]
+        if extract_text
+        else None
+    )
 
     unencrypted_result = _try_open_unencrypted(
         file_path,
-        extract_text=extract_text,
+        text_secrets=text_secrets,
         output_path=output_path,
         master_key_manager=master_key_manager,
     )
@@ -271,7 +307,7 @@ def decrypt_external_pdf(
     return _try_candidate_passwords(
         file_path,
         bank_candidates,
-        extract_text=extract_text,
+        text_secrets=text_secrets,
         output_path=output_path,
         master_key_manager=master_key_manager,
         password_rule_hint=password_rule_hint,
@@ -296,6 +332,7 @@ async def decrypt_external_pdf_with_session(
         FileExistsError: *output_path* exists and *overwrite* is False.
         FileNotFoundError: *file_path* does not exist.
         OutputPathError: *output_path* targets a protected runtime path.
+        RedactionSecretsError: text is requested but a stored password is unreadable.
         ValueError: neither *bank_code* nor *all_stored* is provided.
     """
     if not bank_code and not all_stored:
@@ -312,13 +349,16 @@ async def decrypt_external_pdf_with_session(
 
     _validate_output_path(output_path, overwrite=overwrite, settings=settings)
     _ensure_pdf_exists(file_path)
+    text_secrets = (
+        await load_redaction_secrets(session, settings) if extract_text else None
+    )
 
     master_key_manager = (
         settings.master_key_manager if output_path is not None else None
     )
     unencrypted_result = _try_open_unencrypted(
         file_path,
-        extract_text=extract_text,
+        text_secrets=text_secrets,
         output_path=output_path,
         master_key_manager=master_key_manager,
     )
@@ -357,7 +397,7 @@ async def decrypt_external_pdf_with_session(
     return _try_candidate_passwords(
         file_path,
         bank_candidates,
-        extract_text=extract_text,
+        text_secrets=text_secrets,
         output_path=output_path,
         master_key_manager=master_key_manager,
         password_rule_hint=password_rule_hint,

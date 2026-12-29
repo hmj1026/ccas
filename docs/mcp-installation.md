@@ -11,6 +11,7 @@
 兩者預設只讀取 CCAS 的安全資料投影，不開放寫入工具，也不回傳密碼、OAuth token、
 完整卡號或其他 secrets。若需啟用受控的 Gmail 授權查詢與單銀行 pipeline 觸發工具，
 須明確設定 `MCP_ENABLE_OPERATIONS=true`（預設 `false`，詳見下方「選用維運工具」）。
+券商對帳單工具另由 `MCP_ENABLE_INVESTMENTS` 控制（預設 `false`，詳見下方「選用券商對帳單工具」）。
 除了 tools 之外，也提供唯讀的 resources、prompts 與 argument completions（見下方契約表）。
 
 HTTP 只聽 loopback，**不是**遠端公開 MCP。Streamable HTTP
@@ -29,13 +30,13 @@ HTTP 只聽 loopback，**不是**遠端公開 MCP。Streamable HTTP
 | 授權探索 | 不發布 RFC 9728 metadata 或 `resource_metadata` challenge；舊 `MCP_OAUTH_ISSUER_URL` 已棄用並忽略 |
 | List 快取 | 五個靜態清單方法（`server/discover`、`tools/list`、`prompts/list`、`resources/list`、`resources/templates/list`）回傳 `ttlMs=300000`、`cacheScope=private`（SEP-2549）；`resources/read` 為即時資料，不帶快取提示 |
 | 常駐 | supervisord capability `mcp-http`（比照 `api`）。systemd／launchd **不支援** |
-| Release metadata | 與 `backend/src/ccas/__init__.py` 的 package metadata 同步；目前為 v0.21.0 |
+| Release metadata | 與 `backend/src/ccas/__init__.py` 的 package metadata 同步；目前為 v0.22.0 |
 | Transport | stdio（stdout 僅 MCP JSON）或官方 SDK Streamable HTTP；禁止 deprecated HTTP+SSE |
-| Tools | 預設 6 個唯讀工具：`list_bills`、`get_bill`、`query_transactions`、`get_payment_due`、`budget_status`、`pipeline_status`；設 `MCP_ENABLE_OPERATIONS=true` 才額外暴露 `gmail_auth_status` 與 `trigger_bank_pipeline` |
+| Tools | 預設 6 個唯讀工具：`list_bills`、`get_bill`、`query_transactions`、`get_payment_due`、`budget_status`、`pipeline_status`；設 `MCP_ENABLE_OPERATIONS=true` 才額外暴露 `gmail_auth_status` 與 `trigger_bank_pipeline`；設 `MCP_ENABLE_INVESTMENTS=true` 才暴露券商對帳單工具 |
 | Resources | `ccas://pipeline/status`、`ccas://payment-due`；template `ccas://bill/{bill_id}`（皆為 `application/json`） |
 | Prompts | `reconcile_with_notion`、`monthly_budget_review`（參數 `month`，內文帶 ADR-0001 邊界） |
 | Completions | 只補全 prompt 的 `month` 與 template 的 `bill_id`；MCP 的 `completion/complete` 不接受 tool reference，故 tool 參數無法補全 |
-| 寫入 / 維運 | `AGENT_WRITE_ENABLED` 仍不會開放寫入工具。維運工具改由獨立的 `MCP_ENABLE_OPERATIONS` 控制（預設 `false`）：關閉時僅暴露 6 個唯讀工具，呼叫未啟用工具回傳 JSON-RPC `-32601`（`Tool not found`）且零副作用 |
+| 寫入 / 維運 | `AGENT_WRITE_ENABLED` 仍不會開放寫入工具。維運工具改由獨立的 `MCP_ENABLE_OPERATIONS` 控制（預設 `false`）。呼叫未啟用工具回傳 JSON-RPC `-32601`（`Tool not found`）且零副作用 |
 | 依賴 | Python 3.14+、uv；`backend/pyproject.toml` 宣告 `mcp>=2.2.0,<3` |
 | 時間欄位 | Agent DTO 的 datetime 以 UTC RFC3339 `Z` suffix 輸出；既有 SQLite naive value 視為 UTC |
 
@@ -43,7 +44,7 @@ HTTP 只聽 loopback，**不是**遠端公開 MCP。Streamable HTTP
 
 ## 選用維運工具（`MCP_ENABLE_OPERATIONS`）
 
-預設維持 `MCP_ENABLE_OPERATIONS=false`，MCP server 只暴露 6 個唯讀查詢工具；
+預設維持 `MCP_ENABLE_OPERATIONS=false`，不暴露維運工具；
 `AGENT_WRITE_ENABLED` 語意不變，仍不會開放任何寫入工具。
 
 僅在本機明確設定 `MCP_ENABLE_OPERATIONS=true` 時，`tools/list` 才會額外暴露兩個受控工具：
@@ -62,6 +63,31 @@ HTTP 只聽 loopback，**不是**遠端公開 MCP。Streamable HTTP
    - 行為：與 CLI (`python -m ccas.pipeline`) 共用 `ccas.pipeline.lifecycle.run_tracked_pipeline`，同步執行並寫入 `PipelineRun(triggered_by="mcp")`（若已有 `running` run 會回傳 `invalid_argument` 拒絕並發執行），回傳遮罩後的 `data`（`run_id`、`bank_code`、`status`、`terminal_reason`、`total_seconds`、`stages`、`error_message`）。
 
 HTTP adapter（`ccas-mcp-http`）維持 loopback-only 且預設唯讀；僅在明確設定 `MCP_ENABLE_OPERATIONS=true` 時才會在本機 loopback 暴露這兩個工具。依 [`ADR-0002`](adr/0002-remote-mcp-exposure.md) 決策 4，遠端暴露不得預設開啟維運工具或放寬 secrets 邊界。
+
+## 選用券商對帳單工具（`MCP_ENABLE_INVESTMENTS`）
+
+需先依[使用者操作手冊](user-guide.md#選用券商對帳單收取)設定券商對帳單收取。兩個開關決定可用的工具：
+
+| `MCP_ENABLE_OPERATIONS` | `MCP_ENABLE_INVESTMENTS` | 工具數 | 額外工具 |
+|---|---|---|---|
+| `false` | `false` | 6 | 無 |
+| `true` | `false` | 8 | 維運工具 |
+| `false` | `true` | 8 | `list_investment_statements`、`get_investment_statement_text` |
+| `true` | `true` | 11 | 以上全部，加上 `retry_investment_statement` |
+
+- **`list_investment_statements`**（唯讀）：依 `source_code`、`status` 篩選並分頁，回傳狀態與遮罩後的主旨、檔名。
+- **`get_investment_statement_text`**（唯讀）：以 `statement_id`、`offset`、`limit`（預設 20000，上限 50000 字元）分段讀取遮罩後的文字；`next_offset` 為 `null` 表示已到結尾。
+- **`retry_investment_statement`**：以 `statement_id` 與 `confirm=true` 重新收取一份尚未匯出的對帳單，在 MCP 行程內同步執行。
+
+遮罩範圍與限制見[使用者操作手冊](user-guide.md#遮罩)。姓名、投資金額與多數帳號不會遮罩，會送到 MCP client 使用的模型。
+信用卡工具不會回傳投資資料。
+
+> **警告：不要讓無人監督的代理同時使用兩個開關。** 主旨、檔名與對帳單文字來自外部信件，可能夾帶
+> 誘導代理的指示。只開啟讀取工具時，這些指示仍可能影響代理使用其他 MCP server 的工具；兩個開關都
+> 開啟時，還可能觸發收取與 pipeline。`confirm=true` 由代理自己填寫，不是人工確認。若兩者都要啟用，請在
+> MCP client 設定 `trigger_bank_pipeline` 與 `retry_investment_statement` 每次都需人工核准。
+
+變更開關後需重新啟動 MCP server。
 
 ## 方式 A：人員手動安裝（本機開發）
 
@@ -136,7 +162,7 @@ Redis host service。`install mcp-http` **不需要** Redis。
    若該 host 需要顯式 transport 型別，加上 `"type": "streamable-http"`（其餘欄位相同）。
    不要填 `0.0.0.0`、不要用遠端 URL、不要改掛 deprecated `/sse`。
 
-4. 驗證：在 MCP client 中列出 tools，應看到上述六個名稱；再依序等待 response 後呼叫
+4. 驗證：在 MCP client 中列出 tools，預設應看到上述六個名稱；再依序等待 response 後呼叫
    `get_payment_due`、`pipeline_status` 或 `list_bills`。Agent datetime 欄位應使用
    `Z` suffix。若沒有資料，先依
    [`install-quickstart.md`](install-quickstart.md) 啟動 CCAS 並完成登入。

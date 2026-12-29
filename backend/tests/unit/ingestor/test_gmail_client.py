@@ -2,10 +2,12 @@
 
 import base64
 import logging
+from datetime import datetime
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from ccas.ingestor import gmail_client
 from ccas.ingestor.gmail_client import (
     _extract_html_body,
     _extract_pdf_attachments,
@@ -46,6 +48,57 @@ def _image_part(filename="photo.jpg"):
         "filename": filename,
         "body": {"attachmentId": "att-img", "size": 2048},
     }
+
+
+class TestGetMessage:
+    def test_signed_message_with_nested_pdf(self):
+        html = {
+            "mimeType": "text/html",
+            "filename": "",
+            "body": {
+                "data": base64.urlsafe_b64encode(
+                    b"<html><body>Statement notice</body></html>"
+                ).decode()
+            },
+        }
+        pdf = _pdf_part(filename="statement.pdf", part_id="0.1")
+        pdf["mimeType"] = "application/octet-stream"
+        signature = {
+            "mimeType": "application/pkcs7-signature",
+            "filename": "smime.p7s",
+            "body": {"attachmentId": "signature", "size": 512},
+        }
+        data = _make_message_payload(
+            "m1", [{"mimeType": "multipart/mixed", "parts": [html, pdf]}, signature]
+        )
+        data["payload"]["mimeType"] = "multipart/signed"
+        data["payload"]["headers"].append({"name": "Subject", "value": "券商對帳單"})
+        service = MagicMock()
+        get = service.users().messages().get
+        get.return_value.execute.return_value = data
+
+        message = gmail_client.get_message(service, "m1")
+
+        get.assert_called_once_with(userId="me", id="m1")
+        assert message.message_id == "m1"
+        assert message.subject == "券商對帳單"
+        assert message.message_date == datetime(2026, 3, 10, 2)
+        assert message.html_body is None
+        (attachment,) = message.pdf_attachments
+        assert attachment.filename == "statement.pdf"
+        assert attachment.part_id == "0.1"
+        assert attachment.attachment_id == "att-001"
+
+    @patch("ccas.ingestor.gmail_client.call_with_retry")
+    def test_missing_subject(self, mock_retry):
+        mock_retry.return_value = _make_message_payload("m2", [])
+        assert gmail_client.get_message(MagicMock(), "m2").subject is None
+
+    @patch("ccas.ingestor.gmail_client.call_with_retry")
+    def test_fetch_error_propagates(self, mock_retry):
+        mock_retry.side_effect = OSError("fetch failed")
+        with pytest.raises(OSError, match="fetch failed"):
+            gmail_client.get_message(MagicMock(), "m3")
 
 
 class TestSearchMessages:
@@ -351,6 +404,67 @@ class TestSearchMessagesPagination:
         assert len(partial_errors) == 1
         assert "CTBC" in partial_errors[0]
         assert any("CTBC" in r.message for r in caplog.records)
+
+    @patch("ccas.ingestor.gmail_client.call_with_retry")
+    def test_mid_page_failure_omits_filter_url_from_log(self, mock_retry, caplog):
+        """Mid-page HttpError URI (holding q=<filter>) must not be logged."""
+        import httplib2
+        from googleapiclient.errors import HttpError
+
+        filter_marker = "SYNTH_SECRET_FILTER_QUERY"
+        uri = (
+            f"https://gmail.googleapis.com/gmail/v1/users/me/messages?q={filter_marker}"
+        )
+        error = HttpError(
+            httplib2.Response({"status": "403", "reason": "error"}),
+            b"{}",
+            uri=uri,
+        )
+        mock_retry.side_effect = [
+            {"messages": [{"id": "msg-001"}], "nextPageToken": "token-2"},
+            error,
+            _make_message_payload("msg-001", [_pdf_part("bill1.pdf", "att-1")]),
+        ]
+        partial_errors: list[str] = []
+
+        with caplog.at_level(logging.WARNING, logger="ccas.ingestor.gmail_client"):
+            result = search_messages(
+                MagicMock(),
+                f"from:{filter_marker}@example.invalid",
+                bank_code="CTBC",
+                partial_errors=partial_errors,
+            )
+
+        assert len(result) == 1
+        assert len(partial_errors) == 1
+        assert "HttpError HTTP 403" in caplog.text
+        assert filter_marker not in caplog.text
+        assert all(rec.exc_info is None for rec in caplog.records)
+
+    @patch("ccas.ingestor.gmail_client.call_with_retry")
+    def test_per_message_failure_omits_error_body_and_exc_info(
+        self, mock_retry, caplog
+    ):
+        """Single get_message failure logs type/status only, never error body."""
+        from googleapiclient.errors import HttpError
+
+        secret_body = b"PRIVATE_GOOGLE_ERROR_BODY"
+        error = HttpError(MagicMock(status=500), secret_body)
+        mock_retry.side_effect = [
+            {"messages": [{"id": "msg-bad"}, {"id": "msg-ok"}]},
+            error,
+            _make_message_payload("msg-ok", [_pdf_part("ok.pdf", "att-ok")]),
+        ]
+
+        with caplog.at_level(logging.WARNING, logger="ccas.ingestor.gmail_client"):
+            result = search_messages(
+                MagicMock(), "from:bank@example.com", bank_code="CTBC"
+            )
+
+        assert len(result) == 1
+        assert "HttpError HTTP 500" in caplog.text
+        assert "PRIVATE_GOOGLE_ERROR_BODY" not in caplog.text
+        assert all(rec.exc_info is None for rec in caplog.records)
 
     @patch("ccas.ingestor.gmail_client.call_with_retry")
     def test_per_message_failure_isolated(self, mock_retry, caplog):

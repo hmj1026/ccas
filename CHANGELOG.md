@@ -9,6 +9,21 @@
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-29
+
+### 新增
+- 可選擇啟用券商對帳單收取：從 Gmail 收取 `config/brokers.yaml` 啟用的來源，在記憶體內解密並加密保存文字，與信用卡資料分開儲存。預設關閉（Alembic `a7c3e9f1b5d2`）（#320）。
+- `ccas-agent` 新增 `collect-investments`、`list-investment-statements` 與 `get-investment-statement-text`（#320）。
+- `/setup/secrets` 列出券商密碼項目與密碼規則提示（#320）。
+- MCP 券商對帳單工具，以 `MCP_ENABLE_INVESTMENTS` 啟用；重試工具另需 `MCP_ENABLE_OPERATIONS`（#320）。
+
+### 修正
+- 商家名稱含交易編號等長數字時，不再被誤判為卡號而讓整頁交易查詢失敗：數字須通過卡號檢查碼才會擋下查詢；商家名稱更正與 `decrypt-pdf` 的密碼規則提示使用相同判定（#331）。
+
+### 安全性
+- `ccas-agent decrypt-pdf --text` 除了卡號與憑證字串，也會遮罩身分證字號與已儲存的 PDF 密碼；緊接中文字的卡號不再漏遮。任一已儲存密碼無法讀取時不輸出文字（退出碼 `2`）（#320）。
+- 緊接中文字的卡號與憑證字串不再漏遮：Telegram 解析失敗通知會遮罩，Agent 查詢與商家名稱更正會拒絕（#325）。
+
 ## [0.21.0] - 2026-12-27
 
 ### 新增
@@ -374,7 +389,8 @@
 ### 新增
 - CCAS 首次正式發布：涵蓋 Gmail 帳單 PDF 抓取、解密、多銀行解析、交易分類、REST API、React 儀表板、Telegram Bot 通知與 Docker Compose 部署流程。
 
-[Unreleased]: https://github.com/hmj1026/ccas/compare/v0.21.0...develop
+[Unreleased]: https://github.com/hmj1026/ccas/compare/v0.22.0...develop
+[0.22.0]: https://github.com/hmj1026/ccas/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/hmj1026/ccas/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/hmj1026/ccas/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/hmj1026/ccas/compare/v0.18.2...v0.19.0

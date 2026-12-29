@@ -90,6 +90,35 @@ oauth-onboarding-ui change（v0.1.0 GA）。
 - **WHEN** 系統有 7 個銀行、僅 3 個設了密碼
 - **THEN** response SHALL 含全部 7 項，4 個 `effective_source: "none"`，提示使用者哪些銀行尚未設定
 
+### Requirement: GET /api/setup/secrets 列出券商來源的密碼項目
+
+`GET /api/setup/secrets` SHALL 在銀行項目之外，列出 `brokers.yaml` 中每個**券商來源**的 `password_ref`（該來源的 PDF 密碼儲存時使用的代碼），不論總開關或該來源是否啟用，讓使用者能在啟用收取前先儲存密碼。共用同一個 `password_ref` 的來源 SHALL 合併為一項。券商項目 SHALL 另含 `display_name`（券商名稱）與 `password_rule_hint`（密碼規則提示，設定為空字串時為 null）；銀行項目的這兩個欄位 SHALL 為 null。券商項目的 `bank_code` 為其 `password_ref`，寫入、刪除與備用密碼 SHALL 使用與銀行相同的端點。
+
+#### Scenario: 尚未啟用的券商來源也列出
+
+- **WHEN** `brokers.yaml` 的總開關與來源皆為停用，且其 `password_ref` 尚未儲存密碼
+- **THEN** response SHALL 含該 `password_ref` 的項目，`effective_source` 為 `"none"`，並帶有 `display_name` 與 `password_rule_hint`
+
+#### Scenario: 共用 password_ref 的來源合併
+
+- **WHEN** 兩個來源使用同一個 `password_ref`
+- **THEN** response SHALL 只含一項；不重複的券商名稱以「、」連接，不重複的提示以「；」連接
+
+#### Scenario: password_ref 與銀行代碼相同
+
+- **WHEN** 某來源的 `password_ref` 等於 `bank_configs` 中的銀行代碼（含已停用的銀行）
+- **THEN** 該項 SHALL 維持為銀行項目，`display_name` 與 `password_rule_hint` 為 null，並記錄一筆 warning
+
+#### Scenario: 沒有 brokers.yaml
+
+- **WHEN** `brokers.yaml` 不存在
+- **THEN** response SHALL 只含銀行與已設定密碼的項目，`display_name` 與 `password_rule_hint` 皆為 null，且不記錄 warning
+
+#### Scenario: brokers.yaml 無效
+
+- **WHEN** `brokers.yaml` 無法通過驗證
+- **THEN** 端點 SHALL 仍回 200 並記錄一筆 warning；已儲存密碼的 `password_ref` SHALL 仍列出，但不含 `display_name` 與 `password_rule_hint`
+
 ### Requirement: PUT/DELETE /api/setup/secrets 寫入與移除
 
 系統 SHALL 提供 `PUT /api/setup/secrets/{code}` body `{password: str}` 寫入加密密碼、`DELETE /api/setup/secrets/{code}` 移除 DB row（env fallback 仍生效）。寫入 SHALL UPSERT、`updated_at` 更新；刪除 SHALL 不影響 env。
@@ -151,3 +180,17 @@ oauth-onboarding-ui change（v0.1.0 GA）。
 
 - **WHEN** 列表中存在至少一個 `has_env_secret: true && has_db_secret: false` 條目
 - **THEN** 頁面頂部 SHALL 顯示藍色 banner「偵測到 N 個 env 密碼尚未匯入 DB，是否一鍵匯入？」含「立即匯入」按鈕；匯入完成後 banner 消失
+
+### Requirement: /setup/secrets 顯示券商項目
+
+頁面 SHALL 把有 `display_name` 的項目顯示為券商項目：標題為券商名稱，旁邊附上代碼，有 `password_rule_hint` 時以純文字顯示。券商項目的設定、刪除與備用密碼操作 SHALL 與銀行項目相同，但刪除說明與備用密碼說明 SHALL 使用券商對帳單的用語；券商項目的刪除確認以本 requirement 的情境為準，不適用「刪除確認含明確後果」的銀行說明。銀行項目的可見文字 SHALL 不變。
+
+#### Scenario: 券商項目的標題與提示
+
+- **WHEN** 列表含 `display_name` 為「元大證券」、`bank_code` 為 `YUANTA_SEC` 且有密碼規則提示的項目
+- **THEN** 該列 SHALL 顯示「元大證券」、`YUANTA_SEC` 與提示文字
+
+#### Scenario: 刪除券商 DB 條目的後果
+
+- **WHEN** 使用者在券商項目點「刪除 DB 條目」
+- **THEN** confirm dialog SHALL 依序判斷：仍有 env 密碼時說明會 fallback 至該環境變數；否則有備用密碼時說明仍會嘗試備用密碼；兩者皆無時說明對帳單將無法開啟

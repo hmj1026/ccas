@@ -11,6 +11,8 @@
 - bank_secret_candidates: 每銀行多組備用 PDF 解密密碼密文儲存（Issue #312）
 - gmail_oauth_state: Gmail OAuth Web flow PKCE state（oauth-onboarding-ui §2.3）
 - pipeline_runs: pipeline 執行歷史與即時進度 SSOT（pipeline-operations-center §1）
+- investment_statements: 券商對帳單與 App 查看通知
+- investment_runs: 券商對帳單收取紀錄
 - merchant_corrections: 商家名稱更正（ADR-0006）
 """
 
@@ -34,11 +36,19 @@ from sqlalchemy import (
     UniqueConstraint,
     text,
 )
+from sqlalchemy import Enum as SqlEnum
 from sqlalchemy.engine import Dialect
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from sqlalchemy.orm import (
+    DeclarativeBase,
+    Mapped,
+    mapped_column,
+    relationship,
+    validates,
+)
 from sqlalchemy.types import TypeDecorator
 
 from ccas.shared.payment_rows import TransactionKind
+from ccas.storage.paths import normalize_bank_code
 
 
 def _utcnow() -> datetime:
@@ -862,3 +872,111 @@ class BudgetAlert(Base):
         DateTime, nullable=True
     )
     acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class InvestmentStatementStatus(StrEnum):
+    """券商對帳單處理狀態。"""
+
+    PENDING = "pending"
+    PASSWORD_MISSING = "password_missing"
+    DECRYPT_FAILED = "decrypt_failed"
+    FAILED = "failed"
+    EXPORTED = "exported"
+    APP_ONLY = "app_only"
+    NO_TEXT = "no_text"
+
+    @property
+    def retryable(self) -> bool:
+        return self in {
+            self.PENDING,
+            self.PASSWORD_MISSING,
+            self.DECRYPT_FAILED,
+            self.FAILED,
+        }
+
+
+class InvestmentErrorCode(StrEnum):
+    PASSWORD_MISSING = "password_missing"
+    PASSWORD_REJECTED = "password_rejected"
+    SECRET_STORE_ERROR = "secret_store_error"
+    DOWNLOAD_FAILED = "download_failed"
+    PART_NOT_FOUND = "part_not_found"
+    ATTACHMENT_TOO_LARGE = "attachment_too_large"
+    TEXT_EXTRACTION_FAILED = "text_extraction_failed"
+    TEXT_TIMEOUT = "text_timeout"
+
+
+class InvestmentStatement(Base):
+    """每個 Gmail message / part 只保留一筆，跨券商來源去重。"""
+
+    __tablename__ = "investment_statements"
+    __table_args__ = (
+        UniqueConstraint(
+            "gmail_message_id", "gmail_part_id", name="uq_investment_message_part"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    source_code: Mapped[str] = mapped_column(String(32))
+    broker_code: Mapped[str] = mapped_column(String(32))
+    document_type: Mapped[str] = mapped_column(String(32))
+    gmail_message_id: Mapped[str] = mapped_column(Text)
+    gmail_part_id: Mapped[str] = mapped_column(Text)
+    message_date: Mapped[datetime | None] = mapped_column(DateTime)
+    subject: Mapped[str | None] = mapped_column(Text)
+    original_filename: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[InvestmentStatementStatus] = mapped_column(
+        SqlEnum(
+            InvestmentStatementStatus,
+            values_callable=list,
+            native_enum=False,
+            length=24,
+            create_constraint=True,
+            name="ck_investment_statement_status",
+        ),
+        default=InvestmentStatementStatus.PENDING,
+        server_default="pending",
+    )
+    error_code: Mapped[InvestmentErrorCode | None] = mapped_column(
+        SqlEnum(
+            InvestmentErrorCode,
+            values_callable=list,
+            native_enum=False,
+            length=32,
+            create_constraint=True,
+            name="ck_investment_error_code",
+        )
+    )
+    error_reason: Mapped[str | None] = mapped_column(Text)
+    candidate_count: Mapped[int] = mapped_column(default=0, server_default="0")
+    attempt_count: Mapped[int] = mapped_column(default=0, server_default="0")
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime)
+    page_count: Mapped[int | None] = mapped_column(Integer)
+    text_chars: Mapped[int | None] = mapped_column(Integer)
+    encrypted_text: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(default=_utcnow, onupdate=_utcnow)
+
+    @validates("source_code", "broker_code")
+    def _normalize_code(self, key: str, value: str) -> str:
+        return normalize_bank_code(value)
+
+
+class InvestmentRun(Base):
+    """獨立記錄券商對帳單收取，不影響信用卡 pipeline 的執行狀態。"""
+
+    __tablename__ = "investment_runs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    job_id: Mapped[str] = mapped_column(String(64))
+    status: Mapped[PipelineRunStatus] = mapped_column(
+        String(16), default=PipelineRunStatus.QUEUED, server_default="queued"
+    )
+    triggered_by: Mapped[str] = mapped_column(String(32))
+    params: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    source_summary: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
+    error_message: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(default=_utcnow, onupdate=_utcnow)

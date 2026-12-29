@@ -12,6 +12,8 @@ from ccas.services.identity import (
     build_bill_reconciliation_key,
     build_transaction_reconciliation_key,
     canonical_quote,
+    contains_sensitive_data,
+    sanitize_text,
 )
 from ccas.services.query_errors import AgentQueryError
 
@@ -98,3 +100,93 @@ async def test_sensitive_identity_component_fails_safe() -> None:
         assert error.code == "needs_human", f"secret={secret!r}"
         assert error.needs_human is True, f"secret={secret!r}"
         assert secret not in error.message, f"leaked secret={secret!r}"
+
+
+@pytest.mark.parametrize(
+    ("raw", "masked"),
+    [
+        ("卡號 4111111111111111", "卡號 [REDACTED_PAN]"),
+        ("卡號4111111111111111", "卡號[REDACTED_PAN]"),
+        ("卡號4111-1111-1111-1111", "卡號[REDACTED_PAN]"),
+        ("4111111111111111元", "[REDACTED_PAN]元"),
+        ("x password=abc", "x [REDACTED_CREDENTIAL]"),
+        ("密碼password=abc", "密碼[REDACTED_CREDENTIAL]"),
+        ("client_secret=abc", "client_[REDACTED_CREDENTIAL]"),
+    ],
+)
+def test_values_next_to_other_text_are_detected_and_masked(
+    raw: str, masked: str
+) -> None:
+    assert contains_sensitive_data(raw)
+    assert sanitize_text(raw) == masked
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "訂單123456789012號",
+        "金額1,234,567元",
+        "繳款日2026-12-29前",
+        "共12345678901234567890筆",
+        # Letters and digits of one identifier, such as a run id from uuid4().hex.
+        "60a6376bdcf44dd69905538382139910",
+        "訂單AB4111111111111111",
+    ],
+)
+def test_other_numbers_stay_readable(text: str) -> None:
+    assert not contains_sensitive_data(text)
+    assert sanitize_text(text) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "PAYMENT*12345678901234",
+        "500便利商店 1234567890123456",
+        "1234-5678-9012-3456",
+    ],
+)
+def test_long_number_without_card_checksum_is_masked_but_not_blocked(
+    text: str,
+) -> None:
+    assert not contains_sensitive_data(text)
+    assert "[REDACTED_PAN]" in sanitize_text(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "500 4111111111111111",
+        "4111111111111111 500",
+        "12345 4111 1111 1111 1111",
+        "2026-12-29 4111-1111-1111-1111 100",
+        "4111 1111 1111 1111 5A",
+        "5004111111111111111",
+        "4111111111111111500",
+        "５００４１１１１１１１１１１１１１１１",
+        "卡號４１１１１１１１１１１１１１１１",
+    ],
+)
+def test_card_number_among_other_digits_is_detected(text: str) -> None:
+    assert contains_sensitive_data(text)
+
+
+@pytest.mark.parametrize(
+    "card",
+    [
+        pytest.param("4111111111111111", id="visa"),
+        pytest.param("5111111111111118", id="mastercard"),
+        pytest.param("2221111111111112", id="mastercard-2"),
+        pytest.param("3528111111111110", id="jcb"),
+        pytest.param("6211111111111115", id="unionpay"),
+        pytest.param("6011111111111117", id="discover"),
+        pytest.param("6511111111111112", id="discover-65"),
+        pytest.param("341111111111111", id="amex"),
+        pytest.param("36111111111111", id="diners"),
+    ],
+)
+def test_card_number_joined_to_other_digits_is_detected(card: str) -> None:
+    # Each issuer needs an extra digit that breaks the checksum of the whole number.
+    joined = [card + digit for digit in "0123456789"]
+
+    assert all(contains_sensitive_data(text) for text in joined)

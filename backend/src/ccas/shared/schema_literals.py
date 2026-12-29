@@ -35,8 +35,31 @@ ReminderChannelLiteral = Literal["telegram", "ui_banner", "both", "none"]
 
 BudgetScopeLiteral = Literal["monthly_total", "monthly_category", "monthly_bank"]
 
+InvestmentStatementStatusLiteral = Literal[
+    "pending",
+    "password_missing",
+    "decrypt_failed",
+    "failed",
+    "exported",
+    "app_only",
+    "no_text",
+]
+
+InvestmentErrorCodeLiteral = Literal[
+    "password_missing",
+    "password_rejected",
+    "secret_store_error",
+    "download_failed",
+    "part_not_found",
+    "attachment_too_large",
+    "text_extraction_failed",
+    "text_timeout",
+]
+
 __all__ = [
     "BudgetScopeLiteral",
+    "InvestmentErrorCodeLiteral",
+    "InvestmentStatementStatusLiteral",
     "PatternTypeLiteral",
     "PipelineRunStatusLiteral",
     "PipelineStageLiteral",

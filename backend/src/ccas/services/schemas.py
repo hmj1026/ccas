@@ -10,6 +10,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import Annotated, Any, Literal
+from urllib.parse import unquote
 
 from pydantic import (
     AfterValidator,
@@ -23,6 +24,8 @@ from pydantic import (
 from ccas.services.query_errors import AgentQueryError, QueryErrorKind
 from ccas.shared.schema_literals import (
     BudgetScopeLiteral,
+    InvestmentErrorCodeLiteral,
+    InvestmentStatementStatusLiteral,
     PipelineRunStatusLiteral,
     PipelineStageLiteral,
 )
@@ -70,7 +73,11 @@ def validate_payload_safety(obj: Any) -> None:
             raise AgentQueryError(QueryErrorKind.SENSITIVE_QUERY_RESULT)
     elif isinstance(obj, BaseModel):
         for field_name in type(obj).model_fields:
-            validate_payload_safety(getattr(obj, field_name))
+            value = getattr(obj, field_name)
+            if field_name == "reconciliation_key" and isinstance(value, str):
+                # The digits of an escape such as %87 would join those after it.
+                value = unquote(value)
+            validate_payload_safety(value)
     elif isinstance(obj, dict):
         for k, v in obj.items():
             if isinstance(k, str) and contains_sensitive_data(k):
@@ -451,4 +458,100 @@ class TriggerBankPipelineInput(BaseModel):
     force: bool = False
     year: int | None = Field(default=None, ge=2000, le=2099)
     month: int | None = Field(default=None, ge=1, le=12)
+    confirm: bool = False
+
+
+# --- Opt-in Broker Statement DTOs ---
+
+INVESTMENT_TEXT_DEFAULT_LIMIT = 20_000
+INVESTMENT_TEXT_MAX_LIMIT = 50_000
+
+
+class InvestmentStatementItem(AgentModel):
+    """Broker statement metadata; mail-derived strings are masked."""
+
+    id: int
+    source_code: str
+    broker_code: str
+    document_type: str
+    subject: str | None
+    original_filename: str | None
+    message_date: datetime | None
+    status: InvestmentStatementStatusLiteral
+    error_code: InvestmentErrorCodeLiteral | None
+    password_rule_hint: str | None
+    candidate_count: int = Field(ge=0)
+    attempt_count: int = Field(ge=0)
+    page_count: int | None
+    text_chars: int | None
+    updated_at: datetime
+
+
+class InvestmentStatementsPage(AgentModel):
+    """Envelope for list_investment_statements tool result."""
+
+    data: list[InvestmentStatementItem]
+    pagination: PageMeta
+
+
+class InvestmentStatementText(AgentModel):
+    """One slice of the masked statement text; offsets count characters."""
+
+    statement: InvestmentStatementItem
+    text: str
+    offset: int = Field(ge=0)
+    total_chars: int = Field(ge=0)
+    next_offset: int | None
+
+
+class InvestmentStatementTextResult(AgentModel):
+    """Envelope for get_investment_statement_text tool result."""
+
+    data: InvestmentStatementText
+
+
+class RetryInvestmentStatementOutcome(AgentModel):
+    """Result of a synchronous single-statement collection run."""
+
+    run_id: str
+    status: PipelineRunStatusLiteral
+    error_message: str | None
+    statement: InvestmentStatementItem
+
+
+class RetryInvestmentStatementResult(AgentModel):
+    """Envelope for retry_investment_statement tool result."""
+
+    data: RetryInvestmentStatementOutcome
+
+
+class ListInvestmentStatementsInput(BaseModel):
+    """Input parameters for list_investment_statements."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    source_code: NormalizedBankCode | None = None
+    status: InvestmentStatementStatusLiteral | None = None
+    page: int = Field(default=1, ge=1)
+    page_size: int = Field(default=20, ge=1, le=100)
+
+
+class GetInvestmentStatementTextInput(BaseModel):
+    """Input parameters for get_investment_statement_text."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    statement_id: int = Field(ge=1)
+    offset: int = Field(default=0, ge=0)
+    limit: int = Field(
+        default=INVESTMENT_TEXT_DEFAULT_LIMIT, ge=1, le=INVESTMENT_TEXT_MAX_LIMIT
+    )
+
+
+class RetryInvestmentStatementInput(BaseModel):
+    """Input parameters for retry_investment_statement (confirm required)."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    statement_id: int = Field(ge=1)
     confirm: bool = False

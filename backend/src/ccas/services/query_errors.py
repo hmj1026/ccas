@@ -54,6 +54,45 @@ class QueryErrorKind(Enum):
         "invalid_argument",
         "A pipeline run is already in progress; retry after it finishes.",
     )
+    INVESTMENT_STATEMENT_NOT_FOUND = (
+        "resource_not_found",
+        "Investment statement #{id} not found.",
+    )
+    INVESTMENT_STATEMENT_TEXT_NOT_AVAILABLE = (
+        "resource_not_found",
+        "No text is stored for this investment statement.",
+    )
+    INVESTMENT_CONFIRMATION_REQUIRED = (
+        "invalid_argument",
+        "Explicit caller confirmation (confirm=true) is required "
+        "to retry an investment statement.",
+    )
+    INVESTMENTS_DISABLED = (
+        "invalid_argument",
+        "Broker statement collection is disabled.",
+    )
+    INVESTMENT_SOURCE_UNAVAILABLE = (
+        "invalid_argument",
+        "Broker source is not configured or not enabled.",
+    )
+    INVESTMENT_RUN_ALREADY_RUNNING = (
+        "invalid_argument",
+        "A broker collection run is already in progress; retry after it finishes.",
+    )
+    # needs_human: broker statement configuration and secrets
+    INVALID_BROKERS_CONFIG = (
+        "needs_human",
+        "Broker configuration is invalid; human review required.",
+    )
+    REDACTION_SECRETS_UNAVAILABLE = (
+        "needs_human",
+        "Stored passwords could not be read, so statement data cannot be masked; "
+        "human review required.",
+    )
+    INVESTMENT_TEXT_DECRYPT_FAILED = (
+        "needs_human",
+        "Stored statement text could not be decrypted; human review required.",
+    )
     # needs_human: malformed stored data
     MALFORMED_BILLING_MONTH = (
         "needs_human",
