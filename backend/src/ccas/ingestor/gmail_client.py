@@ -254,15 +254,23 @@ def search_messages(
             all_message_refs.extend(page_refs)
     except RuntimeError:
         raise  # safety limit from _iter_message_refs — must not be swallowed
-    except Exception:
+    except Exception as exc:
         if not all_message_refs:
             raise
         bank_label = bank_code or "?"
+        # Omit exc_info because Gmail list HttpError URIs carry q=<filter>.
+        resp = getattr(exc, "resp", None)
+        status = getattr(resp, "status", None)
+        error_label = (
+            f"{type(exc).__name__} HTTP {status}"
+            if isinstance(status, int)
+            else type(exc).__name__
+        )
         logger.warning(
-            "銀行 %s Gmail 分頁中途失敗，已取得 %d 筆訊息，繼續處理",
+            "銀行 %s Gmail 分頁中途失敗 (%s)，已取得 %d 筆訊息，繼續處理",
             bank_label,
+            error_label,
             len(all_message_refs),
-            exc_info=True,
         )
         if partial_errors is not None:
             partial_errors.append(
