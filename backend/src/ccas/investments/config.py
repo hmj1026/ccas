@@ -120,7 +120,11 @@ class BrokerSource(BaseModel):
     broker_code: NormalizedBankCode
     broker_name: str = Field(min_length=1)
     document_type: Literal[
-        "monthly_statement", "sub_brokerage_monthly", "daily_statement", "notice"
+        "monthly_statement",
+        "sub_brokerage_monthly",
+        "sub_brokerage_daily",
+        "daily_statement",
+        "notice",
     ]
     content: Literal["pdf"]
     gmail_filter: str

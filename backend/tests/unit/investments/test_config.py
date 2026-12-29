@@ -55,10 +55,13 @@ def test_example_disabled() -> None:
     config = load_brokers_config(
         build_test_settings(brokers_config_path=ROOT / "config/brokers.example.yaml")
     )
-    assert not config.enabled and len(config.sources) == 6
+    assert not config.enabled and len(config.sources) == 7
     assert all(
         not source.enabled and "<" in source.gmail_filter for source in config.sources
     )
+    daily = next(s for s in config.sources if s.source_code == "FUBON_SEC_SUB_DAILY")
+    assert daily.document_type == "sub_brokerage_daily"
+    assert daily.gmail_filter == "from:<富邦證券對帳單寄件者> subject:複委託日對帳單"
     monthly = next(s for s in config.sources if s.source_code == "CATHAY_SEC_MONTHLY")
     assert monthly.gmail_filter.endswith(" subject:國泰綜合證券月對帳單")
     assert {source.password_ref for source in config.sources} == {

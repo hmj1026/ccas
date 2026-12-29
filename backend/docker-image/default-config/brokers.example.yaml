@@ -49,6 +49,17 @@ sources:
     password_rule_hint: "身分證字號加生日月日"
     parser: text_export
 
+  - source_code: FUBON_SEC_SUB_DAILY
+    enabled: false
+    broker_code: FUBON_SEC
+    broker_name: 富邦證券
+    document_type: sub_brokerage_daily
+    content: pdf
+    gmail_filter: "from:<富邦證券對帳單寄件者> subject:複委託日對帳單"
+    password_ref: FUBON_SEC
+    password_rule_hint: "身分證字號加生日月日"
+    parser: text_export
+
   - source_code: CATHAY_SEC_DAILY
     enabled: false
     broker_code: CATHAY_SEC

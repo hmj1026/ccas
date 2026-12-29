@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed
+Accepted（2026-12-29，issue #320 的 maintainer 決議。）
 
 ## Context
 
