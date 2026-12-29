@@ -11,7 +11,7 @@ from typing import Any, NoReturn
 
 import click
 from sqlalchemy import desc, func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ccas.config import get_settings
 from ccas.investments.config import (
@@ -22,7 +22,6 @@ from ccas.investments.config import (
 from ccas.investments.runs import (
     InvestmentRunInProgressError,
     execute_investment_run,
-    has_active_run,
 )
 from ccas.shared.pipeline_types import PipelineOptions
 from ccas.storage.models import (
@@ -66,16 +65,15 @@ def _normalize_source_option(value: str | None) -> str | None:
         raise click.UsageError("Invalid broker source code.") from exc
 
 
-async def _run_with_session[T](
-    coro_factory: Callable[[AsyncSession], Awaitable[T]],
+async def _run_with_db[T](
+    coro_factory: Callable[[async_sessionmaker[AsyncSession]], Awaitable[T]],
 ) -> T:
     from ccas.storage.database import get_engine, get_session_factory
 
     session_factory = get_session_factory()
     engine = get_engine()
     try:
-        async with session_factory() as session:
-            return await coro_factory(session)
+        return await coro_factory(session_factory)
     finally:
         await engine.dispose()
         get_engine.cache_clear()
@@ -141,42 +139,32 @@ def collect_investments_command(
             "Broker source is not configured or not enabled.",
         )
 
-    async def _execute() -> tuple[str | None, Any]:
-        from ccas.storage.database import get_engine, get_session_factory
-
-        session_factory = get_session_factory()
-        engine = get_engine()
-        try:
+    async def _execute(
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> tuple[str | None, Any]:
+        if statement_id is not None:
             async with session_factory() as session:
-                if statement_id is not None:
-                    row = await session.get(InvestmentStatement, statement_id)
-                    if row is None:
-                        return "statement_not_found", None
-                    if row.source_code not in enabled_codes:
-                        return "unknown_source", None
-                if await has_active_run(session):
-                    return "run_in_progress", None
+                row = await session.get(InvestmentStatement, statement_id)
+                if row is None:
+                    return "statement_not_found", None
+                if row.source_code not in enabled_codes:
+                    return "unknown_source", None
+        try:
+            run = await execute_investment_run(
+                session_factory,
+                settings,
+                triggered_by="cli",
+                source_code=normalized_source,
+                statement_id=statement_id,
+                force=force,
+                year=year,
+                month=month,
+            )
+        except InvestmentRunInProgressError:
+            return "run_in_progress", None
+        return None, run
 
-            try:
-                run = await execute_investment_run(
-                    session_factory,
-                    settings,
-                    triggered_by="cli",
-                    source_code=normalized_source,
-                    statement_id=statement_id,
-                    force=force,
-                    year=year,
-                    month=month,
-                )
-            except InvestmentRunInProgressError:
-                return "run_in_progress", None
-            return None, run
-        finally:
-            await engine.dispose()
-            get_engine.cache_clear()
-            get_session_factory.cache_clear()
-
-    error_code, run = asyncio.run(_execute())
+    error_code, run = asyncio.run(_run_with_db(_execute))
     if error_code == "statement_not_found":
         _emit_error("statement_not_found", "Investment statement not found.")
     if error_code == "unknown_source":
@@ -249,78 +237,83 @@ def list_investment_statements_command(
         else {}
     )
 
-    async def _query(session: AsyncSession) -> dict[str, Any]:
-        filters: list[Any] = []
-        if normalized_source is not None:
-            filters.append(InvestmentStatement.source_code == normalized_source)
-        if status_filter is not None:
-            filters.append(InvestmentStatement.status == status_filter)
+    async def _query(
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> dict[str, Any]:
+        async with session_factory() as session:
+            filters: list[Any] = []
+            if normalized_source is not None:
+                filters.append(InvestmentStatement.source_code == normalized_source)
+            if status_filter is not None:
+                filters.append(InvestmentStatement.status == status_filter)
 
-        total = int(
-            await session.scalar(
-                select(func.count()).select_from(InvestmentStatement).where(*filters)
-            )
-            or 0
-        )
-        rows = (
-            await session.scalars(
-                select(InvestmentStatement)
-                .where(*filters)
-                .order_by(
-                    desc(
-                        func.coalesce(
-                            InvestmentStatement.message_date,
-                            InvestmentStatement.created_at,
-                        )
-                    ),
-                    desc(InvestmentStatement.id),
+            total = int(
+                await session.scalar(
+                    select(func.count())
+                    .select_from(InvestmentStatement)
+                    .where(*filters)
                 )
-                .offset((page - 1) * page_size)
-                .limit(page_size)
+                or 0
             )
-        ).all()
+            rows = (
+                await session.scalars(
+                    select(InvestmentStatement)
+                    .where(*filters)
+                    .order_by(
+                        desc(
+                            func.coalesce(
+                                InvestmentStatement.message_date,
+                                InvestmentStatement.created_at,
+                            )
+                        ),
+                        desc(InvestmentStatement.id),
+                    )
+                    .offset((page - 1) * page_size)
+                    .limit(page_size)
+                )
+            ).all()
 
-        items: list[dict[str, Any]] = []
-        for row in rows:
-            needs_hint = (
-                row.status in _PASSWORD_PROBLEM_STATUSES
-                or row.error_code in _PASSWORD_PROBLEM_ERRORS
-            )
-            hint = hints_by_source.get(row.source_code) if needs_hint else None
-            # Omit subject, original_filename, and encrypted_text until redaction lands.
-            items.append(
-                {
-                    "id": row.id,
-                    "source_code": row.source_code,
-                    "broker_code": row.broker_code,
-                    "document_type": row.document_type,
-                    "message_date": (
-                        row.message_date.isoformat()
-                        if row.message_date is not None
-                        else None
-                    ),
-                    "status": row.status.value,
-                    "error_code": (
-                        row.error_code.value if row.error_code is not None else None
-                    ),
-                    "password_rule_hint": hint,
-                    "candidate_count": row.candidate_count,
-                    "attempt_count": row.attempt_count,
-                    "page_count": row.page_count,
-                    "text_chars": row.text_chars,
-                    "updated_at": row.updated_at.isoformat(),
-                }
-            )
+            items: list[dict[str, Any]] = []
+            for row in rows:
+                needs_hint = (
+                    row.status in _PASSWORD_PROBLEM_STATUSES
+                    or row.error_code in _PASSWORD_PROBLEM_ERRORS
+                )
+                hint = hints_by_source.get(row.source_code) if needs_hint else None
+                # Omit subject, original_filename, and encrypted_text until redaction.
+                items.append(
+                    {
+                        "id": row.id,
+                        "source_code": row.source_code,
+                        "broker_code": row.broker_code,
+                        "document_type": row.document_type,
+                        "message_date": (
+                            row.message_date.isoformat()
+                            if row.message_date is not None
+                            else None
+                        ),
+                        "status": row.status.value,
+                        "error_code": (
+                            row.error_code.value if row.error_code is not None else None
+                        ),
+                        "password_rule_hint": hint,
+                        "candidate_count": row.candidate_count,
+                        "attempt_count": row.attempt_count,
+                        "page_count": row.page_count,
+                        "text_chars": row.text_chars,
+                        "updated_at": row.updated_at.isoformat(),
+                    }
+                )
 
-        total_pages = max(1, math.ceil(total / page_size))
-        return {
-            "data": items,
-            "pagination": {
-                "page": page,
-                "page_size": page_size,
-                "total": total,
-                "total_pages": total_pages,
-            },
-        }
+            total_pages = max(1, math.ceil(total / page_size))
+            return {
+                "data": items,
+                "pagination": {
+                    "page": page,
+                    "page_size": page_size,
+                    "total": total,
+                    "total_pages": total_pages,
+                },
+            }
 
-    _emit_json(asyncio.run(_run_with_session(_query)))
+    _emit_json(asyncio.run(_run_with_db(_query)))

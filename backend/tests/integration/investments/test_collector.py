@@ -1205,3 +1205,419 @@ async def test_refresh_error_fails_whole_run_with_sanitized_message(
         assert SYNTH_FILTER_MARKER not in run.error_message
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_forced_recollect_no_text_and_failure_preserve_exported(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    cfg_path = _write_config(
+        tmp_path, _example_sources_config(enabled_codes={"YUANTA_SEC_MONTHLY"})
+    )
+    settings = build_test_settings(
+        brokers_config_path=cfg_path,
+        master_key_path=tmp_path / "master.key",
+    )
+    engine, factory = await _init_db(tmp_path / "force_no_text.db")
+    pw1 = "force-pw-1"
+    pw2 = "force-pw-2"
+    orig_pdf = _make_encrypted_pdf("original exported text", pw1)
+    blank_pdf = _make_encrypted_pdf("   ", pw1)
+    fake_gmail = _FakeGmailService(
+        search_pages={"SYNTH_YUANTA_SEC_MONTHLY": [["m-exp"]]},
+        messages={
+            "m-exp": _FakeMessage(
+                "m-exp",
+                "exp",
+                attachments=[_FakeAttachment("1", "exp.pdf", orig_pdf)],
+            )
+        },
+    )
+    try:
+        async with factory() as session:
+            await bc.store_pdf_password(session, settings, "YUANTA_SEC", pw1)
+        await execute_investment_run(factory, settings, gmail_service=fake_gmail)
+        async with factory() as session:
+            row = (await session.scalars(select(InvestmentStatement))).one()
+            stmt_id = row.id
+            orig_cipher = row.encrypted_text
+            orig_pages = row.page_count
+            orig_chars = row.text_chars
+            orig_attempt_at = row.last_attempt_at
+            assert row.attempt_count == 1
+            assert row.candidate_count == 1
+            # Add a second candidate password so candidate_count changes to 2.
+            await bc.add_pdf_password_candidate(
+                session, settings, "YUANTA_SEC", pw2, label="alt"
+            )
+
+        # Forced re-collection yields no_text: preserve exported row, update counters
+        fake_gmail._messages["m-exp"].attachments[0].data = blank_pdf
+        with caplog.at_level(logging.WARNING, logger="ccas.investments.collector"):
+            run = await execute_investment_run(
+                factory,
+                settings,
+                statement_id=stmt_id,
+                force=True,
+                gmail_service=fake_gmail,
+            )
+        assert run.status == PipelineRunStatus.SUCCEEDED
+        assert run.source_summary[0]["status_counts"] == {"no_text": 1}
+        assert any("no_text" in rec.getMessage() for rec in caplog.records)
+        async with factory() as session:
+            refreshed = await session.get(InvestmentStatement, stmt_id)
+            assert refreshed is not None
+            assert refreshed.status == InvestmentStatementStatus.EXPORTED
+            assert refreshed.encrypted_text == orig_cipher
+            assert refreshed.page_count == orig_pages
+            assert refreshed.text_chars == orig_chars
+            assert refreshed.error_code is None
+            assert refreshed.error_reason is None
+            assert refreshed.attempt_count == 2
+            assert refreshed.candidate_count == 2
+            assert refreshed.last_attempt_at is not None
+            assert orig_attempt_at is not None
+            assert refreshed.last_attempt_at >= orig_attempt_at
+
+        # Forced re-collection fails on download: preserve row, still bump attempt_count
+        fake_gmail.download_errors["m-exp"] = _http_error(
+            503, "https://example.invalid"
+        )
+        run2 = await execute_investment_run(
+            factory,
+            settings,
+            statement_id=stmt_id,
+            force=True,
+            gmail_service=fake_gmail,
+        )
+        assert run2.source_summary[0]["status_counts"] == {"failed": 1}
+        async with factory() as session:
+            refreshed = await session.get(InvestmentStatement, stmt_id)
+            assert refreshed is not None
+            assert refreshed.status == InvestmentStatementStatus.EXPORTED
+            assert refreshed.encrypted_text == orig_cipher
+            assert refreshed.page_count == orig_pages
+            assert refreshed.text_chars == orig_chars
+            assert refreshed.error_code is None
+            assert refreshed.error_reason is None
+            assert refreshed.attempt_count == 3
+            assert refreshed.candidate_count == 2
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_attempt_committed_before_parser_and_new_rows_run_before_retried_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_path = _write_config(
+        tmp_path, _example_sources_config(enabled_codes={"YUANTA_SEC_MONTHLY"})
+    )
+    settings = build_test_settings(
+        brokers_config_path=cfg_path,
+        master_key_path=tmp_path / "master.key",
+    )
+    engine, factory = await _init_db(tmp_path / "ordering.db")
+    pw = "order-pw-123"
+    fake_gmail = _FakeGmailService(
+        messages={
+            "m-old-retry": _FakeMessage(
+                "m-old-retry",
+                "old",
+                attachments=[
+                    _FakeAttachment("1", "old.pdf", _make_encrypted_pdf("old", pw))
+                ],
+            ),
+            "m-new": _FakeMessage(
+                "m-new",
+                "new",
+                attachments=[
+                    _FakeAttachment("1", "new.pdf", _make_encrypted_pdf("new", pw))
+                ],
+            ),
+        }
+    )
+    import ccas.investments.collector as collector_mod
+
+    real_unlock = collector_mod.unlock_pdf_bytes
+    seen_order: list[str] = []
+    attempts_at_parse: dict[str, tuple[int, datetime | None]] = {}
+
+    def _spy_unlock(data: bytes, passwords: Any) -> Any:
+        # Check committed DB state synchronously via sqlite3 while parser runs.
+        import sqlite3
+
+        mid = fake_gmail.get_calls[-1]
+        seen_order.append(mid)
+        with sqlite3.connect(tmp_path / "ordering.db") as conn:
+            row = conn.execute(
+                "SELECT attempt_count, last_attempt_at FROM investment_statements "
+                "WHERE gmail_message_id = ?",
+                (mid,),
+            ).fetchone()
+            assert row is not None
+            attempts_at_parse[mid] = (row[0], row[1])
+        return real_unlock(data, passwords)
+
+    monkeypatch.setattr(collector_mod, "unlock_pdf_bytes", _spy_unlock)
+
+    try:
+        async with factory() as session:
+            await bc.store_pdf_password(session, settings, "YUANTA_SEC", pw)
+            # Lower id, higher attempt_count -> must run AFTER newer row
+            session.add(
+                InvestmentStatement(
+                    source_code="YUANTA_SEC_MONTHLY",
+                    broker_code="YUANTA_SEC",
+                    document_type="monthly_statement",
+                    gmail_message_id="m-old-retry",
+                    gmail_part_id="1",
+                    status=InvestmentStatementStatus.PENDING,
+                    attempt_count=2,
+                )
+            )
+            await session.flush()
+            session.add(
+                InvestmentStatement(
+                    source_code="YUANTA_SEC_MONTHLY",
+                    broker_code="YUANTA_SEC",
+                    document_type="monthly_statement",
+                    gmail_message_id="m-new",
+                    gmail_part_id="1",
+                    status=InvestmentStatementStatus.PENDING,
+                    attempt_count=0,
+                )
+            )
+            await session.commit()
+
+        run = await execute_investment_run(factory, settings, gmail_service=fake_gmail)
+        assert run.status == PipelineRunStatus.SUCCEEDED
+        assert seen_order == ["m-new", "m-old-retry"]
+        assert attempts_at_parse["m-new"][0] == 1
+        assert attempts_at_parse["m-new"][1] is not None
+        assert attempts_at_parse["m-old-retry"][0] == 3
+        assert attempts_at_parse["m-old-retry"][1] is not None
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_outcome_commit_error_isolates_row_and_keeps_retryable_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    cfg_path = _write_config(
+        tmp_path, _example_sources_config(enabled_codes={"YUANTA_SEC_MONTHLY"})
+    )
+    settings = build_test_settings(
+        brokers_config_path=cfg_path,
+        master_key_path=tmp_path / "master.key",
+    )
+    engine, factory = await _init_db(tmp_path / "commit_iso.db")
+    pw = "iso-pw-123"
+    fake_gmail = _FakeGmailService(
+        messages={
+            "m-1": _FakeMessage(
+                "m-1",
+                "one",
+                attachments=[
+                    _FakeAttachment("1", "1.pdf", _make_encrypted_pdf("one", pw))
+                ],
+            ),
+            "m-2": _FakeMessage(
+                "m-2",
+                "two",
+                attachments=[
+                    _FakeAttachment("1", "2.pdf", _make_encrypted_pdf("two", pw))
+                ],
+            ),
+        }
+    )
+    try:
+        async with factory() as session:
+            await bc.store_pdf_password(session, settings, "YUANTA_SEC", pw)
+            for mid in ("m-1", "m-2"):
+                session.add(
+                    InvestmentStatement(
+                        source_code="YUANTA_SEC_MONTHLY",
+                        broker_code="YUANTA_SEC",
+                        document_type="monthly_statement",
+                        gmail_message_id=mid,
+                        gmail_part_id="1",
+                        status=InvestmentStatementStatus.PENDING,
+                    )
+                )
+            await session.commit()
+
+        real_commit = AsyncSession.commit
+        failed_m1_outcome = False
+
+        async def _fail_first_outcome_commit(self: AsyncSession) -> None:
+            nonlocal failed_m1_outcome
+            for obj in self.dirty:
+                if (
+                    isinstance(obj, InvestmentStatement)
+                    and obj.gmail_message_id == "m-1"
+                    and obj.status == InvestmentStatementStatus.EXPORTED
+                    and not failed_m1_outcome
+                ):
+                    failed_m1_outcome = True
+                    raise OperationalError("UPDATE", {}, Exception("disk busy"))
+            await real_commit(self)
+
+        monkeypatch.setattr(AsyncSession, "commit", _fail_first_outcome_commit)
+
+        run = await execute_investment_run(factory, settings, gmail_service=fake_gmail)
+        assert run.status == PipelineRunStatus.SUCCEEDED
+        assert run.source_summary[0]["status_counts"] == {"failed": 1, "exported": 1}
+
+        async with factory() as session:
+            rows = {
+                r.gmail_message_id: r
+                for r in (await session.scalars(select(InvestmentStatement))).all()
+            }
+            # Retryable state preserved; never mislabeled text_extraction_failed.
+            assert rows["m-1"].status == InvestmentStatementStatus.PENDING
+            assert rows["m-1"].error_code is None
+            assert rows["m-2"].status == InvestmentStatementStatus.EXPORTED
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_insert_integrity_error_is_skipped_and_collection_continues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy.exc import IntegrityError
+
+    cfg_path = _write_config(
+        tmp_path, _example_sources_config(enabled_codes={"YUANTA_SEC_MONTHLY"})
+    )
+    settings = build_test_settings(
+        brokers_config_path=cfg_path,
+        master_key_path=tmp_path / "master.key",
+    )
+    engine, factory = await _init_db(tmp_path / "race.db")
+    pw = "race-pw-123"
+    fake_gmail = _FakeGmailService(
+        search_pages={"SYNTH_YUANTA_SEC_MONTHLY": [["m-race", "m-ok"]]},
+        messages={
+            "m-race": _FakeMessage(
+                "m-race",
+                "race",
+                attachments=[
+                    _FakeAttachment("1", "r.pdf", _make_encrypted_pdf("race", pw))
+                ],
+            ),
+            "m-ok": _FakeMessage(
+                "m-ok",
+                "ok",
+                attachments=[
+                    _FakeAttachment("1", "o.pdf", _make_encrypted_pdf("ok", pw))
+                ],
+            ),
+        },
+    )
+    try:
+        async with factory() as session:
+            await bc.store_pdf_password(session, settings, "YUANTA_SEC", pw)
+
+        real_commit = AsyncSession.commit
+        raced = False
+
+        async def _race_once(self: AsyncSession) -> None:
+            nonlocal raced
+            for obj in self.new:
+                if (
+                    isinstance(obj, InvestmentStatement)
+                    and obj.gmail_message_id == "m-race"
+                    and not raced
+                ):
+                    raced = True
+                    raise IntegrityError("INSERT", {}, Exception("unique constraint"))
+            await real_commit(self)
+
+        monkeypatch.setattr(AsyncSession, "commit", _race_once)
+
+        run = await execute_investment_run(factory, settings, gmail_service=fake_gmail)
+        assert run.status == PipelineRunStatus.SUCCEEDED
+        assert run.source_summary[0]["skipped"] == 1
+        assert run.source_summary[0]["new"] == 1
+        assert run.source_summary[0]["error"] is None
+        async with factory() as session:
+            rows = (await session.scalars(select(InvestmentStatement))).all()
+            assert [r.gmail_message_id for r in rows] == ["m-ok"]
+            assert rows[0].status == InvestmentStatementStatus.EXPORTED
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_discovery_db_error_becomes_source_error_and_other_sources_continue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    cfg_path = _write_config(
+        tmp_path,
+        _example_sources_config(
+            enabled_codes={"YUANTA_SEC_MONTHLY", "CATHAY_SEC_DAILY"}
+        ),
+    )
+    settings = build_test_settings(
+        brokers_config_path=cfg_path,
+        master_key_path=tmp_path / "master.key",
+    )
+    engine, factory = await _init_db(tmp_path / "disc_db_err.db")
+    pw = "disc-pw-123"
+    fake_gmail = _FakeGmailService(
+        search_pages={
+            "SYNTH_YUANTA_SEC_MONTHLY": [["m-fail-src"]],
+            "SYNTH_CATHAY_SEC_DAILY": [["m-good-src"]],
+        },
+        messages={
+            "m-fail-src": _FakeMessage(
+                "m-fail-src",
+                "fail",
+                attachments=[
+                    _FakeAttachment("1", "f.pdf", _make_encrypted_pdf("fail", pw))
+                ],
+            ),
+            "m-good-src": _FakeMessage(
+                "m-good-src",
+                "good",
+                attachments=[
+                    _FakeAttachment("1", "g.pdf", _make_encrypted_pdf("good", pw))
+                ],
+            ),
+        },
+    )
+    try:
+        async with factory() as session:
+            await bc.store_pdf_password(session, settings, "YUANTA_SEC", pw)
+            await bc.store_pdf_password(session, settings, "CATHAY_SEC", pw)
+
+        real_commit = AsyncSession.commit
+
+        async def _fail_yuanta_insert(self: AsyncSession) -> None:
+            for obj in self.new:
+                if (
+                    isinstance(obj, InvestmentStatement)
+                    and obj.source_code == "YUANTA_SEC_MONTHLY"
+                ):
+                    raise OperationalError("INSERT", {}, Exception("db error detail"))
+            await real_commit(self)
+
+        monkeypatch.setattr(AsyncSession, "commit", _fail_yuanta_insert)
+
+        run = await execute_investment_run(factory, settings, gmail_service=fake_gmail)
+        assert run.status == PipelineRunStatus.FAILED
+        by_src = {e["source_code"]: e for e in run.source_summary}
+        assert by_src["YUANTA_SEC_MONTHLY"]["error"] is not None
+        assert "OperationalError" in by_src["YUANTA_SEC_MONTHLY"]["error"]
+        assert "db error detail" not in by_src["YUANTA_SEC_MONTHLY"]["error"]
+        assert by_src["CATHAY_SEC_DAILY"]["error"] is None
+        assert by_src["CATHAY_SEC_DAILY"]["status_counts"] == {"exported": 1}
+    finally:
+        await engine.dispose()

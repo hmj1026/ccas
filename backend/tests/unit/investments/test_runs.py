@@ -293,16 +293,20 @@ async def test_mark_run_failed_recovers_from_failed_session_transaction(
         async with factory() as session:
             run = await create_queued_run(session, triggered_by="cli", params={})
             run_id = run.id
-            # Put the session in a failed state by violating NOT NULL on a new row
-            session.add(InvestmentRun(id=None, job_id="bad"))  # type: ignore[arg-type]
+            # Put the session in a failed state via a SQL constraint error.
+            from sqlalchemy import text
+
             with pytest.raises(Exception):
-                await session.flush()
+                await session.execute(
+                    text("INSERT INTO investment_runs (id) VALUES (:id)"),
+                    {"id": run_id},
+                )
 
             await mark_run_failed(
-                session,
+                factory,
                 run_id,
                 error_message="sanitized failure",
-                session_factory=factory,
+                session=session,
             )
 
         async with factory() as session:
@@ -311,5 +315,111 @@ async def test_mark_run_failed_recovers_from_failed_session_transaction(
             assert stored.status == PipelineRunStatus.FAILED
             assert stored.error_message == "sanitized failure"
             assert stored.completed_at is not None
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_running_commit_operational_error_marks_run_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    engine, factory = await _make_session_factory(tmp_path / "op_err.db")
+    config_path = _write_brokers_yaml(tmp_path / "brokers.yaml")
+    settings = build_test_settings(
+        brokers_config_path=config_path,
+        master_key_path=tmp_path / "master.key",
+    )
+    try:
+        async with factory() as session:
+            queued = await create_queued_run(
+                session, triggered_by="scheduler", params={}
+            )
+            run_id = queued.id
+
+        real_commit = AsyncSession.commit
+        failed_once = False
+
+        async def _flaky_commit(self: AsyncSession) -> None:
+            nonlocal failed_once
+            if not failed_once:
+                failed_once = True
+                raise OperationalError("UPDATE", {}, Exception("database is locked"))
+            await real_commit(self)
+
+        monkeypatch.setattr(AsyncSession, "commit", _flaky_commit)
+
+        run = await execute_investment_run(factory, settings, run_id=run_id)
+        assert run.status == PipelineRunStatus.FAILED
+        assert run.completed_at is not None
+        assert run.error_message is not None
+        assert "OperationalError" in run.error_message
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: __import__(
+            "ccas.ingestor.auth", fromlist=["GmailAuthError"]
+        ).GmailAuthError("secret-auth-detail"),
+        lambda: __import__("asyncio").CancelledError(),
+    ],
+    ids=["gmail_auth_error", "cancelled_error"],
+)
+async def test_run_level_failure_preserves_partial_source_summary(
+    tmp_path: Path, exc_factory: Any
+) -> None:
+    import asyncio
+
+    engine, factory = await _make_session_factory(tmp_path / "partial.db")
+    config_path = _write_brokers_yaml(tmp_path / "brokers.yaml")
+    settings = build_test_settings(
+        brokers_config_path=config_path,
+        master_key_path=tmp_path / "master.key",
+    )
+    partial = {
+        "source_code": "YUANTA_SEC_MONTHLY",
+        "found": 2,
+        "new": 1,
+        "skipped": 1,
+        "status_counts": {"exported": 1},
+        "error": None,
+    }
+    exc = exc_factory()
+
+    async def _collector(
+        *_args: Any, source_summary: list[dict[str, Any]] | None = None, **_kwargs: Any
+    ) -> Any:
+        assert source_summary is not None
+        source_summary.append(partial)
+        raise exc
+
+    try:
+        async with factory() as session:
+            queued = await create_queued_run(session, triggered_by="cli", params={})
+            run_id = queued.id
+
+        if isinstance(exc, asyncio.CancelledError):
+            with pytest.raises(asyncio.CancelledError):
+                await execute_investment_run(
+                    factory, settings, run_id=run_id, collector=_collector
+                )
+        else:
+            run = await execute_investment_run(
+                factory, settings, run_id=run_id, collector=_collector
+            )
+            assert run.status == PipelineRunStatus.FAILED
+            assert "secret-auth-detail" not in (run.error_message or "")
+
+        async with factory() as session:
+            stored = await session.get(InvestmentRun, run_id)
+            assert stored is not None
+            assert stored.status == PipelineRunStatus.FAILED
+            assert stored.completed_at is not None
+            assert stored.source_summary == [partial]
     finally:
         await engine.dispose()

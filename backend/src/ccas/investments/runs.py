@@ -16,10 +16,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ccas.config import Settings
 from ccas.ingestor.auth import GmailAuthError
+from ccas.ingestor.gmail_client import safe_error_label
 from ccas.investments.collector import (
     CollectionResult,
     collect_broker_statements,
-    safe_error_label,
 )
 from ccas.investments.config import BrokersConfigError, load_brokers_config
 from ccas.storage.models import InvestmentRun, PipelineRunStatus
@@ -124,62 +124,53 @@ async def create_queued_run(
 
 
 async def _persist_terminal(
-    session: AsyncSession,
+    session_factory: async_sessionmaker[AsyncSession],
     run_id: str,
     *,
     status: PipelineRunStatus,
     source_summary: list[dict[str, Any]] | None = None,
     error_message: str | None = None,
-    session_factory: async_sessionmaker[AsyncSession] | None = None,
+    session: AsyncSession | None = None,
 ) -> InvestmentRun:
-    """Persist a terminal status even if the caller's session is aborted."""
-    completed_at = _utcnow()
-    if session_factory is not None:
+    """Persist a terminal status in a fresh session even after a failed transaction."""
+    if session is not None:
         try:
             await session.rollback()
-        except Exception:
-            pass
-        async with session_factory() as fresh:
-            run = await fresh.get(InvestmentRun, run_id)
-            if run is None:
-                raise LookupError(f"InvestmentRun not found: {run_id}")
-            run.status = status
-            if source_summary is not None:
-                run.source_summary = source_summary
-            run.error_message = error_message
-            run.completed_at = completed_at
-            await fresh.commit()
-            return run
-
-    await session.rollback()
-    run = await session.get(InvestmentRun, run_id)
-    if run is None:
-        raise LookupError(f"InvestmentRun not found: {run_id}")
-    run.status = status
-    if source_summary is not None:
-        run.source_summary = source_summary
-    run.error_message = error_message
-    run.completed_at = completed_at
-    await session.commit()
-    return run
+        except Exception as exc:
+            logger.warning(
+                "Session rollback before terminal persist failed (%s)",
+                safe_error_label(exc),
+            )
+    completed_at = _utcnow()
+    async with session_factory() as fresh:
+        run = await fresh.get(InvestmentRun, run_id)
+        if run is None:
+            raise LookupError(f"InvestmentRun not found: {run_id}")
+        run.status = status
+        if source_summary is not None:
+            run.source_summary = source_summary
+        run.error_message = error_message
+        run.completed_at = completed_at
+        await fresh.commit()
+        return run
 
 
 async def mark_run_failed(
-    session: AsyncSession,
+    session_factory: async_sessionmaker[AsyncSession],
     run_id: str,
     *,
     error_message: str,
     source_summary: list[dict[str, Any]] | None = None,
-    session_factory: async_sessionmaker[AsyncSession] | None = None,
+    session: AsyncSession | None = None,
 ) -> InvestmentRun:
     """Record a FAILED terminal state safely after any transaction error."""
     return await _persist_terminal(
-        session,
+        session_factory,
         run_id,
         status=PipelineRunStatus.FAILED,
         source_summary=source_summary,
         error_message=error_message,
-        session_factory=session_factory,
+        session=session,
     )
 
 
@@ -212,51 +203,48 @@ async def execute_investment_run(
 
     async with session_factory() as session:
         if run_id is None:
-            run = await create_queued_run(
+            row: InvestmentRun | None = await create_queued_run(
                 session, triggered_by=triggered_by, params=params
             )
-            active_run_id = run.id
+            active_run_id = row.id
         else:
+            row = None
             active_run_id = run_id
-            if await has_other_running_run(session, active_run_id):
-                return await mark_run_failed(
-                    session,
-                    active_run_id,
-                    error_message="Another broker collection run is already running",
-                    session_factory=session_factory,
-                )
-            existing = await session.get(InvestmentRun, active_run_id)
-            if existing is None:
-                raise LookupError(f"InvestmentRun not found: {active_run_id}")
 
-        row = await session.get(InvestmentRun, active_run_id)
-        assert row is not None
-        row.status = PipelineRunStatus.RUNNING
-        row.started_at = _utcnow()
-        await session.commit()
-
+        partial_summary: list[dict[str, Any]] = []
         try:
+            if row is None:
+                if await has_other_running_run(session, active_run_id):
+                    return await mark_run_failed(
+                        session_factory,
+                        active_run_id,
+                        error_message=(
+                            "Another broker collection run is already running"
+                        ),
+                        session=session,
+                    )
+                row = await session.get(InvestmentRun, active_run_id)
+                if row is None:
+                    raise LookupError(f"InvestmentRun not found: {active_run_id}")
+
+            row.status = PipelineRunStatus.RUNNING
+            row.started_at = _utcnow()
+            await session.commit()
+
             config = load_brokers_config(settings)
-        except BrokersConfigError as exc:
-            return await mark_run_failed(
-                session,
-                active_run_id,
-                error_message=str(exc),
-                session_factory=session_factory,
-            )
+            if not config.enabled or not any(
+                source.enabled for source in config.sources
+            ):
+                return await _persist_terminal(
+                    session_factory,
+                    active_run_id,
+                    status=PipelineRunStatus.SUCCEEDED,
+                    source_summary=[],
+                    error_message=None,
+                    session=session,
+                )
 
-        if not config.enabled or not any(source.enabled for source in config.sources):
-            return await _persist_terminal(
-                session,
-                active_run_id,
-                status=PipelineRunStatus.SUCCEEDED,
-                source_summary=[],
-                error_message=None,
-                session_factory=session_factory,
-            )
-
-        run_collector = collector or collect_broker_statements
-        try:
+            run_collector = collector or collect_broker_statements
             result = await run_collector(
                 session,
                 settings,
@@ -267,44 +255,57 @@ async def execute_investment_run(
                 year=year,
                 month=month,
                 gmail_service=gmail_service,
+                source_summary=partial_summary,
             )
+            terminal_status = (
+                PipelineRunStatus.FAILED
+                if result.has_source_error
+                else PipelineRunStatus.SUCCEEDED
+            )
+            return await _persist_terminal(
+                session_factory,
+                active_run_id,
+                status=terminal_status,
+                source_summary=result.source_summary,
+                error_message=None,
+                session=session,
+            )
+        except LookupError:
+            raise
         except (BaseTimeoutException, asyncio.CancelledError) as exc:
             await mark_run_failed(
-                session,
+                session_factory,
                 active_run_id,
                 error_message=f"Broker collection failed ({safe_error_label(exc)})",
-                session_factory=session_factory,
+                source_summary=partial_summary,
+                session=session,
             )
             raise
+        except BrokersConfigError as exc:
+            return await mark_run_failed(
+                session_factory,
+                active_run_id,
+                error_message=str(exc),
+                source_summary=partial_summary,
+                session=session,
+            )
         except (GmailAuthError, RefreshError) as exc:
             label = safe_error_label(exc)
             logger.error("Broker collection Gmail auth failed (%s)", label)
             return await mark_run_failed(
-                session,
+                session_factory,
                 active_run_id,
                 error_message=f"Gmail authentication failed ({label})",
-                session_factory=session_factory,
+                source_summary=partial_summary,
+                session=session,
             )
         except Exception as exc:
             label = safe_error_label(exc)
             logger.error("Broker collection run failed (%s)", label)
             return await mark_run_failed(
-                session,
+                session_factory,
                 active_run_id,
                 error_message=f"Broker collection failed ({label})",
-                session_factory=session_factory,
+                source_summary=partial_summary,
+                session=session,
             )
-
-        terminal_status = (
-            PipelineRunStatus.FAILED
-            if result.has_source_error
-            else PipelineRunStatus.SUCCEEDED
-        )
-        return await _persist_terminal(
-            session,
-            active_run_id,
-            status=terminal_status,
-            source_summary=result.source_summary,
-            error_message=None,
-            session_factory=session_factory,
-        )

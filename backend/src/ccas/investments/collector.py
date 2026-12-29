@@ -28,6 +28,7 @@ from ccas.ingestor.gmail_client import (
     build_gmail_service,
     download_attachment,
     get_message,
+    safe_error_label,
     search_messages,
 )
 from ccas.investments.config import BrokersConfig, BrokerSource
@@ -94,21 +95,11 @@ class _WorkItem:
 class _ItemOutcome:
     status: InvestmentStatementStatus
     candidate_count: int
-    contacted_gmail: bool
     error_code: InvestmentErrorCode | None = None
     error_reason: str | None = None
     page_count: int | None = None
     text: str | None = None
-
-
-def safe_error_label(exc: BaseException) -> str:
-    """Return exception type name (and HTTP status when present), never str(exc)."""
-    label = type(exc).__name__
-    resp = getattr(exc, "resp", None)
-    status = getattr(resp, "status", None)
-    if isinstance(status, int):
-        return f"{label} HTTP {status}"
-    return label
+    skip_persist: bool = False
 
 
 def _utcnow() -> datetime:
@@ -295,40 +286,54 @@ async def _discover_source(
         )
 
     cross_source_skipped = 0
-    for msg in messages:
-        if not msg.pdf_attachments:
-            summary["found"] += 1
-            inserted, cross = await _insert_discovered_row(
-                session,
-                source=source,
-                gmail_message_id=msg.message_id,
-                gmail_part_id="body",
-                message_date=msg.message_date,
-                subject=msg.subject,
-                original_filename=None,
-                status=InvestmentStatementStatus.APP_ONLY,
-                summary=summary,
-            )
-            cross_source_skipped += cross
-            if inserted:
-                _inc_status(summary, InvestmentStatementStatus.APP_ONLY)
-            continue
+    try:
+        for msg in messages:
+            if not msg.pdf_attachments:
+                summary["found"] += 1
+                inserted, cross = await _insert_discovered_row(
+                    session,
+                    source=source,
+                    gmail_message_id=msg.message_id,
+                    gmail_part_id="body",
+                    message_date=msg.message_date,
+                    subject=msg.subject,
+                    original_filename=None,
+                    status=InvestmentStatementStatus.APP_ONLY,
+                    summary=summary,
+                )
+                cross_source_skipped += cross
+                if inserted:
+                    _inc_status(summary, InvestmentStatementStatus.APP_ONLY)
+                continue
 
-        for attachment in msg.pdf_attachments:
-            summary["found"] += 1
-            part_id = _part_id_for_attachment(attachment)
-            _, cross = await _insert_discovered_row(
-                session,
-                source=source,
-                gmail_message_id=msg.message_id,
-                gmail_part_id=part_id,
-                message_date=msg.message_date,
-                subject=msg.subject,
-                original_filename=attachment.filename,
-                status=InvestmentStatementStatus.PENDING,
-                summary=summary,
-            )
-            cross_source_skipped += cross
+            for attachment in msg.pdf_attachments:
+                summary["found"] += 1
+                part_id = _part_id_for_attachment(attachment)
+                _, cross = await _insert_discovered_row(
+                    session,
+                    source=source,
+                    gmail_message_id=msg.message_id,
+                    gmail_part_id=part_id,
+                    message_date=msg.message_date,
+                    subject=msg.subject,
+                    original_filename=attachment.filename,
+                    status=InvestmentStatementStatus.PENDING,
+                    summary=summary,
+                )
+                cross_source_skipped += cross
+    except _FATAL_RUN_ERRORS:
+        await session.rollback()
+        raise
+    except Exception as exc:
+        await session.rollback()
+        label = safe_error_label(exc)
+        summary["error"] = f"Database error during discovery ({label})"
+        logger.warning(
+            "Broker discovery database error for source=%s (%s)",
+            source.source_code,
+            label,
+        )
+        return
 
     if cross_source_skipped > 0:
         logger.warning(
@@ -337,7 +342,36 @@ async def _discover_source(
         )
 
 
+async def _record_attempt_before_gmail(
+    session: AsyncSession,
+    item: _WorkItem,
+    *,
+    candidate_count: int,
+) -> bool:
+    """Commit attempt counters before Gmail so an OOM kill still advances order."""
+    try:
+        row = await session.get(InvestmentStatement, item.id)
+        if row is not None:
+            row.attempt_count += 1
+            row.last_attempt_at = _utcnow()
+            row.candidate_count = candidate_count
+            await session.commit()
+    except _FATAL_RUN_ERRORS:
+        await session.rollback()
+        raise
+    except Exception as exc:
+        await session.rollback()
+        logger.warning(
+            "Failed to record broker attempt (statement_id=%d, error=%s)",
+            item.id,
+            safe_error_label(exc),
+        )
+        return False
+    return True
+
+
 async def _process_work_item(
+    session: AsyncSession,
     item: _WorkItem,
     creds: _RefCredentials,
     *,
@@ -348,7 +382,6 @@ async def _process_work_item(
         return _ItemOutcome(
             status=InvestmentStatementStatus.FAILED,
             candidate_count=0,
-            contacted_gmail=False,
             error_code=InvestmentErrorCode.SECRET_STORE_ERROR,
             error_reason="Secret store could not be read",
         )
@@ -356,12 +389,20 @@ async def _process_work_item(
         return _ItemOutcome(
             status=InvestmentStatementStatus.PASSWORD_MISSING,
             candidate_count=0,
-            contacted_gmail=False,
             error_code=InvestmentErrorCode.PASSWORD_MISSING,
             error_reason="No password configured for password_ref",
         )
 
     candidate_count = len(creds.passwords)
+    if not await _record_attempt_before_gmail(
+        session, item, candidate_count=candidate_count
+    ):
+        return _ItemOutcome(
+            status=InvestmentStatementStatus.FAILED,
+            candidate_count=candidate_count,
+            skip_persist=True,
+        )
+
     service = await gmail_service_getter()
     try:
         msg = await asyncio.to_thread(get_message, service, item.gmail_message_id)
@@ -371,7 +412,6 @@ async def _process_work_item(
         return _ItemOutcome(
             status=InvestmentStatementStatus.FAILED,
             candidate_count=candidate_count,
-            contacted_gmail=True,
             error_code=InvestmentErrorCode.DOWNLOAD_FAILED,
             error_reason=f"Failed to fetch Gmail message ({safe_error_label(exc)})",
         )
@@ -388,7 +428,6 @@ async def _process_work_item(
         return _ItemOutcome(
             status=InvestmentStatementStatus.FAILED,
             candidate_count=candidate_count,
-            contacted_gmail=True,
             error_code=InvestmentErrorCode.PART_NOT_FOUND,
             error_reason="PDF attachment part not found in message",
         )
@@ -397,7 +436,6 @@ async def _process_work_item(
         return _ItemOutcome(
             status=InvestmentStatementStatus.FAILED,
             candidate_count=candidate_count,
-            contacted_gmail=True,
             error_code=InvestmentErrorCode.ATTACHMENT_TOO_LARGE,
             error_reason="PDF attachment exceeds 30 MB limit",
         )
@@ -415,7 +453,6 @@ async def _process_work_item(
         return _ItemOutcome(
             status=InvestmentStatementStatus.FAILED,
             candidate_count=candidate_count,
-            contacted_gmail=True,
             error_code=InvestmentErrorCode.DOWNLOAD_FAILED,
             error_reason=f"Failed to download PDF attachment ({safe_error_label(exc)})",
         )
@@ -424,7 +461,6 @@ async def _process_work_item(
         return _ItemOutcome(
             status=InvestmentStatementStatus.FAILED,
             candidate_count=candidate_count,
-            contacted_gmail=True,
             error_code=InvestmentErrorCode.ATTACHMENT_TOO_LARGE,
             error_reason="PDF attachment exceeds 30 MB limit",
         )
@@ -440,7 +476,6 @@ async def _process_work_item(
         return _ItemOutcome(
             status=InvestmentStatementStatus.FAILED,
             candidate_count=candidate_count,
-            contacted_gmail=True,
             error_code=InvestmentErrorCode.TEXT_TIMEOUT,
             error_reason="PDF text extraction timed out",
         )
@@ -448,7 +483,6 @@ async def _process_work_item(
         return _ItemOutcome(
             status=InvestmentStatementStatus.FAILED,
             candidate_count=candidate_count,
-            contacted_gmail=True,
             error_code=InvestmentErrorCode.TEXT_EXTRACTION_FAILED,
             error_reason=f"PDF text extraction failed ({safe_error_label(exc)})",
         )
@@ -457,7 +491,6 @@ async def _process_work_item(
         return _ItemOutcome(
             status=InvestmentStatementStatus.DECRYPT_FAILED,
             candidate_count=candidate_count,
-            contacted_gmail=True,
             error_code=InvestmentErrorCode.PASSWORD_REJECTED,
             error_reason="Stored passwords did not unlock PDF",
         )
@@ -467,14 +500,12 @@ async def _process_work_item(
         return _ItemOutcome(
             status=InvestmentStatementStatus.NO_TEXT,
             candidate_count=candidate_count,
-            contacted_gmail=True,
             page_count=page_count,
         )
 
     return _ItemOutcome(
         status=InvestmentStatementStatus.EXPORTED,
         candidate_count=candidate_count,
-        contacted_gmail=True,
         page_count=page_count,
         text=text,
     )
@@ -487,15 +518,37 @@ async def _persist_item_outcome(
     outcome: _ItemOutcome,
     summary: dict[str, Any],
 ) -> None:
-    if item.status == InvestmentStatementStatus.EXPORTED and outcome.status not in (
-        InvestmentStatementStatus.EXPORTED,
-        InvestmentStatementStatus.NO_TEXT,
-    ):
-        # Failed forced re-collection keeps the previously exported row intact.
+    if outcome.skip_persist:
+        _inc_status(summary, InvestmentStatementStatus.FAILED)
+        return
+
+    preserve_exported = (
+        item.status == InvestmentStatementStatus.EXPORTED
+        and outcome.status != InvestmentStatementStatus.EXPORTED
+    )
+    if preserve_exported:
+        # Keep status, encrypted text, page/char counts, and error fields intact,
+        # while still recording candidate_count (attempt counters were pre-committed).
+        try:
+            row = await session.get(InvestmentStatement, item.id)
+            if row is not None and row.candidate_count != outcome.candidate_count:
+                row.candidate_count = outcome.candidate_count
+                await session.commit()
+        except _FATAL_RUN_ERRORS:
+            await session.rollback()
+            raise
+        except Exception as exc:
+            await session.rollback()
+            logger.warning(
+                "Failed to update candidate_count for exported row "
+                "(statement_id=%d, error=%s)",
+                item.id,
+                safe_error_label(exc),
+            )
         _inc_status(summary, outcome.status)
         logger.warning(
-            "Forced broker re-collection failed; keeping exported row "
-            "(statement_id=%d, error_code=%s)",
+            "Forced broker re-collection did not export; keeping exported row "
+            "(statement_id=%d, outcome=%s)",
             item.id,
             outcome.error_code.value if outcome.error_code else outcome.status.value,
         )
@@ -506,9 +559,6 @@ async def _persist_item_outcome(
         if row is None:
             return
         row.candidate_count = outcome.candidate_count
-        if outcome.contacted_gmail:
-            row.attempt_count += 1
-            row.last_attempt_at = _utcnow()
         if outcome.status == InvestmentStatementStatus.EXPORTED:
             export_statement_text(
                 row,
@@ -538,23 +588,6 @@ async def _persist_item_outcome(
             item.id,
             safe_error_label(exc),
         )
-        if item.status == InvestmentStatementStatus.EXPORTED:
-            _inc_status(summary, InvestmentStatementStatus.FAILED)
-            return
-        try:
-            row = await session.get(InvestmentStatement, item.id)
-            if row is not None:
-                row.status = InvestmentStatementStatus.FAILED
-                row.error_code = InvestmentErrorCode.TEXT_EXTRACTION_FAILED
-                row.error_reason = (
-                    f"Failed to persist statement ({safe_error_label(exc)})"
-                )
-                await session.commit()
-        except _FATAL_RUN_ERRORS:
-            await session.rollback()
-            raise
-        except Exception:
-            await session.rollback()
         _inc_status(summary, InvestmentStatementStatus.FAILED)
         return
 
@@ -572,11 +605,13 @@ async def collect_broker_statements(
     year: int | None = None,
     month: int | None = None,
     gmail_service: Any = None,
+    source_summary: list[dict[str, Any]] | None = None,
 ) -> CollectionResult:
     """Run the two-step discover + in-memory process collection."""
     if force and statement_id is None:
         raise ValueError("force is only valid with statement_id")
 
+    summary_list = source_summary if source_summary is not None else []
     cached_service = gmail_service
 
     async def _get_service() -> Any:
@@ -601,10 +636,11 @@ async def collect_broker_statements(
     else:
         sources = _select_sources(config, source_code=source_code)
 
-    summaries: dict[str, dict[str, Any]] = {
-        source.source_code: _new_source_summary(source.source_code)
-        for source in sources
-    }
+    summaries: dict[str, dict[str, Any]] = {}
+    for source in sources:
+        entry = _new_source_summary(source.source_code)
+        summaries[source.source_code] = entry
+        summary_list.append(entry)
 
     if target_row is not None and (
         target_row.status == InvestmentStatementStatus.APP_ONLY
@@ -614,7 +650,7 @@ async def collect_broker_statements(
             "Skipping terminal broker statement (statement_id=%d)",
             target_row.id,
         )
-        return CollectionResult(source_summary=list(summaries.values()))
+        return CollectionResult(source_summary=summary_list)
 
     # Before Gmail: reject sources whose password_ref collides with any BankConfig.
     active_sources: list[BrokerSource] = []
@@ -631,7 +667,7 @@ async def collect_broker_statements(
         active_sources.append(source)
 
     if not active_sources:
-        return CollectionResult(source_summary=list(summaries.values()))
+        return CollectionResult(source_summary=summary_list)
 
     credentials_by_ref = await _resolve_credentials_by_ref(
         session, settings, active_sources
@@ -651,7 +687,7 @@ async def collect_broker_statements(
                 summary=summaries[source.source_code],
             )
 
-    # Step 2: Process every retryable row (regardless of age) or the target row.
+    # Step 2: Process every retryable row (attempt_count, id) or the target row.
     if target_row is not None:
         work_items = [target_row]
     else:
@@ -663,7 +699,10 @@ async def collect_broker_statements(
                     InvestmentStatement.source_code.in_(source_by_code),
                     InvestmentStatement.status.in_(_RETRYABLE_STATUSES),
                 )
-                .order_by(InvestmentStatement.id.asc())
+                .order_by(
+                    InvestmentStatement.attempt_count.asc(),
+                    InvestmentStatement.id.asc(),
+                )
             )
         ).all()
         # Copy ORM values before per-item commits/rollbacks expire attributes.
@@ -681,6 +720,7 @@ async def collect_broker_statements(
 
     for item in work_items:
         outcome = await _process_work_item(
+            session,
             item,
             credentials_by_ref[item.password_ref],
             settings=settings,
@@ -694,4 +734,4 @@ async def collect_broker_statements(
             summaries[item.source_code],
         )
 
-    return CollectionResult(source_summary=list(summaries.values()))
+    return CollectionResult(source_summary=summary_list)

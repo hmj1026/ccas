@@ -265,16 +265,13 @@ class TestSchedulerJobRegistration:
         assert broker_call.kwargs["minute"] == 30
 
     def test_startup_log_lists_registered_jobs(self, caplog):
-        """啟動 log 由實際註冊清單動態產生。"""
+        """啟動 log 由真實 BlockingScheduler.get_jobs() 動態產生。"""
         import logging
 
-        mock_scheduler = MagicMock()
-        mock_scheduler.start.side_effect = KeyboardInterrupt
+        from apscheduler.schedulers.blocking import BlockingScheduler
 
         with (
-            patch(
-                "ccas.scheduler.__main__.BlockingScheduler", return_value=mock_scheduler
-            ),
+            patch.object(BlockingScheduler, "start", side_effect=KeyboardInterrupt),
             patch("ccas.scheduler.__main__.signal.signal"),
             patch("ccas.scheduler.__main__.configure_logging"),
             caplog.at_level(logging.INFO, logger="ccas.scheduler.__main__"),
@@ -287,6 +284,7 @@ class TestSchedulerJobRegistration:
         assert any(
             "Starting scheduler with 5 jobs:" in rec.getMessage()
             and "daily_broker_collection" in rec.getMessage()
+            and "daily_pipeline" in rec.getMessage()
             for rec in caplog.records
         )
 

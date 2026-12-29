@@ -138,7 +138,7 @@ async def test_scheduler_enqueues_on_default_queue_with_30m_timeout_no_retry(
         assert call.kwargs["job_timeout"] == "30m"
         assert "retry" not in call.kwargs
         assert "on_failure" not in call.kwargs
-        assert call.kwargs["params"] == {}
+        assert "params" not in call.kwargs
         assert "from:" not in str(call)
         assert "password" not in str(call).lower()
         mock_redis.close.assert_called_once()
@@ -220,7 +220,7 @@ def test_worker_disposes_engine_and_returns_serializable_result(
             new=AsyncMock(return_value=fake_run),
         ),
     ):
-        result = collect_investments_sync(params={}, run_id="run-1")
+        result = collect_investments_sync(run_id="run-1")
 
     assert result == {
         "run_id": "run-1",
@@ -283,3 +283,184 @@ async def test_scheduler_active_run_warns_and_skips_without_redis(
             assert len((await session.scalars(select(InvestmentRun))).all()) == 1
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_scheduler_redis_from_url_failure_marks_run_failed(
+    tmp_path: Path,
+) -> None:
+    cfg_path = _write_cfg(tmp_path)
+    db_path = tmp_path / "sched_redis_fail.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    settings = build_test_settings(brokers_config_path=cfg_path)
+
+    try:
+        import asyncio
+
+        def _call() -> None:
+            with (
+                patch("ccas.scheduler.jobs.get_settings", return_value=settings),
+                patch(
+                    "ccas.scheduler.jobs.Redis.from_url",
+                    side_effect=RuntimeError("bad redis url"),
+                ),
+                patch(
+                    "ccas.storage.database.get_session_factory", return_value=factory
+                ),
+                patch("ccas.storage.database.get_engine", return_value=engine),
+                pytest.raises(RuntimeError),
+            ):
+                trigger_broker_collection_via_rq()
+
+        await asyncio.to_thread(_call)
+        async with factory() as session:
+            run = (await session.scalars(select(InvestmentRun))).one()
+            assert run.status == PipelineRunStatus.FAILED
+            assert run.completed_at is not None
+            assert run.error_message is not None
+            assert "RuntimeError" in run.error_message
+    finally:
+        await engine.dispose()
+
+
+def test_worker_real_rq_death_penalty_fails_run_and_stops_later_items(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import signal
+    import threading
+
+    if not hasattr(signal, "SIGALRM"):
+        pytest.skip("SIGALRM not available on this platform")
+
+    from rq.timeouts import JobTimeoutException, UnixSignalDeathPenalty
+
+    from ccas.storage.models import InvestmentStatement, InvestmentStatementStatus
+
+    cfg_path = _write_cfg(tmp_path)
+    db_path = tmp_path / "rq_signal.db"
+    settings = build_test_settings(
+        database_url=f"sqlite+aiosqlite:///{db_path}",
+        brokers_config_path=cfg_path,
+        master_key_path=tmp_path / "master.key",
+    )
+
+    async def _seed() -> str:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        factory = async_sessionmaker(
+            engine, class_=AsyncSession, expire_on_commit=False
+        )
+        try:
+            async with factory() as session:
+                run = InvestmentRun(
+                    id="rq-signal-run",
+                    job_id="rq-signal-job",
+                    status=PipelineRunStatus.QUEUED,
+                    triggered_by="scheduler",
+                    params={},
+                    source_summary=[],
+                )
+                session.add_all(
+                    [
+                        run,
+                        InvestmentStatement(
+                            source_code="YUANTA_SEC_MONTHLY",
+                            broker_code="YUANTA_SEC",
+                            document_type="monthly_statement",
+                            gmail_message_id="m-1",
+                            gmail_part_id="1",
+                            status=InvestmentStatementStatus.PENDING,
+                        ),
+                        InvestmentStatement(
+                            source_code="YUANTA_SEC_MONTHLY",
+                            broker_code="YUANTA_SEC",
+                            document_type="monthly_statement",
+                            gmail_message_id="m-2",
+                            gmail_part_id="1",
+                            status=InvestmentStatementStatus.PENDING,
+                        ),
+                    ]
+                )
+                await session.commit()
+            return "rq-signal-run"
+        finally:
+            await engine.dispose()
+
+    run_id = asyncio.run(_seed())
+    entered = threading.Event()
+    release = threading.Event()
+    fetched: list[str] = []
+
+    def _blocking_get_message(_service: object, msg_id: str) -> object:
+        fetched.append(msg_id)
+        entered.set()
+        release.wait(timeout=5.0)
+        raise RuntimeError("should have timed out")
+
+    from ccas.storage.database import get_engine, get_session_factory
+
+    get_engine.cache_clear()
+    get_session_factory.cache_clear()
+    try:
+        with (
+            patch("ccas.investments.worker.get_settings", return_value=settings),
+            patch("ccas.storage.database.get_settings", return_value=settings),
+            patch(
+                "ccas.investments.collector.resolve_pdf_passwords",
+                new=AsyncMock(return_value=("pw-1",)),
+            ),
+            patch(
+                "ccas.investments.collector._ensure_gmail_service",
+                new=AsyncMock(return_value=object()),
+            ),
+            patch(
+                "ccas.investments.collector.search_messages",
+                return_value=[],
+            ),
+            patch(
+                "ccas.investments.collector.get_message",
+                side_effect=_blocking_get_message,
+            ),
+        ):
+            try:
+                with (
+                    pytest.raises(JobTimeoutException),
+                    UnixSignalDeathPenalty(1, JobTimeoutException),
+                ):
+                    collect_investments_sync(run_id=run_id)
+            finally:
+                release.set()
+    finally:
+        get_engine.cache_clear()
+        get_session_factory.cache_clear()
+
+    assert entered.is_set()
+    assert fetched == ["m-1"]
+
+    async def _check() -> tuple[InvestmentRun, list[InvestmentStatement]]:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+        factory = async_sessionmaker(engine, class_=AsyncSession)
+        try:
+            async with factory() as session:
+                run = await session.get(InvestmentRun, run_id)
+                assert run is not None
+                stmts = list(
+                    (
+                        await session.scalars(
+                            select(InvestmentStatement).order_by(InvestmentStatement.id)
+                        )
+                    ).all()
+                )
+                return run, stmts
+        finally:
+            await engine.dispose()
+
+    run, stmts = asyncio.run(_check())
+    assert run.status == PipelineRunStatus.FAILED
+    assert run.completed_at is not None
+    assert stmts[1].status == InvestmentStatementStatus.PENDING
