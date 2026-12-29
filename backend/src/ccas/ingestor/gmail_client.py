@@ -226,6 +226,16 @@ def get_message(service, message_id: str) -> GmailMessage:
     )
 
 
+def safe_error_label(exc: BaseException) -> str:
+    """Return exception type name (and HTTP status when present), never str(exc)."""
+    label = type(exc).__name__
+    resp = getattr(exc, "resp", None)
+    status = getattr(resp, "status", None)
+    if isinstance(status, int):
+        return f"{label} HTTP {status}"
+    return label
+
+
 def search_messages(
     service,
     gmail_filter: str,
@@ -259,17 +269,10 @@ def search_messages(
             raise
         bank_label = bank_code or "?"
         # Omit exc_info because Gmail list HttpError URIs carry q=<filter>.
-        resp = getattr(exc, "resp", None)
-        status = getattr(resp, "status", None)
-        error_label = (
-            f"{type(exc).__name__} HTTP {status}"
-            if isinstance(status, int)
-            else type(exc).__name__
-        )
         logger.warning(
             "銀行 %s Gmail 分頁中途失敗 (%s)，已取得 %d 筆訊息，繼續處理",
             bank_label,
-            error_label,
+            safe_error_label(exc),
             len(all_message_refs),
         )
         if partial_errors is not None:
@@ -289,15 +292,16 @@ def search_messages(
             result.append(get_message(service, msg_id))
         except RuntimeError:
             raise  # safety limit from call_with_retry — must not be swallowed
-        except Exception:
+        except Exception as exc:
             # 單封郵件擷取失敗：隔離該封並繼續處理其餘郵件（與分頁中途失敗
             # 路徑對稱），避免單封失敗中止整銀行剩餘郵件。
+            # Omit exc_info because HttpError tracebacks include Google's error body.
             bank_label = bank_code or "?"
             logger.warning(
-                "銀行 %s Gmail 郵件 %s 擷取失敗，已略過該封，繼續處理",
+                "銀行 %s Gmail 郵件 %s 擷取失敗 (%s)，已略過該封，繼續處理",
                 bank_label,
                 msg_id,
-                exc_info=True,
+                safe_error_label(exc),
             )
             if partial_errors is not None:
                 partial_errors.append(

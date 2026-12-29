@@ -442,6 +442,31 @@ class TestSearchMessagesPagination:
         assert all(rec.exc_info is None for rec in caplog.records)
 
     @patch("ccas.ingestor.gmail_client.call_with_retry")
+    def test_per_message_failure_omits_error_body_and_exc_info(
+        self, mock_retry, caplog
+    ):
+        """Single get_message failure logs type/status only, never error body."""
+        from googleapiclient.errors import HttpError
+
+        secret_body = b"PRIVATE_GOOGLE_ERROR_BODY"
+        error = HttpError(MagicMock(status=500), secret_body)
+        mock_retry.side_effect = [
+            {"messages": [{"id": "msg-bad"}, {"id": "msg-ok"}]},
+            error,
+            _make_message_payload("msg-ok", [_pdf_part("ok.pdf", "att-ok")]),
+        ]
+
+        with caplog.at_level(logging.WARNING, logger="ccas.ingestor.gmail_client"):
+            result = search_messages(
+                MagicMock(), "from:bank@example.com", bank_code="CTBC"
+            )
+
+        assert len(result) == 1
+        assert "HttpError HTTP 500" in caplog.text
+        assert "PRIVATE_GOOGLE_ERROR_BODY" not in caplog.text
+        assert all(rec.exc_info is None for rec in caplog.records)
+
+    @patch("ccas.ingestor.gmail_client.call_with_retry")
     def test_per_message_failure_isolated(self, mock_retry, caplog):
         """單封郵件擷取拋一般例外時，隔離該封並繼續處理其餘郵件。"""
         from googleapiclient.errors import HttpError
