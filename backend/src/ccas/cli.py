@@ -27,6 +27,7 @@ from ccas.decryptor.external import (
 )
 from ccas.investments.cli import (
     collect_investments_command,
+    get_investment_statement_text_command,
     list_investment_statements_command,
 )
 from ccas.services.bills import get_bill, get_payment_due, list_bills
@@ -40,6 +41,7 @@ from ccas.services.query_errors import (
     unexpected_error_kind,
 )
 from ccas.services.query_outcome import require_tool_result
+from ccas.services.redaction import RedactionSecretsError
 from ccas.services.schemas import (
     BillResult,
     BillsPage,
@@ -728,7 +730,7 @@ def reclassify_transactions_command(apply_changes: bool) -> None:
     "extract_text",
     is_flag=True,
     default=False,
-    help="Extract text from the unlocked PDF in memory.",
+    help="Extract masked text from the unlocked PDF in memory.",
 )
 @click.option(
     "--output",
@@ -790,6 +792,15 @@ def decrypt_pdf_command(
         )
     except FileNotFoundError:
         _emit_error({"code": "file_not_found", "message": "PDF file not found."})
+    except RedactionSecretsError:
+        _emit_error(
+            {
+                "code": "redaction_unavailable",
+                "message": (
+                    "Stored passwords could not be read, so text cannot be masked."
+                ),
+            }
+        )
 
     sys.stdout.write(json.dumps(result.to_dict(), ensure_ascii=False) + "\n")
     sys.stdout.flush()
@@ -799,6 +810,7 @@ def decrypt_pdf_command(
 
 cli.add_command(collect_investments_command)
 cli.add_command(list_investment_statements_command)
+cli.add_command(get_investment_statement_text_command)
 
 
 def main(args: Sequence[str] | None = None) -> None:

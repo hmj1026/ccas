@@ -258,6 +258,7 @@ def test_list_investment_statements_works_disabled_and_redacts_fields(
             "page_size": 10,
             "total": 2,
             "total_pages": 1,
+            "has_next": False,
         }
         items = payload["data"]
         assert len(items) == 2
@@ -271,6 +272,8 @@ def test_list_investment_statements_works_disabled_and_redacts_fields(
             "source_code",
             "broker_code",
             "document_type",
+            "subject",
+            "original_filename",
             "message_date",
             "status",
             "error_code",
@@ -283,8 +286,6 @@ def test_list_investment_statements_works_disabled_and_redacts_fields(
         }
         assert set(items[0]) == expected_keys
         for forbidden in (
-            "SECRET_SUBJECT",
-            "SECRET_FILE",
             "SECRET_CIPHER",
             "example.invalid",
         ):

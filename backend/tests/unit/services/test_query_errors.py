@@ -43,6 +43,40 @@ PINNED: dict[QueryErrorKind, tuple[str, str]] = {
         "invalid_argument",
         "A pipeline run is already in progress; retry after it finishes.",
     ),
+    K.INVESTMENT_STATEMENT_TEXT_NOT_AVAILABLE: (
+        "resource_not_found",
+        "No text is stored for this investment statement.",
+    ),
+    K.INVESTMENT_CONFIRMATION_REQUIRED: (
+        "invalid_argument",
+        "Explicit caller confirmation (confirm=true) is required "
+        "to retry an investment statement.",
+    ),
+    K.INVESTMENTS_DISABLED: (
+        "invalid_argument",
+        "Broker statement collection is disabled.",
+    ),
+    K.INVESTMENT_SOURCE_UNAVAILABLE: (
+        "invalid_argument",
+        "Broker source is not configured or not enabled.",
+    ),
+    K.INVESTMENT_RUN_ALREADY_RUNNING: (
+        "invalid_argument",
+        "A broker collection run is already in progress; retry after it finishes.",
+    ),
+    K.INVALID_BROKERS_CONFIG: (
+        "needs_human",
+        "Broker configuration is invalid; human review required.",
+    ),
+    K.REDACTION_SECRETS_UNAVAILABLE: (
+        "needs_human",
+        "Stored passwords could not be read, so statement data cannot be masked; "
+        "human review required.",
+    ),
+    K.INVESTMENT_TEXT_DECRYPT_FAILED: (
+        "needs_human",
+        "Stored statement text could not be decrypted; human review required.",
+    ),
     K.MALFORMED_BILLING_MONTH: (
         "needs_human",
         "Database contains malformed billing month; human review required.",
@@ -138,7 +172,11 @@ PINNED: dict[QueryErrorKind, tuple[str, str]] = {
     ),
 }
 
-ID_KINDS = (K.BILL_NOT_FOUND, K.PIPELINE_RUN_NOT_FOUND)
+ID_KINDS = (
+    K.BILL_NOT_FOUND,
+    K.PIPELINE_RUN_NOT_FOUND,
+    K.INVESTMENT_STATEMENT_NOT_FOUND,
+)
 
 
 def test_every_kind_is_pinned_and_renders_code_text_and_needs_human() -> None:

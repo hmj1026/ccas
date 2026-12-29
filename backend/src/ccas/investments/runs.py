@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
+import anyio
 from google.auth.exceptions import RefreshError
 from rq.timeouts import BaseTimeoutException
 from sqlalchemy import select
@@ -30,6 +31,11 @@ ACTIVE_RUNNING_WINDOW = timedelta(minutes=60)
 ACTIVE_QUEUED_WINDOW = timedelta(minutes=30)
 
 CollectorFn = Callable[..., Awaitable[CollectionResult]]
+
+_CREATE_LOCK = asyncio.Lock()
+# Their DEBUG output has PDF content, the request URL with the Gmail filter, and SQL
+# parameters such as subjects.
+_CONTENT_LOGGERS = ("pdfminer", "googleapiclient", "aiosqlite")
 
 
 class InvestmentRunInProgressError(RuntimeError):
@@ -101,6 +107,27 @@ async def has_other_running_run(
     )
 
 
+async def _shielded[T](operation: Awaitable[T]) -> T:
+    """Finish *operation* although the caller was cancelled.
+
+    anyio cancels every further await in a cancelled scope, so without this a
+    cancelled MCP call could never write the terminal status.
+    """
+    with anyio.CancelScope(shield=True):
+        return await operation
+    raise AssertionError("unreachable: only the outer scope is ever cancelled")
+
+
+async def _create_run_exclusively(
+    session: AsyncSession, *, triggered_by: str, params: dict[str, Any]
+) -> InvestmentRun:
+    """Keep the active-run check and the insert together within this process."""
+    async with _CREATE_LOCK:
+        return await create_queued_run(
+            session, triggered_by=triggered_by, params=params
+        )
+
+
 async def create_queued_run(
     session: AsyncSession,
     *,
@@ -112,7 +139,9 @@ async def create_queued_run(
         raise InvestmentRunInProgressError(
             "Another broker collection run is already in progress."
         )
-    run_id = str(uuid4())
+    # Not str(uuid4()): its hyphenated digit groups can look like a card number,
+    # and the Agent payload check would then reject the finished run's result.
+    run_id = uuid4().hex
     run = InvestmentRun(
         id=run_id,
         job_id=run_id,
@@ -124,6 +153,13 @@ async def create_queued_run(
     session.add(run)
     await session.commit()
     return run
+
+
+def _silence_content_loggers() -> None:
+    for name in _CONTENT_LOGGERS:
+        library_logger = logging.getLogger(name)
+        if library_logger.level < logging.WARNING:
+            library_logger.setLevel(logging.WARNING)
 
 
 async def _persist_terminal(
@@ -167,13 +203,15 @@ async def mark_run_failed(
     session: AsyncSession | None = None,
 ) -> InvestmentRun:
     """Record a FAILED terminal state safely after any transaction error."""
-    return await _persist_terminal(
-        session_factory,
-        run_id,
-        status=PipelineRunStatus.FAILED,
-        source_summary=source_summary,
-        error_message=error_message,
-        session=session,
+    return await _shielded(
+        _persist_terminal(
+            session_factory,
+            run_id,
+            status=PipelineRunStatus.FAILED,
+            source_summary=source_summary,
+            error_message=error_message,
+            session=session,
+        )
     )
 
 
@@ -192,6 +230,7 @@ async def execute_investment_run(
     gmail_service: Any = None,
 ) -> InvestmentRun:
     """Execute a broker collection run and guarantee a terminal status."""
+    _silence_content_loggers()
     params: dict[str, Any] = {}
     if source_code is not None:
         params["source_code"] = source_code
@@ -206,8 +245,10 @@ async def execute_investment_run(
 
     async with session_factory() as session:
         if run_id is None:
-            row = await create_queued_run(
-                session, triggered_by=triggered_by, params=params
+            row = await _shielded(
+                _create_run_exclusively(
+                    session, triggered_by=triggered_by, params=params
+                )
             )
             active_run_id = row.id
         else:
@@ -240,13 +281,15 @@ async def execute_investment_run(
             if not config.enabled or not any(
                 source.enabled for source in config.sources
             ):
-                return await _persist_terminal(
-                    session_factory,
-                    active_run_id,
-                    status=PipelineRunStatus.SUCCEEDED,
-                    source_summary=[],
-                    error_message=None,
-                    session=session,
+                return await _shielded(
+                    _persist_terminal(
+                        session_factory,
+                        active_run_id,
+                        status=PipelineRunStatus.SUCCEEDED,
+                        source_summary=[],
+                        error_message=None,
+                        session=session,
+                    )
                 )
 
             run_collector = collector or collect_broker_statements
@@ -267,13 +310,15 @@ async def execute_investment_run(
                 if result.has_source_error
                 else PipelineRunStatus.SUCCEEDED
             )
-            return await _persist_terminal(
-                session_factory,
-                active_run_id,
-                status=terminal_status,
-                source_summary=result.source_summary,
-                error_message=None,
-                session=session,
+            return await _shielded(
+                _persist_terminal(
+                    session_factory,
+                    active_run_id,
+                    status=terminal_status,
+                    source_summary=result.source_summary,
+                    error_message=None,
+                    session=session,
+                )
             )
         except InvestmentRunNotFoundError:
             raise

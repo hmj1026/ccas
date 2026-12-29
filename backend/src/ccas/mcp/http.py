@@ -7,7 +7,8 @@ fail worker or REST API processes that share ``get_settings()``.
 
 Per ADR-0002 Decision 4, this transport stays read-only by default and only
 exposes opt-in operational tools when ``MCP_ENABLE_OPERATIONS=true`` is
-explicitly configured on loopback.
+explicitly configured on loopback. Broker statement tools need
+``MCP_ENABLE_INVESTMENTS=true`` in the same way.
 """
 
 from __future__ import annotations
@@ -80,7 +81,10 @@ def create_http_app() -> ASGIApp:
     host = _require_loopback_host(settings.mcp_http_host)
     port = settings.mcp_http_port
     resource_url = _loopback_resource_url(host, port)
-    server = create_server(enable_operations=settings.mcp_enable_operations)
+    server = create_server(
+        enable_operations=settings.mcp_enable_operations,
+        enable_investments=settings.mcp_enable_investments,
+    )
     return server.streamable_http_app(
         streamable_http_path=_STREAMABLE_HTTP_PATH,
         host=host,
