@@ -29,6 +29,7 @@ _SCANNED_PACKAGES = (
     SRC_ROOT / "api" / "routers",
     SRC_ROOT / "services",
     SRC_ROOT / "decryptor",
+    SRC_ROOT / "investments",
 )
 
 _BANK_CODE_VAR_NAMES = frozenset({"bank_code", "code"})

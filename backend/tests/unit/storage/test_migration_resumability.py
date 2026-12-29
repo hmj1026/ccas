@@ -174,3 +174,26 @@ def test_migration_survives_upgrade_and_downgrade_half_run(
     assert _schema_snapshot(db_path) == after_first_downgrade, (
         f"{filename} ({revision}) produced a different schema after a downgrade rerun"
     )
+
+
+def test_partial_investment_ddl(migration_db: tuple[Config, Path]) -> None:
+    config, db_path = migration_db
+    previous, revision = "f8b2d4e6a9c1", "a7c3e9f1b5d2"
+    command.upgrade(config, previous)
+    baseline = _schema_snapshot(db_path)
+    command.upgrade(config, revision)
+    complete = _schema_snapshot(db_path)
+    engine = create_engine(f"sqlite:///{db_path}")
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("DROP TABLE investment_runs"))
+            conn.execute(text("DROP TRIGGER investment_statements_updated_at_trigger"))
+        _stamp_version(db_path, previous)
+        command.upgrade(config, revision)
+        assert _schema_snapshot(db_path) == complete
+        with engine.begin() as conn:
+            conn.execute(text("DROP TABLE investment_runs"))
+        command.downgrade(config, previous)
+        assert _schema_snapshot(db_path) == baseline
+    finally:
+        engine.dispose()

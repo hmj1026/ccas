@@ -115,6 +115,9 @@ config/bank-code-registry.yaml
 config/categories.yaml
 !config/*.example.yaml
 
+# 券商來源由使用者自行設定，entrypoint 不會自動建立。
+config/brokers.yaml
+
 # Docker Compose：docker-compose.override.yml 為專案 dev 預設，已納入版控。
 # 個人化客製請用 docker-compose.local.yml（本 gitignore）：
 #   docker compose -f docker-compose.yaml -f docker-compose.override.yml -f docker-compose.local.yml up
