@@ -375,7 +375,7 @@ uv run python -m ccas.pipeline --from parse --to classify
 `--apply` 才會寫入，並回報相同的轉換筆數。它不受 `AGENT_WRITE_ENABLED` 控制。
 `AGENT_WRITE_ENABLED=true` 目前仍不會啟用 Agent 寫入工具。
 
-券商對帳單相關命令同樣由 `ccas-agent` 提供，且 stdout 只輸出 JSON：
+券商對帳單相關命令同樣由 `ccas-agent` 提供，stdout 只輸出 JSON；其中 `collect-investments` 會寫入資料庫：
 - `ccas-agent collect-investments [--source CODE] [--statement-id ID] [--force] [--year Y] [--month M]`：在行程內執行券商對帳單收取並記入 `investment_runs`（`triggered_by="cli"`）；`--statement-id` 不可與 `--source`、`--year`、`--month` 併用，`--force` 須搭配 `--statement-id` 且不套用於 `app_only`。
 - `ccas-agent list-investment-statements [--source CODE] [--status STATUS] [--page N] [--page-size N]`：依最新順序分頁列出已儲存的券商對帳單狀態（關閉收取時仍可使用；主旨與檔名已遮罩，不含原文）。
 - `ccas-agent get-investment-statement-text ID [--offset N] [--limit N]`：分段讀取單筆對帳單遮罩後的文字。
@@ -384,6 +384,8 @@ MCP 預設暴露 6 個唯讀 tools：`list_bills`、`get_bill`、`query_transact
 `budget_status`、`pipeline_status`。若明確設定 `MCP_ENABLE_OPERATIONS=true`（預設 `false`），
 才額外暴露受控維運 tools：`gmail_auth_status`（唯讀，支援 `verify=true`）與
 `trigger_bank_pipeline`（單一銀行、須 `confirm=true`，寫入 `PipelineRun(triggered_by="mcp")`）。
+券商對帳單 tools 由 `MCP_ENABLE_INVESTMENTS` 控制（預設 `false`），重試 tool 需兩個設定都開啟，
+見 [`mcp-installation.md`](mcp-installation.md)。
 MCP 有兩個本機 adapter，共用 `create_server()`：
 Grok／Cursor 家族 host 首選 loopback Streamable HTTP（`ccas-mcp-http` 或
 `python -m ccas.mcp.http`，`http://127.0.0.1:8001/mcp`，Bearer = 既有 `API_TOKEN`）；

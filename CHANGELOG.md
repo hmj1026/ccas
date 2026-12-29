@@ -9,6 +9,15 @@
 
 ## [Unreleased]
 
+### 新增
+- 可選擇啟用券商對帳單收取：從 Gmail 收取 `config/brokers.yaml` 啟用的來源，在記憶體內解密並加密保存文字，與信用卡資料分開儲存。預設關閉（Alembic `a7c3e9f1b5d2`）（#320）。
+- `ccas-agent` 新增 `collect-investments`、`list-investment-statements` 與 `get-investment-statement-text`（#320）。
+- `/setup/secrets` 列出券商密碼項目與密碼規則提示（#320）。
+- MCP 券商對帳單工具，以 `MCP_ENABLE_INVESTMENTS` 啟用；重試工具另需 `MCP_ENABLE_OPERATIONS`（#320）。
+
+### 安全性
+- `ccas-agent decrypt-pdf --text` 除了卡號與憑證字串，也會遮罩身分證字號與已儲存的 PDF 密碼；緊接中文字的卡號不再漏遮。任一已儲存密碼無法讀取時不輸出文字（退出碼 `2`）（#320）。
+
 ## [0.21.0] - 2026-12-27
 
 ### 新增

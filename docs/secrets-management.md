@@ -6,13 +6,14 @@
 
 | 項目 | 預設位置 | 用途 |
 |---|---|---|
-| `master.key` | `${CCAS_DATA_LOCATION}/secrets/master.key` | Fernet 對稱金鑰，用來解密 `bank_secrets`、Gmail OAuth 憑證與 staging 帳單 PDF |
+| `master.key` | `${CCAS_DATA_LOCATION}/secrets/master.key` | Fernet 對稱金鑰，用來解密 `bank_secrets`、Gmail OAuth 憑證、staging 帳單 PDF 與券商對帳單文字 |
 | API token | `${CCAS_DATA_LOCATION}/secrets/api-token` | Web UI / API 的登入 token |
 | API token version | `${CCAS_DATA_LOCATION}/secrets/api-token-version` | cookie session 失效控制 |
 | Gmail credentials | `${CCAS_DATA_LOCATION}/credentials.json` | OAuth client（含 `client_secret`）— 以 `master.key` 加密落檔 |
 | Gmail token | `${CCAS_DATA_LOCATION}/token.json` | Gmail OAuth refresh token — 以 `master.key` 加密落檔 |
-| `bank_secrets` | SQLite DB | 各銀行主 PDF 密碼密文 |
-| `bank_secret_candidates` | SQLite DB | 各銀行多組備用 PDF 密碼密文（Issue #312） |
+| `bank_secrets` | SQLite DB | 各銀行與券商的主 PDF 密碼密文 |
+| `bank_secret_candidates` | SQLite DB | 各銀行與券商的多組備用 PDF 密碼密文（Issue #312） |
+| `investment_statements` | SQLite DB | 券商對帳單文字的密文；解密後是未遮罩的原文（Issue #320） |
 
 `master.key`、API token 與 Gmail token 都不應 commit。prod compose 會把
 `${CCAS_DATA_LOCATION}` 掛到容器內 `/data`。
@@ -78,6 +79,21 @@ Fernet 密文；解析與帳單 PDF 下載會在記憶體解密。
 
 `/setup/secrets` 的「匯入 env 密碼」只會把 env 值加密寫入 DB，不會修改 `.env`。確認 DB 生效後，可在下次維護時手動移除 `.env` 的明文密碼。
 
+### 券商對帳單密碼
+
+券商密碼與銀行密碼存在相同的資料表，以 `config/brokers.yaml` 的 `password_ref` 作為代碼，
+例如 `YUANTA_SEC`；env 對應 `PDF_PASSWORD_YUANTA_SEC`。優先序與上方相同，並有兩項限制：
+
+- 每個券商來源只使用自己的 `password_ref`，不會嘗試其他代碼的密碼。
+- `password_ref` 不可與信用卡的 `bank_code` 相同，包括停用中的銀行；相同時該來源會停止收取。
+  富邦證券請用 `FUBON_SEC`，不要用 `FUBON`。
+
+券商 PDF 只在記憶體內解密，不寫入 staging。擷取的文字未經遮罩，以 `master.key` 加密後存入
+`investment_statements`，由 CLI 或 MCP 輸出時才遮罩。遺失 `master.key` 後這些文字無法解密。
+
+遮罩需要讀取所有已儲存的 PDF 密碼。只要有一筆無法解密，券商對帳單查詢與
+`ccas-agent decrypt-pdf --text` 都會拒絕輸出；請還原 `master.key`，或在 `/setup/secrets` 重新輸入該筆密碼。
+
 ## API token rotate
 
 在 `/setup/admin` 點「產生新 token」後：
@@ -134,7 +150,7 @@ docker compose -f docker-compose.yml start
 
 還原時，解壓同一份 data 目錄並使用同一份 `.env` 啟動即可。只還原 SQLite、不還原
 `secrets/master.key` 會造成 DB 內的 PDF 密碼密文、`token.json` /
-`credentials.json` 加密 OAuth 憑證與已通過 decrypt stage 的 staging PDF 無法解密。
+`credentials.json` 加密 OAuth 憑證、券商對帳單文字與已通過 decrypt stage 的 staging PDF 無法解密。
 這些 PDF 只能重新匯入；資料庫內已解析的 Bills 與 Transactions 仍可使用，但資料庫
 本身不加密，這些資料可由 SQLite 備份直接讀取。未通過 decrypt stage、處於
 `decrypt_failed` 或尚未轉換的 FUBON 手動 staging 檔案仍依上述邊界以原貌保存；因此，

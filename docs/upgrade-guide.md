@@ -137,6 +137,22 @@ CCAS 採 [SemVer](https://semver.org/)：
 
 ---
 
+## 下一版（尚未發布）— 選用券商對帳單收取
+
+**適用對象**：v0.21.0 之後的版本。**含資料庫 schema 變更**；Docker 會在 backend 啟動時自動執行 alembic，非 Docker 須在 `backend/` 執行 `uv run alembic upgrade head`。升級前請**備份** `${CCAS_DATA_LOCATION}`（含 `master.key`）。
+
+**券商對帳單收取（#320）**：
+- 新增 `investment_statements` 與 `investment_runs` 資料表（Alembic `a7c3e9f1b5d2`）。降級會刪除這兩個資料表與已保存的對帳單文字。
+- 預設關閉，不需修改任何設定；沒有 `config/brokers.yaml` 時不會搜尋券商信件，信用卡流程不變。啟用方式見[使用者操作手冊](user-guide.md#選用券商對帳單收取)。
+- 若曾把券商密碼存成銀行的備用密碼，請在 `/setup/secrets` 的券商列重新輸入。
+- 新的 MCP 工具預設關閉，既有 MCP 工具清單不變。啟用 `MCP_ENABLE_INVESTMENTS` 前請先讀 [`mcp-installation.md`](mcp-installation.md) 的警告。
+
+**`ccas-agent decrypt-pdf --text` 行為變更（#320）**：
+- 輸出文字改為遮罩身分證字號、已儲存的 PDF 密碼與卡號。依賴原始文字的腳本需要調整。
+- 任一已儲存密碼無法以目前的 `master.key` 解密時，回傳 `redaction_unavailable`（退出碼 `2`），不輸出文字也不寫出 `--output`。不加 `--text` 時行為不變。
+
+---
+
 ## v0.21.0（Minor）— 2026-12-27 — 服務流程強化、匯出與清單一致、容器啟動防護
 
 **適用對象**：v0.20.0 升級至 v0.21.0。**含資料庫 schema 變更**；Docker 會在 backend 啟動時自動執行 alembic，非 Docker 須在 `backend/` 執行 `uv run alembic upgrade head`。升級前請**備份** `${CCAS_DATA_LOCATION}`（含 `master.key`）。建議所有 v0.20.0 部署升級。
