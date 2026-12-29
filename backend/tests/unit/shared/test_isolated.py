@@ -67,7 +67,7 @@ def _hang_holding_the_gil(pid_file: Path) -> None:
 def _command_and_environment(password: str) -> tuple[str, bool]:
     """Return this process's command line and whether ``password`` is visible."""
     listing = subprocess.run(
-        ["ps", "-o", "command=", "-p", str(os.getpid())],
+        ["ps", "-ww", "-o", "command=", "-p", str(os.getpid())],
         capture_output=True,
         text=True,
         check=True,
