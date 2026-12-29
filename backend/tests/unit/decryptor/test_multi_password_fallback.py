@@ -20,7 +20,7 @@ class TestDecryptPdfMultiUnencrypted:
     """Unencrypted PDF passthrough with multi-password API."""
 
     @patch("ccas.decryptor.decrypt.pikepdf")
-    def test_unencrypted_passthrough(
+    async def test_unencrypted_passthrough(
         self, mock_pikepdf, tmp_path: Path, master_key_manager: MasterKeyManager
     ):
         """Unencrypted PDF passes through regardless of passwords."""
@@ -31,15 +31,18 @@ class TestDecryptPdfMultiUnencrypted:
         mock_pikepdf.open.return_value.__enter__ = MagicMock(return_value=mock_pdf)
         mock_pikepdf.open.return_value.__exit__ = MagicMock(return_value=False)
 
-        result = decrypt_pdf_multi(
-            pdf_path, ("pw1", "pw2"), master_key_manager=master_key_manager
+        result = await decrypt_pdf_multi(
+            pdf_path,
+            ("pw1", "pw2"),
+            master_key_manager=master_key_manager,
+            timeout=60.0,
         )
 
         assert result == DecryptResult(needed_decryption=False)
         assert master_key_manager.decrypt_bytes(pdf_path.read_bytes()) == b"decrypted"
         assert not any(tmp_path.glob("*.dec.tmp"))
 
-    def test_plaintext_staged_pdf_is_not_fully_read_before_pikepdf_open(
+    async def test_plaintext_staged_pdf_is_not_fully_read_before_pikepdf_open(
         self,
         tmp_path: Path,
         master_key_manager: MasterKeyManager,
@@ -56,11 +59,11 @@ class TestDecryptPdfMultiUnencrypted:
 
         monkeypatch.setattr(Path, "read_bytes", reject_full_read)
 
-        result = decrypt_pdf_multi(pdf_path, (), master_key_manager)
+        result = await decrypt_pdf_multi(pdf_path, (), master_key_manager, timeout=60.0)
 
         assert result == DecryptResult(needed_decryption=False)
 
-    def test_fernet_pdf_is_read_once_then_opened_from_memory(
+    async def test_fernet_pdf_is_read_once_then_opened_from_memory(
         self,
         tmp_path: Path,
         master_key_manager: MasterKeyManager,
@@ -84,7 +87,7 @@ class TestDecryptPdfMultiUnencrypted:
 
         monkeypatch.setattr(Path, "read_bytes", count_target_reads)
 
-        result = decrypt_pdf_multi(pdf_path, (), master_key_manager)
+        result = await decrypt_pdf_multi(pdf_path, (), master_key_manager, timeout=60.0)
 
         assert result == DecryptResult(needed_decryption=False)
         assert read_count == 1
@@ -97,7 +100,7 @@ class TestDecryptPdfMultiFallback:
         ("passwords", "succeeds"),
         [(("bank-password",), True), (("wrong-password",), False)],
     )
-    def test_fernet_wrapped_bank_password_pdf_is_decrypted_before_reencrypt(
+    async def test_fernet_wrapped_bank_password_pdf_is_decrypted_before_reencrypt(
         self,
         passwords: tuple[str, ...],
         succeeds: bool,
@@ -119,11 +122,15 @@ class TestDecryptPdfMultiFallback:
 
         if not succeeds:
             with pytest.raises(DecryptionError, match="Invalid password"):
-                decrypt_pdf_multi(path, passwords, master_key_manager)
+                await decrypt_pdf_multi(
+                    path, passwords, master_key_manager, timeout=60.0
+                )
             assert path.read_bytes() == original_ciphertext
             return
 
-        result = decrypt_pdf_multi(path, passwords, master_key_manager)
+        result = await decrypt_pdf_multi(
+            path, passwords, master_key_manager, timeout=60.0
+        )
 
         assert result == DecryptResult(needed_decryption=True)
         stored_pdf = master_key_manager.decrypt_bytes(path.read_bytes())
@@ -132,7 +139,7 @@ class TestDecryptPdfMultiFallback:
             assert not pdf.is_encrypted
 
     @patch("ccas.decryptor.decrypt.pikepdf")
-    def test_primary_succeeds_legacy_not_tried(
+    async def test_primary_succeeds_legacy_not_tried(
         self, mock_pikepdf, tmp_path: Path, master_key_manager: MasterKeyManager
     ):
         """Primary password works -> legacy never attempted."""
@@ -154,10 +161,11 @@ class TestDecryptPdfMultiFallback:
 
         mock_pikepdf.open.side_effect = fake_open
 
-        result = decrypt_pdf_multi(
+        result = await decrypt_pdf_multi(
             pdf_path,
             ("correct-pw", "legacy-pw"),
             master_key_manager=master_key_manager,
+            timeout=60.0,
         )
 
         assert result == DecryptResult(needed_decryption=True)
@@ -168,7 +176,7 @@ class TestDecryptPdfMultiFallback:
         assert "legacy-pw" not in passwords_used
 
     @patch("ccas.decryptor.decrypt.pikepdf")
-    def test_primary_fails_legacy_succeeds(
+    async def test_primary_fails_legacy_succeeds(
         self, mock_pikepdf, tmp_path: Path, master_key_manager: MasterKeyManager
     ):
         """Primary fails, legacy_1 succeeds -> decrypted."""
@@ -190,17 +198,18 @@ class TestDecryptPdfMultiFallback:
 
         mock_pikepdf.open.side_effect = fake_open
 
-        result = decrypt_pdf_multi(
+        result = await decrypt_pdf_multi(
             pdf_path,
             ("wrong-pw", "correct-legacy"),
             master_key_manager=master_key_manager,
+            timeout=60.0,
         )
 
         assert result == DecryptResult(needed_decryption=True)
         assert call_count["n"] == 3  # no-password + primary + legacy
 
     @patch("ccas.decryptor.decrypt.pikepdf")
-    def test_all_candidates_fail(self, mock_pikepdf, tmp_path: Path):
+    async def test_all_candidates_fail(self, mock_pikepdf, tmp_path: Path):
         """All passwords fail -> error with candidate count."""
         mock_pikepdf.PasswordError = type("PasswordError", (Exception,), {})
         pdf_path = tmp_path / "encrypted.pdf"
@@ -212,14 +221,15 @@ class TestDecryptPdfMultiFallback:
         mock_pikepdf.open.side_effect = fake_open
 
         with pytest.raises(DecryptionError, match=r"tried 3 candidates"):
-            decrypt_pdf_multi(
+            await decrypt_pdf_multi(
                 pdf_path,
                 ("pw1", "pw2", "pw3"),
                 master_key_manager=MasterKeyManager(tmp_path / "master.key"),
+                timeout=60.0,
             )
 
     @patch("ccas.decryptor.decrypt.pikepdf")
-    def test_empty_tuple_no_password(self, mock_pikepdf, tmp_path: Path):
+    async def test_empty_tuple_no_password(self, mock_pikepdf, tmp_path: Path):
         """Empty password tuple -> 'Password not found in settings'."""
         mock_pikepdf.PasswordError = type("PasswordError", (Exception,), {})
         pdf_path = tmp_path / "encrypted.pdf"
@@ -231,8 +241,9 @@ class TestDecryptPdfMultiFallback:
         mock_pikepdf.open.side_effect = fake_open
 
         with pytest.raises(DecryptionError, match="Password not found in settings"):
-            decrypt_pdf_multi(
+            await decrypt_pdf_multi(
                 pdf_path,
                 (),
                 master_key_manager=MasterKeyManager(tmp_path / "master.key"),
+                timeout=60.0,
             )

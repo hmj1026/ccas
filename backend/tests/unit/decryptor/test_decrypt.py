@@ -29,7 +29,7 @@ class TestDecryptPdfUnencrypted:
         [(None, False), ("correct", True)],
     )
     @patch("ccas.decryptor.decrypt.pikepdf")
-    def test_saved_pdf_is_encrypted_with_master_key(
+    async def test_saved_pdf_is_encrypted_with_master_key(
         self, mock_pikepdf, password, needed_decryption, tmp_path: Path
     ):
         """Both passworded and unprotected statements are encrypted at rest."""
@@ -57,10 +57,11 @@ class TestDecryptPdfUnencrypted:
         mock_pikepdf.open.side_effect = fake_open
         manager = MasterKeyManager(tmp_path / "secrets" / "master.key")
 
-        result = decrypt_pdf_multi(
+        result = await decrypt_pdf_multi(
             pdf_path,
             passwords=(password,) if password else (),
             master_key_manager=manager,
+            timeout=60.0,
         )
 
         assert result == DecryptResult(needed_decryption=needed_decryption)
@@ -77,7 +78,7 @@ class TestDecryptPdfUnencrypted:
         ]
 
     @patch("ccas.decryptor.decrypt.pikepdf")
-    def test_unencrypted_pdf_passthrough(
+    async def test_unencrypted_pdf_passthrough(
         self, mock_pikepdf, tmp_path: Path, master_key_manager: MasterKeyManager
     ):
         """未加密 PDF 解密後以 ciphertext 落檔，且不殘留暫存檔。"""
@@ -90,8 +91,8 @@ class TestDecryptPdfUnencrypted:
         mock_pikepdf.open.return_value.__enter__ = MagicMock(return_value=mock_pdf)
         mock_pikepdf.open.return_value.__exit__ = MagicMock(return_value=False)
 
-        result = decrypt_pdf_multi(
-            pdf_path, passwords=(), master_key_manager=master_key_manager
+        result = await decrypt_pdf_multi(
+            pdf_path, passwords=(), master_key_manager=master_key_manager, timeout=60.0
         )
 
         assert result == DecryptResult(needed_decryption=False)
@@ -101,7 +102,7 @@ class TestDecryptPdfUnencrypted:
         assert not list(tmp_path.glob(".*.tmp"))
 
     @patch("ccas.decryptor.decrypt.pikepdf")
-    def test_unencrypted_pdf_with_password_still_passthrough(
+    async def test_unencrypted_pdf_with_password_still_passthrough(
         self,
         mock_pikepdf,
         tmp_path: Path,
@@ -117,8 +118,11 @@ class TestDecryptPdfUnencrypted:
         mock_pikepdf.open.return_value.__enter__ = MagicMock(return_value=mock_pdf)
         mock_pikepdf.open.return_value.__exit__ = MagicMock(return_value=False)
 
-        result = decrypt_pdf_multi(
-            pdf_path, passwords=("unused",), master_key_manager=master_key_manager
+        result = await decrypt_pdf_multi(
+            pdf_path,
+            passwords=("unused",),
+            master_key_manager=master_key_manager,
+            timeout=60.0,
         )
 
         assert result == DecryptResult(needed_decryption=False)
@@ -130,7 +134,7 @@ class TestDecryptPdfEncrypted:
     """加密 PDF 解密的測試案例。"""
 
     @patch("ccas.decryptor.decrypt.pikepdf")
-    def test_encrypted_pdf_correct_password(
+    async def test_encrypted_pdf_correct_password(
         self, mock_pikepdf, tmp_path: Path, master_key_manager: MasterKeyManager
     ):
         """以正確密碼成功解密加密 PDF（原子覆寫，無暫存殘留）。"""
@@ -155,8 +159,11 @@ class TestDecryptPdfEncrypted:
 
         mock_pikepdf.open.side_effect = fake_open
 
-        result = decrypt_pdf_multi(
-            pdf_path, passwords=("correct",), master_key_manager=master_key_manager
+        result = await decrypt_pdf_multi(
+            pdf_path,
+            passwords=("correct",),
+            master_key_manager=master_key_manager,
+            timeout=60.0,
         )
 
         assert result == DecryptResult(needed_decryption=True)
@@ -165,7 +172,7 @@ class TestDecryptPdfEncrypted:
         assert _no_dec_tmp_residue(tmp_path)
 
     @patch("ccas.decryptor.decrypt.pikepdf")
-    def test_encrypted_pdf_wrong_password(
+    async def test_encrypted_pdf_wrong_password(
         self, mock_pikepdf, tmp_path: Path, master_key_manager: MasterKeyManager
     ):
         """以錯誤密碼解密失敗，拋出 DecryptionError。"""
@@ -179,13 +186,16 @@ class TestDecryptPdfEncrypted:
         mock_pikepdf.open.side_effect = fake_open
 
         with pytest.raises(DecryptionError, match="Invalid password"):
-            decrypt_pdf_multi(
-                pdf_path, passwords=("wrong",), master_key_manager=master_key_manager
+            await decrypt_pdf_multi(
+                pdf_path,
+                passwords=("wrong",),
+                master_key_manager=master_key_manager,
+                timeout=60.0,
             )
         assert _no_dec_tmp_residue(tmp_path)
 
     @patch("ccas.decryptor.decrypt.pikepdf")
-    def test_encrypted_pdf_no_password(
+    async def test_encrypted_pdf_no_password(
         self, mock_pikepdf, tmp_path: Path, master_key_manager: MasterKeyManager
     ):
         """加密 PDF 無密碼可用時拋出 DecryptionError。"""
@@ -199,8 +209,11 @@ class TestDecryptPdfEncrypted:
         mock_pikepdf.open.side_effect = fake_open
 
         with pytest.raises(DecryptionError, match="Password not found in settings"):
-            decrypt_pdf_multi(
-                pdf_path, passwords=(), master_key_manager=master_key_manager
+            await decrypt_pdf_multi(
+                pdf_path,
+                passwords=(),
+                master_key_manager=master_key_manager,
+                timeout=60.0,
             )
         assert _no_dec_tmp_residue(tmp_path)
 
@@ -209,7 +222,7 @@ class TestDecryptPdfSaveFailureIsAtomic:
     """save() I/O 失敗時例外傳播且不損毀原檔、不殘留暫存檔。"""
 
     @patch("ccas.decryptor.decrypt.pikepdf")
-    def test_save_oserror_propagates_and_no_residue(
+    async def test_save_oserror_propagates_and_no_residue(
         self, mock_pikepdf, tmp_path: Path, master_key_manager: MasterKeyManager
     ):
         """save() failure leaves no plaintext temp file and preserves the source."""
@@ -237,8 +250,11 @@ class TestDecryptPdfSaveFailureIsAtomic:
         mock_pikepdf.open.return_value.__exit__ = MagicMock(return_value=False)
 
         with pytest.raises(OSError, match="disk full"):
-            decrypt_pdf_multi(
-                pdf_path, passwords=(), master_key_manager=master_key_manager
+            await decrypt_pdf_multi(
+                pdf_path,
+                passwords=(),
+                master_key_manager=master_key_manager,
+                timeout=60.0,
             )
 
         # The exception must NOT be silently swallowed (asserted by pytest.raises),
