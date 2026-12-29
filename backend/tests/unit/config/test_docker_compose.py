@@ -48,6 +48,14 @@ class TestDockerComposeServices:
         assert compose["services"]["frontend"]["build"]["target"] == "production"
 
 
+@pytest.mark.parametrize("name", ["docker-compose.yaml", "docker/docker-compose.yml"])
+def test_python_services_reap_orphaned_processes(name: str) -> None:
+    """A killed PDF parse leaves orphans that only an init process reaps (#328)."""
+    services = yaml.safe_load((_REPO_ROOT / name).read_text())["services"]
+    for service in ("backend", "worker", "scheduler", "bot"):
+        assert services[service].get("init") is True, service
+
+
 def test_statement_pdf_migration_runs_in_both_docker_entrypoints() -> None:
     source_entrypoint = (_REPO_ROOT / "scripts/docker-entrypoint.sh").read_text()
     image_entrypoint = (

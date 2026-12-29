@@ -300,6 +300,65 @@ async def _init_db(
     return engine, factory
 
 
+@pytest.mark.real_isolation
+@pytest.mark.asyncio
+async def test_real_child_process_exports_text_and_times_out(tmp_path: Path) -> None:
+    """The broker path works without the in-thread test double (#328)."""
+    cfg_path = _write_config(
+        tmp_path, _example_sources_config(enabled_codes={"YUANTA_SEC_MONTHLY"})
+    )
+    engine, factory = await _init_db(tmp_path / "isolated.db")
+    pw = "isolated-pw-123"
+    messages = {
+        mid: _FakeMessage(
+            mid,
+            "s",
+            attachments=[_FakeAttachment("1", "s.pdf", _make_encrypted_pdf(mid, pw))],
+        )
+        for mid in ("m-export", "m-timeout")
+    }
+    try:
+        # A child cannot even start in 1 ms, so the second run always times out.
+        for mid, timeout in (("m-export", 60.0), ("m-timeout", 0.001)):
+            settings = build_test_settings(
+                brokers_config_path=cfg_path,
+                master_key_path=tmp_path / "master.key",
+                pdf_parse_timeout_seconds=timeout,
+            )
+            async with factory() as session:
+                await bc.store_pdf_password(session, settings, "YUANTA_SEC", pw)
+                session.add(
+                    InvestmentStatement(
+                        source_code="YUANTA_SEC_MONTHLY",
+                        broker_code="YUANTA_SEC",
+                        document_type="monthly_statement",
+                        gmail_message_id=mid,
+                        gmail_part_id="1",
+                        status=InvestmentStatementStatus.PENDING,
+                    )
+                )
+                await session.commit()
+            await execute_investment_run(
+                factory, settings, gmail_service=_FakeGmailService(messages=messages)
+            )
+
+        async with factory() as session:
+            rows = {
+                r.gmail_message_id: r
+                for r in (await session.scalars(select(InvestmentStatement))).all()
+            }
+            exported, timed_out = rows["m-export"], rows["m-timeout"]
+            assert exported.status == InvestmentStatementStatus.EXPORTED
+            assert exported.page_count == 1
+            text = read_statement_text(exported, settings.master_key_manager)
+            assert text is not None
+            assert "m-export" in text
+            assert timed_out.status == InvestmentStatementStatus.FAILED
+            assert timed_out.error_code == InvestmentErrorCode.TEXT_TIMEOUT
+    finally:
+        await engine.dispose()
+
+
 @pytest.mark.asyncio
 async def test_all_example_sources_export_and_app_only_and_credit_tables_empty(
     tmp_path: Path,

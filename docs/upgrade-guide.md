@@ -34,8 +34,8 @@ entrypoint 也會執行 staging PDF converter：未加密且可直接開啟的 P
 at-rest 加密只涵蓋成功通過 decrypt stage 的 PDF。Ingestion 到 decrypt 之前，附件仍在
 staging 以銀行寄來的原貌存放（通常有銀行密碼，有時未加密）；`decrypt_failed` 附件
 亦維持原貌。FUBON manual-staging fallback 移入 `staging/FUBON/` 的檔案，會留在該處
-直到下一次 converter 執行。OCR 期間 pytesseract 會把頁面影像與辨識文字寫入系統 temp，
-正常結束後清除，但程序被強制終止時可能殘留；操作人員可把服務 temp 目錄設在 tmpfs。
+直到下一次 converter 執行。v0.22.0 與更早版本在 OCR 期間會把頁面影像與辨識文字寫入系統
+temp，程序被強制終止時可能殘留 `tess_*` 檔案；之後的版本不再寫入。
 Converter 會列出舊版留下的 dot-prefixed `*.tmp` staging 檔供操作人員檢查，但不會
 自動刪除；它們可能包含舊版解密時產生的明文 PDF。
 因此，沒有 `master.key` 的 data 目錄備份不會讀取已通過 decrypt stage 的 PDF，但仍可能
@@ -134,6 +134,16 @@ CCAS 採 [SemVer](https://semver.org/)：
 | Major（`v0.x.x` → `v1.0.0`） | 可能 breaking change；release notes 會明示 | 升級前**閱讀 release notes**、備份 |
 
 每次 release 的詳細 changelog 見 [GitHub Releases](https://github.com/<owner>/ccas/releases)。
+
+---
+
+## Unreleased
+
+**PDF 解析改在獨立子行程執行（#328）**：
+- Docker 部署請一併更新 `docker-compose.yml`：backend、worker、scheduler、bot 新增 `init: true`，用來回收被終止的行程。沿用舊檔仍可執行，但每次解析逾時可能留下 zombie 行程，直到容器重啟。
+- OCR 的頁面影像不再寫入系統暫存目錄；舊版若曾被強制終止，請檢查並刪除殘留的 `tess_*` 檔案。
+- 解析逾時會終止子行程與它啟動的 tesseract。逾時設定、錯誤狀態與重試方式不變；逾時的券商對帳單仍會在每次收取時重試。
+- 每份 PDF 會多花約 0.5 秒（28 份真實信用卡帳單實測：中位數 0.43 秒、最多 1.38 秒），解析期間另需約 90 MB 記憶體。
 
 ---
 

@@ -39,10 +39,8 @@ Fernet 密文；解析與帳單 PDF 下載會在記憶體解密。
   attachment；手動放入的原檔沒有 `staged_attachments` row，因此 decrypt stage 不會處理
   它。下一次 converter 會加密可直接開啟的未加密 PDF；需要銀行密碼的檔案則以銀行寄來的
   原貌保留，並在每次 converter 執行時列為 `pending_decrypt`。
-- OCR 使用 pytesseract 時，轉出的頁面影像與辨識文字會在執行期間寫入系統暫存目錄，
-  正常結束後會移除；若程序被強制終止，暫存檔可能殘留。`parser/ocr.py` 與
-  `banks/ctbc_v1.py` 都會走這段 OCR。需要降低此風險時，操作人員可將服務使用的系統
-  暫存目錄設在 tmpfs；Docker Compose 不會替你設定此項。
+- OCR 的頁面影像與辨識文字只透過 pipe 與 tesseract 交換，不寫入暫存檔。v0.22.0 與更早
+  版本會寫入系統暫存目錄；若程序曾被強制終止，請檢查並刪除殘留的 `tess_*` 檔案。
 - Converter 會列出舊版留下的 dot-prefixed `*.tmp` staging 檔供操作人員檢查，但不會
   自動刪除；這些檔案可能含有舊版解密時寫出的明文 PDF。
 

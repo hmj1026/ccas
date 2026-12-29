@@ -4,6 +4,7 @@ Tests is_ocr_available() and extract_text_from_image() with mocked tesseract.
 """
 
 import logging
+import subprocess
 from contextlib import nullcontext
 from unittest.mock import MagicMock, patch
 
@@ -51,7 +52,7 @@ class TestExtractBoxesFromImage:
     def test_parses_valid_boxes_and_skips_malformed_lines(self, mock_avail):
         img = Image.new("L", (100, 40))
         boxes = "甲 10 5 30 35 0\nA 34 5 44 30 0\nB 46 5 56 30 0\n"
-        with patch("pytesseract.image_to_boxes", return_value=boxes) as mock_boxes:
+        with patch("ccas.parser.ocr.run_tesseract", return_value=boxes) as mock_boxes:
             result = ocr.extract_boxes_from_image(img)
 
         assert result == [
@@ -59,23 +60,29 @@ class TestExtractBoxesFromImage:
             ocr.OcrBox("A", 34, 44),
             ocr.OcrBox("B", 46, 56),
         ]
-        mock_boxes.assert_called_once_with(img, lang="chi_tra", config="--psm 7")
+        mock_boxes.assert_called_once_with(
+            img,
+            lang="chi_tra",
+            config="--psm 7 -c tessedit_create_boxfile=1 batch.nochop makebox",
+        )
 
-        with patch("pytesseract.image_to_boxes", return_value="A 1 2\nB 4 0 9 9 0\n"):
+        with patch(
+            "ccas.parser.ocr.run_tesseract", return_value="A 1 2\nB 4 0 9 9 0\n"
+        ):
             malformed_result = ocr.extract_boxes_from_image(Image.new("L", (10, 10)))
         assert malformed_result == [ocr.OcrBox("B", 4, 9)]
 
     def test_returns_empty_when_unavailable_or_on_error(self, caplog):
         with (
             patch("ccas.parser.ocr.is_ocr_available", return_value=False),
-            patch("pytesseract.image_to_boxes") as mock_boxes,
+            patch("ccas.parser.ocr.run_tesseract") as mock_boxes,
         ):
             assert ocr.extract_boxes_from_image(Image.new("L", (10, 10))) == []
         mock_boxes.assert_not_called()
 
         with (
             patch("ccas.parser.ocr.is_ocr_available", return_value=True),
-            patch("pytesseract.image_to_boxes", side_effect=RuntimeError("crash")),
+            patch("ccas.parser.ocr.run_tesseract", side_effect=RuntimeError("crash")),
             caplog.at_level("WARNING", logger="ccas.parser.ocr"),
         ):
             result = ocr.extract_boxes_from_image(Image.new("L", (10, 10)))
@@ -89,12 +96,14 @@ class TestExtractTextFromImage:
     def test_strips_text_and_respects_language(self, mock_avail):
         img = Image.new("RGB", (100, 20))
         with patch(
-            "pytesseract.image_to_string", return_value="  統一超商  \n"
+            "ccas.parser.ocr.run_tesseract", return_value="  統一超商  \n"
         ) as mock_ocr:
             assert ocr.extract_text_from_image(img) == "統一超商"
         mock_ocr.assert_called_once_with(img, lang="chi_tra", config="--psm 7")
 
-        with patch("pytesseract.image_to_string", return_value="test") as mock_ocr_eng:
+        with patch(
+            "ccas.parser.ocr.run_tesseract", return_value="test"
+        ) as mock_ocr_eng:
             assert ocr.extract_text_from_image(img, lang="eng") == "test"
         mock_ocr_eng.assert_called_once_with(img, lang="eng", config="--psm 7")
 
@@ -106,7 +115,7 @@ class TestExtractTextFromImage:
         with patch("ccas.parser.ocr.is_ocr_available", return_value=True):
             with (
                 patch(
-                    "pytesseract.image_to_string",
+                    "ccas.parser.ocr.run_tesseract",
                     side_effect=RuntimeError("tesseract crash"),
                 ),
                 caplog.at_level(logging.WARNING, logger="ccas.parser.ocr"),
@@ -115,14 +124,14 @@ class TestExtractTextFromImage:
             assert any("OCR 辨識失敗" in r.message for r in caplog.records)
 
             with patch(
-                "pytesseract.image_to_string", side_effect=ValueError("bad image")
+                "ccas.parser.ocr.run_tesseract", side_effect=ValueError("bad image")
             ):
                 assert ocr.extract_text_from_image(img) == ""
 
             caplog.clear()
             with (
                 patch(
-                    "pytesseract.image_to_string",
+                    "ccas.parser.ocr.run_tesseract",
                     side_effect=RuntimeError("sensitive OCR error"),
                 ),
                 caplog.at_level(logging.WARNING, logger="ccas.parser.ocr"),
@@ -138,6 +147,28 @@ class TestExtractTextFromImage:
             "OCR 辨識失敗: page=3 row=2 error_type=RuntimeError"
         )
         assert failure_records[0].exc_info is not None
+
+
+class TestRunTesseract:
+    def test_image_and_text_use_pipes_only(self):
+        done = subprocess.CompletedProcess([], 0, "統一超商".encode(), b"")
+        with patch("subprocess.run", return_value=done) as run:
+            text = ocr.run_tesseract(
+                Image.new("L", (10, 10)), lang="chi_tra", config="--psm 7"
+            )
+
+        assert text == "統一超商"
+        command = run.call_args.args[0]
+        assert command == "tesseract stdin stdout -l chi_tra --psm 7".split()
+        assert run.call_args.kwargs["input"].startswith(b"\x89PNG")
+
+    def test_failure_raises_with_the_reason(self):
+        done = subprocess.CompletedProcess([], 1, b"", b"missing language\n")
+        with (
+            patch("subprocess.run", return_value=done),
+            pytest.raises(RuntimeError, match="exited with 1: missing language"),
+        ):
+            ocr.run_tesseract(Image.new("L", (10, 10)), lang="x", config="")
 
 
 class TestExtractTextFromPdf:
