@@ -14,7 +14,7 @@
 cd ~/ccas    # 你 docker-compose.yml 所在的目錄
 
 # 1) 修改 .env 的版本
-sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.21.0/' .env
+sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.22.0/' .env
 
 # 2) 拉新 image 並重啟
 docker compose -f docker-compose.yml pull
@@ -79,7 +79,7 @@ if uv run --directory backend --no-sync supervisorctl \
 fi
 
 git fetch --tags
-git checkout v0.21.0    # 改成目標 tag
+git checkout v0.22.0    # 改成目標 tag
 
 cd backend
 uv sync --frozen --extra supervisor
@@ -112,7 +112,7 @@ cd ..
 [`non-docker-agent-host.md`](non-docker-agent-host.md) 與
 [`non-docker-host-services.md`](non-docker-host-services.md)。
 `host-services.sh` 不會跑 alembic；有 schema 變更時先在 `backend/` 執行
-`uv run alembic upgrade head`。v0.21.0 含資料庫 schema 變更（`budget_alerts` 唯一索引，並合併既有重複告警）；v0.20.0 含資料庫 schema 變更（新增 `bank_secret_candidates` 表與其 `updated_at` trigger）；v0.19.0、v0.18.2 與 v0.18.1 無 schema 變更；v0.18.0 含資料庫 schema 變更（`bills.due_date` 可空、`merchant_corrections` 表、`transactions.parsed_merchant` 與補回的 `updated_at` trigger）；v0.17.0 含資料庫 schema 變更（`transactions.kind` 與 `bill_foreign_balances` 表）；v0.15.0 含資料庫 schema 變更（`bills` 表新增可空的 `min_payment` 與 `closing_date`）；v0.16.0、v0.15.3、v0.15.2、v0.15.1 與 v0.14.1 無 schema 變更。自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表；v0.15.0 新增帳單繳款摘要欄位）。
+`uv run alembic upgrade head`。v0.22.0 含資料庫 schema 變更（新增 `investment_statements` 與 `investment_runs` 表）；v0.21.0 含資料庫 schema 變更（`budget_alerts` 唯一索引，並合併既有重複告警）；v0.20.0 含資料庫 schema 變更（新增 `bank_secret_candidates` 表與其 `updated_at` trigger）；v0.19.0、v0.18.2 與 v0.18.1 無 schema 變更；v0.18.0 含資料庫 schema 變更（`bills.due_date` 可空、`merchant_corrections` 表、`transactions.parsed_merchant` 與補回的 `updated_at` trigger）；v0.17.0 含資料庫 schema 變更（`transactions.kind` 與 `bill_foreign_balances` 表）；v0.15.0 含資料庫 schema 變更（`bills` 表新增可空的 `min_payment` 與 `closing_date`）；v0.16.0、v0.15.3、v0.15.2、v0.15.1 與 v0.14.1 無 schema 變更。自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表；v0.15.0 新增帳單繳款摘要欄位）。
 
 升級後**不必**重跑 seed 命令，但重跑無害：已初始化的資料庫升級時沿用既有資料；只有
 全新資料庫（migration 後資料表為空）必須執行一次 `./scripts/host-services.sh bootstrap`。
@@ -137,9 +137,9 @@ CCAS 採 [SemVer](https://semver.org/)：
 
 ---
 
-## 下一版（尚未發布）— 選用券商對帳單收取
+## v0.22.0（Minor）— 2026-12-29 — 選用券商對帳單收取、卡號判定與遮罩修正
 
-**適用對象**：v0.21.0 之後的版本。**含資料庫 schema 變更**；Docker 會在 backend 啟動時自動執行 alembic，非 Docker 須在 `backend/` 執行 `uv run alembic upgrade head`。升級前請**備份** `${CCAS_DATA_LOCATION}`（含 `master.key`）。
+**適用對象**：v0.21.0 升級至 v0.22.0。**含資料庫 schema 變更**；Docker 會在 backend 啟動時自動執行 alembic，非 Docker 須在 `backend/` 執行 `uv run alembic upgrade head`。升級前請**備份** `${CCAS_DATA_LOCATION}`（含 `master.key`）。建議所有 v0.21.0 部署升級。
 
 **券商對帳單收取（#320）**：
 - 新增 `investment_statements` 與 `investment_runs` 資料表（Alembic `a7c3e9f1b5d2`）。降級會刪除這兩個資料表與已保存的對帳單文字。
@@ -150,6 +150,14 @@ CCAS 採 [SemVer](https://semver.org/)：
 **`ccas-agent decrypt-pdf --text` 行為變更（#320）**：
 - 輸出文字改為遮罩身分證字號、已儲存的 PDF 密碼與卡號。依賴原始文字的腳本需要調整。
 - 任一已儲存密碼無法以目前的 `master.key` 解密時，回傳 `redaction_unavailable`（退出碼 `2`），不輸出文字也不寫出 `--output`。不加 `--text` 時行為不變。
+
+**卡號與憑證判定（#325、#331）**：
+- 商家名稱含交易編號等長數字時，交易頁與 Agent 查詢不再整頁失敗。13 到 19 位數字須通過卡號檢查碼，或其中含有已知發卡組織的有效卡號，才會擋下查詢；代價與範圍見 [ADR-0001](adr/0001-agent-notion-trust-boundary.md) 第 5 點。
+- 緊接中文字的卡號與憑證字串現在也會被偵測。原本可查詢的交易若商家名稱含這類內容，查詢會改為回傳 `needs_human`；可用「商家名稱更正」改寫該商家名稱。
+
+**已知限制**：
+- 券商對帳單收取只以合成資料測試，尚未以真實券商 PDF 與信箱驗證。啟用後請先用 `ccas-agent list-investment-statements` 確認收取結果。
+- PDF 解析逾時後，背景執行緒會執行到解析程式自行返回為止；同一份逾時的券商對帳單會在每次收取時重試（#328）。
 
 ---
 
