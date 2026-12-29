@@ -25,6 +25,10 @@ from ccas.decryptor.external import (
     OutputPathError,
     decrypt_external_pdf_with_session,
 )
+from ccas.investments.cli import (
+    collect_investments_command,
+    list_investment_statements_command,
+)
 from ccas.services.bills import get_bill, get_payment_due, list_bills
 from ccas.services.budgets import budget_status
 from ccas.services.pipeline import pipeline_status
@@ -791,6 +795,10 @@ def decrypt_pdf_command(
     sys.stdout.flush()
     if not result.unlocked:
         sys.exit(1)
+
+
+cli.add_command(collect_investments_command)
+cli.add_command(list_investment_statements_command)
 
 
 def main(args: Sequence[str] | None = None) -> None:

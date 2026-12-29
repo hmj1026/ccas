@@ -341,7 +341,7 @@ backend 容器啟動時會自動執行：
 ```bash
 docker compose ps
 curl -fsS http://127.0.0.1:8000/health
-docker compose logs scheduler --tail=30 | grep -E 'Starting scheduler with 4 jobs|heartbeat'
+docker compose logs scheduler --tail=30 | grep -E 'Starting scheduler with 5 jobs|heartbeat'
 ```
 
 `backend` health 回 200、frontend 顯示 Vite ready、Redis/worker 正常運作即可；bot
@@ -373,10 +373,10 @@ curl http://127.0.0.1:8000/health
 docker compose logs scheduler --tail=30
 ```
 
-**通過條件：** log 顯示 scheduler 已以 4 個 jobs 啟動，且 heartbeat 檔案持續更新：
+**通過條件：** log 顯示 scheduler 已以 5 個 jobs 啟動，且 heartbeat 檔案持續更新：
 
 ```bash
-docker compose logs scheduler --tail=50 | grep 'Starting scheduler with 4 jobs'
+docker compose logs scheduler --tail=50 | grep 'Starting scheduler with 5 jobs'
 docker compose exec scheduler test -f /data/scheduler-heartbeat
 ```
 

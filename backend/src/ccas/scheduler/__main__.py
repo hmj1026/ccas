@@ -22,6 +22,7 @@ from ccas.log import configure_logging
 from ccas.scheduler.jobs import (
     run_budget_evaluator_sync,
     run_payment_reminders_sync,
+    trigger_broker_collection_via_rq,
     trigger_pipeline_via_rq,
 )
 
@@ -59,12 +60,28 @@ def _on_job_error(event: JobExecutionEvent) -> None:
     )
 
 
+def _register_job(
+    scheduler: BlockingScheduler,
+    registered_job_ids: list[str],
+    func,
+    trigger: str,
+    *,
+    job_id: str,
+    **kwargs,
+) -> None:
+    scheduler.add_job(func, trigger, id=job_id, **kwargs)
+    registered_job_ids.append(job_id)
+
+
 def main() -> None:
     """啟動 APScheduler 排程器。
 
     註冊的工作：
     - pipeline 觸發：每日午夜執行
+    - 券商對帳單收取：每日 00:30 執行
     - 付款提醒：每日早上 9 點執行
+    - 預算評估：每日 02:00 執行
+    - heartbeat：每 30 秒寫入
     """
     configure_logging()
     # misfire_grace_time: daily jobs may miss their slot when the host sleeps
@@ -73,36 +90,56 @@ def main() -> None:
     scheduler = BlockingScheduler(
         job_defaults={"misfire_grace_time": 3600, "max_instances": 1}
     )
+    registered_job_ids: list[str] = []
 
     # 每日午夜觸發 pipeline（直接 enqueue RQ，不經 API）
-    scheduler.add_job(
+    _register_job(
+        scheduler,
+        registered_job_ids,
         trigger_pipeline_via_rq,
         "cron",
         hour=0,
         minute=0,
-        id="daily_pipeline",
+        job_id="daily_pipeline",
         name="Daily pipeline trigger",
         replace_existing=True,
     )
 
+    # 每日 00:30 觸發券商對帳單收取（關閉時直接略過，不連 Redis 或 DB）
+    _register_job(
+        scheduler,
+        registered_job_ids,
+        trigger_broker_collection_via_rq,
+        "cron",
+        hour=0,
+        minute=30,
+        job_id="daily_broker_collection",
+        name="Daily broker statement collection",
+        replace_existing=True,
+    )
+
     # 每日早上 9 點執行付款提醒
-    scheduler.add_job(
+    _register_job(
+        scheduler,
+        registered_job_ids,
         run_payment_reminders_sync,
         "cron",
         hour=9,
         minute=0,
-        id="daily_payment_reminders",
+        job_id="daily_payment_reminders",
         name="Daily payment reminders",
         replace_existing=True,
     )
 
     # 每日 02:00 執行預算評估（bills-management-and-insights §6.7）
-    scheduler.add_job(
+    _register_job(
+        scheduler,
+        registered_job_ids,
         run_budget_evaluator_sync,
         "cron",
         hour=2,
         minute=0,
-        id="daily_budget_evaluator",
+        job_id="daily_budget_evaluator",
         name="Daily budget evaluator",
         replace_existing=True,
     )
@@ -123,11 +160,13 @@ def main() -> None:
             heartbeat_path,
             exc,
         )
-    scheduler.add_job(
+    _register_job(
+        scheduler,
+        registered_job_ids,
         partial(_touch_heartbeat, heartbeat_path),
         "interval",
         seconds=30,
-        id="scheduler_heartbeat",
+        job_id="scheduler_heartbeat",
         name="Scheduler heartbeat writer",
         replace_existing=True,
         # A late heartbeat touch is useless (next tick is 30s away); override
@@ -149,8 +188,9 @@ def main() -> None:
     scheduler.add_listener(_on_job_error, EVENT_JOB_ERROR)
 
     logger.info(
-        "Starting scheduler with 4 jobs: daily_pipeline, "
-        "daily_payment_reminders, daily_budget_evaluator, scheduler_heartbeat"
+        "Starting scheduler with %d jobs: %s",
+        len(registered_job_ids),
+        ", ".join(registered_job_ids),
     )
     scheduler.start()
 

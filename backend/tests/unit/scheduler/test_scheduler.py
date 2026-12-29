@@ -15,7 +15,10 @@ from ccas.scheduler.__main__ import (
     _touch_heartbeat,
     main,
 )
-from ccas.scheduler.jobs import trigger_pipeline_via_rq
+from ccas.scheduler.jobs import (
+    trigger_broker_collection_via_rq,
+    trigger_pipeline_via_rq,
+)
 
 
 def _run_main_with_mock_scheduler() -> MagicMock:
@@ -58,8 +61,8 @@ class TestSchedulerJobRegistration:
             except KeyboardInterrupt, SystemExit:
                 pass
 
-        # add_job called four times: pipeline / reminders / budget evaluator / heartbeat
-        assert mock_scheduler.add_job.call_count == 4
+        # add_job called five times: pipeline / broker / reminders / budget / heartbeat
+        assert mock_scheduler.add_job.call_count == 5
 
         # 收集註冊的 job IDs
         job_ids = set()
@@ -67,6 +70,7 @@ class TestSchedulerJobRegistration:
             job_ids.add(call.kwargs.get("id") or call[1].get("id"))
 
         assert "daily_pipeline" in job_ids
+        assert "daily_broker_collection" in job_ids
         assert "daily_payment_reminders" in job_ids
         assert "daily_budget_evaluator" in job_ids
 
@@ -240,6 +244,51 @@ class TestSchedulerJobRegistration:
         assert evaluator_call.args[1] == "cron"
         assert evaluator_call.kwargs["hour"] == 2
         assert evaluator_call.kwargs["minute"] == 0
+
+    def test_broker_collection_job_runs_at_0030(self):
+        """券商對帳單收取工作在每日 00:30 執行。"""
+        mock_cls = _run_main_with_mock_scheduler()
+        scheduler = mock_cls.scheduler_instance
+
+        broker_call = next(
+            (
+                call
+                for call in scheduler.add_job.call_args_list
+                if call.kwargs.get("id") == "daily_broker_collection"
+            ),
+            None,
+        )
+        assert broker_call is not None
+        assert broker_call.args[0] is trigger_broker_collection_via_rq
+        assert broker_call.args[1] == "cron"
+        assert broker_call.kwargs["hour"] == 0
+        assert broker_call.kwargs["minute"] == 30
+
+    def test_startup_log_lists_registered_jobs(self, caplog):
+        """啟動 log 由實際註冊清單動態產生。"""
+        import logging
+
+        mock_scheduler = MagicMock()
+        mock_scheduler.start.side_effect = KeyboardInterrupt
+
+        with (
+            patch(
+                "ccas.scheduler.__main__.BlockingScheduler", return_value=mock_scheduler
+            ),
+            patch("ccas.scheduler.__main__.signal.signal"),
+            patch("ccas.scheduler.__main__.configure_logging"),
+            caplog.at_level(logging.INFO, logger="ccas.scheduler.__main__"),
+        ):
+            try:
+                main()
+            except KeyboardInterrupt, SystemExit:
+                pass
+
+        assert any(
+            "Starting scheduler with 5 jobs:" in rec.getMessage()
+            and "daily_broker_collection" in rec.getMessage()
+            for rec in caplog.records
+        )
 
     def test_pipeline_job_targets_rq_trigger(self):
         """pipeline 工作直接 enqueue RQ（不再經 HTTP API）。"""
