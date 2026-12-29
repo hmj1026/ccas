@@ -594,6 +594,26 @@ async def test_cancel_while_creating_run_records_it_as_failed(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
+async def test_run_id_never_looks_like_a_card_number(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from uuid import UUID
+
+    from ccas.services.identity import contains_sensitive_data
+
+    unlucky = UUID("60a6376b-dcf4-4dd6-9905-538382139910")
+    assert contains_sensitive_data(str(unlucky))
+    monkeypatch.setattr("ccas.investments.runs.uuid4", lambda: unlucky)
+    engine, factory = await _make_session_factory(tmp_path / "run_id.db")
+    try:
+        async with factory() as session:
+            run = await create_queued_run(session, triggered_by="mcp", params={})
+        assert not contains_sensitive_data(run.id)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_collection_clamps_pdfminer_and_googleapiclient_loggers(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,

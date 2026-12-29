@@ -5,6 +5,7 @@ Every string that comes from a mail or a PDF is masked here (ADR-0007).
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Mapping
 from typing import Any
@@ -49,6 +50,8 @@ from ccas.storage.models import (
 )
 from ccas.storage.secrets import MasterKeyMismatchError
 
+logger = logging.getLogger(__name__)
+
 _PASSWORD_PROBLEM_STATUSES = frozenset(
     {
         InvestmentStatementStatus.PASSWORD_MISSING,
@@ -81,6 +84,7 @@ def _stored_hints(settings: Settings) -> dict[str, str]:
     try:
         return _hints_by_source(load_brokers_config(settings))
     except BrokersConfigError:
+        logger.warning("brokers.yaml is invalid; password hints are omitted")
         return {}
 
 

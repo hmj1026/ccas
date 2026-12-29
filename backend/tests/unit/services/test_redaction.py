@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 
 import pytest
+from fpdf import FPDF
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from ccas.config import Settings
+from ccas.decryptor.external import extract_pdf_text
 from ccas.services.identity import contains_sensitive_data
 from ccas.services.redaction import (
     RedactionSecretsError,
@@ -159,3 +161,74 @@ def test_redact_text_leaves_no_rest_of_overlapping_values() -> None:
     assert masked == (
         "a=[REDACTED_SECRET]; b=[REDACTED_SECRET]; c=[REDACTED_CREDENTIAL]"
     )
+
+
+def _pdf(draw: Callable[[FPDF], None]) -> bytes:
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.set_font("Helvetica", size=10)
+    draw(pdf)
+    return bytes(pdf.output())
+
+
+def _draw_wide(pdf: FPDF) -> None:
+    pdf.set_char_spacing(4)
+    pdf.cell(0, 10, text="A123456789")
+
+
+def _draw_boxes(pdf: FPDF) -> None:
+    for char in "A123456789":
+        pdf.cell(8, 8, text=char, border=1)
+
+
+def _draw_wrapped(pdf: FPDF) -> None:
+    pdf.multi_cell(60, 6, text="A12345\n6789")
+
+
+@pytest.mark.parametrize("draw", [_draw_wide, _draw_boxes, _draw_wrapped])
+@pytest.mark.parametrize(
+    ("stored", "placeholder"),
+    [([], "[REDACTED_ID]"), (["A123456789"], "[REDACTED_SECRET]")],
+)
+def test_values_split_by_pdf_layout_are_masked(
+    draw: Callable[[FPDF], None], stored: list[str], placeholder: str
+) -> None:
+    raw = extract_pdf_text(_pdf(draw), "statement.pdf")
+    assert "A123456789" not in raw
+
+    assert redact_text(raw, stored).strip() == placeholder
+
+
+@pytest.mark.parametrize(
+    "gap", ["\u200b", "\u00ad", "\u2060", "\ufeff", "\x00", "\ufe0f"]
+)
+def test_invisible_characters_do_not_hide_values(gap: str) -> None:
+    raw = "; ".join(map(gap.join, ("A123456789", "4111111111111111", "hunter77")))
+
+    assert redact_text(raw, ["hunter77"]) == (
+        "[REDACTED_ID]; [REDACTED_PAN]; [REDACTED_SECRET]"
+    )
+
+
+@pytest.mark.parametrize(
+    "gap", ["\u2013", "\u2011", "\u2212", "\n", "\t", "  ", " - ", "."]
+)
+def test_card_groups_with_other_separators_are_masked(gap: str) -> None:
+    raw = gap.join(["4111", "1111", "1111", "1111"])
+
+    assert redact_text(raw, []) == "[REDACTED_PAN]"
+
+
+def test_password_made_of_id_and_birthday_leaves_no_rest() -> None:
+    assert redact_text("A123456789 0101", ["A1234567890101"]) == "[REDACTED_SECRET]"
+
+
+def test_ordinary_amount_columns_stay_readable() -> None:
+    raw = (
+        "2330 1,000 580.00 580,000 826 1,740\n"
+        "USD 1000 580000\n"
+        "2026/01/02 2026/01/05 100,000\n"
+        "2330\n2317\n2454\n1101"
+    )
+
+    assert redact_text(raw, []) == raw

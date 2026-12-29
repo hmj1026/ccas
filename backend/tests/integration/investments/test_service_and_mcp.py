@@ -242,15 +242,19 @@ async def test_mcp_four_gate_combinations_list_and_direct_call(
         assert (await session.scalars(select(InvestmentRun))).all() == []
 
 
+@pytest.mark.parametrize("ops", [False, True])
+@pytest.mark.parametrize("inv", [False, True])
 def test_http_app_passes_both_gates_and_keeps_loopback(
     db_env: tuple[Path, async_sessionmaker[AsyncSession], Settings],
     monkeypatch: pytest.MonkeyPatch,
+    ops: bool,
+    inv: bool,
 ) -> None:
     import ccas.mcp.http as mcp_http
 
     _db_path, _factory, base = db_env
     settings = base.model_copy(
-        update={"mcp_enable_operations": True, "mcp_enable_investments": True}
+        update={"mcp_enable_operations": ops, "mcp_enable_investments": inv}
     )
     captured: dict[str, Any] = {}
     real_create = mcp_http.create_server
@@ -263,7 +267,7 @@ def test_http_app_passes_both_gates_and_keeps_loopback(
     monkeypatch.setattr(mcp_http, "create_server", _spy)
     mcp_http.create_http_app()
 
-    assert captured == {"enable_operations": True, "enable_investments": True}
+    assert captured == {"enable_operations": ops, "enable_investments": inv}
 
     bad_host = settings.model_copy(update={"mcp_http_host": "0.0.0.0"})
     monkeypatch.setattr(mcp_http, "get_settings", lambda: bad_host)
@@ -413,8 +417,19 @@ async def test_retry_refusals_success_terminal_and_concurrency(
     db_env: tuple[Path, async_sessionmaker[AsyncSession], Settings],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     from ccas.services.investments import retry_investment_statement
+
+    gmail_calls = 0
+
+    def _no_gmail(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal gmail_calls
+        gmail_calls += 1
+        raise AssertionError("Gmail must not be called")
+
+    monkeypatch.setattr("ccas.investments.collector.get_message", _no_gmail)
+    monkeypatch.setattr("ccas.investments.collector.load_credentials", _no_gmail)
 
     _db_path, factory, settings = db_env
 
@@ -535,20 +550,13 @@ async def test_retry_refusals_success_terminal_and_concurrency(
         )
     assert e_active.value.kind is QueryErrorKind.INVESTMENT_RUN_ALREADY_RUNNING
     async with factory() as session:
+        assert len((await session.scalars(select(InvestmentRun))).all()) == 1
         row = await session.get(InvestmentRun, "active-existing")
         assert row is not None
         row.status = PipelineRunStatus.SUCCEEDED
         await session.commit()
 
     # 8. Terminal statement is not collected again
-    gmail_calls = 0
-
-    def _no_gmail(*_args: Any, **_kwargs: Any) -> Any:
-        nonlocal gmail_calls
-        gmail_calls += 1
-        raise AssertionError("Gmail must not be called for terminal statement")
-
-    monkeypatch.setattr("ccas.investments.collector.get_message", _no_gmail)
     term_res = await retry_investment_statement(
         factory,
         settings,
@@ -586,9 +594,15 @@ async def test_retry_refusals_success_terminal_and_concurrency(
         "ccas.investments.collector.download_attachment",
         lambda _svc, _msg_id, _att_id: pdf_bytes,
     )
-    ok_res = await retry_investment_statement(
-        factory, settings, statement_id=pending_id, confirm=True, gmail_service=object()
-    )
+    with caplog.at_level(logging.DEBUG):
+        ok_res = await retry_investment_statement(
+            factory,
+            settings,
+            statement_id=pending_id,
+            confirm=True,
+            gmail_service=object(),
+        )
+    _assert_no_leaks(caplog.text)
     ok_json = ok_res.payload.model_dump_json()
     _assert_no_leaks(ok_json)
     assert ok_res.payload.data.status == "succeeded"
@@ -603,13 +617,11 @@ async def test_retry_refusals_success_terminal_and_concurrency(
         assert (await session.scalars(select(Transaction))).all() == []
 
     # 10. Two simultaneous retries in one process do not both start
-    entered = asyncio.Event()
     release = asyncio.Event()
 
     async def _slow_collector(*_args: Any, **_kwargs: Any) -> Any:
         from ccas.investments.collector import CollectionResult
 
-        entered.set()
         await release.wait()
         return CollectionResult(source_summary=[])
 
@@ -620,29 +632,26 @@ async def test_retry_refusals_success_terminal_and_concurrency(
         p.status = InvestmentStatementStatus.FAILED
         await session.commit()
 
-    first = asyncio.create_task(
-        retry_investment_statement(
-            factory,
-            settings,
-            statement_id=pending_id,
-            confirm=True,
-            collector=_slow_collector,
-        )
-    )
-    await entered.wait()
-    try:
-        with pytest.raises(AgentQueryError) as e_conc:
-            await retry_investment_statement(
+    tasks = [
+        asyncio.create_task(
+            retry_investment_statement(
                 factory,
                 settings,
                 statement_id=pending_id,
                 confirm=True,
                 collector=_slow_collector,
             )
-        assert e_conc.value.kind is QueryErrorKind.INVESTMENT_RUN_ALREADY_RUNNING
+        )
+        for _ in range(2)
+    ]
+    try:
+        # Only a refused call can finish while the collector is held.
+        await asyncio.wait(tasks, timeout=5, return_when=asyncio.FIRST_COMPLETED)
     finally:
         release.set()
-        await first
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    refused = [r for r in results if isinstance(r, AgentQueryError)]
+    assert [r.kind for r in refused] == [QueryErrorKind.INVESTMENT_RUN_ALREADY_RUNNING]
 
 
 def test_cli_get_investment_statement_text_and_no_new_collect_flags(
@@ -724,6 +733,7 @@ async def test_service_invalid_config_hint_broken_secrets_and_failed_retry_sanit
     tmp_path: Path,
 ) -> None:
     from ccas.services.investments import (
+        get_investment_statement_text,
         list_investment_statements,
         retry_investment_statement,
     )
@@ -788,6 +798,9 @@ async def test_service_invalid_config_hint_broken_secrets_and_failed_retry_sanit
         with pytest.raises(AgentQueryError) as exc_info:
             await list_investment_statements(session, settings)
         assert exc_info.value.kind is QueryErrorKind.REDACTION_SECRETS_UNAVAILABLE
+        with pytest.raises(AgentQueryError) as text_info:
+            await get_investment_statement_text(session, settings, statement_id=row_id)
+        assert text_info.value.kind is QueryErrorKind.REDACTION_SECRETS_UNAVAILABLE
 
 
 def test_tool_descriptor_cache_key_covers_both_gates() -> None:

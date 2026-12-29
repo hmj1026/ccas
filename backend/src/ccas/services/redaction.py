@@ -25,14 +25,60 @@ logger = logging.getLogger(__name__)
 
 _MIN_SECRET_CHARS = 6
 
+# PDF extraction can put a space, line break or hyphen between any two characters
+# (wide letter spacing, one box per character, wrapped lines).
+_GAP = r"[\s-]{0,3}"
+_INVISIBLE_MARKS = frozenset("\u034f") | {chr(code) for code in range(0xFE00, 0xFE10)}
+_DASHES = dict.fromkeys((*range(0x2010, 0x2016), 0x2212), "-")
+
 # No word boundaries: a CJK character counts as a word character, so ``\b`` misses
 # values printed directly after a label. Lookaheads also find overlapping values.
 _ID_REGEX = re.compile(r"(?=([A-Z]\d{9}))", re.IGNORECASE)
+# The lookbehind keeps rows such as "USD 1000 580000" readable.
+_SPACED_ID_REGEX = re.compile(
+    rf"(?<![A-Z])(?=([A-Z]{_GAP}[1289](?:{_GAP}\d){{8}}))", re.IGNORECASE
+)
 _DIGIT_RUN_REGEX = re.compile(r"(\d(?:[ -]?\d){12,})")
+_SPACED_CARD_REGEX = re.compile(
+    r"(?=(\d{4}(?:[\s.-]{1,3}\d{4}){3}|\d{4}[\s.-]{1,3}\d{6}[\s.-]{1,3}\d{5}))"
+)
 _CREDENTIAL_REGEX = re.compile(
     r"((?:(?:password|passwd|token|session_secret|secret|bearer)\s*[:=]\s*)+\S+)",
     re.IGNORECASE,
 )
+# National ID letters in the order of their checksum codes 10 to 35.
+_ID_LETTERS = "ABCDEFGHJKLMNPQRSTUVXYWZIO"
+
+
+def _valid_id(value: str) -> bool:
+    letter, *digits = (char for char in value if char.isalnum())
+    code = _ID_LETTERS.index(letter.upper()) + 10
+    numbers = [code // 10, code % 10, *map(int, digits)]
+    weights = (1, 9, 8, 7, 6, 5, 4, 3, 2, 1, 1)
+    return sum(n * w for n, w in zip(numbers, weights, strict=True)) % 10 == 0
+
+
+def _valid_card(value: str) -> bool:
+    digits = [int(char) for char in value if char.isdigit()]
+    doubled = [sum(divmod(digit * 2, 10)) for digit in digits[-2::-2]]
+    return (sum(digits[-1::-2]) + sum(doubled)) % 10 == 0
+
+
+def _always(_value: str) -> bool:
+    return True
+
+
+def _normalize(text: str) -> str:
+    visible = "".join(
+        char
+        for char in text
+        if char.isspace()
+        or (
+            unicodedata.category(char) not in {"Cc", "Cf"}
+            and char not in _INVISIBLE_MARKS
+        )
+    )
+    return unicodedata.normalize("NFKC", visible).translate(_DASHES)
 
 
 class RedactionSecretsError(CcasError):
@@ -55,36 +101,46 @@ async def load_redaction_secrets(
 
 
 def _secret_regex(secrets: Iterable[str]) -> re.Pattern[str] | None:
-    values = {unicodedata.normalize("NFKC", secret).strip() for secret in secrets}
-    literals = sorted(
-        (value for value in values if len(value) >= _MIN_SECRET_CHARS),
-        key=len,
-        reverse=True,
-    )
-    if not literals:
+    values = {_normalize(secret).strip() for secret in secrets}
+    alternatives: list[str] = []
+    for value in sorted(values, key=len, reverse=True):
+        if len(value) < _MIN_SECRET_CHARS:
+            continue
+        chars = re.sub(r"[\s-]", "", value)
+        alternatives.append(
+            _GAP.join(map(re.escape, chars))
+            if len(chars) >= _MIN_SECRET_CHARS
+            else re.escape(value)
+        )
+    if not alternatives:
         return None
-    return re.compile(f"(?=({'|'.join(map(re.escape, literals))}))", re.IGNORECASE)
+    return re.compile(f"(?=({'|'.join(alternatives)}))", re.IGNORECASE)
 
 
 def redact_text(text: str, secrets: Iterable[str]) -> str:
     """Mask stored passwords, national IDs, card numbers and credentials.
 
     All patterns run on the same normalised text and overlapping matches merge, so
-    masking one value never leaves the rest of another one readable.
+    masking one value never leaves the rest of another one readable. IDs and cards
+    with unusual gaps count only when their checksum fits; otherwise ordinary number
+    columns would disappear.
     """
-    normalized = unicodedata.normalize("NFKC", text)
+    normalized = _normalize(text)
     # Priority order: the first kind names the placeholder of a merged span.
     patterns = (
-        (_secret_regex(secrets), "[REDACTED_SECRET]"),
-        (_ID_REGEX, "[REDACTED_ID]"),
-        (_DIGIT_RUN_REGEX, "[REDACTED_PAN]"),
-        (_CREDENTIAL_REGEX, "[REDACTED_CREDENTIAL]"),
+        (_secret_regex(secrets), _always, "[REDACTED_SECRET]"),
+        (_ID_REGEX, _always, "[REDACTED_ID]"),
+        (_SPACED_ID_REGEX, _valid_id, "[REDACTED_ID]"),
+        (_DIGIT_RUN_REGEX, _always, "[REDACTED_PAN]"),
+        (_SPACED_CARD_REGEX, _valid_card, "[REDACTED_PAN]"),
+        (_CREDENTIAL_REGEX, _always, "[REDACTED_CREDENTIAL]"),
     )
     spans = sorted(
         (*match.span(1), priority)
-        for priority, (pattern, _placeholder) in enumerate(patterns)
+        for priority, (pattern, accepts, _placeholder) in enumerate(patterns)
         if pattern is not None
         for match in pattern.finditer(normalized)
+        if accepts(match[1])
     )
     merged: list[tuple[int, int, int]] = []
     for start, end, priority in spans:
@@ -97,7 +153,7 @@ def redact_text(text: str, secrets: Iterable[str]) -> str:
     parts: list[str] = []
     position = 0
     for start, end, priority in merged:
-        parts += (normalized[position:start], patterns[priority][1])
+        parts += (normalized[position:start], patterns[priority][2])
         position = end
     parts.append(normalized[position:])
     return sanitize_text("".join(parts))

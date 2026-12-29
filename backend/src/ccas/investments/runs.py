@@ -33,8 +33,9 @@ ACTIVE_QUEUED_WINDOW = timedelta(minutes=30)
 CollectorFn = Callable[..., Awaitable[CollectionResult]]
 
 _CREATE_LOCK = asyncio.Lock()
-# Their DEBUG output has PDF content and the request URL with the Gmail filter.
-_CONTENT_LOGGERS = ("pdfminer", "googleapiclient")
+# Their DEBUG output has PDF content, the request URL with the Gmail filter, and SQL
+# parameters such as subjects.
+_CONTENT_LOGGERS = ("pdfminer", "googleapiclient", "aiosqlite")
 
 
 class InvestmentRunInProgressError(RuntimeError):
@@ -138,7 +139,9 @@ async def create_queued_run(
         raise InvestmentRunInProgressError(
             "Another broker collection run is already in progress."
         )
-    run_id = str(uuid4())
+    # Not str(uuid4()): its hyphenated digit groups can look like a card number,
+    # and the Agent payload check would then reject the finished run's result.
+    run_id = uuid4().hex
     run = InvestmentRun(
         id=run_id,
         job_id=run_id,

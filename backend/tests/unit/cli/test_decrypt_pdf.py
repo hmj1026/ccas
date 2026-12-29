@@ -518,7 +518,7 @@ class TestDecryptPdfCli:
         assert any("password_rule_hint" in rec.message for rec in caplog.records)
         _reset_db_caches()
 
-    def test_text_masks_own_other_passwords_ids_and_cjk_adjacent_pan(
+    def test_text_masks_every_stored_password_and_ids(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
