@@ -384,6 +384,8 @@ MCP 預設暴露 6 個唯讀 tools：`list_bills`、`get_bill`、`query_transact
 `budget_status`、`pipeline_status`。若明確設定 `MCP_ENABLE_OPERATIONS=true`（預設 `false`），
 才額外暴露受控維運 tools：`gmail_auth_status`（唯讀，支援 `verify=true`）與
 `trigger_bank_pipeline`（單一銀行、須 `confirm=true`，寫入 `PipelineRun(triggered_by="mcp")`）。
+券商對帳單 tools 由 `MCP_ENABLE_INVESTMENTS` 控制（預設 `false`），重試 tool 需兩個設定都開啟，
+見 [`mcp-installation.md`](mcp-installation.md)。
 MCP 有兩個本機 adapter，共用 `create_server()`：
 Grok／Cursor 家族 host 首選 loopback Streamable HTTP（`ccas-mcp-http` 或
 `python -m ccas.mcp.http`，`http://127.0.0.1:8001/mcp`，Bearer = 既有 `API_TOKEN`）；
