@@ -12,6 +12,8 @@ from ccas.services.identity import (
     build_bill_reconciliation_key,
     build_transaction_reconciliation_key,
     canonical_quote,
+    contains_sensitive_data,
+    sanitize_text,
 )
 from ccas.services.query_errors import AgentQueryError
 
@@ -98,3 +100,52 @@ async def test_sensitive_identity_component_fails_safe() -> None:
         assert error.code == "needs_human", f"secret={secret!r}"
         assert error.needs_human is True, f"secret={secret!r}"
         assert secret not in error.message, f"leaked secret={secret!r}"
+
+
+@pytest.mark.parametrize(
+    ("raw", "masked"),
+    [
+        ("卡號 4111111111111111", "卡號 [REDACTED_PAN]"),
+        ("卡號4111111111111111", "卡號[REDACTED_PAN]"),
+        ("卡號4111-1111-1111-1111", "卡號[REDACTED_PAN]"),
+        ("4111111111111111元", "[REDACTED_PAN]元"),
+        ("x password=abc", "x [REDACTED_CREDENTIAL]"),
+        ("密碼password=abc", "密碼[REDACTED_CREDENTIAL]"),
+        ("client_secret=abc", "client_[REDACTED_CREDENTIAL]"),
+    ],
+)
+def test_values_next_to_other_text_are_detected_and_masked(
+    raw: str, masked: str
+) -> None:
+    assert contains_sensitive_data(raw)
+    assert sanitize_text(raw) == masked
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "訂單123456789012號",
+        "金額1,234,567元",
+        "繳款日2026-12-29前",
+        "共12345678901234567890筆",
+        # Letters and digits of one identifier, such as a run id from uuid4().hex.
+        "60a6376bdcf44dd69905538382139910",
+        "訂單AB4111111111111111",
+    ],
+)
+def test_other_numbers_stay_readable(text: str) -> None:
+    assert not contains_sensitive_data(text)
+    assert sanitize_text(text) == text
+
+
+def test_encoded_letter_before_twelve_digits_is_not_a_card_number() -> None:
+    # The last encoded byte is %B6, so its 6 joins the 12 digits that follow.
+    key = build_transaction_reconciliation_key(
+        bill_id=42,
+        trans_date=date(2026, 3, 14),
+        amount=100,
+        merchant="家123456789012",
+    )
+
+    assert key.endswith("%B6123456789012")
+    assert not contains_sensitive_data(key)

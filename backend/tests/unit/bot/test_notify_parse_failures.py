@@ -130,8 +130,14 @@ class TestParseFailureNotification:
 
         assert len(transport.sent) == 1
 
-    async def test_card_number_in_reason_is_masked(self, session: AsyncSession):
-        await _seed_failures(session, 1, reason="bad row 4111111111111111 here")
+    @pytest.mark.parametrize(
+        "reason",
+        ["bad row 4111111111111111 here", "無法解析卡號4111111111111111的明細"],
+    )
+    async def test_card_number_in_reason_is_masked(
+        self, session: AsyncSession, reason: str
+    ):
+        await _seed_failures(session, 1, reason=reason)
         transport = FakeTransport()
 
         await run_notify_job(session, outbox=Outbox(session, transport))
