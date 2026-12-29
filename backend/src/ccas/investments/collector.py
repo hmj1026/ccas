@@ -394,6 +394,7 @@ async def _process_work_item(
         )
 
     candidate_count = len(creds.passwords)
+    service = await gmail_service_getter()
     if not await _record_attempt_before_gmail(
         session, item, candidate_count=candidate_count
     ):
@@ -403,7 +404,6 @@ async def _process_work_item(
             skip_persist=True,
         )
 
-    service = await gmail_service_getter()
     try:
         msg = await asyncio.to_thread(get_message, service, item.gmail_message_id)
     except _FATAL_RUN_ERRORS:

@@ -1621,3 +1621,108 @@ async def test_discovery_db_error_becomes_source_error_and_other_sources_continu
         assert by_src["CATHAY_SEC_DAILY"]["status_counts"] == {"exported": 1}
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_gmail_auth_error_building_service_leaves_attempt_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ccas.ingestor.auth import GmailAuthError
+
+    cfg_path = _write_config(
+        tmp_path, _example_sources_config(enabled_codes={"YUANTA_SEC_MONTHLY"})
+    )
+    settings = build_test_settings(
+        brokers_config_path=cfg_path,
+        master_key_path=tmp_path / "master.key",
+    )
+    engine, factory = await _init_db(tmp_path / "auth_build.db")
+    pw = "auth-pw-123"
+    try:
+        async with factory() as session:
+            await bc.store_pdf_password(session, settings, "YUANTA_SEC", pw)
+            stmt = InvestmentStatement(
+                source_code="YUANTA_SEC_MONTHLY",
+                broker_code="YUANTA_SEC",
+                document_type="monthly_statement",
+                gmail_message_id="m-auth",
+                gmail_part_id="1",
+                status=InvestmentStatementStatus.PENDING,
+            )
+            session.add(stmt)
+            await session.commit()
+            stmt_id = stmt.id
+
+        def _fail_auth(*_args: Any, **_kwargs: Any) -> Any:
+            raise GmailAuthError("expired token")
+
+        monkeypatch.setattr("ccas.investments.collector.load_credentials", _fail_auth)
+
+        run = await execute_investment_run(factory, settings, statement_id=stmt_id)
+        assert run.status == PipelineRunStatus.FAILED
+        async with factory() as session:
+            stored = await session.get(InvestmentStatement, stmt_id)
+            assert stored is not None
+            assert stored.attempt_count == 0
+            assert stored.last_attempt_at is None
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_real_collector_timeout_on_second_item_keeps_first_item_summary(
+    tmp_path: Path,
+) -> None:
+    cfg_path = _write_config(
+        tmp_path, _example_sources_config(enabled_codes={"YUANTA_SEC_MONTHLY"})
+    )
+    settings = build_test_settings(
+        brokers_config_path=cfg_path,
+        master_key_path=tmp_path / "master.key",
+    )
+    engine, factory = await _init_db(tmp_path / "partial_real.db")
+    pw = "partial-pw-123"
+    fake_gmail = _FakeGmailService(
+        messages={
+            "m-first": _FakeMessage(
+                "m-first",
+                "first",
+                attachments=[
+                    _FakeAttachment("1", "1.pdf", _make_encrypted_pdf("first", pw))
+                ],
+            ),
+            "m-second": _FakeMessage(
+                "m-second",
+                "second",
+                attachments=[
+                    _FakeAttachment("1", "2.pdf", _make_encrypted_pdf("second", pw))
+                ],
+            ),
+        },
+        download_errors={"m-second": JobTimeoutException("worker timeout")},
+    )
+    try:
+        async with factory() as session:
+            await bc.store_pdf_password(session, settings, "YUANTA_SEC", pw)
+            for mid in ("m-first", "m-second"):
+                session.add(
+                    InvestmentStatement(
+                        source_code="YUANTA_SEC_MONTHLY",
+                        broker_code="YUANTA_SEC",
+                        document_type="monthly_statement",
+                        gmail_message_id=mid,
+                        gmail_part_id="1",
+                        status=InvestmentStatementStatus.PENDING,
+                    )
+                )
+            await session.commit()
+
+        with pytest.raises(JobTimeoutException):
+            await execute_investment_run(factory, settings, gmail_service=fake_gmail)
+
+        async with factory() as session:
+            run = (await session.scalars(select(InvestmentRun))).one()
+            assert run.status == PipelineRunStatus.FAILED
+            assert run.source_summary[0]["status_counts"] == {"exported": 1}
+    finally:
+        await engine.dispose()

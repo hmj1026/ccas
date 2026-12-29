@@ -127,7 +127,6 @@ def trigger_broker_collection_via_rq() -> str | None:
     )
     from ccas.investments.worker import collect_investments_sync
     from ccas.storage.database import get_engine, get_session_factory
-    from ccas.storage.models import InvestmentRun
 
     settings = get_settings()
     try:
@@ -159,43 +158,41 @@ def trigger_broker_collection_via_rq() -> str | None:
                 run_id = run.id
                 redis_client: Redis | None = None
                 try:
-                    redis_client = Redis.from_url(
-                        settings.redis_url,
-                        socket_connect_timeout=_REDIS_TIMEOUT_SECONDS,
-                        socket_timeout=_REDIS_TIMEOUT_SECONDS,
-                    )
-                    queue = Queue(connection=redis_client)
-                    job = await asyncio.to_thread(
-                        queue.enqueue,
-                        collect_investments_sync,
-                        run_id=run_id,
-                        job_timeout="30m",
-                    )
-                    stored = await session.get(InvestmentRun, run_id)
-                    if stored is not None:
-                        stored.job_id = job.id
-                        await session.commit()
-                    logger.info(
-                        "Broker collection job enqueued by scheduler: "
-                        "job_id=%s run_id=%s",
-                        job.id,
-                        run_id,
-                    )
-                    return job.id
-                except Exception as exc:
-                    await mark_run_failed(
-                        session_factory,
-                        run_id,
-                        error_message=(
-                            "Broker collection enqueue failed "
-                            f"({safe_error_label(exc)})"
-                        ),
-                        session=session,
-                    )
-                    raise
+                    try:
+                        redis_client = Redis.from_url(
+                            settings.redis_url,
+                            socket_connect_timeout=_REDIS_TIMEOUT_SECONDS,
+                            socket_timeout=_REDIS_TIMEOUT_SECONDS,
+                        )
+                        queue = Queue(connection=redis_client)
+                        job = await asyncio.to_thread(
+                            queue.enqueue,
+                            collect_investments_sync,
+                            run_id=run_id,
+                            job_id=run_id,
+                            job_timeout="30m",
+                        )
+                    except Exception as exc:
+                        await mark_run_failed(
+                            session_factory,
+                            run_id,
+                            error_message=(
+                                "Broker collection enqueue failed "
+                                f"({safe_error_label(exc)})"
+                            ),
+                            session=session,
+                        )
+                        raise
                 finally:
                     if redis_client is not None:
                         redis_client.close()
+
+                logger.info(
+                    "Broker collection job enqueued by scheduler: job_id=%s run_id=%s",
+                    job.id,
+                    run_id,
+                )
+                return job.id
         finally:
             await get_engine().dispose()
 

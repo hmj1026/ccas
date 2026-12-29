@@ -102,7 +102,6 @@ async def create_queued_run(
     *,
     triggered_by: str,
     params: dict[str, Any],
-    job_id: str | None = None,
 ) -> InvestmentRun:
     """Create and commit a QUEUED run unless another run is still active."""
     if await has_active_run(session):
@@ -112,7 +111,7 @@ async def create_queued_run(
     run_id = str(uuid4())
     run = InvestmentRun(
         id=run_id,
-        job_id=job_id or run_id,
+        job_id=run_id,
         status=PipelineRunStatus.QUEUED,
         triggered_by=triggered_by,
         params=params,
@@ -203,29 +202,27 @@ async def execute_investment_run(
 
     async with session_factory() as session:
         if run_id is None:
-            row: InvestmentRun | None = await create_queued_run(
+            row = await create_queued_run(
                 session, triggered_by=triggered_by, params=params
             )
             active_run_id = row.id
         else:
-            row = None
             active_run_id = run_id
+            row = await session.get(InvestmentRun, active_run_id)
+            if row is None:
+                raise LookupError(f"InvestmentRun not found: {active_run_id}")
 
         partial_summary: list[dict[str, Any]] = []
         try:
-            if row is None:
-                if await has_other_running_run(session, active_run_id):
-                    return await mark_run_failed(
-                        session_factory,
-                        active_run_id,
-                        error_message=(
-                            "Another broker collection run is already running"
-                        ),
-                        session=session,
-                    )
-                row = await session.get(InvestmentRun, active_run_id)
-                if row is None:
-                    raise LookupError(f"InvestmentRun not found: {active_run_id}")
+            if run_id is not None and await has_other_running_run(
+                session, active_run_id
+            ):
+                return await mark_run_failed(
+                    session_factory,
+                    active_run_id,
+                    error_message="Another broker collection run is already running",
+                    session=session,
+                )
 
             row.status = PipelineRunStatus.RUNNING
             row.started_at = _utcnow()
@@ -270,8 +267,6 @@ async def execute_investment_run(
                 error_message=None,
                 session=session,
             )
-        except LookupError:
-            raise
         except (BaseTimeoutException, asyncio.CancelledError) as exc:
             await mark_run_failed(
                 session_factory,

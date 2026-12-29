@@ -145,7 +145,8 @@ async def test_scheduler_enqueues_on_default_queue_with_30m_timeout_no_retry(
 
         async with factory() as session:
             run = (await session.scalars(select(InvestmentRun))).one()
-            assert run.job_id == "rq-job-42"
+            assert call.kwargs["job_id"] == run.id
+            assert run.job_id == run.id
             assert run.status == PipelineRunStatus.QUEUED
             assert run.triggered_by == "scheduler"
     finally:
@@ -427,6 +428,9 @@ def test_worker_real_rq_death_penalty_fails_run_and_stops_later_items(
                 side_effect=_blocking_get_message,
             ),
         ):
+            release_timer = threading.Timer(1.2, release.set)
+            release_timer.daemon = True
+            release_timer.start()
             try:
                 with (
                     pytest.raises(JobTimeoutException),
@@ -434,6 +438,7 @@ def test_worker_real_rq_death_penalty_fails_run_and_stops_later_items(
                 ):
                     collect_investments_sync(run_id=run_id)
             finally:
+                release_timer.cancel()
                 release.set()
     finally:
         get_engine.cache_clear()

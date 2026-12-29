@@ -423,3 +423,49 @@ async def test_run_level_failure_preserves_partial_source_summary(
             assert stored.source_summary == [partial]
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_cls", [KeyError, LookupError], ids=["key", "lookup"])
+async def test_collector_lookup_error_subclass_marks_run_failed(
+    tmp_path: Path, error_cls: type[Exception]
+) -> None:
+    engine, factory = await _make_session_factory(tmp_path / "lookup_err.db")
+    config_path = _write_brokers_yaml(tmp_path / "brokers.yaml")
+    settings = build_test_settings(
+        brokers_config_path=config_path,
+        master_key_path=tmp_path / "master.key",
+    )
+
+    async def _collector(*_args: Any, **_kwargs: Any) -> Any:
+        raise error_cls("missing")
+
+    try:
+        async with factory() as session:
+            queued = await create_queued_run(session, triggered_by="cli", params={})
+            run_id = queued.id
+
+        run = await execute_investment_run(
+            factory, settings, run_id=run_id, collector=_collector
+        )
+        assert run.status == PipelineRunStatus.FAILED
+        assert run.completed_at is not None
+        assert run.error_message is not None
+        assert error_cls.__name__ in run.error_message
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_missing_run_id_raises_lookup_error(tmp_path: Path) -> None:
+    engine, factory = await _make_session_factory(tmp_path / "missing_run.db")
+    config_path = _write_brokers_yaml(tmp_path / "brokers.yaml")
+    settings = build_test_settings(
+        brokers_config_path=config_path,
+        master_key_path=tmp_path / "master.key",
+    )
+    try:
+        with pytest.raises(LookupError):
+            await execute_investment_run(factory, settings, run_id="no-such-run")
+    finally:
+        await engine.dispose()
