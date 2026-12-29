@@ -33,10 +33,11 @@ _DASHES = dict.fromkeys((*range(0x2010, 0x2016), 0x2212), "-")
 
 # No word boundaries: a CJK character counts as a word character, so ``\b`` misses
 # values printed directly after a label. Lookaheads also find overlapping values.
-_ID_REGEX = re.compile(r"(?=([A-Z]\d{9}))", re.IGNORECASE)
+# [A-Za-z] instead of IGNORECASE, which also lets [A-Z] match U+0130.
+_ID_REGEX = re.compile(r"(?=([A-Za-z]\d{9}))")
 # The lookbehind keeps rows such as "USD 1000 580000" readable.
 _SPACED_ID_REGEX = re.compile(
-    rf"(?<![A-Z])(?=([A-Z]{_GAP}[1289](?:{_GAP}\d){{8}}))", re.IGNORECASE
+    rf"(?<![A-Za-z])(?=([A-Za-z]{_GAP}[1289](?:{_GAP}\d){{8}}))"
 )
 _DIGIT_RUN_REGEX = re.compile(r"(\d(?:[ -]?\d){12,})")
 _SPACED_CARD_REGEX = re.compile(

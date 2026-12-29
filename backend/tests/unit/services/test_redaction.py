@@ -232,3 +232,8 @@ def test_ordinary_amount_columns_stay_readable() -> None:
     )
 
     assert redact_text(raw, []) == raw
+
+
+@pytest.mark.parametrize("raw", ["x \u0130123456789 y", "x I\u0307 123456789 y"])
+def test_non_ascii_letter_before_nine_digits_does_not_fail(raw: str) -> None:
+    assert "123456789" in redact_text(raw, [])
