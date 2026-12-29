@@ -29,6 +29,7 @@ from ccas.parser.pages import open_statement_pages
 from ccas.parser.registry import ParserNotFoundError, _ParserRegistry, registry
 from ccas.parser.result import StatementWriteOutcome
 from ccas.shared.attachment_persistence import persist_attachment_batch
+from ccas.shared.isolated import IsolatedCallError, run_isolated
 from ccas.shared.pipeline_types import PipelineOptions
 from ccas.shared.progress import NoopProgressReporter, ProgressReporter
 from ccas.storage.models import BankConfig, StagedAttachment, StagedAttachmentStatus
@@ -60,7 +61,7 @@ class _DefaultOcrFallback:
     async def parse(
         self, pdf_path: PdfInput, candidates: Sequence[BankParser]
     ) -> OcrFallbackResult:
-        text = await asyncio.to_thread(extract_text_from_pdf, pdf_path)
+        text = await run_isolated(extract_text_from_pdf, pdf_path)
         if not text:
             return OcrFallbackResult(None, error="OCR 未產出文字")
 
@@ -96,10 +97,10 @@ class ParserIntake:
         bank_code: str,
         candidates: Sequence[BankParser],
     ) -> Accepted | Rejected | ZeroBalance:
-        # 規則解析與 OCR/LLM fallback 各有逾時；逾時後批次可繼續，
-        # 背景 thread 仍須等 pdfplumber / tesseract 自行返回。
+        # 規則解析與 OCR/LLM fallback 各有逾時；逾時會取消 run_isolated，
+        # 連同 tesseract 終止子行程，批次再繼續下一筆。
         rules = await asyncio.wait_for(
-            asyncio.to_thread(
+            run_isolated(
                 parse_rules,
                 candidates,
                 pdf,
@@ -222,6 +223,11 @@ class ParserIntake:
                 f"PDF 解析逾時 (>{self.timeout:.0f}s)，"
                 f"疑似毒藥 PDF: {bank_code}/{pdf_filename}",
                 error_type="ParseTimeout",
+            )
+        except IsolatedCallError as exc:
+            return await fail(
+                f"PDF 解析子行程異常結束: {bank_code}/{pdf_filename}: {exc}",
+                error_type="ParseProcessDied",
             )
 
         if isinstance(verdict, ZeroBalance):

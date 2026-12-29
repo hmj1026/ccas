@@ -42,6 +42,7 @@ from ccas.parser.ocr import (
     extract_boxes_from_image,
     extract_text_from_image,
     is_ocr_available,
+    run_tesseract,
 )
 from ccas.parser.pages import StatementPage, StatementPages, image_mask_bitmap
 from ccas.parser.refund_utils import (
@@ -249,12 +250,8 @@ def _ocr_page_full(page: StatementPage) -> str:
     if not is_ocr_available():
         return ""
     try:
-        import pytesseract  # noqa: PLC0415
-
         pil_image = page.to_image(resolution=300).original
-        return pytesseract.image_to_string(
-            pil_image, lang="chi_tra", config="--psm 3"
-        ).strip()
+        return run_tesseract(pil_image, lang="chi_tra", config="--psm 3").strip()
     except RuntimeError, OSError, AttributeError:
         logger.debug("整頁 OCR 失敗（用於識別）", exc_info=True)
         return ""

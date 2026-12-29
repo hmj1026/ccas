@@ -81,7 +81,7 @@ CCAS 的長期目標，是把分散在 Gmail、PDF、聊天提醒與人工記帳
 | Backend | Python 3.14+, FastAPI, SQLAlchemy, Alembic |
 | Queue / Scheduler | RQ + Redis 為主，APScheduler 僅作獨立 scheduler 選項 |
 | PDF 解析 | pdfplumber + pikepdf，必要時以 OCR 補足 |
-| OCR | pytesseract + tesseract-ocr + chi_tra |
+| OCR | tesseract-ocr + chi_tra |
 | Frontend | React + Vite + TypeScript + Tailwind + shadcn/ui + Recharts |
 | Bot | python-telegram-bot |
 | Gmail | google-api-python-client |

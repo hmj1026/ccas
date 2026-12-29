@@ -24,6 +24,7 @@ services:
     build:
       context: ./backend
       target: production
+    init: true  # reap processes left by a killed PDF parse (#328)
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
@@ -55,6 +56,7 @@ services:
     build:
       context: ./backend
       target: production
+    init: true  # reap processes left by a killed PDF parse (#328)
     volumes:
       - ./backend/data:/data
       - ./config:/config:ro
@@ -81,6 +83,7 @@ services:
     build:
       context: ./backend
       target: production
+    init: true  # reap processes left by a killed PDF parse (#328)
     volumes:
       - ./backend/data:/data
       - ./config:/config:ro
@@ -106,6 +109,7 @@ services:
     build:
       context: ./backend
       target: production
+    init: true  # reap processes left by a killed PDF parse (#328)
     volumes:
       - ./backend/data:/data
       - ./config:/config:ro

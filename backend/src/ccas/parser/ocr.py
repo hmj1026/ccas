@@ -7,9 +7,11 @@ when tesseract is not installed.
 from __future__ import annotations
 
 import functools
+import io
 import logging
 import re
 import shutil
+import subprocess
 from dataclasses import dataclass
 from datetime import date
 
@@ -20,6 +22,9 @@ from ccas.parser.pages import open_statement_pages
 from ccas.parser.result import ParseResult
 
 logger = logging.getLogger(__name__)
+
+# Makes tesseract print one line per character with its box, instead of text.
+_BOX_OUTPUT = "-c tessedit_create_boxfile=1 batch.nochop makebox"
 
 
 @functools.cache
@@ -36,6 +41,26 @@ def is_ocr_available() -> bool:
             "安裝方式：apt-get install tesseract-ocr tesseract-ocr-chi-tra"
         )
     return available
+
+
+def run_tesseract(image: Image.Image, *, lang: str, config: str) -> str:
+    """Return tesseract's output for ``image``, exchanged over pipes.
+
+    Statement pages must not reach the disk. pytesseract writes them to
+    temporary files, which stay behind when a timeout kills the process.
+    """
+    png = io.BytesIO()
+    image.save(png, format="PNG")
+    done = subprocess.run(
+        ["tesseract", "stdin", "stdout", "-l", lang, *config.split()],
+        input=png.getvalue(),
+        capture_output=True,
+        check=False,
+    )
+    if done.returncode != 0:
+        reason = done.stderr.decode(errors="replace").strip()
+        raise RuntimeError(f"tesseract exited with {done.returncode}: {reason}")
+    return done.stdout.decode()
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,9 +86,7 @@ def extract_boxes_from_image(
     if not is_ocr_available():
         return []
     try:
-        import pytesseract
-
-        raw = pytesseract.image_to_boxes(image, lang=lang, config=config)
+        raw = run_tesseract(image, lang=lang, config=f"{config} {_BOX_OUTPUT}")
     except Exception as exc:  # noqa: BLE001 -- OCR backends raise varied exceptions
         logger.warning(
             "OCR 字框辨識失敗: error_type=%s", type(exc).__name__, exc_info=True
@@ -103,14 +126,7 @@ def extract_text_from_image(
         return ""
 
     try:
-        import pytesseract
-
-        text = pytesseract.image_to_string(
-            image,
-            lang=lang,
-            config=config,
-        )
-        return text.strip()
+        return run_tesseract(image, lang=lang, config=config).strip()
     except Exception as exc:  # noqa: BLE001 -- OCR backends raise varied exceptions
         if context is None:
             logger.warning("OCR 辨識失敗", exc_info=True)

@@ -40,7 +40,7 @@ Pipeline 各階段以狀態機推進：`staged → decrypted → parsed`，遇�
 |---|---|
 | **後端** | Python 3.14、FastAPI、SQLAlchemy (async) + aiosqlite、Alembic、RQ + Redis、APScheduler |
 | **前端** | React、Vite、TypeScript、Tailwind CSS、TanStack Query、React Router、Recharts（版本以 `frontend/package.json` 為準） |
-| **PDF / OCR** | pdfplumber、pikepdf、tabula-py、pytesseract、ddddocr（富邦 captcha） |
+| **PDF / OCR** | pdfplumber、pikepdf、tabula-py、tesseract、ddddocr（富邦 captcha） |
 | **測試** | pytest（asyncio_mode=auto、cov ≥ 80%）、Vitest、Playwright |
 | **Lint / Type** | ruff（check + format）、pyright、eslint |
 | **基礎設施** | Docker Compose、SQLite（WAL + busy_timeout）、Nginx proxy |

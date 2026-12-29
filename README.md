@@ -40,7 +40,7 @@ Pipeline stages move PDFs through a state machine: `staged → decrypted → par
 |---|---|
 | **Backend** | Python 3.14, FastAPI, SQLAlchemy (async) + aiosqlite, Alembic, RQ + Redis, APScheduler |
 | **Frontend** | React, Vite, TypeScript, Tailwind CSS, TanStack Query, React Router, Recharts（versions in `frontend/package.json`） |
-| **PDF / OCR** | pdfplumber, pikepdf, tabula-py, pytesseract, ddddocr (Fubon captcha) |
+| **PDF / OCR** | pdfplumber, pikepdf, tabula-py, tesseract, ddddocr (Fubon captcha) |
 | **Testing** | pytest (asyncio_mode=auto, cov ≥ 80%), Vitest, Playwright |
 | **Lint / Types** | ruff (check + format), pyright, eslint |
 | **Infrastructure** | Docker Compose, SQLite (WAL + busy_timeout), Nginx proxy |
