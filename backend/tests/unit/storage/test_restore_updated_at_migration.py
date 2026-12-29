@@ -180,3 +180,34 @@ def test_head_budget_alert_index_is_descending(
     command.upgrade(config, "head")
     rows = _query(db_path, "PRAGMA index_xinfo('ix_budget_alerts_triggered_at_desc')")
     assert any(row[2] == "triggered_at" and row[3] == 1 for row in rows)
+
+
+@pytest.mark.parametrize(
+    ("table", "fields", "values"),
+    [
+        (
+            "investment_statements",
+            "source_code,broker_code,document_type,gmail_message_id,gmail_part_id",
+            "'SRC','SEC','notice','msg','body'",
+        ),
+        (
+            "investment_runs",
+            "id,job_id,triggered_by,params,source_summary",
+            "'run','job','manual','{}','[]'",
+        ),
+    ],
+)
+def test_investment_timestamp_refresh(
+    alembic_scratch: tuple[Config, Path], table: str, fields: str, values: str
+) -> None:
+    config, db_path = alembic_scratch
+    command.upgrade(config, "head")
+    _query(
+        db_path,
+        f"INSERT INTO {table} ({fields},created_at,updated_at) "
+        f"VALUES ({values},CURRENT_TIMESTAMP,'2000-01-01')",
+    )
+    _query(db_path, f"UPDATE {table} SET status='failed'")
+    assert _query(db_path, f"SELECT updated_at FROM {table}") != [("2000-01-01",)]
+    _query(db_path, f"UPDATE {table} SET updated_at='2001-01-01'")
+    assert _query(db_path, f"SELECT updated_at FROM {table}") == [("2001-01-01",)]

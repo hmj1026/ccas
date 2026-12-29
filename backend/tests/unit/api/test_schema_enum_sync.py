@@ -24,7 +24,7 @@ from ccas.storage import models
 
 SRC_ROOT = Path(__file__).resolve().parents[3] / "src" / "ccas"
 
-LITERAL_ENUM_PAIRS: list[tuple[str, object, type[StrEnum]]] = [
+_API_LITERAL_ENUM_PAIRS: list[tuple[str, object, type[StrEnum]]] = [
     (
         "StagedAttachmentStatusLiteral",
         schema_literals.StagedAttachmentStatusLiteral,
@@ -42,6 +42,20 @@ LITERAL_ENUM_PAIRS: list[tuple[str, object, type[StrEnum]]] = [
         models.ReminderChannel,
     ),
     ("BudgetScopeLiteral", schema_literals.BudgetScopeLiteral, models.BudgetScope),
+]
+
+LITERAL_ENUM_PAIRS = [
+    *_API_LITERAL_ENUM_PAIRS,
+    (
+        "InvestmentStatementStatusLiteral",
+        schema_literals.InvestmentStatementStatusLiteral,
+        models.InvestmentStatementStatus,
+    ),
+    (
+        "InvestmentErrorCodeLiteral",
+        schema_literals.InvestmentErrorCodeLiteral,
+        models.InvestmentErrorCode,
+    ),
 ]
 
 _CANONICAL_DOMAIN_SETS: tuple[tuple[str, frozenset[str]], ...] = (
@@ -105,8 +119,11 @@ async def test_literal_values_match_strenum(
         f"literal-only={set(literal_values) - set(enum_values)}, "
         f"enum-only={set(enum_values) - set(literal_values)}"
     )
-    # Keep api.schemas re-exports pointing to the exact shared Literal object.
-    assert getattr(schemas, name) is literal
+
+
+def test_api_literal_reexports() -> None:
+    for name, literal, _ in _API_LITERAL_ENUM_PAIRS:
+        assert getattr(schemas, name) is literal
 
 
 async def test_staged_attachment_status_has_all_ten_values():
@@ -148,3 +165,8 @@ def test_schema_modules_do_not_duplicate_shared_domain_literals() -> None:
         "Import domain Literals from ccas.shared.schema_literals instead of "
         "duplicating them inline: " + "; ".join(offenders)
     )
+
+
+def test_shared_literal_exports() -> None:
+    for name, _, _ in LITERAL_ENUM_PAIRS:
+        assert name in schema_literals.__all__

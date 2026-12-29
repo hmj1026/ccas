@@ -297,3 +297,13 @@ class TestPdfPasswordEnvBankCodes:
         assert {"ZZTESTA", "ZZTESTC"} <= codes
         assert "ZZTESTB" not in codes
         assert not any(code.startswith("ZZTESTA_LEGACY") for code in codes)
+
+
+def test_brokers_config_path_from_dotenv(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    target = tmp_path / "custom.yaml"
+    settings = _make_settings(
+        monkeypatch, tmp_path, env_file_content={"BROKERS_CONFIG_PATH": str(target)}
+    )
+    assert settings.brokers_config_path == target

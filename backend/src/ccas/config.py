@@ -64,6 +64,7 @@ class Settings(BaseSettings):
     gmail_credentials_path: str = "./data/credentials.json"
     gmail_token_path: str = "./data/token.json"
     staging_dir: str = "./data/staging"
+    brokers_config_path: Path | None = None
     ingest_lookback_days: int = Field(
         default=120,
         ge=0,

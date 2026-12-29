@@ -26,6 +26,7 @@ declare -a FILE_PAIRS=(
   "scripts/check-env.sh:scripts/check-env.sh"
   ".env.example:.env.example"
   "config/banks.example.yaml:default-config/banks.example.yaml"
+  "config/brokers.example.yaml:default-config/brokers.example.yaml"
   "config/bank-code-registry.example.yaml:default-config/bank-code-registry.example.yaml"
   "config/categories.example.yaml:default-config/categories.example.yaml"
 )
