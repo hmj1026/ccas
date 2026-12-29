@@ -405,3 +405,9 @@ async def test_pipeline_projection_whitelists_and_sanitizes_all_agent_text(
     assert "token" not in clean_payload["data"]["params"]
     assert clean_payload["data"]["params"]["force"] is True
     assert clean_payload["data"]["stage_summary"][0]["counts"]["transactions"] == 1
+
+
+def test_pipeline_params_mask_long_numbers_without_card_checksum() -> None:
+    params = pipeline._sanitize_pipeline_params({"bank_code": "1234567890123456"})
+
+    assert params == {"bank_code": "[REDACTED_PAN]"}

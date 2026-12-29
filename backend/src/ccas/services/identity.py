@@ -19,6 +19,15 @@ from ccas.services.query_errors import AgentQueryError, QueryErrorKind
 # Matches full PAN (13 to 19 digits, possibly with separators like spaces or hyphens)
 PAN_REGEX = re.compile(r"(?<![\dA-Za-z_])(?:\d[ -]?){12,18}\d(?![\dA-Za-z_])")
 
+# Longest run of digit groups; it can hold several PAN_REGEX matches that overlap.
+_DIGIT_GROUPS_REGEX = re.compile(r"(?<![\dA-Za-z_])\d(?:[ -]?\d)*(?![\dA-Za-z_])")
+
+# Visa, Mastercard, JCB and Amex numbers, also inside a longer number. The issuer
+# prefix keeps most transaction numbers out.
+_ISSUED_CARD_REGEX = re.compile(
+    r"(?=(4\d{15}|5[1-5]\d{14}|2[2-7]\d{14}|35\d{14}|3[47]\d{13}))"
+)
+
 # Matches credential-labeled tokens/passwords/secrets, also as the end of a longer
 # name such as ``client_secret``
 CREDENTIAL_REGEX = re.compile(
@@ -29,8 +38,45 @@ CREDENTIAL_REGEX = re.compile(
 CARD_LAST4_REGEX = re.compile(r"^[0-9]{4}$")
 
 
+def _has_card_checksum(digits: str) -> bool:
+    values = [int(char) for char in digits]
+    doubled = [sum(divmod(value * 2, 10)) for value in values[-2::-2]]
+    return (sum(values[-1::-2]) + sum(doubled)) % 10 == 0
+
+
+def _is_or_holds_card(digits: str) -> bool:
+    return _has_card_checksum(digits) or any(
+        _has_card_checksum(match[1]) for match in _ISSUED_CARD_REGEX.finditer(digits)
+    )
+
+
+def _contains_card_number(text: str) -> bool:
+    """Try every span of neighbouring groups: ``500 4111111111111111`` is also one
+    19-digit match, whose checksum says nothing about the card number inside it."""
+    for run in _DIGIT_GROUPS_REGEX.finditer(text):
+        # str(int()) turns full-width digits into ASCII for the issuer prefix.
+        groups = [
+            "".join(str(int(char)) for char in group)
+            for group in re.split("[ -]", run.group(0))
+        ]
+        for start in range(len(groups)):
+            digits = ""
+            for group in groups[start:]:
+                digits += group
+                if len(digits) > 19:
+                    break
+                if len(digits) >= 13 and _is_or_holds_card(digits):
+                    return True
+    return False
+
+
 def contains_sensitive_data(text: str | None) -> bool:
-    """Check if text contains credential tokens or full PANs."""
+    """Check if text contains credential tokens or full PANs.
+
+    A hit blocks the whole query result, so a number counts as a PAN only when its
+    checksum fits or it holds an issued card number. ``sanitize_text`` masks every
+    13 to 19 digit number instead.
+    """
     if not text:
         return False
 
@@ -38,13 +84,7 @@ def contains_sensitive_data(text: str | None) -> bool:
     if CREDENTIAL_REGEX.search(text):
         return True
 
-    # Check for full PAN
-    for match in PAN_REGEX.finditer(text):
-        digits = re.sub(r"\D", "", match.group(0))
-        if 13 <= len(digits) <= 19:
-            return True
-
-    return False
+    return _contains_card_number(text)
 
 
 def sanitize_text(text: str | None) -> str:

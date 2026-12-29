@@ -601,7 +601,7 @@ async def test_run_id_never_looks_like_a_card_number(
 
     from ccas.services.identity import contains_sensitive_data
 
-    unlucky = UUID("60a6376b-dcf4-4dd6-9905-538382139910")
+    unlucky = UUID("60a6376b-dcf4-4dd6-4111-111111111111")
     assert contains_sensitive_data(str(unlucky))
     monkeypatch.setattr("ccas.investments.runs.uuid4", lambda: unlucky)
     engine, factory = await _make_session_factory(tmp_path / "run_id.db")

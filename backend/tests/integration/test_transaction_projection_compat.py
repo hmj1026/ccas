@@ -157,6 +157,43 @@ async def test_agent_and_rest_transaction_projections_preserve_money_and_pages(
     assert page_two_item["original_amount"] is None
 
 
+async def test_long_number_in_merchant_does_not_block_the_page(
+    client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    # Encoding turns the last merchant into %87 plus 12 digits, 14 in a row; as one
+    # number they carry a valid card checksum.
+    merchants = ["一般商店", "PAYMENT*12345678901234", "文123456789011"]
+    bill = Bill(
+        bank_code="CTBC",
+        billing_month="2026-03",
+        total_amount=300,
+        due_date=date(2026, 4, 15),
+    )
+    db_session.add(bill)
+    await db_session.flush()
+    db_session.add_all(
+        Transaction(
+            bill_id=bill.id,
+            trans_date=date(2026, 3, 10),
+            merchant=merchant,
+            amount=100,
+            currency="TWD",
+        )
+        for merchant in merchants
+    )
+    await db_session.commit()
+
+    projection = await query_transactions(db_session, month="2026-03")
+    assert {item.merchant for item in projection.payload.data} == set(merchants)
+
+    response = await client.get(
+        "/api/transactions?month=2026-03", headers=auth_headers()
+    )
+    assert response.status_code == 200
+    assert {item["merchant"] for item in response.json()["data"]} == set(merchants)
+
+
 async def test_sensitive_merchant_is_rejected_without_echoing_card_number(
     client: AsyncClient,
     db_session: AsyncSession,
