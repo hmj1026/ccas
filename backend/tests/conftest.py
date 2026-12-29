@@ -44,6 +44,7 @@ def _run_isolated_in_thread(
     """
     if request.node.get_closest_marker("real_isolation") is not None:
         return
+    monkeypatch.setattr("ccas.decryptor.decrypt.run_isolated", asyncio.to_thread)
     monkeypatch.setattr("ccas.parser.intake.run_isolated", asyncio.to_thread)
     monkeypatch.setattr("ccas.investments.collector.run_isolated", asyncio.to_thread)
 

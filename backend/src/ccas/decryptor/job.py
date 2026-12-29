@@ -5,7 +5,6 @@
 單筆失敗不會中止整個 batch。
 """
 
-import asyncio
 import logging
 from dataclasses import dataclass, field
 
@@ -93,11 +92,11 @@ async def _process_attachment(
         return
 
     try:
-        result = await asyncio.to_thread(
-            decrypt_pdf_multi,
+        result = await decrypt_pdf_multi(
             staged_path,
             passwords,
             settings.master_key_manager,
+            timeout=settings.pdf_parse_timeout_seconds,
         )
     except DecryptionError as exc:
         error_msg = (

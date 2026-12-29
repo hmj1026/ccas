@@ -58,3 +58,7 @@ TBD - created by archiving change pdf-decryptor. Update Purpose after archive.
 - **WHEN** 批次解密 job 處理多個附件，其中某一筆因密碼錯誤或 pikepdf 例外而失敗
 - **THEN** 系統記錄該筆的 `decrypt_failed` 狀態與 error reason，並繼續處理剩餘附件，最終回傳完整的 batch summary
 
+#### Scenario: 單筆逾時不阻塞整批
+- **WHEN** 開啟或解密某一筆 PDF 超過 `PDF_PARSE_TIMEOUT_SECONDS`
+- **THEN** 系統 SHALL 終止該筆的解密行程，將 staging status 更新為 `decrypt_failed`，保持原始檔案不變，並繼續處理剩餘附件
+
