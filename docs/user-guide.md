@@ -351,7 +351,7 @@ backend/.venv/bin/ccas-agent decrypt-pdf /path/to/statement.pdf --bank-code SINO
 # 先嘗試指定銀行，再 fallback 其他已儲存密碼的銀行
 backend/.venv/bin/ccas-agent decrypt-pdf /path/to/statement.pdf --bank-code SINOPAC --all-stored
 
-# 在記憶體內擷取純文字（不寫出明文 PDF 到磁碟）
+# 在記憶體內擷取遮罩後的純文字（不寫出明文 PDF 到磁碟）
 backend/.venv/bin/ccas-agent decrypt-pdf /path/to/statement.pdf --all-stored --text
 
 # 輸出經 master.key（Fernet）加密的 PDF 檔（ADR-0003，絕不輸出明文 PDF）
@@ -360,7 +360,8 @@ backend/.venv/bin/ccas-agent decrypt-pdf /path/to/statement.pdf --bank-code SINO
 
 - 必須至少指定 `--bank-code` 或 `--all-stored` 其中之一。
 - stdout 回傳單行 JSON（`unlocked`、`already_unencrypted`、`matched_bank_code`、`candidate_index`、`page_count`、`tried_banks`、`tried_count`；失敗且該銀行有設定 `pdf_password_rule` 時附上非機密的 `password_rule_hint`；加上 `--text` 或 `--output` 時才包含 `text` / `output_path` / `output_encrypted`）。
-- 退出碼：`0` 表示成功解開（含原本未加密的 PDF），`1` 表示所有候選密碼皆失敗，`2` 表示參數或檔案錯誤。
+- `--text` 的內容一律先遮罩：6 字元以上的已儲存 PDF 密碼、身分證字號、卡號與憑證字串。任一已儲存密碼無法讀取時，回傳 `redaction_unavailable`（退出碼 `2`），不輸出文字也不寫出 `--output`。
+- 退出碼：`0` 表示成功解開（含原本未加密的 PDF），`1` 表示所有候選密碼皆失敗，`2` 表示參數或檔案錯誤，或文字無法遮罩。
 - 安全保證：遵守 ADR-0001 與 ADR-0003，CLI 永不輸出或記錄任何密碼明文／密文，也不會將明文 PDF 寫入磁碟；`--output` 一律以 `master.key` Fernet 加密（權限 `0o600`）落檔。
 
 ### FUBON fetch 失敗

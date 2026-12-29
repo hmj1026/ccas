@@ -4,18 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
-import math
 import sys
 from collections.abc import Awaitable, Callable
 from typing import Any, NoReturn
 
 import click
-from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ccas.config import get_settings
 from ccas.investments.config import (
-    BrokersConfig,
     BrokersConfigError,
     load_brokers_config,
 )
@@ -23,27 +20,27 @@ from ccas.investments.runs import (
     InvestmentRunInProgressError,
     execute_investment_run,
 )
+from ccas.services.investments import (
+    get_investment_statement_text,
+    list_investment_statements,
+)
+from ccas.services.query_errors import (
+    AgentQueryError,
+    public_query_error,
+    public_unexpected_error,
+)
+from ccas.services.schemas import (
+    INVESTMENT_TEXT_DEFAULT_LIMIT,
+    INVESTMENT_TEXT_MAX_LIMIT,
+    ServiceProjection,
+)
 from ccas.shared.pipeline_types import PipelineOptions
 from ccas.storage.models import (
-    InvestmentErrorCode,
     InvestmentStatement,
     InvestmentStatementStatus,
     PipelineRunStatus,
 )
 from ccas.storage.paths import normalize_bank_code
-
-_PASSWORD_PROBLEM_STATUSES = frozenset(
-    {
-        InvestmentStatementStatus.PASSWORD_MISSING,
-        InvestmentStatementStatus.DECRYPT_FAILED,
-    }
-)
-_PASSWORD_PROBLEM_ERRORS = frozenset(
-    {
-        InvestmentErrorCode.PASSWORD_MISSING,
-        InvestmentErrorCode.PASSWORD_REJECTED,
-    }
-)
 
 
 def _emit_json(payload: dict[str, Any]) -> None:
@@ -78,6 +75,27 @@ async def _run_with_db[T](
         await engine.dispose()
         get_engine.cache_clear()
         get_session_factory.cache_clear()
+
+
+def _run_query(
+    query: Callable[[AsyncSession], Awaitable[ServiceProjection[Any]]],
+) -> None:
+    async def _execute(
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> ServiceProjection[Any]:
+        async with session_factory() as session:
+            return await query(session)
+
+    try:
+        projection = asyncio.run(_run_with_db(_execute))
+    except AgentQueryError as exc:
+        _emit_json(public_query_error(exc))
+        sys.exit(2)
+    except Exception as exc:
+        # The exception text may hold SQL parameters or stored values.
+        _emit_json(public_unexpected_error(exc))
+        sys.exit(2)
+    _emit_json(projection.payload.model_dump(mode="json"))
 
 
 @click.command(
@@ -219,101 +237,39 @@ def list_investment_statements_command(
         raise click.UsageError("--page must be >= 1.")
     if not (1 <= page_size <= 100):
         raise click.UsageError("--page-size must be between 1 and 100.")
-    status_filter = (
-        InvestmentStatementStatus(status_value.lower())
-        if status_value is not None
-        else None
-    )
-
     settings = get_settings()
-    config: BrokersConfig | None
-    try:
-        config = load_brokers_config(settings)
-    except BrokersConfigError:
-        config = None
-    hints_by_source = (
-        {source.source_code: source.password_rule_hint for source in config.sources}
-        if config is not None
-        else {}
+    _run_query(
+        lambda session: list_investment_statements(
+            session,
+            settings,
+            source_code=normalized_source,
+            status=status_value,
+            page=page,
+            page_size=page_size,
+        )
     )
 
-    async def _query(
-        session_factory: async_sessionmaker[AsyncSession],
-    ) -> dict[str, Any]:
-        async with session_factory() as session:
-            filters: list[Any] = []
-            if normalized_source is not None:
-                filters.append(InvestmentStatement.source_code == normalized_source)
-            if status_filter is not None:
-                filters.append(InvestmentStatement.status == status_filter)
 
-            total = int(
-                await session.scalar(
-                    select(func.count())
-                    .select_from(InvestmentStatement)
-                    .where(*filters)
-                )
-                or 0
-            )
-            rows = (
-                await session.scalars(
-                    select(InvestmentStatement)
-                    .where(*filters)
-                    .order_by(
-                        desc(
-                            func.coalesce(
-                                InvestmentStatement.message_date,
-                                InvestmentStatement.created_at,
-                            )
-                        ),
-                        desc(InvestmentStatement.id),
-                    )
-                    .offset((page - 1) * page_size)
-                    .limit(page_size)
-                )
-            ).all()
-
-            items: list[dict[str, Any]] = []
-            for row in rows:
-                needs_hint = (
-                    row.status in _PASSWORD_PROBLEM_STATUSES
-                    or row.error_code in _PASSWORD_PROBLEM_ERRORS
-                )
-                hint = hints_by_source.get(row.source_code) if needs_hint else None
-                # Omit subject, original_filename, and encrypted_text until redaction.
-                items.append(
-                    {
-                        "id": row.id,
-                        "source_code": row.source_code,
-                        "broker_code": row.broker_code,
-                        "document_type": row.document_type,
-                        "message_date": (
-                            row.message_date.isoformat()
-                            if row.message_date is not None
-                            else None
-                        ),
-                        "status": row.status.value,
-                        "error_code": (
-                            row.error_code.value if row.error_code is not None else None
-                        ),
-                        "password_rule_hint": hint,
-                        "candidate_count": row.candidate_count,
-                        "attempt_count": row.attempt_count,
-                        "page_count": row.page_count,
-                        "text_chars": row.text_chars,
-                        "updated_at": row.updated_at.isoformat(),
-                    }
-                )
-
-            total_pages = max(1, math.ceil(total / page_size))
-            return {
-                "data": items,
-                "pagination": {
-                    "page": page,
-                    "page_size": page_size,
-                    "total": total,
-                    "total_pages": total_pages,
-                },
-            }
-
-    _emit_json(asyncio.run(_run_with_db(_query)))
+@click.command(
+    "get-investment-statement-text",
+    help="Print one slice of a stored statement's masked text as JSON.",
+)
+@click.argument("statement_id", type=click.IntRange(min=1))
+@click.option(
+    "--offset", type=click.IntRange(min=0), default=0, help="First character."
+)
+@click.option(
+    "--limit",
+    type=click.IntRange(min=1, max=INVESTMENT_TEXT_MAX_LIMIT),
+    default=INVESTMENT_TEXT_DEFAULT_LIMIT,
+    help="Maximum number of characters.",
+)
+def get_investment_statement_text_command(
+    statement_id: int, offset: int, limit: int
+) -> None:
+    settings = get_settings()
+    _run_query(
+        lambda session: get_investment_statement_text(
+            session, settings, statement_id=statement_id, offset=offset, limit=limit
+        )
+    )

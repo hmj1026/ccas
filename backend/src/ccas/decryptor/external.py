@@ -23,7 +23,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.parser.base import InMemoryPdf
 from ccas.parser.pages import open_statement_pages
-from ccas.services.identity import contains_sensitive_data, sanitize_text
+from ccas.services.identity import contains_sensitive_data
+from ccas.services.redaction import load_redaction_secrets, redact_text
 from ccas.storage import bank_credentials
 from ccas.storage.models import BankConfig
 from ccas.storage.paths import normalize_bank_code
@@ -163,14 +164,14 @@ def _finalize_unlocked_pdf(
     candidate_index: int | None,
     tried_banks: tuple[str, ...],
     tried_count: int,
-    extract_text: bool,
+    text_secrets: Sequence[str] | None,
     output_path: Path | None,
     master_key_manager: MasterKeyManager | None,
 ) -> ExternalDecryptResult:
     unlocked = _serialize_unlocked_pdf(pdf)
     text = (
-        sanitize_text(extract_pdf_text(unlocked.pdf_bytes, source_name))
-        if extract_text
+        redact_text(extract_pdf_text(unlocked.pdf_bytes, source_name), text_secrets)
+        if text_secrets is not None
         else None
     )
     output_path_str: str | None = None
@@ -204,7 +205,7 @@ def _ensure_pdf_exists(file_path: Path) -> None:
 def _try_open_unencrypted(
     file_path: Path,
     *,
-    extract_text: bool,
+    text_secrets: Sequence[str] | None,
     output_path: Path | None,
     master_key_manager: MasterKeyManager | None,
 ) -> ExternalDecryptResult | None:
@@ -218,7 +219,7 @@ def _try_open_unencrypted(
                 candidate_index=None,
                 tried_banks=(),
                 tried_count=0,
-                extract_text=extract_text,
+                text_secrets=text_secrets,
                 output_path=output_path,
                 master_key_manager=master_key_manager,
             )
@@ -230,7 +231,7 @@ def _try_candidate_passwords(
     file_path: Path,
     bank_candidates: Sequence[tuple[str, Sequence[str]]],
     *,
-    extract_text: bool,
+    text_secrets: Sequence[str] | None,
     output_path: Path | None,
     master_key_manager: MasterKeyManager | None,
     password_rule_hint: str | None,
@@ -253,7 +254,7 @@ def _try_candidate_passwords(
                         candidate_index=idx,
                         tried_banks=tuple(tried_banks),
                         tried_count=tried_count,
-                        extract_text=extract_text,
+                        text_secrets=text_secrets,
                         output_path=output_path,
                         master_key_manager=master_key_manager,
                     )
@@ -284,14 +285,19 @@ def decrypt_external_pdf(
     Tries opening with no password first. On password failure, tries each bank's
     candidate passwords in order without ever logging or returning them. When
     ``output_path`` is set, writes Fernet ciphertext via ``write_statement_pdf``
-    (ADR-0003).
+    (ADR-0003). Extracted text is masked with the given candidates.
     """
     _validate_output_path(output_path, overwrite=overwrite)
     _ensure_pdf_exists(file_path)
+    text_secrets = (
+        [password for _code, candidates in bank_candidates for password in candidates]
+        if extract_text
+        else None
+    )
 
     unencrypted_result = _try_open_unencrypted(
         file_path,
-        extract_text=extract_text,
+        text_secrets=text_secrets,
         output_path=output_path,
         master_key_manager=master_key_manager,
     )
@@ -301,7 +307,7 @@ def decrypt_external_pdf(
     return _try_candidate_passwords(
         file_path,
         bank_candidates,
-        extract_text=extract_text,
+        text_secrets=text_secrets,
         output_path=output_path,
         master_key_manager=master_key_manager,
         password_rule_hint=password_rule_hint,
@@ -326,6 +332,7 @@ async def decrypt_external_pdf_with_session(
         FileExistsError: *output_path* exists and *overwrite* is False.
         FileNotFoundError: *file_path* does not exist.
         OutputPathError: *output_path* targets a protected runtime path.
+        RedactionSecretsError: text is requested but a stored password is unreadable.
         ValueError: neither *bank_code* nor *all_stored* is provided.
     """
     if not bank_code and not all_stored:
@@ -342,13 +349,16 @@ async def decrypt_external_pdf_with_session(
 
     _validate_output_path(output_path, overwrite=overwrite, settings=settings)
     _ensure_pdf_exists(file_path)
+    text_secrets = (
+        await load_redaction_secrets(session, settings) if extract_text else None
+    )
 
     master_key_manager = (
         settings.master_key_manager if output_path is not None else None
     )
     unencrypted_result = _try_open_unencrypted(
         file_path,
-        extract_text=extract_text,
+        text_secrets=text_secrets,
         output_path=output_path,
         master_key_manager=master_key_manager,
     )
@@ -387,7 +397,7 @@ async def decrypt_external_pdf_with_session(
     return _try_candidate_passwords(
         file_path,
         bank_candidates,
-        extract_text=extract_text,
+        text_secrets=text_secrets,
         output_path=output_path,
         master_key_manager=master_key_manager,
         password_rule_hint=password_rule_hint,

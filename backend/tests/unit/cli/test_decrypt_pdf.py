@@ -517,3 +517,161 @@ class TestDecryptPdfCli:
         assert "do-not-leak-hint" not in caplog.text
         assert any("password_rule_hint" in rec.message for rec in caplog.records)
         _reset_db_caches()
+
+    def test_text_masks_own_other_passwords_ids_and_cjk_adjacent_pan(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        own_pw = "OWN-PDF-PW-12"
+        other_pw = "OTHER-BANK-PW-99"
+        broker_pw = "BROKER-PW-77"
+        nid = "A123456789"
+        db_path = tmp_path / "ccas.db"
+        settings = _configure_env(monkeypatch, tmp_path, db_path)
+        monkeypatch.setenv("PDF_PASSWORD_LEGONLY_LEGACY_1", "LEG-ONLY-PW-66")
+        get_settings.cache_clear()
+        settings = get_settings()
+        asyncio.run(
+            _seed_db(
+                db_path,
+                settings,
+                primaries={"CTBC": own_pw, "ESUN": other_pw, "YUANTA_SEC": broker_pw},
+            )
+        )
+        pdf_path = _write_pdf(
+            tmp_path / "masked.pdf",
+            text=(
+                f"own={own_pw.lower()} other={other_pw} broker={broker_pw} "
+                f"leg=leg-only-pw-66 id=x{nid.lower()}y"
+            ),
+            password=own_pw,
+        )
+
+        result = CliRunner().invoke(
+            cli,
+            ["decrypt-pdf", str(pdf_path), "--bank-code", "CTBC", "--text"],
+        )
+
+        assert result.exit_code == 0, result.output
+        payload = json.loads(result.stdout)
+        text = payload["text"]
+        for leaked in (own_pw, other_pw, broker_pw, "LEG-ONLY-PW-66", nid):
+            assert leaked.lower() not in text.lower()
+        assert "[REDACTED_SECRET]" in text
+        assert "[REDACTED_ID]" in text
+        _reset_db_caches()
+
+    def test_unencrypted_pdf_text_masks_stored_passwords_and_ids(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        stored_pw = "STORED-SECRET-44"
+        nid = "B987654321"
+        db_path = tmp_path / "ccas.db"
+        settings = _configure_env(monkeypatch, tmp_path, db_path)
+        asyncio.run(_seed_db(db_path, settings, primaries={"ESUN": stored_pw}))
+        pdf_path = _write_pdf(
+            tmp_path / "plain_secret.pdf",
+            text=f"pw={stored_pw} id={nid}",
+            password=None,
+        )
+
+        result = CliRunner().invoke(
+            cli,
+            ["decrypt-pdf", str(pdf_path), "--all-stored", "--text"],
+        )
+
+        assert result.exit_code == 0, result.output
+        payload = json.loads(result.stdout)
+        assert stored_pw not in payload["text"]
+        assert nid not in payload["text"]
+        assert "[REDACTED_SECRET]" in payload["text"]
+        assert "[REDACTED_ID]" in payload["text"]
+        _reset_db_caches()
+
+    def test_text_fails_closed_when_unrelated_secret_is_unreadable(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from ccas.storage.models import BankSecret
+
+        own_pw = "GOOD-PW-55"
+        db_path = tmp_path / "ccas.db"
+        settings = _configure_env(monkeypatch, tmp_path, db_path)
+        asyncio.run(_seed_db(db_path, settings, primaries={"CTBC": own_pw}))
+
+        async def _add_broken() -> None:
+            engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+            factory = async_sessionmaker(engine, class_=AsyncSession)
+            async with factory() as session:
+                session.add(
+                    BankSecret(bank_code="BAD", encrypted_password="corrupt-ciphertext")
+                )
+                await session.commit()
+            await engine.dispose()
+
+        asyncio.run(_add_broken())
+        pdf_path = _write_pdf(
+            tmp_path / "plain.pdf", text=f"secret={own_pw}", password=None
+        )
+        output_path = tmp_path / "should-not-exist.pdf.enc"
+
+        # With --text: fails closed before opening PDF or writing --output.
+        result = CliRunner().invoke(
+            cli,
+            [
+                "decrypt-pdf",
+                str(pdf_path),
+                "--bank-code",
+                "CTBC",
+                "--text",
+                "--output",
+                str(output_path),
+            ],
+        )
+
+        assert result.exit_code == 2
+        payload = json.loads(result.stdout)
+        assert payload["code"] == "redaction_unavailable"
+        assert "message" in payload
+        assert "text" not in payload
+        assert own_pw not in result.stdout
+        assert not output_path.exists()
+
+        # Without --text: unrelated broken secret is not loaded.
+        ok_result = CliRunner().invoke(
+            cli,
+            [
+                "decrypt-pdf",
+                str(pdf_path),
+                "--bank-code",
+                "CTBC",
+                "--output",
+                str(output_path),
+            ],
+        )
+        assert ok_result.exit_code == 0, ok_result.output
+        assert output_path.exists()
+        _reset_db_caches()
+
+    def test_decrypt_external_pdf_masks_given_candidates(self, tmp_path: Path) -> None:
+        cand = "CAND-MASK-88"
+        nid = "B987654321"
+        pdf_path = _write_pdf(
+            tmp_path / "direct.pdf",
+            text=f"pw={cand.lower()} id={nid}",
+            password=cand,
+        )
+        result = decrypt_external_pdf(
+            pdf_path,
+            [("CTBC", (cand,))],
+            extract_text=True,
+        )
+        assert result.text is not None
+        assert cand.lower() not in result.text.lower()
+        assert nid not in result.text
+        assert "[REDACTED_SECRET]" in result.text
+        assert "[REDACTED_ID]" in result.text

@@ -516,3 +516,123 @@ async def test_first_run_get_operational_error_marks_run_failed(
         assert "OperationalError" in run.error_message
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_anyio_cancel_scope_marks_run_failed_and_propagates(
+    tmp_path: Path,
+) -> None:
+    import anyio
+
+    engine, factory = await _make_session_factory(tmp_path / "anyio_cancel.db")
+    config_path = _write_brokers_yaml(tmp_path / "brokers.yaml")
+    settings = build_test_settings(
+        brokers_config_path=config_path,
+        master_key_path=tmp_path / "master.key",
+    )
+    try:
+        async with factory() as session:
+            queued = await create_queued_run(
+                session, triggered_by="mcp", params={"statement_id": 1}
+            )
+            run_id = queued.id
+
+        started = anyio.Event()
+
+        async def _blocking_collector(*_args: Any, **_kwargs: Any) -> Any:
+            started.set()
+            await anyio.sleep_forever()
+
+        scope = anyio.CancelScope()
+        with anyio.fail_after(10):
+            async with anyio.create_task_group() as tg:
+
+                async def _runner() -> None:
+                    with scope:
+                        await execute_investment_run(
+                            factory,
+                            settings,
+                            run_id=run_id,
+                            collector=_blocking_collector,
+                        )
+
+                tg.start_soon(_runner)
+                await started.wait()
+                scope.cancel()
+
+        assert scope.cancelled_caught is True
+        async with factory() as session:
+            stored = await session.get(InvestmentRun, run_id)
+            assert stored is not None
+            assert stored.status == PipelineRunStatus.FAILED
+            assert stored.completed_at is not None
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_cancel_while_creating_run_records_it_as_failed(tmp_path: Path) -> None:
+    import anyio
+
+    engine, factory = await _make_session_factory(tmp_path / "early_cancel.db")
+    settings = build_test_settings(
+        brokers_config_path=_write_brokers_yaml(tmp_path / "brokers.yaml"),
+        master_key_path=tmp_path / "master.key",
+    )
+    try:
+        scope = anyio.CancelScope()
+        with scope:
+            scope.cancel()
+            await execute_investment_run(factory, settings, triggered_by="mcp")
+
+        assert scope.cancelled_caught is True
+        async with factory() as session:
+            runs = (await session.scalars(select(InvestmentRun))).all()
+            assert [run.status for run in runs] == [PipelineRunStatus.FAILED]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_collection_clamps_pdfminer_and_googleapiclient_loggers(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    engine, factory = await _make_session_factory(tmp_path / "loggers.db")
+    config_path = _write_brokers_yaml(tmp_path / "brokers.yaml")
+    settings = build_test_settings(
+        brokers_config_path=config_path,
+        master_key_path=tmp_path / "master.key",
+        log_level="DEBUG",
+    )
+    pdfminer_logger = logging.getLogger("pdfminer.pdfinterp")
+    google_logger = logging.getLogger("googleapiclient.http")
+    pdfminer_parent = logging.getLogger("pdfminer")
+    google_parent = logging.getLogger("googleapiclient")
+    prev_levels = (pdfminer_parent.level, google_parent.level)
+    pdfminer_parent.setLevel(logging.DEBUG)
+    google_parent.setLevel(logging.DEBUG)
+    try:
+
+        async def _noisy_collector(*_args: Any, **_kwargs: Any) -> Any:
+            from ccas.investments.collector import CollectionResult
+
+            pdfminer_logger.debug("PDF_CONTENT_SECRET_SENTINEL")
+            google_logger.debug("https://example.invalid?q=from:secret@example.invalid")
+            return CollectionResult(source_summary=[])
+
+        with caplog.at_level(logging.DEBUG):
+            run = await execute_investment_run(
+                factory, settings, triggered_by="mcp", collector=_noisy_collector
+            )
+        assert run.status == PipelineRunStatus.SUCCEEDED
+        assert pdfminer_parent.level >= logging.WARNING
+        assert google_parent.level >= logging.WARNING
+        assert "PDF_CONTENT_SECRET_SENTINEL" not in caplog.text
+        assert "from:secret@example.invalid" not in caplog.text
+    finally:
+        pdfminer_parent.setLevel(prev_levels[0])
+        google_parent.setLevel(prev_levels[1])
+        await engine.dispose()

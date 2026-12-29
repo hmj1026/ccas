@@ -45,6 +45,7 @@ class Settings(BaseSettings):
         mcp_http_host: Loopback Streamable HTTP MCP 綁定位址（啟動時才檢查）。
         mcp_http_port: Loopback Streamable HTTP MCP 連接埠。
         mcp_enable_operations: 是否啟用受控的 MCP 維運工具（預設 False）。
+        mcp_enable_investments: 是否啟用券商對帳單 MCP 工具（預設 False）。
         api_token: API 認證用 Bearer Token。
         redis_url: Redis 連線字串。
     """
@@ -98,6 +99,9 @@ class Settings(BaseSettings):
     # Opt-in gate for controlled MCP operational tools (`gmail_auth_status`,
     # `trigger_bank_pipeline`). Default false preserves the 6 read-only tools.
     mcp_enable_operations: bool = False
+    # Opt-in gate for the broker statement MCP tools. The retry tool also needs
+    # `mcp_enable_operations`.
+    mcp_enable_investments: bool = False
     # Required (no default): preserves fail-fast at startup when API_TOKEN is
     # unset. SecretStr masks it in pydantic repr / model_dump; callers read the
     # plain value with ``.get_secret_value()``.
@@ -267,6 +271,14 @@ class Settings(BaseSettings):
             if match and not _LEGACY_SUFFIX.search(match.group(1)):
                 codes.add(match.group(1))
         return frozenset(codes)
+
+    def pdf_password_env_values(self) -> tuple[str, ...]:
+        """所有 ``PDF_PASSWORD_*`` env 的非空值，含只有 legacy 的代碼；僅供遮罩使用。"""
+        return tuple(
+            value
+            for key, value in self._env_map.items()
+            if value and key.startswith("PDF_PASSWORD_")
+        )
 
     def get_bank_credential(self, bank_code: str, key: str) -> str | None:
         """取得指定銀行的額外憑證。
