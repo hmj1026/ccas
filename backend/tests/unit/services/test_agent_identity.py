@@ -169,3 +169,24 @@ def test_long_number_without_card_checksum_is_masked_but_not_blocked(
 )
 def test_card_number_among_other_digits_is_detected(text: str) -> None:
     assert contains_sensitive_data(text)
+
+
+@pytest.mark.parametrize(
+    "card",
+    [
+        pytest.param("4111111111111111", id="visa"),
+        pytest.param("5111111111111118", id="mastercard"),
+        pytest.param("2221111111111112", id="mastercard-2"),
+        pytest.param("3528111111111110", id="jcb"),
+        pytest.param("6211111111111115", id="unionpay"),
+        pytest.param("6011111111111117", id="discover"),
+        pytest.param("6511111111111112", id="discover-65"),
+        pytest.param("341111111111111", id="amex"),
+        pytest.param("36111111111111", id="diners"),
+    ],
+)
+def test_card_number_joined_to_other_digits_is_detected(card: str) -> None:
+    # Each issuer needs an extra digit that breaks the checksum of the whole number.
+    joined = [card + digit for digit in "0123456789"]
+
+    assert all(contains_sensitive_data(text) for text in joined)

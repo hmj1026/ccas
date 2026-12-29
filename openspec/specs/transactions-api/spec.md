@@ -54,5 +54,5 @@ payload；網頁 adapter SHALL 無需以字串 id 拼接 metadata 字典或將 M
 
 #### Scenario: 商家名稱含長數字但不是卡號
 
-- **WHEN** 商家名稱含 13 到 19 位數字，但不符合卡號檢查碼（Luhn）且其中不含已知發卡組織的有效卡號，或只有在識別鍵 percent-encoding 後才連成這麼長的數字
+- **WHEN** 商家名稱含 13 到 19 位數字，但不符合卡號檢查碼（Luhn）且其中不含 ADR-0001 第 5 點所列發卡組織的有效卡號，或只有在識別鍵 percent-encoding 後才連成這麼長的數字
 - **THEN** 查詢 SHALL 正常回傳該筆與同一頁的其他交易

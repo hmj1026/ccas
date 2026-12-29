@@ -22,10 +22,10 @@ PAN_REGEX = re.compile(r"(?<![\dA-Za-z_])(?:\d[ -]?){12,18}\d(?![\dA-Za-z_])")
 # Longest run of digit groups; it can hold several PAN_REGEX matches that overlap.
 _DIGIT_GROUPS_REGEX = re.compile(r"(?<![\dA-Za-z_])\d(?:[ -]?\d)*(?![\dA-Za-z_])")
 
-# Visa, Mastercard, JCB and Amex numbers, also inside a longer number. The issuer
-# prefix keeps most transaction numbers out.
+# Visa, Mastercard, JCB, UnionPay, Discover, Amex and Diners numbers, also inside a
+# longer number. The issuer prefix keeps most transaction numbers out.
 _ISSUED_CARD_REGEX = re.compile(
-    r"(?=(4\d{15}|5[1-5]\d{14}|2[2-7]\d{14}|35\d{14}|3[47]\d{13}))"
+    r"(?=((?:4\d|5[1-5]|2[2-7]|35|62|65)\d{14}|6011\d{12}|3[47]\d{13}|3[0689]\d{12}))"
 )
 
 # Matches credential-labeled tokens/passwords/secrets, also as the end of a longer
