@@ -375,6 +375,10 @@ uv run python -m ccas.pipeline --from parse --to classify
 `--apply` 才會寫入，並回報相同的轉換筆數。它不受 `AGENT_WRITE_ENABLED` 控制。
 `AGENT_WRITE_ENABLED=true` 目前仍不會啟用 Agent 寫入工具。
 
+券商對帳單相關命令同樣由 `ccas-agent` 提供，且 stdout 只輸出 JSON：
+- `ccas-agent collect-investments [--source CODE] [--statement-id ID] [--force] [--year Y] [--month M]`：在行程內執行券商對帳單收取並記入 `investment_runs`（`triggered_by="cli"`）；`--statement-id` 不可與 `--source`、`--year`、`--month` 併用，`--force` 須搭配 `--statement-id` 且不套用於 `app_only`。
+- `ccas-agent list-investment-statements [--source CODE] [--status STATUS] [--page N] [--page-size N]`：依最新順序分頁列出已儲存的券商對帳單狀態（關閉收取時仍可使用，且不包含主旨、檔名與原文）。
+
 MCP 預設暴露 6 個唯讀 tools：`list_bills`、`get_bill`、`query_transactions`、`get_payment_due`、
 `budget_status`、`pipeline_status`。若明確設定 `MCP_ENABLE_OPERATIONS=true`（預設 `false`），
 才額外暴露受控維運 tools：`gmail_auth_status`（唯讀，支援 `verify=true`）與
