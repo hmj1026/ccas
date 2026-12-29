@@ -138,14 +138,55 @@ def test_other_numbers_stay_readable(text: str) -> None:
     assert sanitize_text(text) == text
 
 
-def test_encoded_letter_before_twelve_digits_is_not_a_card_number() -> None:
-    # The last encoded byte is %B6, so its 6 joins the 12 digits that follow.
-    key = build_transaction_reconciliation_key(
-        bill_id=42,
-        trans_date=date(2026, 3, 14),
-        amount=100,
-        merchant="家123456789012",
-    )
+@pytest.mark.parametrize(
+    "text",
+    [
+        "PAYMENT*12345678901234",
+        "500便利商店 1234567890123456",
+        "1234-5678-9012-3456",
+    ],
+)
+def test_long_number_without_card_checksum_is_masked_but_not_blocked(
+    text: str,
+) -> None:
+    assert not contains_sensitive_data(text)
+    assert "[REDACTED_PAN]" in sanitize_text(text)
 
-    assert key.endswith("%B6123456789012")
-    assert not contains_sensitive_data(key)
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "500 4111111111111111",
+        "4111111111111111 500",
+        "12345 4111 1111 1111 1111",
+        "2026-12-29 4111-1111-1111-1111 100",
+        "4111 1111 1111 1111 5A",
+        "5004111111111111111",
+        "4111111111111111500",
+        "５００４１１１１１１１１１１１１１１１",
+        "卡號４１１１１１１１１１１１１１１１",
+    ],
+)
+def test_card_number_among_other_digits_is_detected(text: str) -> None:
+    assert contains_sensitive_data(text)
+
+
+@pytest.mark.parametrize(
+    "card",
+    [
+        pytest.param("4111111111111111", id="visa"),
+        pytest.param("5111111111111118", id="mastercard"),
+        pytest.param("2221111111111112", id="mastercard-2"),
+        pytest.param("3528111111111110", id="jcb"),
+        pytest.param("6211111111111115", id="unionpay"),
+        pytest.param("6011111111111117", id="discover"),
+        pytest.param("6511111111111112", id="discover-65"),
+        pytest.param("341111111111111", id="amex"),
+        pytest.param("36111111111111", id="diners"),
+    ],
+)
+def test_card_number_joined_to_other_digits_is_detected(card: str) -> None:
+    # Each issuer needs an extra digit that breaks the checksum of the whole number.
+    joined = [card + digit for digit in "0123456789"]
+
+    assert all(contains_sensitive_data(text) for text in joined)

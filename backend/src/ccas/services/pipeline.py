@@ -59,7 +59,7 @@ def _sanitize_pipeline_params(raw_params: Any) -> dict[str, Any]:
             if isinstance(val, bool):
                 # Reject bool when int is part of an allowed type tuple.
                 continue
-            if isinstance(val, str) and contains_sensitive_data(val):
+            if isinstance(val, str):
                 val = sanitize_text(val)
             sanitized[key] = val
 

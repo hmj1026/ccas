@@ -10,6 +10,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import Annotated, Any, Literal
+from urllib.parse import unquote
 
 from pydantic import (
     AfterValidator,
@@ -72,7 +73,11 @@ def validate_payload_safety(obj: Any) -> None:
             raise AgentQueryError(QueryErrorKind.SENSITIVE_QUERY_RESULT)
     elif isinstance(obj, BaseModel):
         for field_name in type(obj).model_fields:
-            validate_payload_safety(getattr(obj, field_name))
+            value = getattr(obj, field_name)
+            if field_name == "reconciliation_key" and isinstance(value, str):
+                # The digits of an escape such as %87 would join those after it.
+                value = unquote(value)
+            validate_payload_safety(value)
     elif isinstance(obj, dict):
         for k, v in obj.items():
             if isinstance(k, str) and contains_sensitive_data(k):
