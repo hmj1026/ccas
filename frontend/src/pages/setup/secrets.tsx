@@ -77,6 +77,7 @@ function SetupSecretsPage() {
     )
   }
   const items = secretsQuery.data?.data ?? []
+  const hasBroker = items.some((i) => Boolean(i.display_name))
   const envOnlyCount = items.filter(
     (i) => i.has_env_secret && !i.has_db_secret,
   ).length
@@ -100,7 +101,10 @@ function SetupSecretsPage() {
         onImport={() => importMutation.mutate()}
       />
 
-      <ul className="space-y-2" aria-label="銀行密碼列表">
+      <ul
+        className="space-y-2"
+        aria-label={hasBroker ? 'PDF 密碼列表' : '銀行密碼列表'}
+      >
         {items.map((item) => (
           <SecretRow
             key={item.bank_code}
@@ -129,26 +133,34 @@ function SecretRow({
   const deleteDescription = isBroker
     ? item.has_env_secret
       ? `刪除後仍會 fallback 至環境變數 PDF_PASSWORD_${item.bank_code}，該券商對帳單解密不受影響。`
-      : `刪除後該券商將無 PDF 密碼可用，對帳單在重新設定密碼前將無法開啟。請先設定 env 或在 ${item.bank_code} 重新設定密碼。`
+      : extraCandidates.length > 0
+        ? '刪除後仍會嘗試備用密碼；若都不符，對帳單將無法開啟。'
+        : '刪除後該券商將無 PDF 密碼可用；設定 env 或重新設定密碼前，對帳單將無法開啟。'
     : item.has_env_secret
       ? `刪除後仍會 fallback 至環境變數 PDF_PASSWORD_${item.bank_code}，pipeline 解密不受影響。`
       : `刪除後該銀行將無 PDF 密碼可用，pipeline 解密階段會失敗。請先設定 env 或在 ${item.bank_code} 重新設定密碼。`
+
+  const headerRow = (
+    <div className="flex flex-wrap items-center gap-2">
+      <span className="text-base font-medium">
+        {isBroker ? item.display_name : item.bank_code}
+      </span>
+      {isBroker ? (
+        <span className="text-xs text-muted-foreground">{item.bank_code}</span>
+      ) : null}
+      <SourceBadge source={item.effective_source} />
+      {item.has_env_secret ? (
+        <span className="text-xs text-muted-foreground">env 仍存在</span>
+      ) : null}
+    </div>
+  )
 
   return (
     <li className="space-y-3 rounded-lg border border-border bg-card p-4">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         {isBroker ? (
           <div className="space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-base font-medium">{item.display_name}</span>
-              <span className="text-xs text-muted-foreground">
-                {item.bank_code}
-              </span>
-              <SourceBadge source={item.effective_source} />
-              {item.has_env_secret ? (
-                <span className="text-xs text-muted-foreground">env 仍存在</span>
-              ) : null}
-            </div>
+            {headerRow}
             {item.password_rule_hint ? (
               <p className="text-xs text-muted-foreground">
                 {item.password_rule_hint}
@@ -156,13 +168,7 @@ function SecretRow({
             ) : null}
           </div>
         ) : (
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-base font-medium">{item.bank_code}</span>
-            <SourceBadge source={item.effective_source} />
-            {item.has_env_secret ? (
-              <span className="text-xs text-muted-foreground">env 仍存在</span>
-            ) : null}
-          </div>
+          headerRow
         )}
         <div className="flex flex-wrap gap-2">
           <SetPasswordDialog code={item.bank_code} onSaved={onChanged} />

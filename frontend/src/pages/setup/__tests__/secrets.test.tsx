@@ -8,7 +8,7 @@
  * - 設定密碼 dialog 觸發 PUT
  * - 刪除密碼 dialog 觸發 DELETE
  */
-import { screen, waitFor } from '@testing-library/react'
+import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import SetupSecretsPage from '../secrets'
@@ -66,6 +66,9 @@ describe('SetupSecretsPage', () => {
     await waitFor(() =>
       expect(screen.getByText('CTBC')).toBeInTheDocument(),
     )
+    expect(
+      screen.getByRole('list', { name: '銀行密碼列表' }),
+    ).toBeInTheDocument()
     expect(screen.getByLabelText('目前來源：DB')).toBeInTheDocument()
     expect(screen.getByLabelText('目前來源：env')).toBeInTheDocument()
     expect(screen.getByLabelText('目前來源：未設定')).toBeInTheDocument()
@@ -296,11 +299,29 @@ describe('SetupSecretsPage', () => {
     renderWithProviders(<SetupSecretsPage />)
 
     expect(await screen.findByText('合成證券')).toBeInTheDocument()
+    expect(
+      screen.getByRole('list', { name: 'PDF 密碼列表' }),
+    ).toBeInTheDocument()
     expect(screen.getByText('SYNTH_SEC')).toBeInTheDocument()
     const hintEl = screen.getByText(hint)
     expect(hintEl).toHaveClass('text-muted-foreground')
     expect(hintEl.querySelector('b')).toBeNull()
-    expect(screen.getByText('HSBC')).toBeInTheDocument()
+
+    const hsbcRow = screen
+      .getByRole('button', { name: '設定 HSBC 密碼' })
+      .closest('li')
+    expect(hsbcRow).not.toBeNull()
+    const hsbcHeader = hsbcRow!.firstElementChild?.firstElementChild
+    expect(hsbcHeader).toHaveClass('flex', 'flex-wrap', 'items-center', 'gap-2')
+    expect(hsbcHeader).not.toHaveClass('space-y-1')
+    expect(hsbcHeader?.firstElementChild).toHaveClass(
+      'text-base',
+      'font-medium',
+    )
+    expect(hsbcHeader?.firstElementChild).toHaveTextContent('HSBC')
+    expect(within(hsbcRow!).getAllByText('HSBC')).toHaveLength(1)
+    expect(within(hsbcRow!).queryByText('合成證券')).not.toBeInTheDocument()
+    expect(hsbcRow!.querySelector('p')).toBeNull()
   })
 
   it('uses broker-specific delete and add-candidate wording without changing bank rows', async () => {
@@ -316,14 +337,42 @@ describe('SetupSecretsPage', () => {
           password_rule_hint: '合成規則',
         },
         {
+          bank_code: 'CAND_SEC',
+          has_db_secret: true,
+          has_env_secret: false,
+          effective_source: 'db' as const,
+          display_name: '備用券商',
+          password_rule_hint: '合成規則備用',
+          extra_candidates: [
+            {
+              id: 1,
+              label: '複委託',
+              created_at: '2026-12-26T00:00:00Z',
+            },
+          ],
+        },
+        {
           bank_code: 'ENV_SEC',
           has_db_secret: true,
           has_env_secret: true,
           effective_source: 'db' as const,
           display_name: '備援證券',
           password_rule_hint: '合成規則二',
+          extra_candidates: [
+            {
+              id: 2,
+              label: '期貨',
+              created_at: '2026-12-26T00:00:00Z',
+            },
+          ],
         },
         baseItems[0]!,
+        {
+          bank_code: 'MEGA',
+          has_db_secret: true,
+          has_env_secret: true,
+          effective_source: 'db' as const,
+        },
       ],
       message: '',
     })
@@ -331,13 +380,14 @@ describe('SetupSecretsPage', () => {
     const user = userEvent.setup()
     renderWithProviders(<SetupSecretsPage />)
 
-    // Broker delete text (no env fallback)
+    // Broker delete text (neither env nor backup password)
     await user.click(
       await screen.findByRole('button', { name: '刪除 SYNTH_SEC DB 密碼' }),
     )
     const brokerDialog = await screen.findByRole('dialog')
-    expect(brokerDialog).toHaveTextContent('該券商')
-    expect(brokerDialog).toHaveTextContent('重新設定密碼前將無法開啟')
+    expect(brokerDialog).toHaveTextContent(
+      '刪除後該券商將無 PDF 密碼可用；設定 env 或重新設定密碼前，對帳單將無法開啟。',
+    )
     expect(brokerDialog).not.toHaveTextContent('該銀行')
     expect(brokerDialog).not.toHaveTextContent('pipeline 解密階段會失敗')
     await user.click(screen.getByRole('button', { name: '取消' }))
@@ -345,14 +395,30 @@ describe('SetupSecretsPage', () => {
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
     )
 
-    // Broker delete text (with env fallback)
+    // Broker delete text (no env, at least one backup password)
+    await user.click(
+      screen.getByRole('button', { name: '刪除 CAND_SEC DB 密碼' }),
+    )
+    const brokerCandidateDialog = await screen.findByRole('dialog')
+    expect(brokerCandidateDialog).toHaveTextContent(
+      '刪除後仍會嘗試備用密碼；若都不符，對帳單將無法開啟。',
+    )
+    expect(brokerCandidateDialog).not.toHaveTextContent('將無 PDF 密碼可用')
+    await user.click(screen.getByRole('button', { name: '取消' }))
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
+    )
+
+    // Broker delete text (env fallback takes precedence over backup passwords)
     await user.click(
       screen.getByRole('button', { name: '刪除 ENV_SEC DB 密碼' }),
     )
     const brokerEnvDialog = await screen.findByRole('dialog')
-    expect(brokerEnvDialog).toHaveTextContent('PDF_PASSWORD_ENV_SEC')
-    expect(brokerEnvDialog).toHaveTextContent('對帳單解密不受影響')
+    expect(brokerEnvDialog).toHaveTextContent(
+      '刪除後仍會 fallback 至環境變數 PDF_PASSWORD_ENV_SEC，該券商對帳單解密不受影響。',
+    )
     expect(brokerEnvDialog).not.toHaveTextContent('pipeline 解密不受影響')
+    expect(brokerEnvDialog).not.toHaveTextContent('仍會嘗試備用密碼')
     await user.click(screen.getByRole('button', { name: '取消' }))
     await waitFor(() =>
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
@@ -363,20 +429,33 @@ describe('SetupSecretsPage', () => {
       screen.getByRole('button', { name: '新增 SYNTH_SEC 備用密碼' }),
     )
     const brokerCandDialog = await screen.findByRole('dialog')
+    expect(brokerCandDialog).toHaveTextContent('同券商')
     expect(brokerCandDialog).not.toHaveTextContent('如證券對帳單')
-    expect(
-      screen.getByLabelText('SYNTH_SEC 備用密碼標籤'),
-    ).not.toHaveAttribute('placeholder', '例如：證券對帳單')
+    expect(screen.getByLabelText('SYNTH_SEC 備用密碼標籤')).toHaveAttribute(
+      'placeholder',
+      '例如：複委託對帳單',
+    )
     await user.click(screen.getByRole('button', { name: '取消' }))
     await waitFor(() =>
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
     )
 
-    // Bank row wording stays unchanged
+    // Bank row wording stays unchanged (no env)
     await user.click(screen.getByRole('button', { name: '刪除 CTBC DB 密碼' }))
     const bankDialog = await screen.findByRole('dialog')
     expect(bankDialog).toHaveTextContent('該銀行將無 PDF 密碼可用')
     expect(bankDialog).toHaveTextContent('pipeline 解密階段會失敗')
+    await user.click(screen.getByRole('button', { name: '取消' }))
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
+    )
+
+    // Bank row wording stays unchanged (with env)
+    await user.click(screen.getByRole('button', { name: '刪除 MEGA DB 密碼' }))
+    const bankEnvDialog = await screen.findByRole('dialog')
+    expect(bankEnvDialog).toHaveTextContent('PDF_PASSWORD_MEGA')
+    expect(bankEnvDialog).toHaveTextContent('pipeline 解密不受影響')
+    expect(bankEnvDialog).not.toHaveTextContent('該券商')
     await user.click(screen.getByRole('button', { name: '取消' }))
     await waitFor(() =>
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
