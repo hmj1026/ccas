@@ -12,6 +12,7 @@ from rq.timeouts import JobTimeoutException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from ccas.investments.collector import UnknownBrokerSourceError
 from ccas.investments.config import BrokersConfigError
 from ccas.investments.runs import (
     InvestmentRunInProgressError,
@@ -426,7 +427,11 @@ async def test_run_level_failure_preserves_partial_source_summary(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error_cls", [KeyError, LookupError], ids=["key", "lookup"])
+@pytest.mark.parametrize(
+    "error_cls",
+    [KeyError, LookupError, UnknownBrokerSourceError],
+    ids=["key", "lookup", "unknown_source"],
+)
 async def test_collector_lookup_error_subclass_marks_run_failed(
     tmp_path: Path, error_cls: type[Exception]
 ) -> None:
@@ -467,5 +472,47 @@ async def test_missing_run_id_raises_lookup_error(tmp_path: Path) -> None:
     try:
         with pytest.raises(LookupError):
             await execute_investment_run(factory, settings, run_id="no-such-run")
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_first_run_get_operational_error_marks_run_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    engine, factory = await _make_session_factory(tmp_path / "get_op_err.db")
+    config_path = _write_brokers_yaml(tmp_path / "brokers.yaml")
+    settings = build_test_settings(
+        brokers_config_path=config_path,
+        master_key_path=tmp_path / "master.key",
+    )
+    try:
+        async with factory() as session:
+            queued = await create_queued_run(
+                session, triggered_by="scheduler", params={}
+            )
+            run_id = queued.id
+
+        real_get = AsyncSession.get
+        failed_once = False
+
+        async def _flaky_get(
+            self: AsyncSession, entity: Any, ident: Any, *args: Any, **kwargs: Any
+        ) -> Any:
+            nonlocal failed_once
+            if entity is InvestmentRun and ident == run_id and not failed_once:
+                failed_once = True
+                raise OperationalError("SELECT", {}, Exception("database is locked"))
+            return await real_get(self, entity, ident, *args, **kwargs)
+
+        monkeypatch.setattr(AsyncSession, "get", _flaky_get)
+
+        run = await execute_investment_run(factory, settings, run_id=run_id)
+        assert run.status == PipelineRunStatus.FAILED
+        assert run.completed_at is not None
+        assert run.error_message is not None
+        assert "OperationalError" in run.error_message
     finally:
         await engine.dispose()
