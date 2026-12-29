@@ -327,12 +327,16 @@ docker compose down
 
 CCAS 可以從同一個 Gmail 信箱收取券商對帳單，解密後保存文字，供 CLI 或外部代理讀取。
 預設關閉；沒有 `config/brokers.yaml` 時不會搜尋任何券商信件。目前只保存文字，不解析
-交易與持股，也不計入信用卡消費與預算。
+交易與持股，也不計入信用卡消費與預算。開始前需先完成 Gmail 授權（見第 3 節）。
 
 ### 1. 設定券商來源
 
 ```bash
+# 從原始碼執行，在專案根目錄
 cp config/brokers.example.yaml config/brokers.yaml
+
+# 只使用 Docker image，從容器內附的範例複製；檔案會出現在 CCAS_CONFIG_LOCATION（預設 ./config）
+docker exec ccas-backend-1 cp /app/default-config/brokers.example.yaml /config/brokers.yaml
 ```
 
 編輯 `config/brokers.yaml`：
@@ -355,13 +359,13 @@ cp config/brokers.example.yaml config/brokers.yaml
 ### 3. 收取與查看
 
 排程每日 00:30 自動收取，每次都會重讀設定檔，不需重新啟動服務。也可以手動執行（Docker 部署在前面加上
-`docker exec -it ccas-backend-1`，非 Docker 部署在 `backend/` 執行）：
+`docker exec ccas-backend-1`，非 Docker 部署在 `backend/` 執行）：
 
 ```bash
 # 收取所有已啟用的來源；加上 --source CODE 只收取一個來源
 uv run ccas-agent collect-investments
 
-# 收取指定月份
+# 搜尋指定月份的信件（先前待重試的對帳單也會一併處理）
 uv run ccas-agent collect-investments --year 2026 --month 3
 
 # 查看已收取的對帳單與狀態
@@ -372,32 +376,42 @@ uv run ccas-agent get-investment-statement-text 12 --offset 0 --limit 20000
 ```
 
 預設只搜尋最近 `lookback_days` 天（範例檔為 120 天）的信件。更早的對帳單請用 `--year` 與
-`--month` 逐月收取。`collect-investments` 的退出碼：`0` 成功、`1` 收取失敗、`2` 參數或設定錯誤。
+`--month` 逐月收取。
+
+指令輸出為 JSON，對帳單文字在 `data.text`。`collect-investments` 的退出碼：
+
+- `0`：收取流程完成。個別對帳單仍可能沒有匯出，請用 `list-investment-statements` 確認狀態。
+- `1`：收取失敗，例如 Gmail 授權失效、搜尋失敗，或 `password_ref` 與信用卡的銀行代碼相同。
+- `2`：參數或設定錯誤，或另一次收取正在執行。
 
 | 狀態 | 意義 | 處理方式 |
 |---|---|---|
 | `pending` | 已找到信件，尚未處理 | 下次收取會處理 |
 | `exported` | 文字已加密保存 | 可讀取文字 |
 | `app_only` | 信件沒有 PDF，只通知到券商 App 查看 | 到券商 App 查看 |
-| `no_text` | PDF 沒有可擷取的文字（例如掃描影像） | CCAS 不會重試 |
+| `no_text` | PDF 沒有可擷取的文字（例如掃描影像） | 不會自動重試 |
 | `password_missing` | 該 `password_ref` 沒有密碼 | 儲存密碼，下次收取會重試 |
 | `decrypt_failed` | 已存密碼都無法解開 | 依 `password_rule_hint` 檢查密碼，下次收取會重試 |
 | `failed` | 下載、擷取或讀取密碼失敗，原因見 `error_code` | 下次收取會重試 |
 
-不想等排程時，用 `collect-investments --statement-id ID` 立即重試單筆。
+待重試的對帳單每次收取都會再試，沒有次數上限。不想等排程時，用
+`collect-investments --statement-id ID` 立即重試單筆。要重新收取 `exported` 或 `no_text` 的對帳單，
+再加上 `--force`；失敗時會保留原本已匯出的文字。
 
 ### 遮罩
 
 讀取文字、主旨與檔名時，CCAS 會先遮掉所有已儲存的 PDF 密碼（6 個字元以上）、身分證字號、
 卡號與憑證字串。任一已儲存密碼無法讀取時，不會輸出任何文字。請留意：
 
-- 姓名、地址、帳號與投資金額**不會**遮罩。把文字交給外部代理前，請先確認可以接受。
-- 同一列中只以單一空格或連字號分隔的數字，合計達 13 位就會被當成卡號整段遮掉。有千分位逗號的金額不受影響。
+- 姓名、地址、投資金額與多數帳號**不會**遮罩。把文字交給外部代理前，請先確認可以接受。
+- 連續 13 位以上的數字會被當成卡號遮掉，中間只隔一個空格或連字號也算連續，因此沒有千分位逗號的數字欄可能整列消失。
 
 ### 關閉
 
 把 `config/brokers.yaml` 最上方的 `enabled` 改為 `false` 即停止收取；只停用一家則改該來源的
-`enabled`。已保存的對帳單仍可查詢，不會自動刪除。
+`enabled`。若啟用過 MCP 工具，另將 `MCP_ENABLE_INVESTMENTS` 設為 `false` 並重新啟動 MCP server。
+
+不再需要的券商密碼可在 `/setup/secrets` 刪除。已保存的對帳單仍可查詢，目前沒有刪除指令。
 
 ## 故障排除
 

@@ -13,7 +13,7 @@
 | Gmail token | `${CCAS_DATA_LOCATION}/token.json` | Gmail OAuth refresh token — 以 `master.key` 加密落檔 |
 | `bank_secrets` | SQLite DB | 各銀行與券商的主 PDF 密碼密文 |
 | `bank_secret_candidates` | SQLite DB | 各銀行與券商的多組備用 PDF 密碼密文（Issue #312） |
-| `investment_statements` | SQLite DB | 券商對帳單文字的密文（未遮罩，Issue #320） |
+| `investment_statements` | SQLite DB | 券商對帳單文字的密文；解密後是未遮罩的原文（Issue #320） |
 
 `master.key`、API token 與 Gmail token 都不應 commit。prod compose 會把
 `${CCAS_DATA_LOCATION}` 掛到容器內 `/data`。

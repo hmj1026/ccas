@@ -7,7 +7,7 @@
 
 > 一條把台灣銀行信用卡 e-statement 變成可搜尋、自動分類儀表板的端到端流水線 —— 不用再手動記帳。
 
-CCAS 從 Gmail 拉取加密 PDF 帳單，用各銀行密碼解密，逐筆解析交易、分類消費類別，最終透過 REST API、React 儀表板與 Telegram Bot 呈現。設計上跑在你自己的機器、用 Docker Compose 啟動 —— 你的財務資料不會離開本機。
+CCAS 從 Gmail 拉取加密 PDF 帳單，用各銀行密碼解密，逐筆解析交易、分類消費類別，最終透過 REST API、React 儀表板與 Telegram Bot 呈現。設計上跑在你自己的機器、用 Docker Compose 啟動 —— 你的財務資料會留在本機，除非你啟用會對外傳送的功能，例如 Telegram 通知、選用的 LLM 功能，或使用雲端模型的 MCP client。
 
 ## 功能
 

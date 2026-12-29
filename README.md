@@ -7,7 +7,7 @@
 
 > An end-to-end pipeline that turns Taiwanese credit card e-statements into a searchable, categorized dashboard — without manual bookkeeping.
 
-CCAS pulls encrypted PDF statements from Gmail, decrypts them with bank-specific passwords, parses each transaction, classifies the spending category, and surfaces the result through a REST API, a React dashboard, and a Telegram bot. It is designed to run on your own machine in Docker Compose — your financial data never leaves your host.
+CCAS pulls encrypted PDF statements from Gmail, decrypts them with bank-specific passwords, parses each transaction, classifies the spending category, and surfaces the result through a REST API, a React dashboard, and a Telegram bot. It is designed to run on your own machine in Docker Compose — your financial data stays on your host unless you send it elsewhere, for example through Telegram notifications, the optional LLM features, or an MCP client that uses a cloud model.
 
 ## Features
 

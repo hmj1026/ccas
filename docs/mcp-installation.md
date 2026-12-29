@@ -79,11 +79,12 @@ HTTP adapter（`ccas-mcp-http`）維持 loopback-only 且預設唯讀；僅在�
 - **`get_investment_statement_text`**（唯讀）：以 `statement_id`、`offset`、`limit`（預設 20000，上限 50000 字元）分段讀取遮罩後的文字；`next_offset` 為 `null` 表示已到結尾。
 - **`retry_investment_statement`**：以 `statement_id` 與 `confirm=true` 重新收取一份尚未匯出的對帳單，在 MCP 行程內同步執行。
 
-遮罩範圍與限制見[使用者操作手冊](user-guide.md#遮罩)。姓名、帳號與投資金額不會遮罩，會送到 MCP client 使用的模型。
+遮罩範圍與限制見[使用者操作手冊](user-guide.md#遮罩)。姓名、投資金額與多數帳號不會遮罩，會送到 MCP client 使用的模型。
 信用卡工具不會回傳投資資料。
 
 > **警告：不要讓無人監督的代理同時使用兩個開關。** 主旨、檔名與對帳單文字來自外部信件，可能夾帶
-> 誘導代理呼叫工具的指示。`confirm=true` 由代理自己填寫，不是人工確認。若兩者都要啟用，請在
+> 誘導代理的指示。只開啟讀取工具時，這些指示仍可能影響代理使用其他 MCP server 的工具；兩個開關都
+> 開啟時，還可能觸發收取與 pipeline。`confirm=true` 由代理自己填寫，不是人工確認。若兩者都要啟用，請在
 > MCP client 設定 `trigger_bank_pipeline` 與 `retry_investment_statement` 每次都需人工核准。
 
 變更開關後需重新啟動 MCP server。
@@ -161,7 +162,7 @@ Redis host service。`install mcp-http` **不需要** Redis。
    若該 host 需要顯式 transport 型別，加上 `"type": "streamable-http"`（其餘欄位相同）。
    不要填 `0.0.0.0`、不要用遠端 URL、不要改掛 deprecated `/sse`。
 
-4. 驗證：在 MCP client 中列出 tools，應看到上述六個名稱；再依序等待 response 後呼叫
+4. 驗證：在 MCP client 中列出 tools，預設應看到上述六個名稱；再依序等待 response 後呼叫
    `get_payment_due`、`pipeline_status` 或 `list_bills`。Agent datetime 欄位應使用
    `Z` suffix。若沒有資料，先依
    [`install-quickstart.md`](install-quickstart.md) 啟動 CCAS 並完成登入。
