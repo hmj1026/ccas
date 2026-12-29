@@ -24,7 +24,7 @@ return plaintext (ADR-0001): status listings carry source flags only.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
@@ -359,9 +359,13 @@ async def delete_pdf_password_candidate(
 
 
 async def list_pdf_password_status(
-    session: AsyncSession, settings: Settings
+    session: AsyncSession,
+    settings: Settings,
+    *,
+    extra_codes: Iterable[str] = (),
 ) -> list[PdfPasswordStatus]:
-    """Source state for every known bank: configs ∪ DB rows ∪ extras ∪ env."""
+    """Source state for known codes: configs ∪ DB rows ∪ extras ∪ env ∪ extra_codes."""
+    extra_code_set = {_normalize_pdf_bank_code(code) for code in extra_codes}
     config_codes = {
         c for (c,) in (await session.execute(select(BankConfig.bank_code))).all()
     }
@@ -392,7 +396,9 @@ async def list_pdf_password_status(
         )
 
     statuses: list[PdfPasswordStatus] = []
-    for code in sorted(config_codes | db_codes | env_codes | set(extra_by_code)):
+    for code in sorted(
+        config_codes | db_codes | env_codes | set(extra_by_code) | extra_code_set
+    ):
         extras = tuple(extra_by_code.get(code, ()))
         has_db = code in db_codes
         has_env = code in env_codes

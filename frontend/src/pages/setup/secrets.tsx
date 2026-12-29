@@ -77,6 +77,7 @@ function SetupSecretsPage() {
     )
   }
   const items = secretsQuery.data?.data ?? []
+  const hasBroker = items.some((i) => Boolean(i.display_name))
   const envOnlyCount = items.filter(
     (i) => i.has_env_secret && !i.has_db_secret,
   ).length
@@ -100,7 +101,10 @@ function SetupSecretsPage() {
         onImport={() => importMutation.mutate()}
       />
 
-      <ul className="space-y-2" aria-label="銀行密碼列表">
+      <ul
+        className="space-y-2"
+        aria-label={hasBroker ? 'PDF 密碼列表' : '銀行密碼列表'}
+      >
         {items.map((item) => (
           <SecretRow
             key={item.bank_code}
@@ -125,19 +129,54 @@ function SecretRow({
   readonly onChanged: () => void
 }) {
   const extraCandidates = item.extra_candidates ?? []
+  const isBroker = Boolean(item.display_name)
+  const deleteDescription = isBroker
+    ? item.has_env_secret
+      ? `刪除後仍會 fallback 至環境變數 PDF_PASSWORD_${item.bank_code}，該券商對帳單解密不受影響。`
+      : extraCandidates.length > 0
+        ? '刪除後仍會嘗試備用密碼；若都不符，對帳單將無法開啟。'
+        : '刪除後該券商將無 PDF 密碼可用；設定 env 或重新設定密碼前，對帳單將無法開啟。'
+    : item.has_env_secret
+      ? `刪除後仍會 fallback 至環境變數 PDF_PASSWORD_${item.bank_code}，pipeline 解密不受影響。`
+      : `刪除後該銀行將無 PDF 密碼可用，pipeline 解密階段會失敗。請先設定 env 或在 ${item.bank_code} 重新設定密碼。`
+
+  const headerRow = (
+    <div className="flex flex-wrap items-center gap-2">
+      <span className="text-base font-medium">
+        {isBroker ? item.display_name : item.bank_code}
+      </span>
+      {isBroker ? (
+        <span className="text-xs text-muted-foreground">{item.bank_code}</span>
+      ) : null}
+      <SourceBadge source={item.effective_source} />
+      {item.has_env_secret ? (
+        <span className="text-xs text-muted-foreground">env 仍存在</span>
+      ) : null}
+    </div>
+  )
+
   return (
     <li className="space-y-3 rounded-lg border border-border bg-card p-4">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-base font-medium">{item.bank_code}</span>
-          <SourceBadge source={item.effective_source} />
-          {item.has_env_secret ? (
-            <span className="text-xs text-muted-foreground">env 仍存在</span>
-          ) : null}
-        </div>
+        {isBroker ? (
+          <div className="space-y-1">
+            {headerRow}
+            {item.password_rule_hint ? (
+              <p className="text-xs text-muted-foreground">
+                {item.password_rule_hint}
+              </p>
+            ) : null}
+          </div>
+        ) : (
+          headerRow
+        )}
         <div className="flex flex-wrap gap-2">
           <SetPasswordDialog code={item.bank_code} onSaved={onChanged} />
-          <AddCandidateDialog code={item.bank_code} onSaved={onChanged} />
+          <AddCandidateDialog
+            code={item.bank_code}
+            isBroker={isBroker}
+            onSaved={onChanged}
+          />
           {item.has_db_secret ? (
             <ConfirmDeleteDialog
               trigger={
@@ -151,11 +190,7 @@ function SecretRow({
                 </Button>
               }
               title={`刪除 ${item.bank_code} 的 DB 密碼？`}
-              description={
-                item.has_env_secret
-                  ? `刪除後仍會 fallback 至環境變數 PDF_PASSWORD_${item.bank_code}，pipeline 解密不受影響。`
-                  : `刪除後該銀行將無 PDF 密碼可用，pipeline 解密階段會失敗。請先設定 env 或在 ${item.bank_code} 重新設定密碼。`
-              }
+              description={deleteDescription}
               confirmAriaLabel={`確認刪除 ${item.bank_code}`}
               onConfirm={() =>
                 apiDelete<ApiResponse<unknown>>(
@@ -227,9 +262,11 @@ function CandidateRow({
 
 function AddCandidateDialog({
   code,
+  isBroker = false,
   onSaved,
 }: {
   readonly code: string
+  readonly isBroker?: boolean
   readonly onSaved: () => void
 }) {
   const [label, setLabel] = useState('')
@@ -249,8 +286,10 @@ function AddCandidateDialog({
       title={`新增 ${code} 的備用 PDF 密碼`}
       description={
         <>
-          適用於同銀行不同類型檔案（如證券對帳單）。密碼會以{' '}
-          <code>master.key</code> 加密後儲存，不會回傳明文。
+          {isBroker
+            ? '適用於同券商不同類型對帳單使用不同密碼的情況。'
+            : '適用於同銀行不同類型檔案（如證券對帳單）。'}
+          密碼會以 <code>master.key</code> 加密後儲存，不會回傳明文。
         </>
       }
       fieldLabel="備用密碼"
@@ -263,7 +302,7 @@ function AddCandidateDialog({
             type="text"
             value={label}
             maxLength={64}
-            placeholder="例如：證券對帳單"
+            placeholder={isBroker ? '例如：複委託對帳單' : '例如：證券對帳單'}
             onChange={(event) => setLabel(event.target.value)}
             aria-label={`${code} 備用密碼標籤`}
             className="block w-full rounded-md border border-input bg-background px-3 py-1.5 text-sm shadow-sm focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"

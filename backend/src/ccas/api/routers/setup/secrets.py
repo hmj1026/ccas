@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.api.schemas import (
@@ -28,8 +29,10 @@ from ccas.api.schemas import (
     ImportFromEnvResult,
 )
 from ccas.config import Settings, get_settings
+from ccas.investments.config import BrokersConfigError, load_brokers_config
 from ccas.storage import bank_credentials
 from ccas.storage.database import get_db_session
+from ccas.storage.models import BankConfig
 from ccas.storage.paths import normalize_bank_code
 
 logger = logging.getLogger(__name__)
@@ -37,13 +40,61 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/setup/secrets", tags=["setup-secrets"])
 
 
+async def _load_broker_secret_metadata(
+    session: AsyncSession, settings: Settings
+) -> dict[str, tuple[str, str | None]]:
+    """Map non-conflicting broker ``password_ref`` values to ``(name, hint)``."""
+    try:
+        config = load_brokers_config(settings)
+    except BrokersConfigError as exc:
+        logger.warning("Ignoring invalid brokers.yaml for setup secrets: %s", exc)
+        return {}
+    if not config.sources:
+        return {}
+
+    all_refs = list({source.password_ref for source in config.sources})
+    conflicting = set(
+        (
+            await session.scalars(
+                select(BankConfig.bank_code).where(BankConfig.bank_code.in_(all_refs))
+            )
+        ).all()
+    )
+    for ref in sorted(conflicting):
+        logger.warning(
+            "Broker password_ref conflicts with bank_config and stays a bank row: %s",
+            ref,
+        )
+
+    names: dict[str, list[str]] = {}
+    hints: dict[str, list[str]] = {}
+    for source in config.sources:
+        ref = source.password_ref
+        if ref in conflicting:
+            continue
+        name_list = names.setdefault(ref, [])
+        if source.broker_name and source.broker_name not in name_list:
+            name_list.append(source.broker_name)
+        hint_list = hints.setdefault(ref, [])
+        if source.password_rule_hint and source.password_rule_hint not in hint_list:
+            hint_list.append(source.password_rule_hint)
+
+    return {
+        ref: ("、".join(name_list), "；".join(hints[ref]) or None)
+        for ref, name_list in names.items()
+    }
+
+
 @router.get("", response_model=ApiResponse[list[BankSecretStatus]])
 async def list_secret_status(
     session: AsyncSession = Depends(get_db_session),
     settings: Settings = Depends(get_settings),
 ) -> ApiResponse[list[BankSecretStatus]]:
-    """List secret-source state for every bank (configs ∪ DB rows ∪ env)."""
-    statuses = await bank_credentials.list_pdf_password_status(session, settings)
+    """List secret-source state for banks and configured broker password refs."""
+    broker_meta = await _load_broker_secret_metadata(session, settings)
+    statuses = await bank_credentials.list_pdf_password_status(
+        session, settings, extra_codes=broker_meta.keys()
+    )
     return ApiResponse(
         data=[
             BankSecretStatus(
@@ -59,6 +110,12 @@ async def list_secret_status(
                     )
                     for c in s.extra_candidates
                 ],
+                display_name=broker_meta[s.bank_code][0]
+                if s.bank_code in broker_meta
+                else None,
+                password_rule_hint=broker_meta[s.bank_code][1]
+                if s.bank_code in broker_meta
+                else None,
             )
             for s in statuses
         ]
