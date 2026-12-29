@@ -50,12 +50,14 @@ class GmailMessage:
         message_date: 郵件日期。
         pdf_attachments: 該郵件中的 PDF 附件清單。
         html_body: 郵件的 HTML 內容（僅當無 PDF 附件時填入）。
+        subject: 郵件主旨，缺少 Subject 標頭時為 None。
     """
 
     message_id: str
     message_date: datetime
     pdf_attachments: tuple[GmailAttachmentMeta, ...]
     html_body: str | None = None
+    subject: str | None = None
 
 
 def build_gmail_service(credentials: Credentials):
@@ -202,6 +204,28 @@ def _iter_message_refs(
     raise RuntimeError(f"Gmail 搜尋分頁超過安全上限 ({_MAX_PAGES_SAFETY} 頁)")
 
 
+def get_message(service, message_id: str) -> GmailMessage:
+    """取得並解析單封郵件，擷取與解析錯誤由呼叫端處理。"""
+    msg_data = call_with_retry(
+        lambda: service.users().messages().get(userId="me", id=message_id).execute()
+    )
+    payload = msg_data.get("payload", {})
+    headers = payload.get("headers", [])
+    message_date = _parse_message_date(headers)
+    subject = next(
+        (h.get("value") for h in headers if h.get("name", "").lower() == "subject"),
+        None,
+    )
+    pdf_attachments = _extract_pdf_attachments(message_id, payload, message_date)
+    return GmailMessage(
+        message_id=message_id,
+        message_date=message_date,
+        pdf_attachments=tuple(pdf_attachments),
+        html_body=None if pdf_attachments else _extract_html_body(payload),
+        subject=subject,
+    )
+
+
 def search_messages(
     service,
     gmail_filter: str,
@@ -254,29 +278,7 @@ def search_messages(
     for msg_ref in all_message_refs:
         msg_id = msg_ref["id"]
         try:
-            msg_data = call_with_retry(
-                lambda _id=msg_id: (
-                    service.users().messages().get(userId="me", id=_id).execute()
-                )
-            )
-
-            payload = msg_data.get("payload", {})
-            headers = payload.get("headers", [])
-            message_date = _parse_message_date(headers)
-
-            pdf_attachments = _extract_pdf_attachments(msg_id, payload, message_date)
-            html_body: str | None = None
-            if not pdf_attachments:
-                html_body = _extract_html_body(payload)
-
-            result.append(
-                GmailMessage(
-                    message_id=msg_id,
-                    message_date=message_date,
-                    pdf_attachments=tuple(pdf_attachments),
-                    html_body=html_body,
-                )
-            )
+            result.append(get_message(service, msg_id))
         except RuntimeError:
             raise  # safety limit from call_with_retry — must not be swallowed
         except Exception:

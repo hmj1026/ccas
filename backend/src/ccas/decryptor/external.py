@@ -1,16 +1,19 @@
 """In-memory PDF unlock helper for external statements (Issue #312).
 
-Follows ADR-0001 (never stores, logs, or returns any password) and ADR-0003
-(never writes plaintext PDF bytes to disk; optional ``--output`` is always
-Fernet-encrypted via ``write_statement_pdf``).
+For the ``decrypt-pdf`` path, follows ADR-0001 (never stores, logs, or returns
+any password) and ADR-0003 (never writes plaintext PDF bytes to disk; optional
+``--output`` is always Fernet-encrypted via ``write_statement_pdf``).
+``extract_pdf_text`` returns unmasked text, which can contain a password, and
+is for ADR-0007 encrypted storage only.
 """
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from io import BytesIO
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -79,10 +82,39 @@ class ExternalDecryptResult:
         return payload
 
 
-def _extract_text_from_bytes(pdf_bytes: bytes, source_name: str) -> str:
-    """Extract and sanitize page text entirely from in-memory PDF bytes."""
-    with open_statement_pages(InMemoryPdf(pdf_bytes, source_name)) as pages:
-        return sanitize_text("\n".join(page.text() for page in pages))
+@dataclass(frozen=True)
+class UnlockedPdf:
+    """Decrypted PDF held only in memory."""
+
+    pdf_bytes: bytes = field(repr=False)
+    page_count: int
+
+
+def _serialize_unlocked_pdf(pdf: pikepdf.Pdf) -> UnlockedPdf:
+    buffer = BytesIO()
+    pdf.save(buffer)
+    return UnlockedPdf(pdf_bytes=buffer.getvalue(), page_count=len(pdf.pages))
+
+
+def unlock_pdf_bytes(data: bytes, candidates: Sequence[str]) -> UnlockedPdf | None:
+    """Try opening without a password, then in candidate order. Invalid PDFs raise."""
+    for password in chain(("",), candidates):
+        try:
+            pdf = pikepdf.open(BytesIO(data), password=password)
+        except pikepdf.PasswordError:
+            continue
+        with pdf:
+            return _serialize_unlocked_pdf(pdf)
+    return None
+
+
+def extract_pdf_text(data: bytes, source_name: str) -> str:
+    """Extract raw page text for encrypted storage under ADR-0007.
+
+    Callers must never log or return this text unmasked.
+    """
+    with open_statement_pages(InMemoryPdf(data, source_name)) as pages:
+        return "\n".join(page.text() for page in pages)
 
 
 def _derive_sqlite_path(database_url: str) -> Path | None:
@@ -135,20 +167,18 @@ def _finalize_unlocked_pdf(
     output_path: Path | None,
     master_key_manager: MasterKeyManager | None,
 ) -> ExternalDecryptResult:
-    buffer = BytesIO()
-    pdf.save(buffer)
-    page_count = len(pdf.pages)
-    decrypted_bytes = buffer.getvalue()
-
+    unlocked = _serialize_unlocked_pdf(pdf)
     text = (
-        _extract_text_from_bytes(decrypted_bytes, source_name) if extract_text else None
+        sanitize_text(extract_pdf_text(unlocked.pdf_bytes, source_name))
+        if extract_text
+        else None
     )
     output_path_str: str | None = None
     output_encrypted = False
     if output_path is not None:
         if master_key_manager is None:
             raise ValueError("master_key_manager is required when output_path is set")
-        write_statement_pdf(output_path, decrypted_bytes, master_key_manager)
+        write_statement_pdf(output_path, unlocked.pdf_bytes, master_key_manager)
         output_path_str = str(output_path)
         output_encrypted = True
 
@@ -157,7 +187,7 @@ def _finalize_unlocked_pdf(
         already_unencrypted=already_unencrypted,
         matched_bank_code=matched_bank_code,
         candidate_index=candidate_index,
-        page_count=page_count,
+        page_count=unlocked.page_count,
         tried_banks=tried_banks,
         tried_count=tried_count,
         text=text,

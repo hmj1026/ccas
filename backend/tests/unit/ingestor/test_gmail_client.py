@@ -2,10 +2,12 @@
 
 import base64
 import logging
+from datetime import datetime
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from ccas.ingestor import gmail_client
 from ccas.ingestor.gmail_client import (
     _extract_html_body,
     _extract_pdf_attachments,
@@ -46,6 +48,57 @@ def _image_part(filename="photo.jpg"):
         "filename": filename,
         "body": {"attachmentId": "att-img", "size": 2048},
     }
+
+
+class TestGetMessage:
+    def test_signed_message_with_nested_pdf(self):
+        html = {
+            "mimeType": "text/html",
+            "filename": "",
+            "body": {
+                "data": base64.urlsafe_b64encode(
+                    b"<html><body>Statement notice</body></html>"
+                ).decode()
+            },
+        }
+        pdf = _pdf_part(filename="statement.pdf", part_id="0.1")
+        pdf["mimeType"] = "application/octet-stream"
+        signature = {
+            "mimeType": "application/pkcs7-signature",
+            "filename": "smime.p7s",
+            "body": {"attachmentId": "signature", "size": 512},
+        }
+        data = _make_message_payload(
+            "m1", [{"mimeType": "multipart/mixed", "parts": [html, pdf]}, signature]
+        )
+        data["payload"]["mimeType"] = "multipart/signed"
+        data["payload"]["headers"].append({"name": "Subject", "value": "券商對帳單"})
+        service = MagicMock()
+        get = service.users().messages().get
+        get.return_value.execute.return_value = data
+
+        message = gmail_client.get_message(service, "m1")
+
+        get.assert_called_once_with(userId="me", id="m1")
+        assert message.message_id == "m1"
+        assert message.subject == "券商對帳單"
+        assert message.message_date == datetime(2026, 3, 10, 2)
+        assert message.html_body is None
+        (attachment,) = message.pdf_attachments
+        assert attachment.filename == "statement.pdf"
+        assert attachment.part_id == "0.1"
+        assert attachment.attachment_id == "att-001"
+
+    @patch("ccas.ingestor.gmail_client.call_with_retry")
+    def test_missing_subject(self, mock_retry):
+        mock_retry.return_value = _make_message_payload("m2", [])
+        assert gmail_client.get_message(MagicMock(), "m2").subject is None
+
+    @patch("ccas.ingestor.gmail_client.call_with_retry")
+    def test_fetch_error_propagates(self, mock_retry):
+        mock_retry.side_effect = OSError("fetch failed")
+        with pytest.raises(OSError, match="fetch failed"):
+            gmail_client.get_message(MagicMock(), "m3")
 
 
 class TestSearchMessages:
