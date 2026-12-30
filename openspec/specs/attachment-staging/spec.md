@@ -1,7 +1,7 @@
 # attachment-staging Specification
 
 ## Purpose
-TBD - created by archiving change gmail-ingestor. Update Purpose after archive.
+定義帳單附件的保存、去重、狀態，以及使用者忽略與重試附件的規則。
 ## Requirements
 ### Requirement: 保存 staged attachment metadata
 系統 SHALL 為每個已處理的 PDF 附件保存一筆 staging record，讓後續元件可以追溯該檔案的 Gmail 來源與處理結果。
@@ -78,3 +78,48 @@ TBD - created by archiving change gmail-ingestor. Update Purpose after archive.
 - **WHEN** 某附件成功完成解析，但該解析結果帶有 `needs_review=True` 且只有非阻擋審查原因
 - **THEN** 系統 SHALL 允許該附件目前的 ingestion 狀態與對應 `Bill` 的 `needs_review`/`review_reasons[]` 同時存在；查詢其中一方不 SHALL 影響或清除另一方的資料，且不得假設 `error_reason` 保存完整重試歷史
 
+### Requirement: 使用者可忽略與還原待注意附件
+
+系統 SHALL 允許使用者單筆或批次忽略待注意的帳單附件，並可還原。忽略 SHALL 保留原紀錄與狀態作為去重依據。批次請求中任一筆不存在或不可忽略時，系統 SHALL 整批不變更。
+
+#### Scenario: 忽略後再次收信
+
+- **WHEN** 已忽略的附件在後續一般收信中再次被找到
+- **THEN** 系統 SHALL NOT 建立新紀錄或重新提示
+
+#### Scenario: 還原
+
+- **WHEN** 使用者還原已忽略的附件
+- **THEN** 該附件 SHALL 重新列為待注意，並可再次重試
+
+### Requirement: 標示被同期帳單取代的網銀項目
+
+網銀抓取而沒有檔案的附件，若同銀行在信件日期前後 7 天內剛好有一份已解析的帳單，系統 SHALL 在查詢時標示為被該帳單取代。系統 SHALL NOT 因此修改附件紀錄。
+
+#### Scenario: 對應不明確
+
+- **WHEN** 期間內沒有或有多份已解析的帳單
+- **THEN** 系統 SHALL 維持待注意，不自動判定
+
+### Requirement: 單筆重試
+
+系統 SHALL 允許只重試一筆帳單附件：依保存的來源信件重新下載，再只對該附件執行後續階段，不受收信回溯期限制。
+
+#### Scenario: 不影響其他附件
+
+- **WHEN** 使用者重試一筆附件，且該次執行最終失敗
+- **THEN** 系統 SHALL NOT 變更其他附件的狀態
+
+#### Scenario: 無法重試
+
+- **WHEN** 附件已忽略、狀態不支援重試，或已有 pipeline 排隊或執行中
+- **THEN** 系統 SHALL 拒絕並說明原因
+
+### Requirement: 失敗原因可據以處理
+
+系統 SHALL 將 OCR 未安裝、OCR 執行失敗與 OCR 未產出文字記錄為不同原因。超出收信回溯期的附件 SHALL 提示可行的重試方式，SHALL NOT 提示下一次收信會自動重試。
+
+#### Scenario: OCR 未安裝
+
+- **WHEN** 解析需要 OCR 但系統沒有安裝
+- **THEN** 錯誤原因 SHALL 指出 OCR 不可用，與沒有辨識出文字不同
