@@ -123,6 +123,15 @@ stdio MCP server SHALL 將每個 JSON-RPC request、notification 或 response �
 - **WHEN** Agent 呼叫任一唯讀工具，無論 `agent_write_enabled` 是 `False` 或 `True`
 - **THEN** 系統 SHALL 正常回應，不因寫入開關關閉而拒絕唯讀請求
 
+### Requirement: 帳單處理執行進行中時拒絕觸發
+
+維運工具 `trigger_bank_pipeline` 在另一個帳單處理執行進行中或排隊中時 SHALL 回傳 `invalid_argument` 且不建立 `pipeline_runs` row。訊息 SHALL 指出該 run id；id 未知或不是標準 UUID 時 SHALL 改用不指名的訊息。鎖的行為見 `pipeline-operations-center`。
+
+#### Scenario: 另一個執行持有鎖
+
+- **WHEN** Agent 在另一個行程執行帳單處理時呼叫 `trigger_bank_pipeline`
+- **THEN** 系統 SHALL 回傳含執行中 run id 的 `invalid_argument`
+
 ### Requirement: 列表型工具支援分頁
 
 系統 SHALL 讓 `list_bills`、`query_transactions` 使用本文件 canonical input 定義的 `page`／`page_size` 分頁參數，並在回應的 `PageMeta.has_next` 包含是否還有下一頁的資訊。MCP `tools/list` 的 protocol cursor 只供工具清單分頁使用；本 change 的業務工具不接受 `limit`、`offset` 或另一套 cursor alias。

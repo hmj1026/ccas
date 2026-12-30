@@ -140,6 +140,18 @@ CCAS 採 [SemVer](https://semver.org/)：
 
 ---
 
+## 未發布 — 同一時間只執行一個帳單處理
+
+**適用對象**：v0.22.1 之後的版本。無資料庫 schema 變更，不需執行 migration。升級時請先停止 worker、API、scheduler、bot 與執行中的 pipeline CLI／MCP，再以新版一起啟動；舊版行程不會取得鎖。
+
+**行為變更（ADR-0008）**：
+- 已有帳單處理執行時，`python -m ccas.pipeline` 與 MCP `trigger_bank_pipeline` 會拒絕並指出執行中的 run id；CLI 以 1 結束。
+- 排程與網頁觸發的執行最多等 20 分鐘；RQ `job_timeout` 由 30 分鐘改為 50 分鐘。
+- 新增終態原因 `interrupted`（行程中斷）與 `lock_timeout`（等待逾時）。
+- 只支援單一部署：只能有一個 worker、一個 API 行程，Docker 與 host 服務不可同時啟動。資料庫所在目錄須支援 `flock`。
+
+---
+
 ## v0.22.1（Patch）— 2026-12-30 — PDF 解密與解析逾時後真正終止
 
 **適用對象**：v0.22.0 升級至 v0.22.1。無資料庫 schema 變更，不需執行 migration。建議所有 v0.22.0 部署升級；Docker 部署須同時更新 `docker-compose.yml`（見下）。

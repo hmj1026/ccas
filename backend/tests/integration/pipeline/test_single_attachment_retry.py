@@ -49,7 +49,7 @@ def _pdf(locked):
 
 
 @pytest.fixture
-def retry(db_session, tmp_path, monkeypatch):
+def retry(db_session, tmp_path, monkeypatch, pipeline_lease):
     root = tmp_path / "staging"
     settings = build_test_settings(
         staging_dir=str(root),
@@ -196,6 +196,7 @@ def retry(db_session, tmp_path, monkeypatch):
             PipelineOptions(
                 bank_code=bank, attachment_id=999 if unknown else aid, to_stage="parse"
             ),
+            lease=pipeline_lease,
             notify_job=AsyncMock(),
         )
         gmail.search_messages.assert_not_called()

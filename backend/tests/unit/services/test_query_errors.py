@@ -234,6 +234,27 @@ def test_unsafe_ids_fall_back_without_echo() -> None:
             assert str(ident) not in message, f"leaked {ident!r} for {kind!r}"
 
 
+def test_already_running_names_only_a_safe_run_id() -> None:
+    run_id = "0b7c2a9e-51d4-4f3a-9c1e-6a8d2b4f7e10"
+    unnamed = "A pipeline run is already in progress; retry after it finishes."
+    named = AgentQueryError(K.PIPELINE_ALREADY_RUNNING, id=run_id)
+    assert named.message == (
+        f"Pipeline run {run_id} is already in progress; retry after it finishes."
+    )
+
+    unsafe: tuple[int | str | None, ...] = (
+        None,
+        "existing-run",
+        4111111111111111,
+        f"{run_id} extra",
+        # UUID shape, but its first groups read as a card number.
+        "41111111-1111-1111-8111-aaaaaaaaaaaa",
+    )
+    for ident in unsafe:
+        error = AgentQueryError(K.PIPELINE_ALREADY_RUNNING, id=ident)
+        assert error.message == unnamed, f"case {ident!r}"
+
+
 def test_constructor_enforces_kind_and_id_contract() -> None:
     with pytest.raises(TypeError):
         AgentQueryError(K.BILL_NOT_FOUND)

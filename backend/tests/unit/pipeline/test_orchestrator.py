@@ -80,7 +80,7 @@ class TestPipelineStageOrder:
     """5.1: 驗證 ingest -> decrypt -> parse -> classify -> notify 的呼叫順序。"""
 
     @pytest.mark.asyncio
-    async def test_stages_called_in_order(self, mock_session):
+    async def test_stages_called_in_order(self, mock_session, pipeline_lease):
         call_order = []
 
         async def mock_ingest(session, options=None, **kwargs):
@@ -116,12 +116,16 @@ class TestPipelineStageOrder:
                 "ccas.pipeline.orchestrator.run_classify_job", side_effect=mock_classify
             ),
         ):
-            await run_pipeline(mock_session, notify_job=mock_notify)
+            await run_pipeline(
+                mock_session, notify_job=mock_notify, lease=pipeline_lease
+            )
 
         assert call_order == ["ingest", "decrypt", "parse", "classify", "notify"]
 
     @pytest.mark.asyncio
-    async def test_all_five_stages_present_in_summary(self, mock_session):
+    async def test_all_five_stages_present_in_summary(
+        self, mock_session, pipeline_lease
+    ):
         with (
             patch(
                 "ccas.pipeline.orchestrator.run_ingestion_job",
@@ -141,7 +145,9 @@ class TestPipelineStageOrder:
             ),
         ):
             summary = await run_pipeline(
-                mock_session, notify_job=AsyncMock(return_value=_make_notify_summary())
+                mock_session,
+                notify_job=AsyncMock(return_value=_make_notify_summary()),
+                lease=pipeline_lease,
             )
 
         stage_names = [s.stage for s in summary.stages]
@@ -152,7 +158,7 @@ class TestNotifyJobInjection:
     """notify stage 可注入：orchestrator 不綁死 ccas.bot.job.run_notify_job。"""
 
     @pytest.mark.asyncio
-    async def test_custom_notify_job_is_used(self, mock_session):
+    async def test_custom_notify_job_is_used(self, mock_session, pipeline_lease):
         called = {"custom": 0}
 
         async def custom_notify(session, *, reporter=None, **kwargs):
@@ -178,7 +184,9 @@ class TestNotifyJobInjection:
             ),
         ):
             # orchestrator 已不 import bot；注入的 custom_notify 為唯一通知實作。
-            summary = await run_pipeline(mock_session, notify_job=custom_notify)
+            summary = await run_pipeline(
+                mock_session, notify_job=custom_notify, lease=pipeline_lease
+            )
 
         assert called["custom"] == 1
         assert summary.stages[4].counts == {"sent": 7, "failed": 0}
@@ -188,7 +196,9 @@ class TestFaultTolerance:
     """5.2: 驗證單筆失敗不阻斷整批，且失敗項目不進入下一階段。"""
 
     @pytest.mark.asyncio
-    async def test_partial_ingest_failure_doesnt_block_pipeline(self, mock_session):
+    async def test_partial_ingest_failure_doesnt_block_pipeline(
+        self, mock_session, pipeline_lease
+    ):
         """Ingest 有失敗項目時，後續階段仍然被呼叫。"""
         stages_called = []
 
@@ -227,7 +237,9 @@ class TestFaultTolerance:
                 "ccas.pipeline.orchestrator.run_classify_job", side_effect=mock_classify
             ),
         ):
-            summary = await run_pipeline(mock_session, notify_job=mock_notify)
+            summary = await run_pipeline(
+                mock_session, notify_job=mock_notify, lease=pipeline_lease
+            )
 
         assert len(stages_called) == 5
         # Ingest failures appear in summary
@@ -237,7 +249,7 @@ class TestFaultTolerance:
 
     @pytest.mark.asyncio
     async def test_all_items_fail_in_stage_subsequent_stages_still_run(
-        self, mock_session
+        self, mock_session, pipeline_lease
     ):
         """某階段全部失敗時，後續階段仍被呼叫（空跑）。"""
         with (
@@ -259,7 +271,9 @@ class TestFaultTolerance:
             ),
         ):
             summary = await run_pipeline(
-                mock_session, notify_job=AsyncMock(return_value=_make_notify_summary())
+                mock_session,
+                notify_job=AsyncMock(return_value=_make_notify_summary()),
+                lease=pipeline_lease,
             )
 
         # All 5 stages still present
@@ -270,7 +284,9 @@ class TestFaultTolerance:
         assert summary.stages[3].counts["classified"] == 0
 
     @pytest.mark.asyncio
-    async def test_stage_exception_does_not_crash_pipeline(self, mock_session):
+    async def test_stage_exception_does_not_crash_pipeline(
+        self, mock_session, pipeline_lease
+    ):
         """階段級異常（如 GmailAuthError）不應中斷整個 pipeline。"""
         stages_called = []
 
@@ -308,7 +324,9 @@ class TestFaultTolerance:
                 "ccas.pipeline.orchestrator.run_classify_job", side_effect=mock_classify
             ),
         ):
-            summary = await run_pipeline(mock_session, notify_job=mock_notify)
+            summary = await run_pipeline(
+                mock_session, notify_job=mock_notify, lease=pipeline_lease
+            )
 
         assert len(stages_called) == 5
         assert summary.stages[0].stage == "ingest"
@@ -322,7 +340,9 @@ class TestSummaryAggregation:
     """5.3: 驗證各階段統計數字正確反映處理結果。"""
 
     @pytest.mark.asyncio
-    async def test_summary_counts_match_stage_results(self, mock_session):
+    async def test_summary_counts_match_stage_results(
+        self, mock_session, pipeline_lease
+    ):
         with (
             patch(
                 "ccas.pipeline.orchestrator.run_ingestion_job",
@@ -350,6 +370,7 @@ class TestSummaryAggregation:
                         sent_count=2, failed_count=1, errors=["notify err"]
                     )
                 ),
+                lease=pipeline_lease,
             )
 
         assert summary.stages[0].counts == {"staged": 3, "skipped": 1, "failed": 1}
@@ -363,7 +384,7 @@ class TestSummaryAggregation:
         assert summary.stages[4].counts == {"sent": 2, "failed": 1}
 
     @pytest.mark.asyncio
-    async def test_total_seconds_is_positive(self, mock_session):
+    async def test_total_seconds_is_positive(self, mock_session, pipeline_lease):
         with (
             patch(
                 "ccas.pipeline.orchestrator.run_ingestion_job",
@@ -383,13 +404,17 @@ class TestSummaryAggregation:
             ),
         ):
             summary = await run_pipeline(
-                mock_session, notify_job=AsyncMock(return_value=_make_notify_summary())
+                mock_session,
+                notify_job=AsyncMock(return_value=_make_notify_summary()),
+                lease=pipeline_lease,
             )
 
         assert summary.total_seconds >= 0
 
     @pytest.mark.asyncio
-    async def test_failures_collected_from_all_stages(self, mock_session):
+    async def test_failures_collected_from_all_stages(
+        self, mock_session, pipeline_lease
+    ):
         with (
             patch(
                 "ccas.pipeline.orchestrator.run_ingestion_job",
@@ -413,6 +438,7 @@ class TestSummaryAggregation:
                 notify_job=AsyncMock(
                     return_value=_make_notify_summary(errors=["notify err"])
                 ),
+                lease=pipeline_lease,
             )
 
         assert len(summary.failures) == 4
@@ -420,7 +446,9 @@ class TestSummaryAggregation:
         assert stages_in_failures == {"ingest", "decrypt", "parse", "notify"}
 
     @pytest.mark.asyncio
-    async def test_empty_pipeline_returns_zero_counts(self, mock_session):
+    async def test_empty_pipeline_returns_zero_counts(
+        self, mock_session, pipeline_lease
+    ):
         """無任何資料時，所有階段計數為零，摘要仍完整。"""
         with (
             patch(
@@ -441,7 +469,9 @@ class TestSummaryAggregation:
             ),
         ):
             summary = await run_pipeline(
-                mock_session, notify_job=AsyncMock(return_value=_make_notify_summary())
+                mock_session,
+                notify_job=AsyncMock(return_value=_make_notify_summary()),
+                lease=pipeline_lease,
             )
 
         assert len(summary.stages) == 5

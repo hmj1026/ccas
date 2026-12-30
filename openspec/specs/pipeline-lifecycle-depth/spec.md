@@ -55,7 +55,8 @@ The Pipeline run module SHALL expose a narrow interface suitable for an in-memor
 
 HTTP and scheduler triggers SHALL share one submission module that commits a queued run before
 submitting work, persists the accepted job id, and records `failed` with `enqueue_failure` when
-the queue call raises. The RQ adapter SHALL retain worker arguments, retry policy, timeout and
+the queue call raises while the run is still `queued`. If a worker already has the run, the
+submission SHALL count as accepted. The RQ adapter SHALL retain worker arguments, retry policy, timeout and
 failure callback. HTTP SHALL retain its 503 envelope; the scheduler SHALL re-raise the original
 queue exception and release its database engine on success and failure.
 

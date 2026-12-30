@@ -93,7 +93,9 @@ def mock_session() -> AsyncMock:
     return AsyncMock()
 
 
-async def test_default_reporter_is_noop(mock_session: AsyncMock) -> None:
+async def test_default_reporter_is_noop(
+    mock_session: AsyncMock, pipeline_lease
+) -> None:
     """run_pipeline 不傳 reporter 時走 Noop，stdout summary 行為不變。"""
     with (
         _patches()[0],
@@ -101,7 +103,9 @@ async def test_default_reporter_is_noop(mock_session: AsyncMock) -> None:
         _patches()[2],
         _patches()[3],
     ):
-        summary = await run_pipeline(mock_session, notify_job=_notify_job())
+        summary = await run_pipeline(
+            mock_session, notify_job=_notify_job(), lease=pipeline_lease
+        )
 
     # All five stages present; no reporter side-effect to inspect, just no
     # exception means Noop wrapping worked.
@@ -116,13 +120,17 @@ async def test_default_reporter_is_noop(mock_session: AsyncMock) -> None:
 
 async def test_fake_reporter_receives_one_stage_finished_per_stage(
     mock_session: AsyncMock,
+    pipeline_lease,
 ) -> None:
     reporter = FakeReporter()
 
     patches = _patches()
     with patches[0], patches[1], patches[2], patches[3]:
         await run_pipeline(
-            mock_session, progress_reporter=reporter, notify_job=_notify_job()
+            mock_session,
+            progress_reporter=reporter,
+            notify_job=_notify_job(),
+            lease=pipeline_lease,
         )
 
     finished_stages = [
@@ -139,6 +147,7 @@ async def test_fake_reporter_receives_one_stage_finished_per_stage(
 
 async def test_stage_finished_ok_fail_split_excludes_failed_bucket(
     mock_session: AsyncMock,
+    pipeline_lease,
 ) -> None:
     """ok = sum(counts) - failed; fail = counts['failed']."""
     reporter = FakeReporter()
@@ -152,7 +161,10 @@ async def test_stage_finished_ok_fail_split_excludes_failed_bucket(
     patches = _patches(parse=parse_with_fail)
     with patches[0], patches[1], patches[2], patches[3]:
         await run_pipeline(
-            mock_session, progress_reporter=reporter, notify_job=_notify_job()
+            mock_session,
+            progress_reporter=reporter,
+            notify_job=_notify_job(),
+            lease=pipeline_lease,
         )
 
     parse_finished = next(
@@ -169,6 +181,7 @@ async def test_stage_finished_ok_fail_split_excludes_failed_bucket(
 
 async def test_stage_exception_still_emits_stage_finished(
     mock_session: AsyncMock,
+    pipeline_lease,
 ) -> None:
     """spec §3.5: 階段內 raise 時 stage_finished 仍須帶當下統計（fail=1）發出。"""
     reporter = FakeReporter()
@@ -183,7 +196,10 @@ async def test_stage_exception_still_emits_stage_finished(
         _patches()[3],
     ):
         summary = await run_pipeline(
-            mock_session, progress_reporter=reporter, notify_job=_notify_job()
+            mock_session,
+            progress_reporter=reporter,
+            notify_job=_notify_job(),
+            lease=pipeline_lease,
         )
 
     finished = [c[1] for c in reporter.calls if c[0] == "stage_finished"]
@@ -208,13 +224,17 @@ async def test_stage_exception_still_emits_stage_finished(
 
 async def test_stage_finished_elapsed_ms_non_negative(
     mock_session: AsyncMock,
+    pipeline_lease,
 ) -> None:
     reporter = FakeReporter()
 
     patches = _patches()
     with patches[0], patches[1], patches[2], patches[3]:
         await run_pipeline(
-            mock_session, progress_reporter=reporter, notify_job=_notify_job()
+            mock_session,
+            progress_reporter=reporter,
+            notify_job=_notify_job(),
+            lease=pipeline_lease,
         )
 
     elapsed_values = [
@@ -226,6 +246,7 @@ async def test_stage_finished_elapsed_ms_non_negative(
 
 async def test_partial_stage_range_emits_finished_only_for_run_stages(
     mock_session: AsyncMock,
+    pipeline_lease,
 ) -> None:
     """from_stage=parse, to_stage=classify → only 2 stage_finished events."""
     from ccas.pipeline.options import PipelineOptions
@@ -240,6 +261,7 @@ async def test_partial_stage_range_emits_finished_only_for_run_stages(
             options=options,
             progress_reporter=reporter,
             notify_job=_notify_job(),
+            lease=pipeline_lease,
         )
 
     finished_stages = [

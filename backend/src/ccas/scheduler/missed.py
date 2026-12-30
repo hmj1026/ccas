@@ -15,6 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.config import get_settings
+from ccas.pipeline.run_lock import is_pipeline_lock_held
 from ccas.storage.models import (
     PipelineRun,
     PipelineRunStatus,
@@ -110,9 +111,10 @@ async def detect_and_record(
     if last_scheduler is not None and _as_utc(last_scheduler) >= slot_utc:
         return None
 
-    blocking = (
-        await session.scalar(
-            select(PipelineRun.id)
+    # One read, so a run that changes status meanwhile cannot slip past.
+    statuses = set(
+        await session.scalars(
+            select(PipelineRun.status)
             .where(
                 PipelineRun.created_at >= slot_utc,
                 PipelineRun.status.in_(
@@ -123,9 +125,12 @@ async def detect_and_record(
                     )
                 ),
             )
-            .limit(1)
+            .distinct()
         )
-        is not None
+    )
+    # A RUNNING row without the lock is left over from a killed process.
+    blocking = bool(statuses - {PipelineRunStatus.RUNNING}) or (
+        PipelineRunStatus.RUNNING in statuses and is_pipeline_lock_held()
     )
 
     last_non_missed = await session.scalar(

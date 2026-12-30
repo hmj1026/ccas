@@ -14,6 +14,7 @@ from ccas.log import configure_logging
 from ccas.pipeline.lifecycle import TrackedPipelineResult, run_tracked_pipeline
 from ccas.pipeline.options import PipelineOptions
 from ccas.pipeline.orchestrator import STAGE_ORDER, run_pipeline
+from ccas.pipeline.run_lock import PipelineAlreadyRunningError
 from ccas.pipeline.summary import PipelineSummary
 from ccas.storage.database import get_engine, get_session_factory
 from ccas.storage.models import PipelineRunStatus
@@ -115,7 +116,15 @@ def main() -> None:
     """CLI 入口：同步執行 pipeline 並輸出 JSON 摘要。"""
     configure_logging()
     options = _parse_args()
-    tracked = asyncio.run(_main(options))
+    try:
+        tracked = asyncio.run(_main(options))
+    except PipelineAlreadyRunningError as exc:
+        which = f"（run id：{exc.run_id}）" if exc.run_id else ""
+        print(
+            f"已有帳單處理執行進行中{which}，本次沒有執行；請等它結束後再試。",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     print(json.dumps(_summary_to_dict(tracked.summary), ensure_ascii=False, indent=2))
     if tracked.lifecycle.status == PipelineRunStatus.FAILED:
         sys.exit(1)

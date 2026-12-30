@@ -14,6 +14,7 @@ from redis import Redis
 from rq import Retry
 from rq.job import Job
 
+from ccas.pipeline import run_lock
 from ccas.pipeline.lifecycle import (
     DbLifecycleStore,
     LifecycleResult,
@@ -25,6 +26,7 @@ from ccas.storage.models import PipelineRunTerminalReason
 logger = logging.getLogger(__name__)
 
 MAX_RETRIES = 3
+_LOCK_TIMEOUT_MESSAGE = "等待前一個帳單處理執行結束逾時，本次沒有執行。"
 
 
 def _calculate_retry_delays() -> list[int]:
@@ -37,7 +39,7 @@ def get_retry() -> Retry:
     return Retry(max=MAX_RETRIES, interval=_calculate_retry_delays())
 
 
-def run_pipeline_sync(opts: dict | None = None, run_id: str | None = None) -> dict:
+def run_pipeline_sync(opts: dict | None, run_id: str) -> dict:
     """RQ worker 執行的同步入口。
 
     建立 async event loop 執行 run_pipeline()，
@@ -45,7 +47,12 @@ def run_pipeline_sync(opts: dict | None = None, run_id: str | None = None) -> di
 
     Args:
         opts: 可選的 pipeline 參數 dict（由 API 端序列化傳入）。
-        run_id: 可選的 PipelineRun id（由 API trigger 建 row 後傳入）。
+        run_id: PipelineRun id（送出端建 row 後傳入）。
+
+    先取得帳單處理執行鎖（最多等 ``WORKER_WAIT_SECONDS``），才認領 run 並執行；
+    等待期間 run 保持 QUEUED。等待逾時或 run 已因入列失敗結束時不執行，且正常
+    回傳：拋出例外會讓 RQ 重試，最後由 ``on_failure_handler`` 把沒有處理過的
+    附件標為 manual_review_needed。
 
     若執行失敗且重試次數已達上限，將所有 staging 項目
     標記為 manual_review_needed；單筆重試（opts 含 attachment_id）
@@ -61,27 +68,35 @@ def run_pipeline_sync(opts: dict | None = None, run_id: str | None = None) -> di
     async def _run() -> PipelineSummary:
         session_factory = get_session_factory()
         try:
-            if run_id is None:
-                async with session_factory() as session:
-                    return await run_pipeline(
-                        session,
+            store = DbLifecycleStore(session_factory)
+            try:
+                async with run_lock.hold_pipeline_lock(
+                    session_factory, wait_seconds=run_lock.WORKER_WAIT_SECONDS
+                ) as lease:
+                    # 佇列送出前已建立 run，重試也沿用同一筆並清除前次終態。
+                    if not await store.claim(run_id):
+                        logger.warning(
+                            "Pipeline run %s is missing or was rejected at "
+                            "enqueue; not running it",
+                            run_id,
+                        )
+                        return PipelineSummary(stages=(), total_seconds=0.0)
+                    tracked = await execute_running_pipeline(
+                        session_factory,
                         options,
-                        progress_reporter=None,
+                        run_id=run_id,
+                        store=store,
+                        pipeline_runner=run_pipeline,
+                        lease=lease,
                         notify_job=run_notify_job,
                     )
-
-            # 佇列送出前已建立 run，重試也沿用同一筆並清除前次終態。
-            store = DbLifecycleStore(session_factory)
-            await store.persist_progress(run_id)
-            tracked = await execute_running_pipeline(
-                session_factory,
-                options,
-                run_id=run_id,
-                store=store,
-                pipeline_runner=run_pipeline,
-                notify_job=run_notify_job,
-            )
-            return tracked.summary
+                    return tracked.summary
+            except run_lock.PipelineAlreadyRunningError as exc:
+                logger.error(
+                    "Pipeline run %s gave up waiting for run %s", run_id, exc.run_id
+                )
+                await store.persist_lock_timeout(run_id, _LOCK_TIMEOUT_MESSAGE)
+                return PipelineSummary(stages=(), total_seconds=0.0)
         finally:
             await get_engine().dispose()
 

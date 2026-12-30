@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import asyncio
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.config import Settings, get_settings
@@ -18,6 +17,11 @@ from ccas.pipeline.lifecycle import (
 )
 from ccas.pipeline.options import PipelineOptions
 from ccas.pipeline.orchestrator import STAGE_ORDER, NotifyJob, run_pipeline
+from ccas.pipeline.run_lock import (
+    PIPELINE_JOB_TIMEOUT_SECONDS,
+    PipelineAlreadyRunningError,
+    is_pipeline_lock_held,
+)
 from ccas.services.pipeline import (
     _derive_pipeline_error_message,
     _sanitize_stage_errors,
@@ -39,11 +43,9 @@ from ccas.storage.models import (
 )
 from ccas.storage.paths import normalize_bank_code
 
-_PIPELINE_TRIGGER_LOCK = asyncio.Lock()
-
 # 與 RQ job_timeout 相同。更舊的 QUEUED 列代表 job 已遺失（例如 Redis 重啟），
 # 不得永久擋住後續觸發。
-_QUEUED_RUN_MAX_AGE = timedelta(minutes=30)
+_QUEUED_RUN_MAX_AGE = timedelta(seconds=PIPELINE_JOB_TIMEOUT_SECONDS)
 
 
 async def get_gmail_auth_status(
@@ -86,17 +88,32 @@ def _validate_stage_order(
         raise AgentQueryError(QueryErrorKind.INVALID_STAGE_RANGE)
 
 
-async def active_pipeline_run_id(session: AsyncSession) -> str | None:
+async def active_pipeline_run_id(
+    session: AsyncSession, *, holding_lock: bool = False
+) -> str | None:
+    """回傳擋住新執行的 run id；沒有則為 ``None``。
+
+    RUNNING 列只在有人持有帳單處理執行鎖時算數，否則是被終止的行程遺留的。
+    近期的 QUEUED 列（等待 worker）一律算數。
+
+    Args:
+        session: 非同步 DB Session。
+        holding_lock: 呼叫端自己持有鎖時設為 ``True``：遺留的 RUNNING 列在取得鎖
+            時已改標失敗，只需看 QUEUED 列。
+    """
+    if not holding_lock:
+        running = await session.scalar(
+            select(PipelineRun.id)
+            .where(PipelineRun.status == PipelineRunStatus.RUNNING)
+            .limit(1)
+        )
+        if running is not None and is_pipeline_lock_held():
+            return running
     return await session.scalar(
         select(PipelineRun.id)
         .where(
-            or_(
-                PipelineRun.status == PipelineRunStatus.RUNNING,
-                and_(
-                    PipelineRun.status == PipelineRunStatus.QUEUED,
-                    PipelineRun.created_at >= datetime.now(UTC) - _QUEUED_RUN_MAX_AGE,
-                ),
-            )
+            PipelineRun.status == PipelineRunStatus.QUEUED,
+            PipelineRun.created_at >= datetime.now(UTC) - _QUEUED_RUN_MAX_AGE,
         )
         .limit(1)
     )
@@ -153,21 +170,25 @@ async def trigger_bank_pipeline(
         )
         if known_bank is None:
             raise AgentQueryError(QueryErrorKind.INVALID_ARGUMENT)
-        active_id = await active_pipeline_run_id(session)
+        active_id = await active_pipeline_run_id(session, holding_lock=True)
         if active_id is not None:
-            raise AgentQueryError(QueryErrorKind.PIPELINE_ALREADY_RUNNING)
+            raise AgentQueryError(QueryErrorKind.PIPELINE_ALREADY_RUNNING, id=active_id)
 
-    tracked = await run_tracked_pipeline(
-        session_factory,
-        options,
-        triggered_by="mcp",
-        notify_job=resolved_notify_job,
-        pipeline_runner=pipeline_runner
-        if pipeline_runner is not None
-        else run_pipeline,
-        before_start=_before_start,
-        start_lock=_PIPELINE_TRIGGER_LOCK,
-    )
+    try:
+        tracked = await run_tracked_pipeline(
+            session_factory,
+            options,
+            triggered_by="mcp",
+            notify_job=resolved_notify_job,
+            pipeline_runner=pipeline_runner
+            if pipeline_runner is not None
+            else run_pipeline,
+            before_start=_before_start,
+        )
+    except PipelineAlreadyRunningError as exc:
+        raise AgentQueryError(
+            QueryErrorKind.PIPELINE_ALREADY_RUNNING, id=exc.run_id
+        ) from exc
     run_id = tracked.run_id
     summary = tracked.summary
     lifecycle_result = tracked.lifecycle
