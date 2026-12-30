@@ -99,3 +99,94 @@ class TestRunBudgetEvaluatorSync:
     def test_reraises_on_failure(self):
         env = _run_budget(side_effect=RuntimeError("budget boom"))
         env["engine"].dispose.assert_awaited_once()
+
+
+@pytest.fixture
+def gmail_check(tmp_path):
+    from tests.conftest import build_test_settings
+
+    factory, engine, _ = _make_db_mocks()
+    settings = build_test_settings(
+        gmail_token_path=str(tmp_path / "token.json"),
+        master_key_path=tmp_path / "secrets" / "master.key",
+    )
+    with (
+        patch("ccas.scheduler.jobs.get_settings", return_value=settings),
+        patch("ccas.gmail_auth_alerts.run_gmail_auth_check") as check,
+        patch("ccas.storage.database.get_session_factory", return_value=factory),
+        patch("ccas.storage.database.get_engine", return_value=engine),
+    ):
+        yield check, engine
+
+
+class TestRunGmailAuthCheckSync:
+    def test_returns_result_and_disposes_engine(self, gmail_check):
+        from ccas.gmail_auth_alerts import GmailAuthNotifyResult
+        from ccas.scheduler import jobs
+
+        check, engine = gmail_check
+        check.return_value = GmailAuthNotifyResult(sent=1)
+        assert jobs.run_gmail_auth_check_sync() == {
+            "sent": 1,
+            "failed": 0,
+            "skipped": 0,
+        }
+        engine.dispose.assert_awaited_once()
+
+    def test_reraises_on_failure(self, gmail_check):
+        from ccas.scheduler import jobs
+
+        check, engine = gmail_check
+        check.side_effect = RuntimeError
+        with pytest.raises(RuntimeError):
+            jobs.run_gmail_auth_check_sync()
+        engine.dispose.assert_awaited_once()
+
+    def test_does_not_enqueue_pipeline(self, tmp_path):
+        import json
+
+        from google.auth.exceptions import RefreshError
+
+        from ccas.outbox import Outbox
+        from ccas.scheduler import jobs
+        from tests.conftest import build_test_settings
+        from tests.unit.conftest import FakeTransport
+
+        factory, engine, session = _make_db_mocks()
+        token_path = tmp_path / "token.json"
+        token_path.write_text(json.dumps({"refresh_token": "1//fake-refresh"}))
+        settings = build_test_settings(
+            gmail_token_path=str(token_path),
+            master_key_path=tmp_path / "secrets" / "master.key",
+        )
+        transport = FakeTransport()
+        with (
+            patch("ccas.scheduler.jobs.get_settings", return_value=settings),
+            patch("ccas.storage.database.get_session_factory", return_value=factory),
+            patch("ccas.storage.database.get_engine", return_value=engine),
+            patch(
+                "ccas.outbox.Outbox.from_settings",
+                return_value=Outbox(session, transport),
+            ),
+            patch(
+                "ccas.ingestor.auth.Credentials.from_authorized_user_info"
+            ) as creds_factory,
+            patch("ccas.ingestor.job.build_gmail_service") as build_service,
+            patch("ccas.investments.collector.build_gmail_service") as build_broker,
+            patch.object(jobs, "Queue") as queue,
+            patch.object(jobs, "submit_pipeline") as submit,
+        ):
+            creds_factory.return_value.refresh.side_effect = RefreshError(
+                "invalid_grant"
+            )
+            assert jobs.run_gmail_auth_check_sync() == {
+                "sent": 1,
+                "failed": 0,
+                "skipped": 0,
+            }
+            assert len(transport.sent) == 1
+            build_service.assert_not_called()
+            build_broker.assert_not_called()
+            queue.assert_not_called()
+            submit.assert_not_called()
+            engine.dispose.assert_awaited_once()

@@ -18,6 +18,7 @@ import logging
 import re
 from collections.abc import Awaitable, Callable, Mapping
 from functools import cache
+from pathlib import Path
 from types import TracebackType
 from typing import Any
 
@@ -32,6 +33,7 @@ from mcp.shared.exceptions import MCPError
 from mcp.shared.message import SessionMessage
 from pydantic import BaseModel, ValidationError
 
+import ccas
 from ccas.config import get_settings
 from ccas.mcp import __version__
 from ccas.services.bills import get_bill, get_payment_due, list_bills
@@ -80,6 +82,55 @@ from ccas.storage.agent_queries import completion_candidates_query
 from ccas.storage.database import get_session_factory
 
 logger = logging.getLogger(__name__)
+
+_STARTUP_VERSION = __version__
+_VERSION_FILE = Path(ccas.__file__) if ccas.__file__ is not None else Path()
+_VERSION_RE = re.compile(r'^__version__\s*=\s*"([^"]+)"\s*$', re.MULTILINE)
+_version_warning_logged = False
+_version_unreadable_logged = False
+
+
+def _log_version_unreadable_once() -> None:
+    global _version_unreadable_logged
+    if not _version_unreadable_logged:
+        _version_unreadable_logged = True
+        logger.warning("MCP version check skipped: installed version is unreadable")
+
+
+def _installed_version() -> str | None:
+    """Read ``__version__`` from the on-disk ``ccas/__init__.py`` file."""
+    try:
+        text = _VERSION_FILE.read_text(encoding="utf-8")
+    except OSError, UnicodeDecodeError:
+        _log_version_unreadable_once()
+        return None
+    matches = _VERSION_RE.findall(text)
+    if not matches or len(set(matches)) != 1:
+        _log_version_unreadable_once()
+        return None
+    return matches[0]
+
+
+def _version_mismatch_hint() -> str | None:
+    """Return a reconnect hint when the on-disk version differs from startup."""
+    global _version_warning_logged
+    installed = _installed_version()
+    if installed is None or installed == _STARTUP_VERSION:
+        return None
+    if not _version_warning_logged:
+        _version_warning_logged = True
+        logger.warning(
+            "MCP server version mismatch: running=%s installed=%s; "
+            "reconnect the MCP client",
+            _STARTUP_VERSION,
+            installed,
+        )
+    return (
+        f"CCAS on disk is version {installed}, but this MCP server process is "
+        f"still running {_STARTUP_VERSION}. Restart or reconnect the CCAS MCP "
+        "server in your client to load the new version."
+    )
+
 
 _PARSE_ERROR = -32700
 _INVALID_REQUEST = -32600
@@ -439,8 +490,12 @@ async def _on_call_tool(
         )
         payload_model = require_tool_result(projection)
         payload = payload_model.model_dump(mode="json")
+        content: list[types.ContentBlock] = [_text_content(payload)]
+        hint = _version_mismatch_hint()
+        if hint is not None:
+            content.append(types.TextContent(type="text", text=hint))
         return types.CallToolResult(
-            content=[_text_content(payload)],
+            content=content,
             structured_content=payload,
             result_type="complete",
         )

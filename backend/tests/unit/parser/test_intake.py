@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -36,6 +37,7 @@ from ccas.storage.models import (
     Transaction,
 )
 from ccas.storage.secrets import MasterKeyManager, MasterKeyMismatchError
+from tests.hang_guard import HANG_GUARD_SECONDS
 
 from .conftest import make_mock_page, make_statement_pages
 
@@ -109,7 +111,7 @@ class SlowParser(BankParser):
         return True
 
     def parse(self, pages: StatementPages) -> ParseResult:
-        self._release.wait(timeout=5.0)
+        self._release.wait(timeout=HANG_GUARD_SECONDS)
         return _make_parse_result()
 
 
@@ -219,6 +221,37 @@ def _make_attachment(
 
 async def _bill(session: AsyncSession) -> Bill:
     return (await session.scalars(select(Bill))).one()
+
+
+@pytest.fixture(autouse=True)
+def _store_attachment_before_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The parse stage only ever hands ``process_one`` a committed row."""
+    real = ParserIntake.process_one
+
+    async def process_one(
+        self: ParserIntake,
+        session: AsyncSession,
+        attachment: StagedAttachment,
+        *args: Any,
+        **kwargs: Any,
+    ) -> None:
+        if session.new:
+            await session.commit()
+        await real(self, session, attachment, *args, **kwargs)
+
+    monkeypatch.setattr(ParserIntake, "process_one", process_one)
+
+    real_run = ParserIntake.run
+
+    async def run(
+        self: ParserIntake, session: AsyncSession, *args: Any, **kwargs: Any
+    ) -> Any:
+        # Only close a set-up transaction: some tests listen for the next commit.
+        if session.new or session.in_transaction():
+            await session.commit()
+        return await real_run(self, session, *args, **kwargs)
+
+    monkeypatch.setattr(ParserIntake, "run", run)
 
 
 @pytest.fixture
@@ -1488,3 +1521,52 @@ async def test_non_parsed_attachment_missing_staged_pdf_marks_failed(
     assert summary.skipped_count == 0
     assert len(summary.errors) == 1
     assert "讀取 staged PDF 失敗" in summary.errors[0]
+
+
+@pytest.mark.parametrize(
+    ("kind", "reason"),
+    [
+        ("unavailable", "OCR_UNAVAILABLE_REASON"),
+        ("failed", "OCR_FAILED_REASON"),
+        (None, "OCR_NO_TEXT_REASON"),
+    ],
+)
+async def test_default_ocr_fallback_maps_each_ocr_outcome(monkeypatch, kind, reason):
+    from ccas.parser.ocr import OcrFailure, PdfOcrResult
+
+    outcome = PdfOcrResult("", OcrFailure(kind) if kind else None)
+    monkeypatch.setattr(intake_module, "ocr_statement_pdf", lambda pdf: outcome)
+    result = await intake_module._DefaultOcrFallback().parse(Path("a.pdf"), [])
+    assert result.error == getattr(intake_module, reason)
+    assert result.result is None
+
+
+async def test_ocr_unavailable_and_no_text_store_different_error_reasons(
+    db_session, make_intake, monkeypatch
+):
+    from ccas.parser.ocr import OcrFailure, PdfOcrResult
+
+    registry = _ParserRegistry()
+    registry.register(FakeCannotParseParser("CTBC", "v1"))
+    intake = make_intake(
+        registry=registry, ocr_fallback=intake_module._DefaultOcrFallback()
+    )
+    reasons = set()
+    for name, kind, reason in [
+        ("a", OcrFailure.UNAVAILABLE, "OCR 不可用"),
+        ("b", None, "OCR 未產出文字"),
+        ("c", OcrFailure.FAILED, "OCR 執行失敗"),
+    ]:
+        monkeypatch.setattr(
+            intake_module,
+            "ocr_statement_pdf",
+            MagicMock(return_value=PdfOcrResult("", kind)),
+        )
+        row = _make_attachment(
+            db_session, original_filename=f"{name}.pdf", staged_path=f"CTBC/{name}.pdf"
+        )
+        await intake.process_one(db_session, row, ParseSummary(), None)
+        assert row.status == "parse_failed"
+        assert row.error_reason and reason in row.error_reason
+        reasons.add(row.error_reason)
+    assert len(reasons) == 3

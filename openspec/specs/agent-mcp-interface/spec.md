@@ -53,7 +53,8 @@ TBD - created by archiving change add-agent-mcp-interface. Update Purpose after 
 | `BudgetStatus` | `id: integer`、`scope: monthly_total\|monthly_category\|monthly_bank`、`scope_ref: string|null`、`amount: Money`、`alert_threshold_percent: integer 1..100`、`enabled: boolean`、`current_period: BudgetCurrentPeriod|null`、`assessment?: BudgetAssessment`（指定 month 時提供） |
 | `BudgetAssessment` | `period_year_month: YYYY-MM string`、`budget_basis: "current_settings"`、`amount: Money`、`spent_amount: Money`、`percent: number`、`threshold_breached: boolean`、`alert_threshold_percent: integer 1..100` |
 | `PipelineStageSummary` | `stage: string`、`ok: integer >= 0`、`fail: integer >= 0`、`elapsed_ms: integer >= 0`、`counts: object<string, integer >= 0>`、`errors: string[]`；所有錯誤文字不得含 secrets |
-| `PipelineStatus` | `id: string`、`job_id: string`、`status: queued\|running\|succeeded\|failed\|cancelled`、`triggered_by: string`、`params: object`（已脫敏）、`current_stage: string|null`、`current_stage_processed: integer >= 0`、`current_stage_total: integer >= 0`、`stage_summary: PipelineStageSummary[]`、`error_message: string|null`、`started_at: date-time string|null`、`completed_at: date-time string|null`、`created_at: date-time string`、`updated_at: date-time string`、`needs_human: boolean` |
+| `PipelineStatus` | `id: string`、`job_id: string`、`status: queued\|running\|succeeded\|failed\|cancelled`、`triggered_by: string`、`params: object`（已脫敏）、`current_stage: string|null`、`current_stage_processed: integer >= 0`、`current_stage_total: integer >= 0`、`stage_summary: PipelineStageSummary[]`、`error_message: string|null`、`started_at: date-time string|null`、`completed_at: date-time string|null`、`created_at: date-time string`、`updated_at: date-time string`、`needs_human: boolean`、`gmail_auth?: GmailAuthSummary\|null` |
+| `GmailAuthSummary` | `connected: boolean`、`credential_valid: boolean`、`alert_active: boolean`、`last_auth_error: string\|null`、`last_auth_error_at: date-time string\|null`、`consecutive_failures: integer >= 0`、`last_verified_at: date-time string\|null`、`authorized_at: date-time string\|null`、`testing_mode: boolean`、`authorization_expires_at: date-time string\|null`、`expiry_reminder_active: boolean`、`last_successful_ingest_at: date-time string\|null`；不得包含信箱或憑證 |
 
 六個工具的成功 `structuredContent` SHALL 使用以下 envelope：`list_bills` 為 `{data: AgentBill[], pagination: PageMeta}`、`get_bill` 為 `{data: AgentBill}`、`query_transactions` 為 `{data: AgentTransaction[], pagination: PageMeta}`、`get_payment_due` 為 `{data: AgentBill[]}`、`budget_status` 為 `{data: BudgetStatus[]}`、`pipeline_status` 為 `{data: PipelineStatus}`。Tool execution error 使用本文件定義的共用 error envelope，不把它塞進成功 DTO。
 
@@ -121,6 +122,15 @@ stdio MCP server SHALL 將每個 JSON-RPC request、notification 或 response �
 
 - **WHEN** Agent 呼叫任一唯讀工具，無論 `agent_write_enabled` 是 `False` 或 `True`
 - **THEN** 系統 SHALL 正常回應，不因寫入開關關閉而拒絕唯讀請求
+
+### Requirement: 帳單處理執行進行中時拒絕觸發
+
+維運工具 `trigger_bank_pipeline` 在另一個帳單處理執行進行中或排隊中時 SHALL 回傳 `invalid_argument` 且不建立 `pipeline_runs` row。訊息 SHALL 指出該 run id；id 未知或不是標準 UUID 時 SHALL 改用不指名的訊息。鎖的行為見 `pipeline-operations-center`。
+
+#### Scenario: 另一個執行持有鎖
+
+- **WHEN** Agent 在另一個行程執行帳單處理時呼叫 `trigger_bank_pipeline`
+- **THEN** 系統 SHALL 回傳含執行中 run id 的 `invalid_argument`
 
 ### Requirement: 列表型工具支援分頁
 

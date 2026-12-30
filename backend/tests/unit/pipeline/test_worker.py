@@ -13,17 +13,19 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from ccas.pipeline.options import PipelineOptions
 from ccas.pipeline.summary import PipelineSummary, StageSummary
 from ccas.pipeline.worker import (
     MAX_RETRIES,
     _calculate_retry_delays,
-    _extract_bank_code,
+    _extract_job_opts,
     get_retry,
     mark_manual_review,
     on_failure_handler,
     run_pipeline_sync,
 )
 from ccas.storage.models import PipelineRunStatus
+from tests.fake_write_transaction import fake_write_transaction
 
 
 class _FakeSession:
@@ -60,7 +62,8 @@ class TestRetryConfig:
     def test_get_retry_returns_retry_object(self):
         retry = get_retry()
         assert retry.max == MAX_RETRIES
-        assert retry.intervals == [1, 2, 4]
+        # An interval would need a worker started with --with-scheduler.
+        assert not any(retry.intervals)
 
 
 class _TerminalStatusView:
@@ -98,7 +101,7 @@ class _TerminalStatusView:
 def _patched_pipeline_env(*, result=None, run_pipeline_exc=None, mark_failed_exc=None):
     """Patch run_pipeline_sync 依賴，讓內部 _run 協程可以真實執行。
 
-    Yields a namespace exposing the patched ``DbLifecycleStore`` persist_*
+    Yields a namespace exposing the patched ``DbLifecycleStore`` claim and persist
     AsyncMocks so callers can assert which state-transition path executed.
     ``succeeded`` / ``failed`` are :class:`_TerminalStatusView` filters over
     ``terminal`` calls since both outcomes now funnel through the single
@@ -131,7 +134,15 @@ def _patched_pipeline_env(*, result=None, run_pipeline_exc=None, mark_failed_exc
 
         running = stack.enter_context(
             patch(
-                "ccas.pipeline.lifecycle.DbLifecycleStore.persist_progress",
+                "ccas.pipeline.lifecycle.DbLifecycleStore.claim",
+                new_callable=AsyncMock,
+                return_value=True,
+            )
+        )
+        # The lock is real; only the clean-up needs a database this stub lacks.
+        stack.enter_context(
+            patch(
+                "ccas.pipeline.run_lock._close_interrupted_runs",
                 new_callable=AsyncMock,
             )
         )
@@ -195,20 +206,6 @@ class TestRunPipelineSyncExecution:
         env.failed.assert_awaited_once()
         env.succeeded.assert_not_awaited()
 
-    def test_no_run_id_skips_status_marks(self):
-        summary = PipelineSummary(stages=(), total_seconds=0.5)
-        with _patched_pipeline_env(result=summary) as env:
-            result = run_pipeline_sync(None)
-
-        env.run_pipeline.assert_awaited_once()
-        assert env.run_pipeline.await_args.kwargs["progress_reporter"] is None
-        env.running.assert_not_awaited()
-        env.succeeded.assert_not_awaited()
-        env.failed.assert_not_awaited()
-        assert result["total_seconds"] == 0.5
-        assert result["stages"] == []
-        assert result["failures"] == []
-
     def test_run_pipeline_raises_marks_failed_and_reraises(self):
         with _patched_pipeline_env(run_pipeline_exc=RuntimeError("kaboom")) as env:
             with pytest.raises(RuntimeError, match="kaboom"):
@@ -216,13 +213,6 @@ class TestRunPipelineSyncExecution:
 
         env.failed.assert_awaited_once()
         env.succeeded.assert_not_awaited()
-
-    def test_run_pipeline_raises_no_run_id_reraises(self):
-        with _patched_pipeline_env(run_pipeline_exc=RuntimeError("nope")) as env:
-            with pytest.raises(RuntimeError, match="nope"):
-                run_pipeline_sync(None)
-
-        env.failed.assert_not_awaited()
 
     def test_mark_failed_error_is_logged_and_original_reraised(self):
         # run_pipeline 失敗 + mark_failed 自身亦拋例外 → 記錄 log 並 re-raise 原例外
@@ -238,6 +228,13 @@ class TestRunPipelineSyncExecution:
 
 class TestMarkManualReview:
     """驗證 mark_manual_review 的 SQL 更新邏輯與 bank_code 過濾分支。"""
+
+    @pytest.fixture(autouse=True)
+    def _mock_session_write_transaction(self):
+        with patch(
+            "ccas.storage.write_transaction.write_transaction", fake_write_transaction
+        ):
+            yield
 
     async def test_executes_update_and_commits(self):
         mock_result = MagicMock()
@@ -257,41 +254,36 @@ class TestMarkManualReview:
         session = AsyncMock()
         session.execute.return_value = mock_result
 
-        count = await mark_manual_review(session, bank_code="CTBC")
+        count = await mark_manual_review(session, PipelineOptions(bank_code="CTBC"))
 
         assert count == 1
         session.execute.assert_awaited_once()
         session.commit.assert_awaited_once()
 
 
-class TestExtractBankCode:
-    """驗證 _extract_bank_code 從 RQ job 取出 bank_code 的各分支。"""
+class TestExtractJobOpts:
+    """驗證 _extract_job_opts 從 RQ job 取出 opts 的各分支。"""
 
     def test_from_kwargs_opts(self):
         job = MagicMock()
         job.kwargs = {"opts": {"bank_code": "CTBC"}}
-        assert _extract_bank_code(job) == "CTBC"
+        assert _extract_job_opts(job) == {"bank_code": "CTBC"}
 
     def test_from_positional_args(self):
         job = MagicMock()
         job.kwargs = {}
         job.args = ({"bank_code": "ESUN"},)
-        assert _extract_bank_code(job) == "ESUN"
+        assert _extract_job_opts(job) == {"bank_code": "ESUN"}
 
     def test_opts_not_dict(self):
         job = MagicMock()
         job.kwargs = {"opts": "not-a-dict"}
         job.args = ()
-        assert _extract_bank_code(job) is None
-
-    def test_bank_code_not_str(self):
-        job = MagicMock()
-        job.kwargs = {"opts": {"bank_code": 123}}
-        assert _extract_bank_code(job) is None
+        assert _extract_job_opts(job) is None
 
     def test_no_opts_no_args(self):
         job = MagicMock(spec=[])  # no kwargs / args attributes
-        assert _extract_bank_code(job) is None
+        assert _extract_job_opts(job) is None
 
 
 @contextlib.contextmanager
@@ -311,6 +303,13 @@ def _patched_failure_env(*, mark_review_exc=None, mark_failed_exc=None, review_c
 
         review = stack.enter_context(
             patch("ccas.pipeline.worker.mark_manual_review", new_callable=AsyncMock)
+        )
+        # The lock is real; only the clean-up needs a database this stub lacks.
+        stack.enter_context(
+            patch(
+                "ccas.pipeline.run_lock._close_interrupted_runs",
+                new_callable=AsyncMock,
+            )
         )
         if mark_review_exc is not None:
             review.side_effect = mark_review_exc
@@ -357,7 +356,7 @@ class TestOnFailureHandlerExecution:
             )
 
         env.review.assert_awaited_once()
-        assert env.review.await_args.kwargs["bank_code"] == "CTBC"
+        assert env.review.await_args.args[1].bank_code == "CTBC"
         env.failed.assert_awaited_once()
 
     def test_no_retries_attr_triggers_mark(self):

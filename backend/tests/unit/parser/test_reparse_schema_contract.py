@@ -34,6 +34,7 @@ from ccas.storage.models import (
     StagedAttachment,
     Transaction,
 )
+from ccas.storage.write_transaction import write_transaction
 
 # Columns preserved across a forced re-parse by _BillRebuildSnapshot
 # (is_paid and is_notified when total_amount and due_date are unchanged).
@@ -188,7 +189,7 @@ async def test_force_reparse_honors_classified_columns_and_child_tables(
         status="decrypted",
     )
     db_session.add(attachment)
-    await db_session.flush()
+    await db_session.commit()
 
     parsed = ParseResult(
         bank_code="ESUN",
@@ -211,13 +212,15 @@ async def test_force_reparse_honors_classified_columns_and_child_tables(
         ),
     )
 
-    first = await write_parsed_statement(
-        db_session,
-        attachment,
-        parsed,
-        file_path="ESUN/esun-2026-04.pdf",
-        force=False,
-    )
+    async with write_transaction(db_session):
+        await db_session.refresh(attachment)
+        first = await write_parsed_statement(
+            db_session,
+            attachment,
+            parsed,
+            file_path="ESUN/esun-2026-04.pdf",
+            force=False,
+        )
     assert first is StatementWriteOutcome.CREATED
 
     bill = (
@@ -264,15 +267,16 @@ async def test_force_reparse_honors_classified_columns_and_child_tables(
     )
     await db_session.commit()
 
-    second = await write_parsed_statement(
-        db_session,
-        attachment,
-        parsed,
-        file_path="ESUN/esun-2026-04.pdf",
-        force=True,
-    )
+    async with write_transaction(db_session):
+        await db_session.refresh(attachment)
+        second = await write_parsed_statement(
+            db_session,
+            attachment,
+            parsed,
+            file_path="ESUN/esun-2026-04.pdf",
+            force=True,
+        )
     assert second is StatementWriteOutcome.REBUILT
-    await db_session.commit()
 
     rebuilt = (
         await db_session.execute(

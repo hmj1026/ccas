@@ -9,6 +9,10 @@
 #               dependencies installed.
 #   standalone  every other test_*.sh; needs only bash, git and python3.
 #
+# The standalone group runs in a throwaway copy of the checkout (tracked and new
+# files, no ignored ones), so a test that writes to its root cannot reach the
+# real .env or data. The backend group needs backend/.venv and runs in place.
+#
 # Every test_*.sh belongs to exactly one group. All tests in the group run;
 # the script exits 1 and names the failing files if any of them fails.
 set -euo pipefail
@@ -23,6 +27,14 @@ case "$GROUP" in
 esac
 
 TESTS_DIR="${SHELL_TESTS_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+if [ -z "${SHELL_TESTS_DIR:-}" ] && [ "$GROUP" = standalone ]; then
+    CHECKOUT="$(cd "$TESTS_DIR/../.." && pwd)"
+    COPY="$(mktemp -d)"
+    trap 'rm -rf "$COPY"' EXIT
+    git -C "$CHECKOUT" ls-files -z --cached --others --exclude-standard \
+        | python3 "$TESTS_DIR/lib/copy_files.py" "$CHECKOUT" "$COPY"
+    TESTS_DIR="$COPY/tests/scripts"
+fi
 MARKER='^# requires-backend-env$'
 
 selected=()

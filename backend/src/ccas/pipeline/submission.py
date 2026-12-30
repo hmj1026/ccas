@@ -2,18 +2,22 @@
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 from uuid import uuid4
 
 from rq import Queue
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ccas.pipeline.run_lock import PIPELINE_JOB_TIMEOUT_SECONDS
 from ccas.storage.models import (
     PipelineRun,
     PipelineRunStatus,
     PipelineRunTerminalReason,
 )
+from ccas.storage.write_transaction import write_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +48,7 @@ class RqPipelineQueue:
             run_id=run_id,
             retry=get_retry(),
             on_failure=on_failure_handler,
-            job_timeout="30m",
+            job_timeout=PIPELINE_JOB_TIMEOUT_SECONDS,
         )
         return job.id
 
@@ -70,25 +74,38 @@ async def submit_pipeline(
     params: dict[str, Any],
     *,
     triggered_by: str,
+    pre_insert: Callable[[AsyncSession], Awaitable[object]] | None = None,
 ) -> PipelineSubmission:
     """Commit a queued run, submit it, then persist the queue's job id.
 
     Only enqueue exceptions become ENQUEUE_FAILURE. Database failures propagate
     unchanged: a job-id write failure must not label a possibly running job as
     rejected. This does not make SQLite and Redis one atomic transaction.
+
+    Redis can accept a job although the reply times out. The run is therefore
+    rejected only while it is still QUEUED; if a worker already has it, the
+    submission counts as accepted, with the run id as job id.
+
+    ``pre_insert`` rejects the submission by raising. It runs in the same write
+    transaction as the insert of the QUEUED run, so two submissions cannot both
+    pass it; that transaction expires objects loaded before. Enqueue is outside.
     """
     run_id = str(uuid4())
-    session.add(
-        PipelineRun(
-            id=run_id,
-            job_id=run_id,
-            status=PipelineRunStatus.QUEUED,
-            triggered_by=triggered_by,
-            params=params,
-            stage_summary=[],
-        )
+    run = PipelineRun(
+        id=run_id,
+        job_id=run_id,
+        status=PipelineRunStatus.QUEUED,
+        triggered_by=triggered_by,
+        params=params,
+        stage_summary=[],
     )
-    await session.commit()
+    if pre_insert is None:
+        session.add(run)
+        await session.commit()
+    else:
+        async with write_transaction(session):
+            await pre_insert(session)
+            session.add(run)
 
     try:
         job_id = await asyncio.to_thread(queue.enqueue, params, run_id=run_id)
@@ -100,16 +117,30 @@ async def submit_pipeline(
             if triggered_by == "scheduler"
             else f"Pipeline enqueue failed: {exc}"
         )
-        run = await session.get(PipelineRun, run_id)
-        if run is not None:
-            run.status = PipelineRunStatus.FAILED
-            run.terminal_reason = PipelineRunTerminalReason.ENQUEUE_FAILURE
-            run.error_message = message
-            await session.commit()
+        rejected = await session.scalar(
+            update(PipelineRun)
+            .where(
+                PipelineRun.id == run_id,
+                PipelineRun.status == PipelineRunStatus.QUEUED,
+            )
+            .values(
+                status=PipelineRunStatus.FAILED,
+                terminal_reason=PipelineRunTerminalReason.ENQUEUE_FAILURE,
+                error_message=message,
+            )
+            .returning(PipelineRun.id)
+        )
+        await session.commit()
+        if rejected is None:
+            logger.warning(
+                "A worker already has run %s; treating the submission as accepted",
+                run_id,
+            )
+            return PipelineSubmission(run_id=run_id, job_id=run_id)
         raise PipelineEnqueueError(run_id, message, exc) from exc
 
-    run = await session.get(PipelineRun, run_id)
-    if run is not None:
-        run.job_id = job_id
-        await session.commit()
+    await session.execute(
+        update(PipelineRun).where(PipelineRun.id == run_id).values(job_id=job_id)
+    )
+    await session.commit()
     return PipelineSubmission(run_id=run_id, job_id=job_id)

@@ -28,6 +28,7 @@ from sqlalchemy.orm import selectinload
 from ccas.messaging import render_due_reminder
 from ccas.shared.currency import ForeignCurrencyBalance
 from ccas.storage.models import Bill, ReminderBanner, ReminderChannel, ReminderSetting
+from ccas.storage.write_transaction import write_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -215,8 +216,33 @@ async def record_banner(
     *,
     ttl: timedelta,
     now: datetime | None = None,
+    require_unpaid: bool = False,
+) -> bool:
+    """寫入（或延長）一筆橫幅並提交；``(bill_id, kind)`` 唯一。
+
+    ``require_unpaid`` 供排程提醒使用：在寫入交易內確認帳單仍存在且未繳，
+    否則不寫入並回傳 ``False``。
+    """
+    if not require_unpaid:
+        await _upsert_banner(session, bill_id, kind, ttl=ttl, now=now)
+        await session.commit()
+        return True
+    async with write_transaction(session):
+        is_paid = await session.scalar(select(Bill.is_paid).where(Bill.id == bill_id))
+        if is_paid is not False:
+            return False
+        await _upsert_banner(session, bill_id, kind, ttl=ttl, now=now)
+    return True
+
+
+async def _upsert_banner(
+    session: AsyncSession,
+    bill_id: int,
+    kind: str,
+    *,
+    ttl: timedelta,
+    now: datetime | None,
 ) -> None:
-    """寫入（或延長）一筆橫幅並提交；``(bill_id, kind)`` 唯一。"""
     now = now or datetime.now(UTC)
     expires_at = now + ttl
     stmt = (
@@ -229,7 +255,6 @@ async def record_banner(
         )
     )
     await session.execute(stmt)
-    await session.commit()
 
 
 async def purge_expired_banners(

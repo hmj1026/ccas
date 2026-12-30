@@ -9,6 +9,46 @@
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-30
+
+### 新增
+- `scripts/host-services.sh` 新增 `recover`（含選用 `--with-redis` 私有 loopback Redis 與依賴診斷），在無 systemd 的 supervisord 主機重啟或替換後依序重建並驗證背景服務（#339）。
+- 新增獨立於 supervisord 的 `host_watchdog`（`watchdog-check`／`watchdog-notify`／`watchdog-start`／`watchdog-stop`／`watchdog-status`），探測 Redis、worker、API、scheduler heartbeat、MCP HTTP 與距離上次成功帳單匯入的時間，並在狀態改變與恢復時各發送一次 Telegram 通知（#339）。
+- Gmail 授權失效主動告警：排程啟動時與每 6 小時驗證授權，Telegram 一次性通知、全站橫幅，授權恢復後自動清除（#340）。
+- 新增需登入的 `GET /api/system/status` 運作狀態端點，並在 `pipeline_status` 回應附帶 `gmail_auth` 摘要（不含信箱與憑證）（#340）。
+- 新增 `GMAIL_OAUTH_TESTING_MODE` 設定與到期前提醒，依記錄的授權時間提前一天通知；既有授權需重新授權一次才會記錄授權時間（#340）。
+- 排程器啟動時偵測停機期間錯過的每日帳單匯入，寫入一筆 `failed`（`terminal_reason=missed_schedule`）的 `pipeline_runs` 紀錄並記錄 warning，可透過 Pipeline 執行紀錄與 `pipeline_status` 查看（#339）。
+- 新增 `SCHEDULER_CATCHUP_MISSED_PIPELINE` 設定（預設 `false`）：啟用時對錯過的每日帳單匯入補跑一次（at-most-once），若該時段已有排隊、執行中或成功的執行則略過（#339）。
+- MCP server（stdio 與 loopback HTTP）在磁碟版本與啟動版本不一致時，於成功的工具結果追加重新連線提示並寫入一次 stderr warning，不改動 `structured_content` 與 stdout；`host-services.sh smoke` 另會以 `ps -ww` 列出升級前啟動的 stdio MCP 程序（不停止程序、不改變結束碼；macOS 的 `ps` 無 `etimes` 時會印出略過訊息）（#339）。
+- 帳單頁「需要注意的附件」可單筆或批次忽略與還原、可單筆重試（只重新下載該附件）、被同期帳單取代的網銀項目另列顯示（Alembic `b3d5f7a9c1e2`）（#341）。
+
+### 移除
+- 移除 `backend/scripts/reimport.py`：指定 `--bank` 時仍會清空所有銀行的帳單與交易，使用者的分類、備註與已繳標記也會遺失。請改用 `./scripts/pipeline.sh --from parse --to classify --force --bank <BANK_CODE>`（非 Docker 部署在 `backend/` 執行 `uv run python -m ccas.pipeline`，參數相同）。
+
+### 修正
+- 超出匯入回溯期的項目改顯示可行的重試方式；OCR 未安裝、執行失敗與無文字記錄為不同原因（#341）。
+- Gmail token 自動更新不再覆蓋同時進行的重新授權，也不會讓已解除的連結恢復（#348）。
+- 排程器執行中錯過每日帳單匯入（例如主機休眠超過一小時）時，也會留下 `missed_schedule` 紀錄並遵守補跑設定；同一時段最多記錄與補跑一次，包含兩個排程器同時啟動的情況（#347）。
+- 同一時間只執行一個帳單處理：排程與網頁觸發的執行最多等前一個 20 分鐘，CLI 與 MCP 直接拒絕並指出執行中的 run id；行程被強制終止後遺留的 `running` 紀錄改標為失敗，不再擋住單筆重試、MCP 觸發與錯過匯入的補跑（ADR-0008）。
+- 使用者已成功的操作不再被同時進行的帳單處理執行覆蓋：手動改分類、忽略帳單附件、標記已繳、備註，以及刪除中的商家名稱更正（ADR-0008）。
+- 強制重新解析後帳單沿用原本的 id；仍停留在舊畫面編輯交易時回覆「帳單已重新解析，請重新整理後再試」，不會改到別筆交易（重新解析結果沒有任何交易時除外，見 ADR-0008）。
+- `ccas-agent reclassify-transactions --apply` 與 `dedupe_staged_attachments.py`、`migrate_staging_paths.py` 維護腳本改在寫入鎖內讀取並寫入，不再覆蓋執行中服務的寫入（ADR-0008）。
+- 帳單處理因例外失敗時的自動重試現在會實際執行；先前工作停在 RQ 的 scheduled 狀態，從未重跑，也不會標記為需人工處理。逾時或被強制終止的工作不重試（#354）。
+- 網銀來源的一次性連結失效時，若先前下載的檔案還在，重試與 `--force` 會改用該檔案，不再標為連結已失效（#354）。
+- `--force` 不再重新解密或解析已忽略的帳單附件；要重新處理時請先還原。
+- `dedupe_staged_attachments.py` 改以 staging 目錄解析檔案路徑；先前從其他目錄執行時不會清除重複項目的檔案。帳單仍在使用的檔案不會刪除。
+- 單筆重試連點兩次只排入一次；已繳帳單不再收到排定中的付款提醒；首次同時儲存提醒設定與匯入 `.env` 密碼時不再回應錯誤（ADR-0008）。
+- 同一時間只執行一個券商對帳單收取，避免重複下載：排程的收取最多等前一個 20 分鐘，CLI 與 MCP 直接拒絕；中斷後遺留的 `running` 紀錄在下一次收取時改為失敗，不再等 60 分鐘（ADR-0008）。
+
+### 變更
+- backend image 直接從 repo 根目錄取用 entrypoint、`.env.example` 與設定範本，移除 `backend/docker-image/` 副本與同步腳本；手動建置須加上 `--build-context ccas-repo-root=.`（#353）。
+
+### 安全性
+- Gmail API 失敗時，日誌與執行摘要只保留 HTTP 狀態碼，不再包含銀行搜尋條件與 Google 回應內容；`LOG_LEVEL=DEBUG` 時也不再記錄 Gmail 請求網址（#353）。
+
+### 文件
+- 設定與疑難排解文件補充 Google OAuth Testing 7 天失效限制與切換為 In production 的說明（#340）。
+
 ## [0.22.1] - 2026-12-30
 
 ### 修正
@@ -398,7 +438,8 @@
 ### 新增
 - CCAS 首次正式發布：涵蓋 Gmail 帳單 PDF 抓取、解密、多銀行解析、交易分類、REST API、React 儀表板、Telegram Bot 通知與 Docker Compose 部署流程。
 
-[Unreleased]: https://github.com/hmj1026/ccas/compare/v0.22.1...develop
+[Unreleased]: https://github.com/hmj1026/ccas/compare/v0.23.0...develop
+[0.23.0]: https://github.com/hmj1026/ccas/compare/v0.22.1...v0.23.0
 [0.22.1]: https://github.com/hmj1026/ccas/compare/v0.22.0...v0.22.1
 [0.22.0]: https://github.com/hmj1026/ccas/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/hmj1026/ccas/compare/v0.20.0...v0.21.0

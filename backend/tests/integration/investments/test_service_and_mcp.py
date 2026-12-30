@@ -45,6 +45,7 @@ from ccas.storage.models import (
     Transaction,
 )
 from tests.conftest import build_test_settings
+from tests.hang_guard import HANG_GUARD_SECONDS
 
 _READ_TOOLS = (
     "list_bills",
@@ -535,11 +536,10 @@ async def test_retry_refusals_success_terminal_and_concurrency(
             InvestmentRun(
                 id="active-existing",
                 job_id="active-existing",
-                status=PipelineRunStatus.RUNNING,
+                status=PipelineRunStatus.QUEUED,
                 triggered_by="scheduler",
                 params={},
                 source_summary=[],
-                started_at=datetime.now(UTC),
                 created_at=datetime.now(UTC),
             )
         )
@@ -646,7 +646,9 @@ async def test_retry_refusals_success_terminal_and_concurrency(
     ]
     try:
         # Only a refused call can finish while the collector is held.
-        await asyncio.wait(tasks, timeout=5, return_when=asyncio.FIRST_COMPLETED)
+        await asyncio.wait(
+            tasks, timeout=HANG_GUARD_SECONDS, return_when=asyncio.FIRST_COMPLETED
+        )
     finally:
         release.set()
     results = await asyncio.gather(*tasks, return_exceptions=True)

@@ -72,4 +72,32 @@ if run_group "$TMP/tests" nonsense; then
     echo 'FAIL: an unknown group must fail' >&2; cat "$TMP/output" >&2; exit 1
 fi
 
-echo 'PASS: shell test runner groups by marker, names failures, and rejects empty or unknown groups'
+# Without SHELL_TESTS_DIR the group runs in a copy: a test that writes to its
+# root, as test_host_services.sh once did, must leave the checkout's file alone.
+FIXTURE="$TMP/checkout"
+mkdir -p "$FIXTURE/tests/scripts/lib"
+cp "$RUNNER" "$FIXTURE/tests/scripts/"
+cp "$ROOT/tests/scripts/lib/copy_files.py" "$FIXTURE/tests/scripts/lib/"
+git init -q "$FIXTURE"
+echo 'settings.local' > "$FIXTURE/.gitignore"
+echo real > "$FIXTURE/settings.local"
+echo new > "$FIXTURE/uncommitted.txt"
+cat > "$FIXTURE/tests/scripts/test_writes_to_root.sh" <<'SH'
+#!/usr/bin/env bash
+set -e
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cat "$root/uncommitted.txt" >> "$RUN_LOG"
+[ ! -e "$root/settings.local" ]
+echo overwritten > "$root/settings.local"
+SH
+: > "$TMP/run.log"
+if ! RUN_LOG="$TMP/run.log" bash "$FIXTURE/tests/scripts/run_shell_tests.sh" standalone \
+    > "$TMP/output" 2>&1; then
+    echo 'FAIL: the standalone group must pass in its copy' >&2; cat "$TMP/output" >&2; exit 1
+fi
+expect_log 'the copy holds uncommitted files' 'new'
+if [ "$(cat "$FIXTURE/settings.local")" != real ]; then
+    echo 'FAIL: a standalone test changed a file of the real checkout' >&2; exit 1
+fi
+
+echo 'PASS: shell test runner groups by marker, names failures, rejects empty or unknown groups, and protects the checkout'

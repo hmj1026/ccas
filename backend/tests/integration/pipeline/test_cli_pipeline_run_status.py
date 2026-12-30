@@ -118,7 +118,7 @@ class TestCliPipelineRunTracking:
         observed: dict[str, object] = {}
 
         async def fake_run_pipeline(
-            session, opts, progress_reporter=None, *, notify_job
+            session, opts, progress_reporter=None, *, lease, notify_job
         ):
             assert opts == options
             assert isinstance(progress_reporter, DbProgressReporter)
@@ -207,7 +207,7 @@ class TestCliPipelineRunTracking:
         session_factory, wrapped_engine = cli_db
 
         async def fake_run_pipeline(
-            session, opts, progress_reporter=None, *, notify_job
+            session, opts, progress_reporter=None, *, lease, notify_job
         ):
             assert isinstance(progress_reporter, DbProgressReporter)
             await progress_reporter.stage_started("parse", 1)
@@ -282,7 +282,7 @@ class TestCliPipelineRunTracking:
         session_factory, wrapped_engine = cli_db
 
         async def failing_run_pipeline(
-            session, opts, progress_reporter=None, *, notify_job
+            session, opts, progress_reporter=None, *, lease, notify_job
         ):
             raise exc
 
@@ -311,7 +311,7 @@ class TestCliPipelineRunTracking:
         _, wrapped_engine = cli_db
 
         async def failing_run_pipeline(
-            session, opts, progress_reporter=None, *, notify_job
+            session, opts, progress_reporter=None, *, lease, notify_job
         ):
             raise RuntimeError("primary boom")
 

@@ -7,6 +7,7 @@
 patch 取代。
 """
 
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -80,7 +81,7 @@ def _make_attachment(
 
 async def _add(session: AsyncSession, attachment: StagedAttachment) -> StagedAttachment:
     session.add(attachment)
-    await session.flush()
+    await session.commit()
     return attachment
 
 
@@ -263,8 +264,13 @@ class TestRunDecryptionJob:
         session = MagicMock()
         session.commit = AsyncMock()
         session.rollback = AsyncMock()
+        session.get = AsyncMock(return_value=att)
 
         with (
+            patch(
+                "ccas.decryptor.job.attachment_write",
+                lambda *_args, **_kwargs: nullcontext(att),
+            ),
             patch(GET_SETTINGS, return_value=_settings()),
             patch(FETCH_PENDING, new_callable=AsyncMock, return_value=[att]),
             patch(

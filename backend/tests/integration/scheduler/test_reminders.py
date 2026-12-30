@@ -119,7 +119,9 @@ async def _seed_bill(
         due_date_estimated=due_date_estimated,
     )
     session.add(bill)
-    await session.flush()
+    await session.commit()
+    # Detached, so a later write lock does not expire what the test reads.
+    session.expunge(bill)
     return bill
 
 

@@ -32,6 +32,7 @@ from ccas.ingestor.gmail_client import (
     search_messages,
 )
 from ccas.investments.config import BrokersConfig, BrokerSource
+from ccas.investments.run_lock import BrokerCollectionLease
 from ccas.shared.isolated import run_isolated
 from ccas.shared.pipeline_types import PipelineOptions
 from ccas.storage.bank_credentials import resolve_pdf_passwords
@@ -600,6 +601,7 @@ async def collect_broker_statements(
     settings: Settings,
     config: BrokersConfig,
     *,
+    lease: BrokerCollectionLease,
     source_code: str | None = None,
     statement_id: int | None = None,
     force: bool = False,
@@ -608,7 +610,14 @@ async def collect_broker_statements(
     gmail_service: Any = None,
     source_summary: list[dict[str, Any]] | None = None,
 ) -> CollectionResult:
-    """Run the two-step discover + in-memory process collection."""
+    """Run the two-step discover + in-memory process collection.
+
+    *lease* comes from ``hold_broker_lock`` and must still be held.
+    """
+    # A pipeline lease has require_held() too, so check the type first.
+    if not isinstance(lease, BrokerCollectionLease):
+        raise TypeError("collect_broker_statements needs a BrokerCollectionLease")
+    lease.require_held()
     if force and statement_id is None:
         raise ValueError("force is only valid with statement_id")
 

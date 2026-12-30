@@ -101,6 +101,21 @@ docker compose exec backend tail -f /logs/ccas.log
 
 **症狀：** 排程到期但 pipeline 未執行，或 job 停在 `queued`
 
+同一時間只會有一個帳單處理執行（[ADR-0008](adr/0008-single-pipeline-run-and-user-actions-win.md)）：
+
+- 排程與網頁觸發的執行由 worker 等前一個結束，期間停在 `queued`，最多 20 分鐘；逾時記為 `failed`（`terminal_reason=lock_timeout`），附件狀態不變，重新觸發即可。
+- CLI 與 MCP 不等待，直接拒絕並指出執行中的 run id。
+- worker 的執行因例外失敗時自動重試最多 3 次（間隔 1、2、4 秒），沿用同一筆紀錄，期間可能短暫顯示 `failed`。全部失敗後記為 `terminal_reason=retries_exhausted`，範圍內尚未處理完的附件改為 `manual_review_needed`，可在帳單頁逐筆按「重試」。逾時（50 分鐘）或行程被強制終止時不重試，附件狀態不變。
+- 行程被強制終止後，紀錄會暫時停在 `running`；下一次執行開始時改為 `failed`（`terminal_reason=interrupted`），不需手動改資料庫。
+- 只支援單一部署：只能有一個 worker、一個 API 行程，Docker 與 host 服務不可同時啟動。
+- 鎖檔是資料庫旁的 `pipeline-run.lock`，行程結束時由作業系統釋放鎖，**不要刪除**這個檔案。
+
+券商對帳單收取採相同規則，但使用另一把鎖 `broker-collection.lock`（同樣**不要刪除**），與帳單處理互不阻擋：
+
+- 排程的收取由 worker 最多等 20 分鐘；逾時記為 `failed`，重新觸發即可。
+- CLI 與 MCP 遇到進行中或剛排隊的收取直接拒絕。
+- 中斷後遺留的 `running` 紀錄，在下一次收取開始時改為 `failed`。
+
 ```bash
 # 確認 worker 是否存活
 docker compose ps worker
@@ -133,6 +148,7 @@ curl -s -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: applicat
 ```
 
 > `pipeline_runs` 表記錄 stage_summary（JSON），由 `pipeline.progress.stage_finished()` 寫入；前端 `/operations` 頁短輪詢同一資料。
+> 若出現 `status=failed` 且 `terminal_reason=missed_schedule` 的紀錄，代表 scheduler 停機，或執行中因主機休眠等原因延遲超過一小時，而錯過每日帳單匯入（`created_at` 為原排程時段、`completed_at` 為偵測時間）；若需自動補跑一次，請設定 `SCHEDULER_CATCHUP_MISSED_PIPELINE=true`（預設 `false`，該時段已有 `queued`、`running` 或 `succeeded` 執行時略過）。
 
 ### SQLite database is locked / busy timeout
 
@@ -159,7 +175,19 @@ docker compose -f docker-compose.yaml restart worker scheduler bot
 
 ### Gmail OAuth Token 過期
 
-**症狀：** ingest 階段失敗，logs 顯示 `invalid_grant` 或 `Token has been expired`
+**症狀：** Telegram 收到「Gmail 授權已失效」告警、所有登入後頁面頂端出現警示橫幅，或 ingest 階段／排程驗證 logs 顯示 `invalid_grant`、`token_invalid` 或 `Token has been expired`。
+
+**狀態查詢與告警規則：**
+- 以需登入的 `GET /api/system/status` 查詢 `gmail.alert_active`、`gmail.last_verified_at`、`gmail.last_successful_ingest_at`（不含信箱與憑證）。
+- `/health/ready` **只檢查資料庫與 Redis**，Gmail 授權失效時仍會回傳 `200`。
+- 永久性錯誤（`invalid_grant`、`token_invalid`）首次記錄即告警；暫時性錯誤（`refresh_failed`）連續 3 次才告警。
+- Telegram 投遞結果未確認（逾時、5xx）時保留認領、不自動重送，但 Web UI 橫幅仍會持續顯示。
+
+**若約一週內反覆失效：**
+- 多半是 Google OAuth 應用程式仍為 **External + Testing**（refresh token 自授權同意起 **7 天後失效**，詳見 [Refresh token 失效條件](https://developers.google.com/identity/protocols/oauth2#expiration)）。
+- 改為 **In production**：Google Cloud Console → APIs & Services → OAuth consent screen（新版介面為 Google Auth Platform → Audience）→ Publishing status → **Publish app** → 確認（個人使用不需送審；授權時若出現未驗證警示，點 Advanced（進階）→ Go to CCAS (unsafe)（前往 CCAS（不安全）），見 [Publishing status](https://support.google.com/cloud/answer/15549945)、[未驗證的應用程式](https://support.google.com/cloud/answer/7454865)）。
+- Google 未說明切換為 In production 後既有 token 是否會延長，**建議切換後到 `/setup/gmail` 解除連線並重新授權一次**。
+- 若暫時維持 Testing，可在 `.env` 設定 `GMAIL_OAUTH_TESTING_MODE=true`，到期前一天會提醒（v0.22.1 以前完成的授權需重新授權一次才會記錄授權時間）。
 
 ```bash
 # 確認 token 存在
@@ -171,6 +199,8 @@ docker compose exec backend ls /data/credentials.json /data/token.json
 # 將新 token 複製到 volume
 docker cp backend/data/token.json ccas-backend-1:/data/token.json
 ```
+
+> 手動 `docker cp` 更新 `token.json` 後，請至 `/setup/gmail` 按「**立即驗證**」，驗證成功後才會清除告警與橫幅。
 
 **或透過 Setup Wizard（前端 `/setup/gmail`）：**
 
@@ -196,6 +226,12 @@ docker compose -f docker-compose.yaml restart redis
 # 確認 REDIS_URL 設定
 grep REDIS_URL .env
 ```
+
+### 無 systemd 主機：背景服務全部停止
+
+**症狀：** 無 systemd 主機或容器重啟／替換後，Redis、supervisord 與背景服務皆未啟動。
+執行 `./scripts/host-services.sh --driver=supervisord recover all --with-redis` 依序恢復並驗證（可再接 `watchdog-start`）。
+步驟、持久化項目、依賴診斷與 watchdog 詳見 [`non-docker-host-services.md`](non-docker-host-services.md)。
 
 ### Backend 無法啟動 / Migration 失敗
 
@@ -240,6 +276,11 @@ docker compose exec backend cat /data/secrets/api-token
 ### OCR 功能缺失
 
 **症狀：** logs 顯示 `tesseract OCR 未安裝`，merchant 欄位空白
+
+解析失敗附件的 `error_reason` 會區分三種 OCR 結果：
+- `OCR 不可用：未安裝 tesseract`：環境缺少 tesseract；安裝並確認下方檢查為 `True` 後，可在帳單頁「需要注意的附件」逐筆按「重試」
+- `OCR 執行失敗`：PDF 無法開啟，或至少有一頁 OCR 執行失敗且沒有其他頁面產出文字
+- `OCR 未產出文字`：OCR 正常執行完畢，但未辨識出任何文字
 
 ```bash
 # 確認使用 production image（非 dev）

@@ -74,6 +74,10 @@ export default defineConfig({
     environment: 'jsdom',
     setupFiles: ['./src/test-setup.ts'],
     css: true,
+    // Hang guards, not speed checks: the 5 s defaults failed pushes on a busy
+    // machine. Tests never set their own; see eslint.config.js.
+    testTimeout: 60_000,
+    hookTimeout: 60_000,
     // Keep Vitest scoped to src/. Playwright specs live under e2e/ and must
     // only run via `pnpm e2e`, otherwise CI will load them with the wrong
     // runner and fail on `test.describe()`.

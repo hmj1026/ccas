@@ -12,6 +12,7 @@ from rq.job import Job
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from ccas.pipeline.options import PipelineOptions
 from ccas.pipeline.summary import PipelineSummary, StageSummary
 from ccas.pipeline.worker import (
     mark_manual_review,
@@ -97,7 +98,7 @@ class TestRunPipelineSyncPipelineRunStatus:
         seen = {}
 
         async def fake_run_pipeline(
-            session, options, progress_reporter=None, *, notify_job
+            session, options, progress_reporter=None, *, lease, notify_job
         ):
             assert progress_reporter is not None
             seen["progress_reporter"] = progress_reporter
@@ -185,7 +186,7 @@ class TestRunPipelineSyncFailurePath:
         """run_pipeline 拋例外時 PipelineRun 必須是 FAILED 而非 RUNNING。"""
         asyncio.run(_insert_run(worker_db))
 
-        async def boom(session, options, progress_reporter=None, *, notify_job):
+        async def boom(session, options, progress_reporter=None, *, lease, notify_job):
             raise exc
 
         monkeypatch.setattr("ccas.pipeline.orchestrator.run_pipeline", boom)
@@ -218,7 +219,7 @@ class TestRunPipelineSyncFailurePath:
             )
         )
 
-        async def retry(session, options, progress_reporter=None, *, notify_job):
+        async def retry(session, options, progress_reporter=None, *, lease, notify_job):
             run = (await session.scalars(select(PipelineRun))).one()
             assert run.id == "retry-run"
             assert run.job_id == "job-1"
@@ -246,7 +247,7 @@ class TestRunPipelineSyncFailurePath:
         asyncio.run(_insert_run(worker_db))
 
         async def fake_run_pipeline(
-            session, options, progress_reporter=None, *, notify_job
+            session, options, progress_reporter=None, *, lease, notify_job
         ):
             # 模擬 orchestrator._run_stage 捕捉 ClassifyError 後的階段摘要：
             # classify 整批 rollback，counts 只剩 failed。
@@ -286,7 +287,7 @@ class TestRunPipelineSyncFailurePath:
         asyncio.run(_insert_run(worker_db))
 
         async def fake_run_pipeline(
-            session, options, progress_reporter=None, *, notify_job
+            session, options, progress_reporter=None, *, lease, notify_job
         ):
             return PipelineSummary(
                 stages=(
@@ -319,7 +320,7 @@ class TestRunPipelineSyncFailurePath:
         asyncio.run(_insert_run(worker_db))
 
         async def fake_run_pipeline(
-            session, options, progress_reporter=None, *, notify_job
+            session, options, progress_reporter=None, *, lease, notify_job
         ):
             return PipelineSummary(
                 stages=(
@@ -352,7 +353,7 @@ class TestRunPipelineSyncFailurePath:
         asyncio.run(_insert_run(worker_db))
 
         async def fake_run_pipeline(
-            session, options, progress_reporter=None, *, notify_job
+            session, options, progress_reporter=None, *, lease, notify_job
         ):
             return PipelineSummary(
                 stages=(StageSummary(stage="classify", counts={"classified": 0}),),
@@ -377,7 +378,9 @@ class TestMarkManualReviewScope:
 
         async def _mark() -> int:
             async with worker_db() as session:
-                return await mark_manual_review(session, bank_code="CTBC")
+                return await mark_manual_review(
+                    session, PipelineOptions(bank_code="CTBC")
+                )
 
         count = asyncio.run(_mark())
 
@@ -452,6 +455,7 @@ class TestOnFailureHandlerPipelineRunStatus:
         job = MagicMock(spec=Job)
         job.id = "job-1"
         job.retries_left = 1
+        job.meta = {}
         job.kwargs = {"run_id": "run-1"}
 
         on_failure_handler(
@@ -485,7 +489,7 @@ class TestOnFailureHandlerPipelineRunStatus:
 
         mark_mock.assert_awaited_once()
         assert mark_mock.await_args is not None
-        assert mark_mock.await_args.kwargs.get("bank_code") == "CTBC"
+        assert mark_mock.await_args.args[1].bank_code == "CTBC"
 
     def test_run_still_marked_failed_when_manual_review_marking_raises(
         self,
@@ -511,3 +515,63 @@ class TestOnFailureHandlerPipelineRunStatus:
         run = asyncio.run(_get_run(worker_db))
         assert run.status == PipelineRunStatus.FAILED
         assert run.error_message is not None
+
+    def test_single_retry_failure_skips_bulk_manual_review_and_marks_run_failed(
+        self,
+        worker_db,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        asyncio.run(_insert_run(worker_db))
+        asyncio.run(_insert_staged(worker_db, bank_code="CTBC", message_id="other"))
+        job = MagicMock(spec=Job)
+        job.id = "job-retry"
+        job.retries_left = 0
+        job.args = ({"bank_code": "CTBC", "attachment_id": 42},)
+        job.kwargs = {"run_id": "run-1"}
+
+        with caplog.at_level("WARNING", logger="ccas.pipeline.worker"):
+            on_failure_handler(
+                job,
+                MagicMock(),
+                RuntimeError,
+                RuntimeError("retry exploded"),
+                None,
+            )
+
+        statuses = asyncio.run(_get_staged_statuses(worker_db))
+        assert statuses["other"] == StagedAttachmentStatus.STAGED
+        run = asyncio.run(_get_run(worker_db))
+        assert run.status == PipelineRunStatus.FAILED
+        assert (
+            run.terminal_reason
+            == storage_models.PipelineRunTerminalReason.RETRIES_EXHAUSTED
+        )
+        assert any(
+            record.levelname == "WARNING" and "42" in record.getMessage()
+            for record in caplog.records
+        )
+
+    def test_failure_without_attachment_id_still_marks_manual_review(
+        self,
+        worker_db,
+    ):
+        asyncio.run(_insert_run(worker_db))
+        asyncio.run(_insert_staged(worker_db, bank_code="CTBC", message_id="other"))
+        job = MagicMock(spec=Job)
+        job.id = "job-batch"
+        job.retries_left = 0
+        job.args = ({"bank_code": "CTBC"},)
+        job.kwargs = {"run_id": "run-1"}
+
+        on_failure_handler(
+            job,
+            MagicMock(),
+            RuntimeError,
+            RuntimeError("batch exploded"),
+            None,
+        )
+
+        statuses = asyncio.run(_get_staged_statuses(worker_db))
+        assert statuses["other"] == StagedAttachmentStatus.MANUAL_REVIEW_NEEDED
+        run = asyncio.run(_get_run(worker_db))
+        assert run.status == PipelineRunStatus.FAILED

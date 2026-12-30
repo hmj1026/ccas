@@ -443,6 +443,7 @@ async def test_trigger_bank_pipeline_confirm_true_persists_mcp_run_and_safe_resu
         options: PipelineOptions | None = None,
         progress_reporter: Any = None,
         *,
+        lease: Any,
         notify_job: Any,
     ) -> PipelineSummary:
         captured_options.append(options)
@@ -546,6 +547,7 @@ async def test_trigger_bank_pipeline_redacts_stage_errors_in_result(
         options: PipelineOptions | None = None,
         progress_reporter: Any = None,
         *,
+        lease: Any,
         notify_job: Any,
     ) -> PipelineSummary:
         del session, options
@@ -595,6 +597,7 @@ async def test_trigger_bank_pipeline_persists_worker_exception_on_crash(
         options: PipelineOptions | None = None,
         progress_reporter: Any = None,
         *,
+        lease: Any,
         notify_job: Any,
     ) -> PipelineSummary:
         del session, options, progress_reporter, notify_job
@@ -667,22 +670,19 @@ async def test_trigger_bank_pipeline_rejects_unknown_bank_without_db_mutation(
 async def test_trigger_bank_pipeline_rejects_when_another_run_is_running(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
+    from ccas.pipeline.run_lock import hold_pipeline_lock
     from ccas.services.operations import trigger_bank_pipeline
     from ccas.services.query_errors import AgentQueryError, QueryErrorKind
 
     await _seed_bank_config(db_session_factory, "CTBC")
-    async with db_session_factory() as session:
-        session.add(
-            PipelineRun(
-                id="existing-running-run",
-                job_id="existing-running-run",
-                status=PipelineRunStatus.RUNNING,
-                triggered_by="api",
-                params={"bank_code": "CTBC"},
-                stage_summary=[],
-            )
-        )
-        await session.commit()
+    running = PipelineRun(
+        id="existing-running-run",
+        job_id="existing-running-run",
+        status=PipelineRunStatus.RUNNING,
+        triggered_by="api",
+        params={"bank_code": "CTBC"},
+        stage_summary=[],
+    )
 
     async def _fake_notify(*_args: Any, **_kwargs: Any) -> NotifySummary:
         return NotifySummary()
@@ -690,14 +690,18 @@ async def test_trigger_bank_pipeline_rejects_when_another_run_is_running(
     async def _fail_if_called(*_args: Any, **_kwargs: Any) -> PipelineSummary:
         raise AssertionError("run_pipeline must not execute while another is RUNNING")
 
-    with pytest.raises(AgentQueryError) as exc_info:
-        await trigger_bank_pipeline(
-            db_session_factory,
-            bank_code="CTBC",
-            confirm=True,
-            pipeline_runner=_fail_if_called,
-            notify_job=_fake_notify,
-        )
+    async with hold_pipeline_lock(db_session_factory, wait_seconds=0):
+        async with db_session_factory() as session:
+            session.add(running)
+            await session.commit()
+        with pytest.raises(AgentQueryError) as exc_info:
+            await trigger_bank_pipeline(
+                db_session_factory,
+                bank_code="CTBC",
+                confirm=True,
+                pipeline_runner=_fail_if_called,
+                notify_job=_fake_notify,
+            )
 
     assert exc_info.value.kind is QueryErrorKind.PIPELINE_ALREADY_RUNNING
     async with db_session_factory() as session:
@@ -720,6 +724,7 @@ async def test_trigger_bank_pipeline_rejects_concurrent_in_process_trigger(
         options: PipelineOptions | None = None,
         progress_reporter: Any = None,
         *,
+        lease: Any,
         notify_job: Any,
     ) -> PipelineSummary:
         del session, options, progress_reporter, notify_job

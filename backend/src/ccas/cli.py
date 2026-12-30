@@ -11,6 +11,7 @@ import asyncio
 import json
 import sys
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -57,6 +58,7 @@ from ccas.shared.due_date import format_due_date
 from ccas.shared.payment_rows import classify_transaction
 from ccas.storage.bank_credentials import InvalidBankCodeError
 from ccas.storage.models import Bill, Transaction
+from ccas.storage.write_transaction import write_transaction
 
 
 def _escape_control_chars(val: Any) -> str:
@@ -665,20 +667,27 @@ def pipeline_status_command(
 async def _reclassify_transactions(
     session: AsyncSession, *, apply_changes: bool
 ) -> dict[str, int]:
-    """Preview or apply transaction kind changes, counted by kind transition."""
+    """Preview or apply transaction kind changes, counted by kind transition.
+
+    Applying reads the rows under the write lock, so a merchant correction or a
+    re-parse cannot slip between the read and the write. The preview takes none.
+    """
     counts: dict[str, int] = {}
-    result = await session.execute(
-        select(Transaction, Bill.bank_code).join(Bill, Transaction.bill_id == Bill.id)
-    )
-    for transaction, bank_code in result:
-        kind = classify_transaction(bank_code, transaction.merchant, transaction.amount)
-        if transaction.kind != kind:
-            transition = f"{transaction.kind} -> {kind.value}"
-            counts[transition] = counts.get(transition, 0) + 1
-            if apply_changes:
-                transaction.kind = kind.value
-    if apply_changes:
-        await session.commit()
+    async with write_transaction(session) if apply_changes else nullcontext():
+        result = await session.execute(
+            select(Transaction, Bill.bank_code).join(
+                Bill, Transaction.bill_id == Bill.id
+            )
+        )
+        for transaction, bank_code in result:
+            kind = classify_transaction(
+                bank_code, transaction.merchant, transaction.amount
+            )
+            if transaction.kind != kind:
+                transition = f"{transaction.kind} -> {kind.value}"
+                counts[transition] = counts.get(transition, 0) + 1
+                if apply_changes:
+                    transaction.kind = kind.value
     return counts
 
 

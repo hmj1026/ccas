@@ -140,3 +140,30 @@ def test_main_returns_0_when_token_exists(
 
     assert result == 0
     assert "[SKIP]" in capsys.readouterr().out
+
+
+@patch("ccas.tools.gmail_auth.get_settings")
+@patch("ccas.tools.gmail_auth.InstalledAppFlow")
+def test_generate_token_stamps_authorized_at_and_clears_auth_error(
+    flow, settings, tmp_path
+):
+    from ccas.ingestor.auth import read_gmail_auth_error, record_gmail_auth_error
+    from tests.conftest import build_test_settings
+
+    paths = AuthPaths(
+        credentials_path=tmp_path / "credentials.json",
+        token_path=tmp_path / "token.json",
+    )
+    paths.credentials_path.write_text('{"installed":{}}')
+    settings.return_value = build_test_settings(
+        gmail_token_path=str(paths.token_path),
+        master_key_path=tmp_path / "secrets" / "master.key",
+    )
+    client = flow.from_client_config.return_value
+    client.run_local_server.return_value.to_json.return_value = '{"token":"new"}'
+    record_gmail_auth_error(paths.token_path, "invalid_grant")
+    payload = read_token_payload(
+        generate_token(paths), settings.return_value.master_key_manager
+    )
+    assert payload["authorized_at"] == payload["last_verified_at"]
+    assert read_gmail_auth_error(paths.token_path) == (None, None)

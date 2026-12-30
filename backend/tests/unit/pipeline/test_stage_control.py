@@ -4,9 +4,12 @@ Covers _validate_stage_range() for full range, partial range,
 single stage, invalid names, and reversed order.
 """
 
-import pytest
+from unittest.mock import AsyncMock, MagicMock, patch
 
-from ccas.pipeline.orchestrator import STAGE_ORDER, _validate_stage_range
+import pytest
+from rq.timeouts import JobTimeoutException
+
+from ccas.pipeline.orchestrator import STAGE_ORDER, _validate_stage_range, run_pipeline
 
 
 def test_stage_order_sequence() -> None:
@@ -46,3 +49,17 @@ def test_validate_stage_range_rejects_invalid_or_reversed() -> None:
         _validate_stage_range(to_stage="unknown")
     with pytest.raises(ValueError, match="必須在.*之前或相同"):
         _validate_stage_range(from_stage="classify", to_stage="decrypt")
+
+
+async def test_job_timeout_stops_the_run_instead_of_failing_one_stage() -> None:
+    decrypt = AsyncMock()
+    with (
+        patch(
+            "ccas.pipeline.orchestrator.run_ingestion_job",
+            side_effect=JobTimeoutException("out of time"),
+        ),
+        patch("ccas.pipeline.orchestrator.run_decryption_job", decrypt),
+        pytest.raises(JobTimeoutException),
+    ):
+        await run_pipeline(AsyncMock(), lease=MagicMock(), notify_job=AsyncMock())
+    decrypt.assert_not_awaited()

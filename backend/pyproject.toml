@@ -128,7 +128,15 @@ target-version = "py314"
 line-length = 88
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "N", "W", "UP"]
+select = ["E", "F", "I", "N", "W", "UP", "TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"googleapiclient".msg = "Call Gmail through ccas.ingestor.gmail_client and catch GmailApiError; HttpError carries the search filter and response body into logs."
+
+[tool.ruff.lint.per-file-ignores]
+"src/ccas/ingestor/gmail_client.py" = ["TID251"]
+"src/ccas/ingestor/retry.py" = ["TID251"]
+"tests/**" = ["TID251"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["ccas"]
@@ -140,6 +148,7 @@ pythonVersion = "3.14"
 
 [dependency-groups]
 dev = [
+    "fakeredis[lua]>=2.42.1",
     "fpdf2>=2.8.7",
     "pymupdf>=1.27.2.2",
     "pyright",

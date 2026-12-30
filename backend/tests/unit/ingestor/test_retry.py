@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from googleapiclient.errors import HttpError
 
-from ccas.ingestor.retry import call_with_retry
+from ccas.ingestor.retry import GmailApiError, call_with_retry
 
 
 def _make_http_error(status: int, reason: str | None = "backendError") -> HttpError:
@@ -60,7 +60,7 @@ class TestCallWithRetry:
                 _make_http_error(503),
             ]
         )
-        with pytest.raises(HttpError):
+        with pytest.raises(GmailApiError):
             call_with_retry(fn)
         assert fn.call_count == 3
         # 用盡重試時，最後一次失敗後直接放棄，不再 sleep（省去無謂等待）：
@@ -96,7 +96,7 @@ class TestCallWithRetry:
     def test_no_retry_on_403_with_other_reason(self, mock_uniform, mock_sleep):
         """其他 403 reason 不重試，直接拋出。"""
         fn = MagicMock(side_effect=_make_http_error(403, "insufficientPermissions"))
-        with pytest.raises(HttpError):
+        with pytest.raises(GmailApiError):
             call_with_retry(fn)
         assert fn.call_count == 1
         mock_sleep.assert_not_called()
@@ -107,7 +107,7 @@ class TestCallWithRetry:
     def test_no_retry_on_403_with_unparseable_body(self, mock_uniform, mock_sleep):
         """無法解析錯誤內容的 403 不重試。"""
         fn = MagicMock(side_effect=_make_http_error(403, reason=None))
-        with pytest.raises(HttpError):
+        with pytest.raises(GmailApiError):
             call_with_retry(fn)
         assert fn.call_count == 1
         mock_sleep.assert_not_called()
@@ -116,7 +116,7 @@ class TestCallWithRetry:
     def test_no_retry_on_404(self):
         """非暫時性錯誤（404）不重試，直接拋出。"""
         fn = MagicMock(side_effect=_make_http_error(404))
-        with pytest.raises(HttpError):
+        with pytest.raises(GmailApiError):
             call_with_retry(fn)
         assert fn.call_count == 1
 
@@ -145,11 +145,11 @@ class TestCallWithRetry:
         errors = [_make_http_error(429) for _ in range(8)]
         fn = MagicMock(side_effect=errors)
 
-        with pytest.raises(HttpError) as exc_info:
+        with pytest.raises(GmailApiError) as exc_info:
             call_with_retry(fn)
 
         waits = [call.args[0] for call in mock_sleep.call_args_list]
-        assert exc_info.value is errors[-1]
+        assert exc_info.value.status == 429
         assert fn.call_count == 8
         assert waits == [1.5, 3.0, 6.0, 12.0, 24.0, 48.0, 60.0]
         assert sum(waits) > 60

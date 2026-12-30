@@ -110,7 +110,8 @@ def _run_cli(
         ),
         capture_output=True,
         text=True,
-        timeout=5,
+        # Only guards against a hang; a busy machine can need well over 5 s.
+        timeout=30,
         check=False,
     )
 

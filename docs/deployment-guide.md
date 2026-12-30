@@ -85,7 +85,7 @@ docker compose -f docker-compose.yaml up -d --build
 此指令僅使用 base `docker-compose.yaml`（不合併 override），以 production 模式啟動：
 - **backend**: uvicorn + tesseract OCR（port 8000）+ alembic + seed bootstrap
 - **worker**: RQ 2.x worker，跑 pipeline / classifier / notifier 工作
-- **scheduler**: APScheduler cron + heartbeat writer（`/data/scheduler-heartbeat`）
+- **scheduler**: APScheduler cron + heartbeat writer（`/data/scheduler-heartbeat`）。啟動時會偵測停機期間錯過的每日帳單匯入，執行中延遲超過一小時而錯過時也會處理，兩者都記為一筆 `failed`（`terminal_reason=missed_schedule`）的 `pipeline_runs` 紀錄；如需自動補跑一次，請在 `.env` 設定 `SCHEDULER_CATCHUP_MISSED_PIPELINE=true`（預設 `false`，該時段已有排隊、執行中或成功的執行時略過）。
 - **bot**: Telegram long polling（未填 token 則 disabled idle）
 - **frontend**: nginx static，直接暴露 `127.0.0.1:8080`（self-build 不含 proxy）
 - **redis**: 非同步工作佇列（RQ + APScheduler 共用）

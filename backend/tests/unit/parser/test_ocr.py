@@ -218,3 +218,71 @@ def test_parse_ocr_text_valid_and_missing_required_fields() -> None:
         assert ocr.parse_ocr_text(text, "CTBC") is None, (
             f"case {label!r}: expected None"
         )
+
+
+def test_ocr_statement_pdf_reports_unavailable(tmp_path):
+    with (
+        patch.object(ocr, "is_ocr_available", return_value=False),
+        patch.object(ocr, "open_statement_pages") as opened,
+    ):
+        assert ocr.ocr_statement_pdf(tmp_path / "a.pdf") == ocr.PdfOcrResult(
+            "", ocr.OcrFailure.UNAVAILABLE
+        )
+        opened.assert_not_called()
+
+
+def test_ocr_statement_pdf_reports_failed_when_pdf_cannot_open(tmp_path):
+    with (
+        patch.object(ocr, "is_ocr_available", return_value=True),
+        patch.object(ocr, "open_statement_pages", side_effect=OSError),
+    ):
+        assert ocr.ocr_statement_pdf(tmp_path / "a.pdf") == ocr.PdfOcrResult(
+            "", ocr.OcrFailure.FAILED
+        )
+
+
+def _scan_two_pages(path, outcomes):
+    pages = StatementPages([MagicMock(), MagicMock()], "a.pdf")
+    with (
+        patch.object(ocr, "is_ocr_available", return_value=True),
+        patch.object(ocr, "open_statement_pages", return_value=nullcontext(pages)),
+        patch.object(ocr, "extract_text_from_image", side_effect=outcomes) as extract,
+    ):
+        result = ocr.ocr_statement_pdf(path)
+        assert extract.call_count == 2
+        return result
+
+
+def test_ocr_statement_pdf_reports_failed_when_every_page_errors(tmp_path):
+    assert _scan_two_pages(
+        tmp_path / "a.pdf", [RuntimeError, RuntimeError]
+    ) == ocr.PdfOcrResult("", ocr.OcrFailure.FAILED)
+
+
+def test_ocr_statement_pdf_reports_failed_when_one_page_errors_and_other_is_blank(
+    tmp_path,
+):
+    assert _scan_two_pages(
+        tmp_path / "a.pdf", [RuntimeError, "  "]
+    ) == ocr.PdfOcrResult("", ocr.OcrFailure.FAILED)
+
+
+def test_ocr_statement_pdf_no_text_has_no_failure(tmp_path):
+    assert _scan_two_pages(tmp_path / "a.pdf", ["", "  "]) == ocr.PdfOcrResult("")
+
+
+def test_ocr_statement_pdf_keeps_text_when_some_pages_fail(tmp_path):
+    assert _scan_two_pages(
+        tmp_path / "a.pdf", [RuntimeError, " page 2 "]
+    ) == ocr.PdfOcrResult("page 2")
+
+
+def test_extract_text_from_image_raise_on_error():
+    image = Image.new("L", (1, 1))
+    with (
+        patch.object(ocr, "is_ocr_available", return_value=True),
+        patch.object(ocr, "run_tesseract", side_effect=RuntimeError),
+    ):
+        with pytest.raises(RuntimeError):
+            ocr.extract_text_from_image(image, raise_on_error=True)
+        assert ocr.extract_text_from_image(image) == ""

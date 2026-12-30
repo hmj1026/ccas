@@ -14,6 +14,7 @@ from telegram.ext import ContextTypes
 
 from ccas.bot import formatting, queries
 from ccas.storage.queries import fetch_bank_names
+from ccas.storage.write_transaction import write_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -133,22 +134,17 @@ async def handle_paid(
         return
 
     bill_id = int(raw_id)
-    bill = await queries.fetch_bill_by_id(session, bill_id)
-
-    if bill is None:
-        await update.message.reply_text(  # type: ignore[union-attr]
-            f"找不到帳單 #{bill_id}。\n請確認帳單編號是否正確。"
-        )
-        return
-
-    bank_names = await fetch_bank_names(session)
-
-    if bill.is_paid:
-        text = formatting.format_paid_already(bill, bank_names)
-    else:
-        bill.is_paid = True
-        await session.commit()
-        text = formatting.format_paid_success(bill, bank_names)
+    async with write_transaction(session):
+        bill = await queries.fetch_bill_by_id(session, bill_id)
+        if bill is None:
+            text = f"找不到帳單 #{bill_id}。\n請確認帳單編號是否正確。"
+        else:
+            bank_names = await fetch_bank_names(session)
+            if bill.is_paid:
+                text = formatting.format_paid_already(bill, bank_names)
+            else:
+                bill.is_paid = True
+                text = formatting.format_paid_success(bill, bank_names)
 
     # The DB is already consistent (commit above). If the confirmation reply
     # fails (Telegram API down), only warn — do NOT rollback, the bill IS paid.

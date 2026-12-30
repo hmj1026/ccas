@@ -39,6 +39,7 @@ from ccas.ingestor.lifecycle import (
 )
 from ccas.shared.pipeline_types import PipelineOptions
 from ccas.storage.models import BankConfig, BankSettings, Base
+from tests.fake_write_transaction import fake_write_transaction
 
 
 # --------------------------------------------------------------------------- #
@@ -263,6 +264,11 @@ class TestProcessAttachmentBlacklist:
 # _process_web_fetch
 # --------------------------------------------------------------------------- #
 class TestProcessWebFetch:
+    @pytest.fixture(autouse=True)
+    def _mock_session_write_transaction(self):
+        with patch("ccas.ingestor.lifecycle.write_transaction", fake_write_transaction):
+            yield
+
     async def test_no_fetcher_returns_none(self, web_message) -> None:
         result = await _process_web_fetch(
             AsyncMock(), "FUBON", web_message, "/staging", MagicMock(), fetcher=None
@@ -285,7 +291,8 @@ class TestProcessWebFetch:
     async def test_existing_staged_not_force_is_skipped(
         self, mock_find, mock_backfill, web_message
     ) -> None:
-        existing = MagicMock(status="staged")
+        # Only a row without a part id still needs the backfill write.
+        existing = MagicMock(ignored_at=None, status="staged", gmail_part_id=None)
         mock_find.return_value = existing
         session = AsyncMock()
         result = await _process_web_fetch(
@@ -366,7 +373,9 @@ class TestProcessWebFetch:
         web_message,
     ) -> None:
         mock_cred.return_value = ""
-        existing = MagicMock(status="failed", staged_path="old/stored.pdf")
+        existing = MagicMock(
+            ignored_at=None, status="failed", staged_path="old/stored.pdf"
+        )
         mock_find.return_value = existing
         mock_path = MagicMock()
         mock_path.parent = MagicMock()
@@ -463,7 +472,9 @@ class TestProcessWebFetch:
         web_message,
     ) -> None:
         mock_cred.return_value = ""
-        existing = MagicMock(status="failed", staged_path="old/stored.pdf")
+        existing = MagicMock(
+            ignored_at=None, status="failed", staged_path="old/stored.pdf"
+        )
         mock_find.return_value = existing
 
         session = AsyncMock()

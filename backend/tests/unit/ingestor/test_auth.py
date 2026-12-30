@@ -1,14 +1,16 @@
 """OAuth 憑證載入與 token 自動刷新的單元測試。"""
 
 import json
+import multiprocessing
 import stat
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-from google.auth.exceptions import RefreshError
+from google.auth.exceptions import RefreshError, TransportError
 
+from ccas.ingestor import auth
 from ccas.ingestor.auth import (
     GmailAuthError,
     auth_status_path,
@@ -20,6 +22,7 @@ from ccas.ingestor.auth import (
 )
 from ccas.storage.oauth_secrets import write_encrypted_token_file
 from ccas.storage.secrets import MasterKeyManager
+from tests.hang_guard import HANG_GUARD_SECONDS
 
 _TOKEN_JSON = json.dumps(
     {
@@ -168,14 +171,18 @@ class TestLoadCredentials:
         assert "1//fake-refresh" not in raw
         assert "GOCSPX-fake-secret" not in raw
         payload = json.loads(raw)
-        assert set(payload.keys()) == {"last_auth_error", "last_auth_error_at"}
+        assert set(payload.keys()) == {
+            "last_auth_error",
+            "last_auth_error_at",
+            "consecutive_failures",
+        }
         assert payload["last_auth_error"] == "invalid_grant"
 
     @patch("ccas.ingestor.auth.Credentials.from_authorized_user_info")
-    def test_valid_token_clears_existing_auth_error(
+    def test_valid_access_token_keeps_recorded_auth_error(
         self, mock_from_info, tmp_path: Path, key_manager: MasterKeyManager
     ):
-        """credentials 再次有效時清除既有的 auth error sidecar。"""
+        """尚可使用的 access token 不代表授權已恢復。"""
         token_path = tmp_path / "token.json"
         write_encrypted_token_file(token_path, _TOKEN_JSON, key_manager)
         record_gmail_auth_error(token_path, "invalid_grant")
@@ -187,7 +194,7 @@ class TestLoadCredentials:
 
         load_credentials("/creds.json", str(token_path), manager=key_manager)
 
-        assert not auth_status_path(token_path).exists()
+        assert read_gmail_auth_error(token_path)[0] == "invalid_grant"
 
     @patch("ccas.ingestor.auth.Request")
     @patch("ccas.ingestor.auth.Credentials.from_authorized_user_info")
@@ -411,3 +418,365 @@ class TestVerifyCredentials:
 def mode_is_0600(path: Path) -> bool:
     """True when *path* has owner-only 0600 permission bits."""
     return stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+@pytest.fixture
+def token(tmp_path: Path) -> Path:
+    return tmp_path / "token.json"
+
+
+def _claim(token: Path) -> str:
+    result, key = auth.claim_auth_alert(token)
+    assert result == "acquired" and key
+    return key
+
+
+def _lock_holder(token: Path, entered, release) -> None:
+    with auth._auth_state_lock(token):
+        entered.set()
+        release.wait(timeout=30)
+
+
+def _claim_waiter(token: Path, started, done, result_queue) -> None:
+    started.set()
+    result_queue.put(auth.claim_auth_alert(token))
+    done.set()
+
+
+class TestAuthAlertState:
+    def test_permanent_error_activates_alert_immediately(self, token):
+        record_gmail_auth_error(token, "invalid_grant")
+        assert auth.read_gmail_auth_alert_state(token).alert_active
+
+    def test_transient_failures_activate_alert_only_at_threshold(self, token):
+        for i in range(1, 4):
+            record_gmail_auth_error(token, "refresh_failed")
+            state = auth.read_gmail_auth_alert_state(token)
+            assert state.consecutive_failures == i
+            assert state.alert_active is (i == 3)
+
+    def test_transient_failure_does_not_overwrite_recorded_permanent_error(self, token):
+        record_gmail_auth_error(token, "invalid_grant")
+        assert record_gmail_auth_error(token, "refresh_failed") == "refresh_failed"
+        assert read_gmail_auth_error(token)[0] == "invalid_grant"
+
+    def test_repeated_same_error_keeps_alert_claim_fields(self, token):
+        record_gmail_auth_error(token, "invalid_grant")
+        key = _claim(token)
+        record_gmail_auth_error(token, "invalid_grant")
+        assert auth.claim_auth_alert(token) == ("pending", None)
+        auth.confirm_auth_alert(token, key)
+        record_gmail_auth_error(token, "invalid_grant")
+        assert auth.read_gmail_auth_alert_state(token).alert_notified
+
+    def test_permanent_after_transient_resets_claim_fields(self, token):
+        for _ in range(3):
+            record_gmail_auth_error(token, "refresh_failed")
+        auth.confirm_auth_alert(token, _claim(token))
+        record_gmail_auth_error(token, "invalid_grant")
+        assert auth.read_gmail_auth_alert_state(token).consecutive_failures == 1
+        _claim(token)
+
+    def test_claim_confirm_then_second_claim_reports_delivered(self, token):
+        record_gmail_auth_error(token, "invalid_grant")
+        key = _claim(token)
+        auth.confirm_auth_alert(token, key)
+        assert auth.claim_auth_alert(token) == ("delivered", None)
+
+    def test_claim_release_allows_reclaim(self, token):
+        record_gmail_auth_error(token, "invalid_grant")
+        key = _claim(token)
+        auth.release_auth_alert(token, key)
+        _claim(token)
+
+    def test_claim_reports_pending_while_unconfirmed(self, token):
+        record_gmail_auth_error(token, "invalid_grant")
+        _claim(token)
+        assert auth.claim_auth_alert(token) == ("pending", None)
+
+    def test_claim_inactive_below_transient_threshold(self, token):
+        record_gmail_auth_error(token, "refresh_failed")
+        assert auth.claim_auth_alert(token) == ("inactive", None)
+
+    def test_clear_resets_alert_so_next_failure_can_be_claimed_again(self, token):
+        record_gmail_auth_error(token, "invalid_grant")
+        auth.confirm_auth_alert(token, _claim(token))
+        clear_gmail_auth_error(token)
+        record_gmail_auth_error(token, "invalid_grant")
+        _claim(token)
+
+    def test_confirm_after_clear_does_not_recreate_sidecar(self, token):
+        record_gmail_auth_error(token, "invalid_grant")
+        key = _claim(token)
+        clear_gmail_auth_error(token)
+        auth.confirm_auth_alert(token, key)
+        assert not auth_status_path(token).exists()
+
+    def test_clear_keeps_expiry_reminder_record_and_read_error_is_silent(
+        self, token, caplog
+    ):
+        record_gmail_auth_error(token, "invalid_grant")
+        auth.claim_expiry_reminder(token, datetime.now(UTC))
+        clear_gmail_auth_error(token)
+        assert "expiry_reminder" in json.loads(auth_status_path(token).read_text())
+        assert read_gmail_auth_error(token) == (None, None)
+        assert not caplog.records
+
+    def test_expiry_reminder_claim_is_once_per_authorized_at(self, token):
+        stamp = datetime(2026, 1, 1, tzinfo=UTC)
+        result, key = auth.claim_expiry_reminder(token, stamp)
+        assert result == "acquired" and key
+        auth.confirm_expiry_reminder(token, key)
+        assert auth.claim_expiry_reminder(token, stamp) == ("delivered", None)
+        assert auth.claim_expiry_reminder(token, stamp.replace(day=2))[0] == "acquired"
+
+    def test_claim_auth_alert_waits_for_cross_process_lock(self, token):
+        record_gmail_auth_error(token, "invalid_grant")
+        ctx = multiprocessing.get_context("spawn")
+        holder_entered = ctx.Event()
+        release_holder = ctx.Event()
+        waiter_started = ctx.Event()
+        waiter_done = ctx.Event()
+        result_queue = ctx.Queue()
+
+        holder = ctx.Process(
+            target=_lock_holder, args=(token, holder_entered, release_holder)
+        )
+        waiter = ctx.Process(
+            target=_claim_waiter,
+            args=(token, waiter_started, waiter_done, result_queue),
+        )
+        holder.start()
+        try:
+            assert holder_entered.wait(timeout=HANG_GUARD_SECONDS)
+            waiter.start()
+            assert waiter_started.wait(timeout=HANG_GUARD_SECONDS)
+            assert not waiter_done.wait(timeout=0.3)
+        finally:
+            release_holder.set()
+            holder.join(timeout=HANG_GUARD_SECONDS)
+            if waiter.pid is not None:
+                waiter.join(timeout=HANG_GUARD_SECONDS)
+        assert waiter_done.is_set()
+        assert result_queue.get(timeout=HANG_GUARD_SECONDS)[0] == "acquired"
+        assert holder.exitcode == 0
+        assert waiter.exitcode == 0
+
+    @pytest.mark.parametrize(
+        "op",
+        [
+            lambda t: auth.record_gmail_auth_error(t, "invalid_grant"),
+            lambda t: auth.clear_gmail_auth_error(t),
+            lambda t: auth.claim_auth_alert(t),
+            lambda t: auth.release_auth_alert(t, "cid"),
+            lambda t: auth.confirm_auth_alert(t, "cid"),
+            lambda t: auth.claim_expiry_reminder(t, datetime(2026, 1, 1, tzinfo=UTC)),
+            lambda t: auth.release_expiry_reminder(t, "cid"),
+            lambda t: auth.confirm_expiry_reminder(t, "cid"),
+        ],
+        ids=[
+            "record_gmail_auth_error",
+            "clear_gmail_auth_error",
+            "claim_auth_alert",
+            "release_auth_alert",
+            "confirm_auth_alert",
+            "claim_expiry_reminder",
+            "release_expiry_reminder",
+            "confirm_expiry_reminder",
+        ],
+    )
+    def test_all_sidecar_mutators_acquire_auth_state_lock(self, token, op):
+        entered = 0
+        real_lock = auth._auth_state_lock
+
+        def spy_lock(path: Path):
+            nonlocal entered
+            entered += 1
+            return real_lock(path)
+
+        with patch.object(auth, "_auth_state_lock", side_effect=spy_lock):
+            op(token)
+        assert entered == 1
+
+    @pytest.mark.parametrize("mutation", ["replaced", "deleted"])
+    def test_load_refresh_success_does_not_clobber_changed_or_deleted_token(
+        self, token, key_manager, mutation
+    ):
+        write_encrypted_token_file(token, _TOKEN_JSON, key_manager)
+        record_gmail_auth_error(token, "invalid_grant")
+        replacement = json.dumps(
+            dict(json.loads(_TOKEN_JSON), refresh_token="1//new-refresh")
+        )
+
+        def fake_refresh(_request):
+            if mutation == "deleted":
+                token.unlink()
+            else:
+                write_encrypted_token_file(token, replacement, key_manager)
+
+        with patch.object(auth.Credentials, "from_authorized_user_info") as factory:
+            creds = factory.return_value
+            creds.valid = False
+            creds.expired = True
+            creds.refresh_token = "1//fake-refresh"
+            creds.refresh.side_effect = fake_refresh
+            creds.to_json.return_value = json.dumps(
+                dict(json.loads(_TOKEN_JSON), token="ya29.stale-refreshed")
+            )
+            assert (
+                load_credentials("/creds.json", str(token), manager=key_manager)
+                is creds
+            )
+
+        if mutation == "deleted":
+            assert not token.exists()
+        else:
+            assert (
+                auth.read_token_payload(token, key_manager)["refresh_token"]
+                == "1//new-refresh"
+            )
+        assert read_gmail_auth_error(token)[0] == "invalid_grant"
+
+    @pytest.mark.parametrize("mutation", ["replaced", "deleted"])
+    def test_load_refresh_failure_does_not_record_error_for_changed_or_deleted_token(
+        self, token, key_manager, mutation
+    ):
+        write_encrypted_token_file(token, _TOKEN_JSON, key_manager)
+        replacement = json.dumps(
+            dict(json.loads(_TOKEN_JSON), refresh_token="1//new-refresh")
+        )
+
+        def fake_refresh(_request):
+            if mutation == "deleted":
+                token.unlink()
+            else:
+                write_encrypted_token_file(token, replacement, key_manager)
+            raise RefreshError("invalid_grant: old token revoked")
+
+        with patch.object(auth.Credentials, "from_authorized_user_info") as factory:
+            creds = factory.return_value
+            creds.valid = False
+            creds.expired = True
+            creds.refresh_token = "1//fake-refresh"
+            creds.refresh.side_effect = fake_refresh
+            with pytest.raises(GmailAuthError, match="invalid_grant"):
+                load_credentials("/creds.json", str(token), manager=key_manager)
+
+        assert not auth_status_path(token).exists()
+        if mutation == "deleted":
+            assert not token.exists()
+        else:
+            assert (
+                auth.read_token_payload(token, key_manager)["refresh_token"]
+                == "1//new-refresh"
+            )
+
+    def test_expiry_reminder_due_window_stops_at_expiry(self):
+        from datetime import timedelta
+
+        authorized_at = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
+        expires_at = auth.testing_authorization_expires_at(authorized_at)
+        assert auth.expiry_reminder_due(
+            authorized_at, expires_at - timedelta(seconds=1)
+        )
+        assert not auth.expiry_reminder_due(
+            authorized_at, expires_at + timedelta(seconds=1)
+        )
+
+    @pytest.mark.parametrize("mutation", ["replaced", "deleted"])
+    def test_verify_success_does_not_clobber_changed_or_deleted_token(
+        self, token, key_manager, mutation
+    ):
+        write_encrypted_token_file(token, _TOKEN_JSON, key_manager)
+        record_gmail_auth_error(token, "invalid_grant")
+        replacement = json.dumps(
+            dict(json.loads(_TOKEN_JSON), refresh_token="1//new-refresh")
+        )
+
+        def fake_refresh(_request):
+            if mutation == "deleted":
+                token.unlink()
+            else:
+                write_encrypted_token_file(token, replacement, key_manager)
+
+        with patch.object(auth.Credentials, "from_authorized_user_info") as factory:
+            creds = factory.return_value
+            creds.valid = True
+            creds.refresh_token = "1//fake-refresh"
+            creds.refresh.side_effect = fake_refresh
+            creds.to_json.return_value = json.dumps(
+                dict(json.loads(_TOKEN_JSON), token="ya29.stale-refreshed")
+            )
+            assert verify_credentials("", str(token), key_manager) is False
+
+        if mutation == "deleted":
+            assert not token.exists()
+        else:
+            assert (
+                auth.read_token_payload(token, key_manager)["refresh_token"]
+                == "1//new-refresh"
+            )
+        assert read_gmail_auth_error(token)[0] == "invalid_grant"
+
+    @pytest.mark.parametrize("mutation", ["replaced", "deleted"])
+    def test_verify_failure_does_not_record_error_for_changed_or_deleted_token(
+        self, token, key_manager, mutation
+    ):
+        write_encrypted_token_file(token, _TOKEN_JSON, key_manager)
+        replacement = json.dumps(
+            dict(json.loads(_TOKEN_JSON), refresh_token="1//new-refresh")
+        )
+
+        def fake_refresh(_request):
+            if mutation == "deleted":
+                token.unlink()
+            else:
+                write_encrypted_token_file(token, replacement, key_manager)
+            raise RefreshError("invalid_grant: old token revoked")
+
+        with patch.object(auth.Credentials, "from_authorized_user_info") as factory:
+            creds = factory.return_value
+            creds.valid = True
+            creds.refresh_token = "1//fake-refresh"
+            creds.refresh.side_effect = fake_refresh
+            assert verify_credentials("", str(token), key_manager) is False
+
+        assert not auth_status_path(token).exists()
+        if mutation == "deleted":
+            assert not token.exists()
+        else:
+            assert (
+                auth.read_token_payload(token, key_manager)["refresh_token"]
+                == "1//new-refresh"
+            )
+
+    def test_verify_transport_error_records_refresh_failed(self, token, key_manager):
+        write_encrypted_token_file(token, _TOKEN_JSON, key_manager)
+        with patch.object(auth.Credentials, "from_authorized_user_info") as factory:
+            factory.return_value.refresh.side_effect = TransportError("offline")
+            assert verify_credentials("", str(token), key_manager) is False
+        assert read_gmail_auth_error(token)[0] == "refresh_failed"
+
+    def test_refresh_stamps_last_verified_at_and_preserves_authorized_at(
+        self, token, key_manager
+    ):
+        stamp = "2026-01-01T00:00:00+00:00"
+        write_encrypted_token_file(
+            token,
+            json.dumps(dict(json.loads(_TOKEN_JSON), authorized_at=stamp)),
+            key_manager,
+        )
+        with patch.object(auth.Credentials, "from_authorized_user_info") as factory:
+            factory.return_value.to_json.return_value = _TOKEN_JSON
+            assert verify_credentials("", str(token), key_manager)
+        payload = auth.read_token_payload(token, key_manager)
+        assert payload["authorized_at"] == stamp
+        assert datetime.fromisoformat(payload["last_verified_at"]).tzinfo == UTC
+
+    def test_sidecar_and_lock_never_contain_token_material(self, token):
+        record_gmail_auth_error(token, "invalid_grant " + _TOKEN_JSON)
+        auth.confirm_auth_alert(token, _claim(token))
+        auth.claim_expiry_reminder(token, datetime.now(UTC))
+        for path in (auth_status_path(token), auth.auth_status_lock_path(token)):
+            for secret in ("1//fake-refresh", "GOCSPX-fake-secret", "ya29"):
+                assert secret not in path.read_text()

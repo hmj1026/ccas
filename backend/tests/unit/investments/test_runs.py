@@ -12,13 +12,13 @@ from rq.timeouts import JobTimeoutException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from ccas.investments import runs
 from ccas.investments.collector import UnknownBrokerSourceError
 from ccas.investments.config import BrokersConfigError
 from ccas.investments.runs import (
     InvestmentRunInProgressError,
     create_queued_run,
     execute_investment_run,
-    has_active_run,
     mark_run_failed,
 )
 from ccas.storage.models import (
@@ -67,25 +67,22 @@ def _write_brokers_yaml(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("status", "age_minutes", "expected_active", "naive"),
+    ("status", "age_minutes", "refused", "naive"),
     [
-        (PipelineRunStatus.RUNNING, 59, True, False),
-        (PipelineRunStatus.RUNNING, 61, False, False),
-        (PipelineRunStatus.RUNNING, 59, True, True),
-        (PipelineRunStatus.RUNNING, 61, False, True),
-        (PipelineRunStatus.QUEUED, 29, True, False),
-        (PipelineRunStatus.QUEUED, 31, False, False),
-        (PipelineRunStatus.QUEUED, 29, True, True),
-        (PipelineRunStatus.QUEUED, 31, False, True),
+        (PipelineRunStatus.QUEUED, 49, True, False),
+        (PipelineRunStatus.QUEUED, 51, False, False),
+        (PipelineRunStatus.QUEUED, 49, True, True),
+        (PipelineRunStatus.QUEUED, 51, False, True),
+        (PipelineRunStatus.RUNNING, 1, False, False),
         (PipelineRunStatus.SUCCEEDED, 1, False, False),
         (PipelineRunStatus.FAILED, 1, False, False),
     ],
 )
-async def test_has_active_run_respects_staleness_and_naive_datetimes(
+async def test_create_queued_run_counts_only_recent_queued_rows(
     tmp_path: Path,
     status: PipelineRunStatus,
     age_minutes: int,
-    expected_active: bool,
+    refused: bool,
     naive: bool,
 ) -> None:
     engine, factory = await _make_session_factory(tmp_path / "runs.db")
@@ -108,7 +105,13 @@ async def test_has_active_run_respects_staleness_and_naive_datetimes(
                 )
             )
             await session.commit()
-            assert await has_active_run(session, now=now) is expected_active
+
+        async with factory() as session:
+            if refused:
+                with pytest.raises(InvestmentRunInProgressError):
+                    await create_queued_run(session, triggered_by="cli", params={})
+            else:
+                await create_queued_run(session, triggered_by="cli", params={})
     finally:
         await engine.dispose()
 
@@ -132,7 +135,7 @@ async def test_create_queued_run_refuses_active_run_and_never_touches_pipeline_r
 
 
 @pytest.mark.asyncio
-async def test_queued_run_fails_instead_of_running_parallel_with_other_running_run(
+async def test_queued_run_closes_a_left_over_running_row_and_runs(
     tmp_path: Path,
 ) -> None:
     engine, factory = await _make_session_factory(tmp_path / "parallel.db")
@@ -168,18 +171,22 @@ async def test_queued_run_fails_instead_of_running_parallel_with_other_running_r
             session.add(queued)
             await session.commit()
 
-        async def _should_not_run(*_args: Any, **_kwargs: Any) -> Any:
-            raise AssertionError("collector must not run while another run is active")
+        async def _collector(*_args: Any, **_kwargs: Any) -> Any:
+            from ccas.investments.collector import CollectionResult
+
+            return CollectionResult(source_summary=[])
 
         run = await execute_investment_run(
             factory,
             settings,
             run_id="queued-run",
-            collector=_should_not_run,
+            collector=_collector,
         )
-        assert run.status == PipelineRunStatus.FAILED
-        assert run.completed_at is not None
-        assert run.error_message is not None
+        assert run.status == PipelineRunStatus.SUCCEEDED
+        async with factory() as session:
+            left_over = await session.get(InvestmentRun, "other-running")
+            assert left_over is not None
+            assert left_over.status == PipelineRunStatus.FAILED
     finally:
         await engine.dispose()
 
@@ -339,17 +346,19 @@ async def test_running_commit_operational_error_marks_run_failed(
             )
             run_id = queued.id
 
-        real_commit = AsyncSession.commit
-        failed_once = False
+        real_claim = runs._claim
 
-        async def _flaky_commit(self: AsyncSession) -> None:
-            nonlocal failed_once
-            if not failed_once:
-                failed_once = True
-                raise OperationalError("UPDATE", {}, Exception("database is locked"))
-            await real_commit(self)
+        async def _failing_commit() -> None:
+            raise OperationalError("UPDATE", {}, Exception("database is locked"))
 
-        monkeypatch.setattr(AsyncSession, "commit", _flaky_commit)
+        async def _claim_with_failing_commit(
+            session: AsyncSession, claimed_id: str
+        ) -> bool:
+            with monkeypatch.context() as patched:
+                patched.setattr(session, "commit", _failing_commit)
+                return await real_claim(session, claimed_id)
+
+        monkeypatch.setattr(runs, "_claim", _claim_with_failing_commit)
 
         run = await execute_investment_run(factory, settings, run_id=run_id)
         assert run.status == PipelineRunStatus.FAILED

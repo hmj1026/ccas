@@ -5,6 +5,8 @@
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
 from ccas.pipeline.summary import FailedItem, PipelineSummary, StageSummary
 from ccas.pipeline.worker import (
     mark_manual_review,
@@ -12,6 +14,7 @@ from ccas.pipeline.worker import (
     run_pipeline_sync,
 )
 from ccas.storage import models as storage_models
+from tests.fake_write_transaction import fake_write_transaction
 
 
 def _make_summary() -> PipelineSummary:
@@ -61,7 +64,7 @@ class TestRunPipelineSync:
         mock_asyncio_run.side_effect = _mock_asyncio_run_returning(summary)
         mock_from_dict.return_value = MagicMock()
 
-        result = run_pipeline_sync({"force": True, "bank_code": "CTBC"})
+        result = run_pipeline_sync({"force": True, "bank_code": "CTBC"}, run_id="run-1")
 
         mock_from_dict.assert_called_once_with({"force": True, "bank_code": "CTBC"})
         assert result["total_seconds"] == 1.5
@@ -84,7 +87,7 @@ class TestRunPipelineSync:
         mock_asyncio_run.side_effect = _mock_asyncio_run_returning(summary)
         mock_from_dict.return_value = MagicMock()
 
-        result = run_pipeline_sync(None)
+        result = run_pipeline_sync(None, run_id="run-1")
 
         mock_from_dict.assert_called_once_with(None)
         assert result["total_seconds"] == 0.1
@@ -94,6 +97,13 @@ class TestRunPipelineSync:
 
 class TestMarkManualReview:
     """驗證 mark_manual_review 的 SQL 更新邏輯。"""
+
+    @pytest.fixture(autouse=True)
+    def _mock_session_write_transaction(self):
+        with patch(
+            "ccas.storage.write_transaction.write_transaction", fake_write_transaction
+        ):
+            yield
 
     async def test_executes_update_and_commits(self):
         mock_result = MagicMock()

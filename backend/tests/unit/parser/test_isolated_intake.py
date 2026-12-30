@@ -11,6 +11,7 @@ import os
 import time
 from datetime import date, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fpdf import FPDF
@@ -22,8 +23,10 @@ from ccas.parser.intake import ParserIntake
 from ccas.parser.pages import StatementPages
 from ccas.parser.registry import _ParserRegistry
 from ccas.parser.result import ParseResult, TransactionItem
+from ccas.shared.isolated import run_isolated
 from ccas.storage.models import StagedAttachment, StagedAttachmentStatus
 from ccas.storage.secrets import MasterKeyManager
+from tests.hang_guard import HANG_GUARD_SECONDS, time_out_once_started
 
 BACKEND_ROOT = Path(__file__).resolve().parents[3]
 
@@ -103,7 +106,7 @@ def _intake(root: Path, registry: _ParserRegistry, timeout: float) -> ParserInta
 
 
 async def test_timed_out_parse_stops_and_the_batch_continues(
-    db_session: AsyncSession, staging: Path
+    db_session: AsyncSession, staging: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (staging / "CTBC" / "poison.pdf").write_bytes(_pdf("poison"))
     (staging / "CTBC" / "good.pdf").write_bytes(_pdf("good"))
@@ -111,11 +114,24 @@ async def test_timed_out_parse_stops_and_the_batch_continues(
     registry = _ParserRegistry()
     registry.register(HeartbeatParser(heartbeat))
     poison = _attachment(db_session, "poison")
-    await db_session.flush()
+    await db_session.commit()
     good = _attachment(db_session, "good")
-    await db_session.flush()
+    await db_session.commit()
 
-    summary = await _intake(staging, registry, timeout=5.0).run(db_session)
+    async def run_until_poison_hangs(
+        *args: Any, pdf_filename: str, **kwargs: Any
+    ) -> object:
+        """Time out the poison only, and only once its parser is running."""
+        call = run_isolated(*args, pdf_filename=pdf_filename, **kwargs)
+        if pdf_filename == "poison.pdf":
+            return await time_out_once_started(call, heartbeat)
+        return await call
+
+    monkeypatch.setattr("ccas.parser.intake.run_isolated", run_until_poison_hangs)
+
+    summary = await _intake(staging, registry, timeout=HANG_GUARD_SECONDS).run(
+        db_session
+    )
 
     beats = heartbeat.stat().st_size
     assert beats > 0
@@ -123,6 +139,8 @@ async def test_timed_out_parse_stops_and_the_batch_continues(
     assert heartbeat.stat().st_size == beats, "the parser is still running"
     assert (summary.failed_count, summary.parsed_count) == (1, 1)
     assert "逾時" in summary.errors[0]
+    await db_session.refresh(poison)
+    await db_session.refresh(good)
     assert poison.status == StagedAttachmentStatus.PARSE_FAILED
     assert good.status == StagedAttachmentStatus.PARSED
 
@@ -135,13 +153,14 @@ async def test_crashed_parse_is_reported_and_the_batch_continues(
     registry = _ParserRegistry()
     registry.register(HeartbeatParser(staging / "heartbeat"))
     crash = _attachment(db_session, "crash")
-    await db_session.flush()
+    await db_session.commit()
     _attachment(db_session, "good")
-    await db_session.flush()
+    await db_session.commit()
 
     summary = await _intake(staging, registry, timeout=30.0).run(db_session)
 
     assert (summary.failed_count, summary.parsed_count) == (1, 1)
+    await db_session.refresh(crash)
     assert crash.status == StagedAttachmentStatus.PARSE_FAILED
     assert "子行程異常結束" in (crash.error_reason or "")
     assert "code 9" in (crash.error_reason or "")
@@ -166,7 +185,7 @@ async def test_every_bank_parser_runs_in_the_child(
         versions.append(f"CTBC/v{number}: can_parse=False")
         registry.register(parser)
     row = _attachment(db_session, "other")
-    await db_session.flush()
+    await db_session.commit()
 
     summary = await _intake(staging, registry, timeout=30.0).run(db_session)
 

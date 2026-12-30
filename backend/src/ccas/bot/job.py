@@ -14,7 +14,8 @@ from sqlalchemy import update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from ccas.config import get_settings
+from ccas.config import Settings, get_settings
+from ccas.gmail_auth_alerts import deliver_gmail_auth_notifications
 from ccas.messaging import (
     ParseFailureLine,
     render_new_bill_notification,
@@ -32,6 +33,7 @@ from ccas.services.identity import sanitize_text
 from ccas.shared.progress import NoopProgressReporter, ProgressReporter
 from ccas.storage.models import Bill, StagedAttachment, StagedAttachmentStatus
 from ccas.storage.queries import fetch_bank_names
+from ccas.storage.write_transaction import write_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +60,7 @@ async def run_notify_job(
     reporter: ProgressReporter | None = None,
     *,
     outbox: Outbox | None = None,
+    settings: Settings | None = None,
 ) -> NotifySummary:
     """查詢未通知帳單並發送 Telegram 通知。
 
@@ -66,8 +69,10 @@ async def run_notify_job(
     2. 解析失敗通知：狀態為 parse_failed 且尚未通知（failure_notified_at 為空）
        的帳單附件合併為一則訊息；parser 之後重試仍失敗也不重送。
 
+    3. Gmail 授權告警與授權到期提醒。
+
     投遞規則由 :class:`ccas.outbox.Outbox` 負責：成功送出的通知不會重送；
-    發送失敗會釋放認領，下次執行重試。
+    明確拒絕會釋放認領，下次執行重試。投遞結果未確認時保留認領。
 
     Args:
         session: 非同步 DB Session。
@@ -80,8 +85,9 @@ async def run_notify_job(
     """
     if reporter is None:
         reporter = NoopProgressReporter()
+    settings = settings or get_settings()
     if outbox is None:
-        outbox = Outbox.from_settings(get_settings(), session)
+        outbox = Outbox.from_settings(settings, session)
 
     summary = NotifySummary()
 
@@ -89,6 +95,11 @@ async def run_notify_job(
         logger.info("TELEGRAM_BOT_TOKEN 或 TELEGRAM_CHAT_ID 未設定，跳過 notify stage")
         await reporter.stage_started("notify", total=0)
         return summary
+
+    gmail_result = await deliver_gmail_auth_notifications(settings, outbox)
+    summary.sent_count += gmail_result.sent
+    summary.failed_count += gmail_result.failed
+    summary.errors.extend(gmail_result.errors)
 
     stmt = (
         select(Bill)
@@ -184,10 +195,10 @@ async def _mark_notified(session: AsyncSession, bill_id: int) -> None:
     """標記 is_notified；失敗可容忍：認領保留，下次執行判定為已投遞而跳過。"""
     try:
         # UPDATE query avoids touching expired ORM objects.
-        await session.execute(
-            sa_update(Bill).where(Bill.id == bill_id).values(is_notified=True)
-        )
-        await session.commit()
+        async with write_transaction(session):
+            await session.execute(
+                sa_update(Bill).where(Bill.id == bill_id).values(is_notified=True)
+            )
     except Exception:
         await session.rollback()
         logger.exception(
@@ -210,6 +221,7 @@ async def _fetch_unnotified_parse_failures(
             StagedAttachment.status == StagedAttachmentStatus.PARSE_FAILED,
             StagedAttachment.failure_notified_at.is_(None),
             StagedAttachment.failure_delivery_claimed_at.is_(None),
+            StagedAttachment.ignored_at.is_(None),
         )
         .order_by(StagedAttachment.id)
     )

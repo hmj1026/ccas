@@ -9,22 +9,28 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 
+from rq.timeouts import BaseTimeoutException
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.classifier.job import ClassifySummary, run_classify_job
 from ccas.decryptor.job import DecryptionSummary, run_decryption_job
 from ccas.ingestor.job import IngestionSummary, run_ingestion_job
+from ccas.ingestor.staging import find_existing_staged
 from ccas.parser.job import ParseSummary, run_parse_job
 from ccas.pipeline.lifecycle import RunLifecycle
 from ccas.pipeline.options import PipelineOptions
 from ccas.pipeline.progress import NoopProgressReporter, ProgressReporter
+from ccas.pipeline.run_lock import PipelineRunLease
 from ccas.pipeline.summary import (
     FailedItem,
     NotifySummary,
     PipelineSummary,
     StageSummary,
 )
+from ccas.storage.models import StagedAttachment
 
 logger = logging.getLogger(__name__)
 
@@ -152,7 +158,8 @@ async def _run_stage(
     ``reporter.stage_finished`` exactly once with the stage's final stats
     (spec D8 / §3.4 / §3.5). Stage-level exceptions are converted into a
     failed StageSummary so subsequent stages still run, matching the
-    pre-existing CLI / scheduler contract.
+    pre-existing CLI / scheduler contract. A job timeout is the exception: it
+    propagates without ``stage_finished`` and ends the run.
     """
     logger.info("Pipeline stage %d/%d: %s", stage_num, total_stages, stage_name)
 
@@ -161,6 +168,9 @@ async def _run_stage(
         summary = await _dispatch_stage(
             stage_name, session, options, reporter, notify_job
         )
+    except BaseTimeoutException:
+        # The job is out of time; the next stages must not start.
+        raise
     except Exception as exc:
         logger.error("Pipeline stage %s crashed: %s", stage_name, exc, exc_info=True)
         summary = StageSummary(
@@ -212,11 +222,49 @@ async def _dispatch_stage(
     return _notify_stage_summary(result)
 
 
+async def _single_retry_key(
+    session: AsyncSession, attachment_id: int
+) -> tuple[str, str, str] | None:
+    row = await session.get(StagedAttachment, attachment_id)
+    if row is None:
+        return None
+    return row.gmail_message_id, row.gmail_part_id or "", row.original_filename
+
+
+async def _retarget_single_retry(
+    session: AsyncSession, options: PipelineOptions, key: tuple[str, str, str]
+) -> PipelineOptions:
+    """Ingest replaces the row; follow its stable source key."""
+    row = await find_existing_staged(session, *key)
+    if row is None and not key[1]:
+        # A legacy NULL part id may now have a Gmail part id.
+        # Only follow a unique filename match.
+        candidates = (
+            await session.scalars(
+                select(StagedAttachment)
+                .where(
+                    StagedAttachment.gmail_message_id == key[0],
+                    StagedAttachment.original_filename == key[2],
+                )
+                .limit(2)
+            )
+        ).all()
+        if len(candidates) == 1:
+            row = candidates[0]
+    if row is None:
+        logger.warning(
+            "單筆重試：重新下載後找不到帳單附件 id=%d", options.attachment_id
+        )
+        return options
+    return replace(options, attachment_id=row.id)
+
+
 async def run_pipeline(
     session: AsyncSession,
     options: PipelineOptions | None = None,
     progress_reporter: ProgressReporter | None = None,
     *,
+    lease: PipelineRunLease,
     notify_job: NotifyJob,
 ) -> PipelineSummary:
     """執行 pipeline 並回傳結構化摘要。
@@ -231,13 +279,19 @@ async def run_pipeline(
         progress_reporter: 進度回報實作。``None`` 預設包成
             :class:`NoopProgressReporter`，CLI / scheduler 路徑 stdout
             summary 行為完全不變（pipeline-operations-center §3.6 / D10）。
+        lease: 帳單處理執行鎖的憑證，由
+            :func:`ccas.pipeline.run_lock.hold_pipeline_lock` 取得。
         notify_job: 通知階段實作（:data:`NotifyJob` 介面），必填且 keyword-only。
             由呼叫端注入（worker / CLI 注入 :func:`ccas.bot.job.run_notify_job`）；
             orchestrator 不再 import bot 層（解除反向相依）。
 
     Returns:
         PipelineSummary 包含各階段統計與總耗時。
+
+    Raises:
+        RuntimeError: ``lease`` 的鎖已釋放。
     """
+    lease.require_held()
     reporter: ProgressReporter = progress_reporter or NoopProgressReporter()
 
     from_stage = options.from_stage if options else None
@@ -246,11 +300,18 @@ async def run_pipeline(
 
     start = time.monotonic()
 
+    retry_key = (
+        await _single_retry_key(session, options.attachment_id)
+        if options is not None and options.attachment_id is not None
+        else None
+    )
     stage_summaries: list[StageSummary] = []
     for i, stage_name in enumerate(stages_to_run, 1):
         ss = await _run_stage(
             stage_name, session, options, i, len(stages_to_run), reporter, notify_job
         )
+        if stage_name == "ingest" and retry_key is not None and options is not None:
+            options = await _retarget_single_retry(session, options, retry_key)
         stage_summaries.append(ss)
 
     elapsed = time.monotonic() - start

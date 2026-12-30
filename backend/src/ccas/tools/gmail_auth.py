@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
 from google_auth_oauthlib.flow import InstalledAppFlow
 
 from ccas.config import get_settings
-from ccas.ingestor.auth import GMAIL_SCOPES
-from ccas.storage.oauth_secrets import (
-    read_token_payload,
-    write_encrypted_token_file,
+from ccas.ingestor.auth import (
+    GMAIL_SCOPES,
+    new_authorization_stamp,
+    save_authorized_token,
 )
+from ccas.storage.oauth_secrets import read_token_payload
 
 
 class GmailAuthSetupError(ValueError):
@@ -63,7 +65,9 @@ def generate_token(paths: AuthPaths) -> Path:
     paths.token_path.parent.mkdir(parents=True, exist_ok=True)
     # Encrypt at rest with the shared master.key (Stage 6 A3): the CLI-issued
     # refresh_token must not land as plaintext, matching the web OAuth flow.
-    write_encrypted_token_file(paths.token_path, creds.to_json(), manager)
+    payload = json.loads(creds.to_json())
+    payload.update(new_authorization_stamp())
+    save_authorized_token(paths.token_path, json.dumps(payload), manager)
     return paths.token_path
 
 

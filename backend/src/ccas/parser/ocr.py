@@ -14,6 +14,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 from datetime import date
+from enum import StrEnum
 
 from PIL import Image
 
@@ -110,6 +111,7 @@ def extract_text_from_image(
     *,
     config: str = "--psm 7",
     context: str | None = None,
+    raise_on_error: bool = False,
 ) -> str:
     """Extract text from a PIL Image using tesseract OCR.
 
@@ -128,6 +130,8 @@ def extract_text_from_image(
     try:
         return run_tesseract(image, lang=lang, config=config).strip()
     except Exception as exc:  # noqa: BLE001 -- OCR backends raise varied exceptions
+        if raise_on_error:
+            raise
         if context is None:
             logger.warning("OCR 辨識失敗", exc_info=True)
         else:
@@ -138,6 +142,17 @@ def extract_text_from_image(
                 exc_info=True,
             )
         return ""
+
+
+class OcrFailure(StrEnum):
+    UNAVAILABLE = "unavailable"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True, slots=True)
+class PdfOcrResult:
+    text: str
+    failure: OcrFailure | None = None
 
 
 def extract_text_from_pdf(
@@ -152,16 +167,24 @@ def extract_text_from_pdf(
     tesseract installation or a PDF that cannot be opened produces an empty
     result so orchestration can decide whether to try another route.
     """
-    if not is_ocr_available():
-        return ""
+    return ocr_statement_pdf(pdf_path, lang=lang, resolution=resolution).text
 
+
+def ocr_statement_pdf(
+    pdf_path: PdfInput, *, lang: str = "chi_tra", resolution: int = 300
+) -> PdfOcrResult:
+    if not is_ocr_available():
+        return PdfOcrResult("", OcrFailure.UNAVAILABLE)
+    failed_pages = 0
     try:
         with open_statement_pages(pdf_path) as pages:
             page_texts: list[str] = []
             for page_number, page in enumerate(pages, start=1):
                 try:
                     image = page.to_image(resolution=resolution).original
-                    text = extract_text_from_image(image, lang=lang, config="--psm 3")
+                    text = extract_text_from_image(
+                        image, lang=lang, config="--psm 3", raise_on_error=True
+                    )
                 except Exception:  # noqa: BLE001 -- isolate one bad page
                     logger.warning(
                         "整頁 OCR 失敗: page=%d pdf=%s",
@@ -169,13 +192,17 @@ def extract_text_from_pdf(
                         pages.source_name,
                         exc_info=True,
                     )
+                    failed_pages += 1
                     continue
                 if text and text.strip():
                     page_texts.append(text.strip())
-            return "\n".join(page_texts)
+            return PdfOcrResult(
+                "\n".join(page_texts),
+                OcrFailure.FAILED if failed_pages and not page_texts else None,
+            )
     except Exception:  # noqa: BLE001 -- malformed PDFs must reach orchestration
         logger.warning("整份 PDF OCR 失敗: pdf=%s", pdf_path.name, exc_info=True)
-        return ""
+        return PdfOcrResult("", OcrFailure.FAILED)
 
 
 def parse_ocr_text(text: str, bank_code: str) -> ParseResult | None:

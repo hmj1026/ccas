@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 
-from ccas.ingestor.retry import call_with_retry
+from ccas.ingestor.retry import GmailApiError, call_with_retry
 
 logger = logging.getLogger(__name__)
 
@@ -229,10 +229,8 @@ def get_message(service, message_id: str) -> GmailMessage:
 def safe_error_label(exc: BaseException) -> str:
     """Return exception type name (and HTTP status when present), never str(exc)."""
     label = type(exc).__name__
-    resp = getattr(exc, "resp", None)
-    status = getattr(resp, "status", None)
-    if isinstance(status, int):
-        return f"{label} HTTP {status}"
+    if isinstance(exc, GmailApiError):
+        return f"{label} HTTP {exc.status}"
     return label
 
 
@@ -268,7 +266,6 @@ def search_messages(
         if not all_message_refs:
             raise
         bank_label = bank_code or "?"
-        # Omit exc_info because Gmail list HttpError URIs carry q=<filter>.
         logger.warning(
             "銀行 %s Gmail 分頁中途失敗 (%s)，已取得 %d 筆訊息，繼續處理",
             bank_label,
@@ -295,7 +292,6 @@ def search_messages(
         except Exception as exc:
             # 單封郵件擷取失敗：隔離該封並繼續處理其餘郵件（與分頁中途失敗
             # 路徑對稱），避免單封失敗中止整銀行剩餘郵件。
-            # Omit exc_info because HttpError tracebacks include Google's error body.
             bank_label = bank_code or "?"
             logger.warning(
                 "銀行 %s Gmail 郵件 %s 擷取失敗 (%s)，已略過該封，繼續處理",

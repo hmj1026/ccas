@@ -31,7 +31,19 @@ Cloud Console 取得 `credentials.json`，並使用 `/setup/gmail` Web flow 完�
 
    只需要這一個 scope：CCAS 只讀取信件，不會修改、標記或刪除任何信件。
 5. **Test users**：點「+ Add Users」→ 填入要授權的 Gmail（即你自己），存檔
-   - 不送上架審查時 OAuth 限「test users」最多 100 人，個人使用足夠
+   - 若發布狀態停留在 **Testing**，Google 簽發的 refresh token 會在 **7 天後失效**（詳見下方 A.3.1）
+
+### A.3.1 發布狀態：Testing 與 In production
+
+- OAuth 應用程式為 **External** 且發布狀態為 **Testing** 時，Google 簽發的 refresh token **7 天後失效**（`gmail.readonly` 也受限），CCAS 會在約一週後無法匯入帳單。
+- **長期使用請改為 In production**：Google Cloud Console → APIs & Services → OAuth consent screen（新版介面為 Google Auth Platform → Audience）→ Publishing status → **Publish app** → 確認。個人使用不需送審。
+- 未送審的應用程式授權時會出現「Google 尚未驗證這個應用程式」警告畫面：點 **Advanced（進階）** → **Go to CCAS (unsafe)（前往 CCAS（不安全））** 繼續。
+- **切換為 In production 後，建議重新授權一次**（到 `/setup/gmail` 解除連線後重新授權）。Google 說明 Testing 模式的授權自同意時起 7 天失效，但並未說明切換後既有 token 是否會延長，因此重新授權最保險。
+- 若暫時維持 **Testing**：在 `.env` 設定 `GMAIL_OAUTH_TESTING_MODE=true`，CCAS 會依記錄的授權時間在到期前一天以 Telegram（若已設定）與 Web 橫幅提醒重新授權；v0.22.1 以前完成的授權沒有記錄授權時間，需重新授權一次才會開始提醒。
+- 官方說明連結：
+  - [Refresh token 失效條件](https://developers.google.com/identity/protocols/oauth2#expiration)
+  - [OAuth consent screen 的 User type 與 Publishing status](https://support.google.com/cloud/answer/15549945)
+  - [未驗證的應用程式](https://support.google.com/cloud/answer/7454865)
 
 ### A.4 建立 OAuth client ID（Web flow 推薦）
 
@@ -121,7 +133,9 @@ GMAIL_TOKEN_PATH=/data/token.json
 
 ### Q: token.json 過期了
 
-OAuth refresh token 有效期長（目前 6 個月，Google 不定期調整）。過期後建議進
+常見失效原因包括：OAuth 應用程式仍為 **Testing**（授權自同意起 7 天失效）、使用者在 Google 帳號撤銷授權、refresh token 連續 6 個月未使用，或變更 Google 帳號密碼（見 [Google 官方說明](https://developers.google.com/identity/protocols/oauth2#expiration)）。若約一週就失效一次，請依上方 A.3.1 改為 **In production**。
+
+CCAS 現在會主動通知授權失效並在所有登入後頁面頂端顯示橫幅（見下方 Q）。過期後建議進
 `/setup/gmail` 點 revoke 後重新授權；CLI fallback 可執行：
 
 ```bash
@@ -129,9 +143,13 @@ rm backend/data/token.json   # 或 ${CCAS_DATA_LOCATION}/token.json
 cd backend && uv run python -m ccas.tools.gmail_auth   # 重跑
 ```
 
+### Q: 授權失效時 CCAS 怎麼通知我？
+
+scheduler 會在啟動時立即驗證一次，之後每 6 小時驗證 Gmail 授權。確認永久失效（`invalid_grant`、`token_invalid`）或暫時性錯誤連續 3 次時，若已設定 Telegram 會發送一次通知，且所有登入後頁面頂端都會顯示警示橫幅（未設定 Telegram 時仍會顯示橫幅）。完成重新授權並驗證成功後，告警與橫幅會自動清除。
+
 ### Q: OAuth 授權頁出現「未驗證的 app」警告
 
-這是 External + 未送審的正常行為。點「Advanced → Go to CCAS (unsafe)」即可。
+這是 External + 未送審的正常行為（改為 **In production** 後未送審仍會出現，屬正常現象）。點「Advanced（進階）→ Go to CCAS (unsafe)（前往 CCAS（不安全））」即可。
 個人使用沒問題；若要對外提供，需走 OAuth verification 流程（含安全審查）。
 
 ### Q: 換了 Google 帳號要重新授權？

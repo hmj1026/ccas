@@ -1,12 +1,14 @@
 """CLI 排程入口：python -m ccas.scheduler
 
-啟動獨立的 APScheduler 行程，定期觸發 pipeline 與付款提醒。
+啟動獨立的 APScheduler 行程，定期觸發 pipeline、券商對帳單收取、
+付款提醒、預算評估與 Gmail 授權驗證。
 與 FastAPI 和 RQ worker 分別運行。
 """
 
 import logging
 import signal
 import sys
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 
@@ -21,11 +23,19 @@ from ccas.config import get_settings
 from ccas.log import configure_logging
 from ccas.scheduler.jobs import (
     run_budget_evaluator_sync,
+    run_gmail_auth_check_sync,
     run_payment_reminders_sync,
     trigger_broker_collection_via_rq,
     trigger_pipeline_via_rq,
 )
+from ccas.scheduler.missed import (
+    DAILY_PIPELINE_HOUR,
+    DAILY_PIPELINE_JOB_ID,
+    DAILY_PIPELINE_MINUTE,
+    run_missed_ingestion_check,
+)
 
+_GMAIL_AUTH_CHECK_INTERVAL_HOURS = 6
 logger = logging.getLogger(__name__)
 
 
@@ -36,12 +46,22 @@ def _touch_heartbeat(path: Path) -> None:
 
 
 def _on_job_missed(event: JobExecutionEvent) -> None:
-    """Log missed jobs (misfire beyond grace time) so operators can see them."""
+    """Log missed jobs (misfire beyond grace time) so operators can see them.
+
+    A missed daily ingestion is also recorded in ``pipeline_runs``, as it is when
+    the scheduler was down at that time.
+    """
     logger.warning(
         "Scheduler job missed: job_id=%s scheduled_run_time=%s",
         event.job_id,
         event.scheduled_run_time,
     )
+    if event.job_id != DAILY_PIPELINE_JOB_ID:
+        return
+    try:
+        run_missed_ingestion_check(missed_slot=event.scheduled_run_time)
+    except Exception:
+        logger.exception("Recording the missed daily ingestion failed")
 
 
 def _on_job_error(event: JobExecutionEvent) -> None:
@@ -68,6 +88,7 @@ def main() -> None:
     - 券商對帳單收取：每日 00:30 執行
     - 付款提醒：每日早上 9 點執行
     - 預算評估：每日 02:00 執行
+    - Gmail 授權驗證：啟動時與每 6 小時
     - heartbeat：每 30 秒寫入
     """
     configure_logging()
@@ -82,9 +103,9 @@ def main() -> None:
     scheduler.add_job(
         trigger_pipeline_via_rq,
         "cron",
-        hour=0,
-        minute=0,
-        id="daily_pipeline",
+        hour=DAILY_PIPELINE_HOUR,
+        minute=DAILY_PIPELINE_MINUTE,
+        id=DAILY_PIPELINE_JOB_ID,
         name="Daily pipeline trigger",
         replace_existing=True,
     )
@@ -122,6 +143,16 @@ def main() -> None:
         replace_existing=True,
     )
 
+    scheduler.add_job(
+        run_gmail_auth_check_sync,
+        "interval",
+        hours=_GMAIL_AUTH_CHECK_INTERVAL_HOURS,
+        next_run_time=datetime.now(UTC),  # 啟動時立即驗證一次
+        id="gmail_auth_check",
+        name="Gmail authorization check",
+        replace_existing=True,
+    )
+
     # heartbeat：每 30 秒 touch 檔，docker compose §1.11 worker/scheduler healthcheck
     # 透過 mtime 判斷 scheduler 是否仍存活；先 touch 一次避免 healthcheck 在
     # start_period 結束前 mtime 不存在。eager touch 失敗 (read-only fs / 權限不足)
@@ -152,7 +183,8 @@ def main() -> None:
 
     def _shutdown(signum, frame):
         logger.info("Received signal %d, shutting down scheduler", signum)
-        scheduler.shutdown(wait=False)
+        if scheduler.running:
+            scheduler.shutdown(wait=False)
         sys.exit(0)
 
     signal.signal(signal.SIGINT, _shutdown)
@@ -169,6 +201,10 @@ def main() -> None:
         len(registered_job_ids),
         ", ".join(registered_job_ids),
     )
+    try:
+        run_missed_ingestion_check()
+    except Exception:
+        logger.exception("Scheduler missed-ingestion check failed; continuing startup")
     scheduler.start()
 
 

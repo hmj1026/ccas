@@ -10,15 +10,18 @@ import asyncio
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
+from typing import Any
 
 import pikepdf
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.decryptor.job import run_decryption_job
+from ccas.shared.isolated import run_isolated
 from ccas.storage.models import StagedAttachment, StagedAttachmentStatus
 from ccas.storage.secrets import MasterKeyManager
 from tests.conftest import build_test_settings
+from tests.hang_guard import HANG_GUARD_SECONDS, time_out_once_started
 
 pytestmark = pytest.mark.real_isolation
 
@@ -68,7 +71,7 @@ async def _attachment(session: AsyncSession, name: str) -> StagedAttachment:
         status=StagedAttachmentStatus.STAGED,
     )
     session.add(row)
-    await session.flush()
+    await session.commit()
     return row
 
 
@@ -79,7 +82,7 @@ def staging(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     settings = build_test_settings(
         staging_dir=str(root),
         master_key_path=tmp_path / "master.key",
-        pdf_parse_timeout_seconds=3.0,
+        pdf_parse_timeout_seconds=HANG_GUARD_SECONDS,
         pdf_password_overrides={"CTBC": "bank-password"},
     )
     monkeypatch.setattr("ccas.decryptor.job.get_settings", lambda: settings)
@@ -99,6 +102,16 @@ async def test_hung_decrypt_stops_and_the_batch_continues(
         _HANG_ON_POISON.format(heartbeat=str(heartbeat))
     )
     monkeypatch.setenv("PYTHONPATH", str(hook))
+
+    async def run_until_poison_hangs(
+        fn: Any, source: Any, *args: Any, **kw: Any
+    ) -> Any:
+        call = run_isolated(fn, source, *args, **kw)
+        if "poison" in str(source):
+            return await time_out_once_started(call, heartbeat)
+        return await call
+
+    monkeypatch.setattr("ccas.decryptor.decrypt.run_isolated", run_until_poison_hangs)
     source = _pdf(password="bank-password")
     (staging / "CTBC" / "poison.pdf").write_bytes(source)
     (staging / "CTBC" / "good.pdf").write_bytes(source)
@@ -112,6 +125,9 @@ async def test_hung_decrypt_stops_and_the_batch_continues(
     await asyncio.sleep(0.5)
     assert heartbeat.stat().st_size == beats, "decryption is still running"
     assert (summary.failed_count, summary.decrypted_count) == (1, 1)
+    # The stage wrote under a write lock: reload what it stored.
+    await db_session.refresh(poison)
+    await db_session.refresh(good)
     assert poison.status == StagedAttachmentStatus.DECRYPT_FAILED
     assert "逾時" in (poison.error_reason or "")
     assert good.status == StagedAttachmentStatus.DECRYPTED
@@ -150,6 +166,8 @@ async def test_child_outcomes_match_the_documented_error_reasons(
         with pikepdf.open(BytesIO(content)) as pdf:
             assert len(pdf.pages) == 1
             assert not pdf.is_encrypted
+    for row in rows.values():
+        await db_session.refresh(row)
     assert "Invalid password (tried 1 candidates)" in (rows["wrong"].error_reason or "")
     assert rows["broken"].status == StagedAttachmentStatus.DECRYPT_FAILED
     assert rows["broken"].error_reason

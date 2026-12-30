@@ -20,6 +20,8 @@ CCAS 需要從你的 Gmail 收取信用卡帳單 PDF。先到 Google Cloud Conso
 完整步驟見 [docs/gmail-setup.md](gmail-setup.md)（建立 GCP project → 啟用 Gmail API →
 設定 OAuth consent screen → 建立 OAuth client → 下載 credentials.json）。
 
+> **重要提醒**：Google OAuth 應用程式若為 **External + Testing**，refresh token 會在 **7 天後失效**。建議授權前先將發布狀態改為 **In production**（個人使用不需送審），步驟與說明見 [docs/gmail-setup.md 的 A.3.1](gmail-setup.md#a31-發布狀態testing-與-in-production)。
+
 ## 步驟 1：建立工作目錄
 
 ```bash
@@ -33,7 +35,7 @@ mkdir ~/ccas && cd ~/ccas
 
 ```bash
 REPO_OWNER=<owner>   # GHCR namespace / GitHub owner（即 release 連結中的 <owner>）
-RELEASE=v0.22.1      # 改為要安裝的精確版號
+RELEASE=v0.23.0      # 改為要安裝的精確版號
 curl -fsSL -o docker-compose.yml \
   "https://github.com/${REPO_OWNER}/ccas/releases/download/${RELEASE}/docker-compose.yml"
 curl -fsSL -o example.env \
@@ -49,7 +51,7 @@ cp example.env .env
 | 變數 | 值 |
 |---|---|
 | `REPO_OWNER` | GHCR namespace（即 release 連結中的 `<owner>`） |
-| `CCAS_VERSION` | 與 release tag 一致（例：`v0.22.1`；也可直接使用上方 `RELEASE`） |
+| `CCAS_VERSION` | 與 release tag 一致（例：`v0.23.0`；也可直接使用上方 `RELEASE`） |
 
 **可稍後在 Web UI 設定**：
 
@@ -207,7 +209,7 @@ docker compose restart backend
 需要本機驗證 production image（例如貢獻者改了 Dockerfile 想驗結果）時：
 
 ```bash
-docker build --target production -t ghcr.io/<owner>/ccas-backend:local backend/
+docker build --target production --build-context ccas-repo-root=. -t ghcr.io/<owner>/ccas-backend:local backend/
 docker build --target production -t ghcr.io/<owner>/ccas-frontend:local frontend/
 docker build -t ghcr.io/<owner>/ccas-proxy:local docker/proxy/
 

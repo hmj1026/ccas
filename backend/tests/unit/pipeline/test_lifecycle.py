@@ -27,6 +27,9 @@ class TestPipelineRunTerminalReason:
             "worker_exception",
             "retries_exhausted",
             "enqueue_failure",
+            "missed_schedule",
+            "interrupted",
+            "lock_timeout",
         }
 
 

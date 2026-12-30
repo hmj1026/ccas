@@ -8,6 +8,7 @@ import pytest
 
 from ccas import config as config_module
 from ccas.config import Settings
+from tests.checkout_guard import PRODUCTION_APP_ROOT
 
 _REQUIRED_ENV = {
     "TELEGRAM_BOT_TOKEN": "test-token",
@@ -67,6 +68,12 @@ def _make_settings(
 
 def _sqlite_absolute_url(path: Path) -> str:
     return f"sqlite+aiosqlite:///{path.resolve().as_posix()}"
+
+
+@pytest.fixture
+def production_app_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Undo the temporary root of tests.checkout_guard to test path resolution."""
+    monkeypatch.setattr(config_module, "_APP_ROOT", PRODUCTION_APP_ROOT)
 
 
 def _backend_root() -> Path:
@@ -134,6 +141,7 @@ class TestEnvMapWithNoneEnvFile:
 class TestPathNormalization:
     """Path-like settings should be anchored consistently."""
 
+    @pytest.mark.usefixtures("production_app_root")
     def test_defaults_resolve_under_backend_root(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
@@ -151,6 +159,7 @@ class TestPathNormalization:
         )
         assert settings.staging_dir == str((backend_root / "data/staging").resolve())
 
+    @pytest.mark.usefixtures("production_app_root")
     def test_relative_overrides_resolve_under_backend_root(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
@@ -200,6 +209,7 @@ class TestPathNormalization:
 class TestMasterKeyManager:
     """Settings.master_key_manager 為 lazy property，首次存取時 instantiate。"""
 
+    @pytest.mark.usefixtures("production_app_root")
     def test_master_key_path_default_resolves_under_backend_root(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
@@ -266,6 +276,7 @@ class TestSettingsPathFieldTypes:
         assert isinstance(settings.api_token_version_path, Path)
         assert isinstance(settings.scheduler_heartbeat_path, Path)
 
+    @pytest.mark.usefixtures("production_app_root")
     def test_scheduler_heartbeat_path_default_resolves_under_backend_root(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
@@ -307,3 +318,42 @@ def test_brokers_config_path_from_dotenv(
         monkeypatch, tmp_path, env_file_content={"BROKERS_CONFIG_PATH": str(target)}
     )
     assert settings.brokers_config_path == target
+
+
+def test_gmail_oauth_testing_mode_defaults_false_and_reads_env(monkeypatch, tmp_path):
+    monkeypatch.delenv("GMAIL_OAUTH_TESTING_MODE", raising=False)
+    assert (
+        _make_settings(
+            monkeypatch, tmp_path, env_file_arg=None
+        ).gmail_oauth_testing_mode
+        is False
+    )
+    monkeypatch.setenv("GMAIL_OAUTH_TESTING_MODE", "true")
+    assert (
+        _make_settings(
+            monkeypatch, tmp_path, env_file_arg=None
+        ).gmail_oauth_testing_mode
+        is True
+    )
+
+
+def test_scheduler_catchup_missed_pipeline_defaults_to_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("API_TOKEN", "test-token")
+    monkeypatch.delenv("SCHEDULER_CATCHUP_MISSED_PIPELINE", raising=False)
+
+    settings = Settings(_env_file=None)
+
+    assert settings.scheduler_catchup_missed_pipeline is False
+
+
+def test_scheduler_catchup_missed_pipeline_reads_true_from_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("API_TOKEN", "test-token")
+    monkeypatch.setenv("SCHEDULER_CATCHUP_MISSED_PIPELINE", "true")
+
+    settings = Settings(_env_file=None)
+
+    assert settings.scheduler_catchup_missed_pipeline is True

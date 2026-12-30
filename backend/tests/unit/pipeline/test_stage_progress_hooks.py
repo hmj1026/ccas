@@ -24,6 +24,7 @@ from ccas.classifier.job import run_classify_job
 from ccas.decryptor.job import run_decryption_job
 from ccas.ingestor.job import run_ingestion_job
 from ccas.parser.job import run_parse_job
+from tests.fake_write_transaction import fake_write_transaction
 
 from .conftest import FakeReporter
 from .conftest import items as _items
@@ -58,10 +59,14 @@ async def test_classify_emits_started_total_and_monotonic_processed() -> None:
         MagicMock(id=2, merchant="MRT", manual_category_override=False),
         MagicMock(id=3, merchant="UBER EATS", manual_category_override=False),
     ]
+    session.scalars.return_value = txns
 
-    with patch(
-        "ccas.classifier.job.fetch_unclassified_transactions",
-        new=AsyncMock(return_value=txns),
+    with (
+        patch(
+            "ccas.classifier.job.fetch_unclassified_transactions",
+            new=AsyncMock(return_value=txns),
+        ),
+        patch("ccas.classifier.job.write_transaction", fake_write_transaction),
     ):
         result = await run_classify_job(
             session, reporter=reporter, classifier=_FixedClassifier()

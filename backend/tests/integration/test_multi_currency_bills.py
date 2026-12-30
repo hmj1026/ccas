@@ -25,6 +25,7 @@ from ccas.scheduler.reminders import send_payment_reminders
 from ccas.services.bills import get_bill, get_payment_due, list_bills
 from ccas.services.payment_reminders import plan_due_reminders
 from ccas.storage.models import BankConfig, Bill, StagedAttachment
+from ccas.storage.write_transaction import write_transaction
 from tests.integration.conftest import auth_headers
 
 
@@ -69,16 +70,18 @@ async def _seed_multicurrency_and_twd_bills(
         status="decrypted",
     )
     session.add(att)
-    await session.flush()
+    await session.commit()
 
     parsed = EsunV1Parser().parse(_make_esun_multicurrency_pages())
-    await write_parsed_statement(
-        session,
-        att,
-        parsed,
-        file_path="/tmp/esun-mc.pdf",
-        force=False,
-    )
+    async with write_transaction(session):
+        await session.refresh(att)
+        await write_parsed_statement(
+            session,
+            att,
+            parsed,
+            file_path="/tmp/esun-mc.pdf",
+            force=False,
+        )
 
     twd_bill = Bill(
         bank_code="ESUN",

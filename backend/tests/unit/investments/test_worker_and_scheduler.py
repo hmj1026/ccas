@@ -12,10 +12,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from ccas.investments.config import BrokersConfigError
+from ccas.investments.run_lock import BROKER_JOB_TIMEOUT_SECONDS
 from ccas.investments.worker import collect_investments_sync
 from ccas.scheduler.jobs import trigger_broker_collection_via_rq
 from ccas.storage.models import Base, InvestmentRun, PipelineRunStatus
 from tests.conftest import build_test_settings
+from tests.hang_guard import HANG_GUARD_SECONDS
 
 
 def _write_cfg(
@@ -94,7 +96,7 @@ def test_scheduler_invalid_config_raises_without_redis_or_db(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
-async def test_scheduler_enqueues_on_default_queue_with_30m_timeout_no_retry(
+async def test_scheduler_enqueues_on_default_queue_with_job_timeout_no_retry(
     tmp_path: Path,
 ) -> None:
     cfg_path = _write_cfg(tmp_path)
@@ -135,7 +137,7 @@ async def test_scheduler_enqueues_on_default_queue_with_30m_timeout_no_retry(
         mock_queue.enqueue.assert_called_once()
         call = mock_queue.enqueue.call_args
         assert call.args[0] is collect_investments_sync
-        assert call.kwargs["job_timeout"] == "30m"
+        assert call.kwargs["job_timeout"] == BROKER_JOB_TIMEOUT_SECONDS
         assert "retry" not in call.kwargs
         assert "on_failure" not in call.kwargs
         assert "params" not in call.kwargs
@@ -233,7 +235,7 @@ def test_worker_disposes_engine_and_returns_serializable_result(
 
 
 @pytest.mark.asyncio
-async def test_scheduler_active_run_warns_and_skips_without_redis(
+async def test_scheduler_queued_run_warns_and_skips_without_redis(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     from datetime import UTC, datetime
@@ -250,13 +252,12 @@ async def test_scheduler_active_run_warns_and_skips_without_redis(
         async with factory() as session:
             session.add(
                 InvestmentRun(
-                    id="running-now",
+                    id="queued-now",
                     job_id="job-now",
-                    status=PipelineRunStatus.RUNNING,
+                    status=PipelineRunStatus.QUEUED,
                     triggered_by="cli",
                     params={},
                     source_summary=[],
-                    started_at=datetime.now(UTC),
                     created_at=datetime.now(UTC),
                 )
             )
@@ -400,7 +401,7 @@ def test_worker_real_rq_death_penalty_fails_run_and_stops_later_items(
     def _blocking_get_message(_service: object, msg_id: str) -> object:
         fetched.append(msg_id)
         entered.set()
-        release.wait(timeout=5.0)
+        release.wait(timeout=HANG_GUARD_SECONDS)
         raise RuntimeError("should have timed out")
 
     from ccas.storage.database import get_engine, get_session_factory

@@ -61,7 +61,7 @@ async def test_trigger_bank_pipeline_rejects_only_a_recently_queued_run() -> Non
         # job 遺失而殘留的舊 QUEUED 列不得擋住觸發。
         async with factory() as session:
             run = await session.get_one(PipelineRun, "queued-run-1")
-            run.created_at = datetime.now(UTC) - timedelta(minutes=31)
+            run.created_at = datetime.now(UTC) - timedelta(minutes=51)
             await session.commit()
         runner.return_value = PipelineSummary(stages=(), total_seconds=0.0)
         await trigger_bank_pipeline(
@@ -74,3 +74,24 @@ async def test_trigger_bank_pipeline_rejects_only_a_recently_queued_run() -> Non
         runner.assert_awaited_once()
     finally:
         await engine.dispose()
+
+
+async def test_active_pipeline_run_id(db_session, monkeypatch):
+    from ccas.services.operations import active_pipeline_run_id
+
+    monkeypatch.setattr("ccas.services.operations.is_pipeline_lock_held", lambda: True)
+
+    run = PipelineRun(
+        id="r", job_id="r", triggered_by="api", params={}, stage_summary=[]
+    )
+    db_session.add(run)
+    for status, age, expected in [
+        ("running", 40, "r"),
+        ("queued", 49, "r"),
+        ("queued", 51, None),
+        ("succeeded", 1, None),
+    ]:
+        run.status = status
+        run.created_at = datetime.now(UTC) - timedelta(minutes=age)
+        await db_session.flush()
+        assert await active_pipeline_run_id(db_session) == expected

@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
@@ -272,3 +273,35 @@ def render_parse_failure_notification(failures: Sequence[ParseFailureLine]) -> s
         lines.append(f"…及其他 {remaining} 份")
     lines.extend(["", "請人工確認並重新處理。"])
     return "\n".join(lines)
+
+
+def render_gmail_auth_alert(error_code: str, consecutive_failures: int) -> str:
+    """渲染 Gmail 授權失效或連續驗證失敗的 Telegram 告警訊息。"""
+    if error_code in ("invalid_grant", "token_invalid"):
+        return (
+            "Gmail 授權已失效，"
+            "帳單匯入已停止\n\n"
+            f"原因代碼：{error_code}\n"
+            "請至設定頁重新授權：/setup/gmail"
+        )
+    return (
+        f"Gmail 授權連續驗證失敗（{consecutive_failures} 次），"
+        "帳單匯入可能已停止\n\n"
+        f"原因代碼：{error_code}\n"
+        "請檢查網路連線，"
+        "或至設定頁重新驗證授權：/setup/gmail"
+    )
+
+
+def render_gmail_expiry_reminder(expires_at: datetime) -> str:
+    """渲染 Google OAuth Testing 模式授權到期前的 Telegram 提醒訊息。"""
+    stamp = expires_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    return (
+        "Gmail 授權即將到期\n\n"
+        "此部署標示為 Google OAuth Testing 模式，"
+        f"授權將於 {stamp} 前後失效。\n"
+        "請至設定頁重新授權：/setup/gmail\n"
+        "若要長期使用，"
+        "請將 OAuth 應用程式改為 "
+        "In production（見 docs/gmail-setup.md）。"
+    )

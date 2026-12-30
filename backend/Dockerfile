@@ -1,3 +1,8 @@
+# The production stage also copies files from the repository root. They come
+# from the named build context `ccas-repo-root`, so there is no second copy to
+# keep in sync. Compose passes it; for a manual build run, from the root:
+#   docker build --target production --build-context ccas-repo-root=. backend/
+
 # Stage: uv — single source for the uv binary (pinned)
 FROM ghcr.io/astral-sh/uv:0.14 AS uv
 
@@ -64,10 +69,10 @@ COPY --chown=appuser:appgroup alembic/ ./alembic/
 COPY --chown=appuser:appgroup alembic.ini ./
 # Image-internal entrypoint + env validation + default config templates（D12）
 # 終端使用者只持有 .env 與 volumes，repo `./scripts` 與 `./.env.example` 不再 host-mount。
-COPY --chown=appuser:appgroup --chmod=0755 docker-image/scripts/docker-entrypoint.sh /scripts/docker-entrypoint.sh
-COPY --chown=appuser:appgroup --chmod=0755 docker-image/scripts/check-env.sh /scripts/check-env.sh
-COPY --chown=appuser:appgroup docker-image/.env.example /app/.env.example
-COPY --chown=appuser:appgroup docker-image/default-config/ /app/default-config/
+COPY --chown=appuser:appgroup --chmod=0755 --from=ccas-repo-root scripts/docker-entrypoint.sh /scripts/docker-entrypoint.sh
+COPY --chown=appuser:appgroup --chmod=0755 --from=ccas-repo-root scripts/check-env.sh /scripts/check-env.sh
+COPY --chown=appuser:appgroup --from=ccas-repo-root .env.example /app/.env.example
+COPY --chown=appuser:appgroup --from=ccas-repo-root config/*.example.yaml /app/default-config/
 RUN mkdir -p /data /logs && chown appuser:appgroup /data /logs
 USER appuser
 EXPOSE 8000

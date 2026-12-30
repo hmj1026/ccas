@@ -47,7 +47,7 @@ TBD - created by archiving change foundation-setup. Update Purpose after archive
 後端 Dockerfile SHALL 使用 Python 3.12 base image，安裝 uv，複製 `pyproject.toml` 與 `uv.lock`，安裝依賴後再複製 source code，entrypoint SHALL 執行 uvicorn。
 
 #### Scenario: 後端 Docker image 可成功建置
-- **WHEN** 執行 `docker build ./backend`
+- **WHEN** 於 repo 根目錄執行 `docker build --build-context ccas-repo-root=. ./backend`
 - **THEN** image 可成功建置，且 `docker run <image> python -c "import ccas"` 可成功執行
 
 ### Requirement: 提供 frontend Dockerfile

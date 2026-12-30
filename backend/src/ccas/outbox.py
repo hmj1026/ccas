@@ -15,6 +15,7 @@ from sqlalchemy.sql import ColumnElement
 
 from ccas.messaging import TelegramRejectedError, send_message
 from ccas.storage.models import Bill, BudgetAlert, PaymentReminder, StagedAttachment
+from ccas.storage.write_transaction import write_transaction
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -154,12 +155,45 @@ class _TelegramTransport:
 
 @dataclass(frozen=True)
 class PaymentReminderClaim:
-    """以 ``payment_reminders`` (bill_id, reminder_type) 唯一鍵認領。"""
+    """以 ``payment_reminders`` (bill_id, reminder_type) 唯一鍵認領。
+
+    ``require_unpaid`` 供排程付款提醒使用：判定之後帳單可能已繳或已刪除，
+    認領前在寫入交易內再查一次，不符即不認領。
+    """
 
     bill_id: int
     reminder_type: str
+    require_unpaid: bool = False
 
     async def acquire(self, session: AsyncSession) -> bool:
+        if not self.require_unpaid:
+            return await self._insert(session)
+        async with write_transaction(session):
+            is_paid = await session.scalar(
+                select(Bill.is_paid).where(Bill.id == self.bill_id)
+            )
+            if is_paid is not False:
+                return False
+            claimed = await self._insert_row(session)
+            pending = None if claimed else await self._pending(session)
+        if pending is not None:
+            raise UnconfirmedClaimError
+        return claimed
+
+    async def _insert(self, session: AsyncSession) -> bool:
+        claimed = await self._insert_row(session)
+        pending = None if claimed else await self._pending(session)
+        await session.commit()
+        if pending is not None:
+            raise UnconfirmedClaimError
+        return claimed
+
+    async def _pending(self, session: AsyncSession) -> datetime | None:
+        return await session.scalar(
+            select(PaymentReminder.delivery_claimed_at).where(*self._key())
+        )
+
+    async def _insert_row(self, session: AsyncSession) -> bool:
         stmt = (
             sqlite_insert(PaymentReminder)
             .values(
@@ -170,16 +204,7 @@ class PaymentReminderClaim:
             .on_conflict_do_nothing(index_elements=["bill_id", "reminder_type"])
         )
         result = cast(CursorResult[Any], await session.execute(stmt))
-        if not result.rowcount:
-            pending = await session.scalar(
-                select(PaymentReminder.delivery_claimed_at).where(*self._key())
-            )
-            await session.commit()
-            if pending is not None:
-                raise UnconfirmedClaimError
-            return False
-        await session.commit()
-        return True
+        return bool(result.rowcount)
 
     def _key(self) -> tuple[ColumnElement[bool], ColumnElement[bool]]:
         return (
@@ -197,16 +222,21 @@ class PaymentReminderClaim:
         await session.commit()
 
     async def confirm(self, session: AsyncSession) -> None:
-        await session.execute(
-            update(PaymentReminder)
-            .where(*self._key())
-            .values(delivery_claimed_at=None, sent_at=datetime.now(UTC))
-        )
-        if self.reminder_type == "new_bill":
-            await session.execute(
-                update(Bill).where(Bill.id == self.bill_id).values(is_notified=True)
+        async with write_transaction(session):
+            result = cast(
+                CursorResult[Any],
+                await session.execute(
+                    update(PaymentReminder)
+                    .where(*self._key())
+                    .values(delivery_claimed_at=None, sent_at=datetime.now(UTC))
+                ),
             )
-        await session.commit()
+            # No claim row left: a re-parse replaced the statement while it was
+            # being sent, so the bill under this id has not been announced.
+            if self.reminder_type == "new_bill" and result.rowcount:
+                await session.execute(
+                    update(Bill).where(Bill.id == self.bill_id).values(is_notified=True)
+                )
 
 
 @dataclass
@@ -281,24 +311,25 @@ class ParseFailureClaim:
                 StagedAttachment.id.in_(self.attachment_ids),
                 StagedAttachment.failure_notified_at.is_(None),
                 StagedAttachment.failure_delivery_claimed_at.is_(None),
+                StagedAttachment.ignored_at.is_(None),
             )
             .values(failure_delivery_claimed_at=datetime.now(UTC))
             .returning(StagedAttachment.id)
             .execution_options(synchronize_session=False)
         )
-        result = await session.execute(stmt)
-        self.claimed_ids = sorted(result.scalars().all())
-        pending = None
-        if not self.claimed_ids:
-            pending = await session.scalar(
-                select(StagedAttachment.id)
-                .where(
-                    StagedAttachment.id.in_(self.attachment_ids),
-                    StagedAttachment.failure_delivery_claimed_at.is_not(None),
+        async with write_transaction(session):
+            result = await session.execute(stmt)
+            self.claimed_ids = sorted(result.scalars().all())
+            pending = None
+            if not self.claimed_ids:
+                pending = await session.scalar(
+                    select(StagedAttachment.id)
+                    .where(
+                        StagedAttachment.id.in_(self.attachment_ids),
+                        StagedAttachment.failure_delivery_claimed_at.is_not(None),
+                    )
+                    .limit(1)
                 )
-                .limit(1)
-            )
-        await session.commit()
         if pending is not None:
             raise UnconfirmedClaimError
         return bool(self.claimed_ids)
@@ -306,20 +337,21 @@ class ParseFailureClaim:
     async def release(self, session: AsyncSession) -> None:
         if not self.claimed_ids:
             return
-        await session.execute(
-            update(StagedAttachment)
-            .where(StagedAttachment.id.in_(self.claimed_ids))
-            .values(failure_delivery_claimed_at=None)
-            .execution_options(synchronize_session=False)
-        )
-        await session.commit()
+        async with write_transaction(session):
+            await session.execute(
+                update(StagedAttachment)
+                .where(StagedAttachment.id.in_(self.claimed_ids))
+                .values(failure_delivery_claimed_at=None)
+                .execution_options(synchronize_session=False)
+            )
 
     async def confirm(self, session: AsyncSession) -> None:
-        await session.execute(
-            update(StagedAttachment)
-            .where(StagedAttachment.id.in_(self.claimed_ids))
-            .values(
-                failure_delivery_claimed_at=None, failure_notified_at=datetime.now(UTC)
+        async with write_transaction(session):
+            await session.execute(
+                update(StagedAttachment)
+                .where(StagedAttachment.id.in_(self.claimed_ids))
+                .values(
+                    failure_delivery_claimed_at=None,
+                    failure_notified_at=datetime.now(UTC),
+                )
             )
-        )
-        await session.commit()
