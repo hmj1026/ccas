@@ -26,6 +26,7 @@ import { Outlet } from 'react-router'
 import { useLogout } from '@/lib/auth'
 import { Button } from '@/components/ui/button'
 import { PrefetchLink } from '@/components/prefetch-link'
+import { GmailAuthBanner } from '@/components/gmail-auth-banner'
 import {
   importBills,
   importInsights,
@@ -261,6 +262,7 @@ function Layout() {
           <span className="ml-3 text-lg font-bold">CCAS</span>
         </header>
         <main id="main-content" tabIndex={-1} className="flex-1 p-4 lg:p-6">
+          <GmailAuthBanner />
           <Outlet />
         </main>
       </div>

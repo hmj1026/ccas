@@ -307,3 +307,20 @@ def test_brokers_config_path_from_dotenv(
         monkeypatch, tmp_path, env_file_content={"BROKERS_CONFIG_PATH": str(target)}
     )
     assert settings.brokers_config_path == target
+
+
+def test_gmail_oauth_testing_mode_defaults_false_and_reads_env(monkeypatch, tmp_path):
+    monkeypatch.delenv("GMAIL_OAUTH_TESTING_MODE", raising=False)
+    assert (
+        _make_settings(
+            monkeypatch, tmp_path, env_file_arg=None
+        ).gmail_oauth_testing_mode
+        is False
+    )
+    monkeypatch.setenv("GMAIL_OAUTH_TESTING_MODE", "true")
+    assert (
+        _make_settings(
+            monkeypatch, tmp_path, env_file_arg=None
+        ).gmail_oauth_testing_mode
+        is True
+    )

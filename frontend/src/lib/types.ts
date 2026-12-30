@@ -596,3 +596,24 @@ export interface LoginCredentialImportResult {
   readonly skipped_already_in_db: number
   readonly credentials_imported: readonly string[]
 }
+
+/** Gmail 授權運作摘要（`GET /api/system/status`）；不含信箱。 */
+export interface GmailAuthSummary {
+  readonly connected: boolean
+  readonly credential_valid: boolean
+  readonly alert_active: boolean
+  readonly last_auth_error: string | null
+  readonly last_auth_error_at: string | null
+  readonly consecutive_failures: number
+  readonly last_verified_at: string | null
+  readonly authorized_at: string | null
+  readonly testing_mode: boolean
+  readonly authorization_expires_at: string | null
+  readonly expiry_reminder_active: boolean
+  readonly last_successful_ingest_at: string | null
+}
+
+/** 需登入的運作狀態。 */
+export interface SystemStatus {
+  readonly gmail: GmailAuthSummary
+}

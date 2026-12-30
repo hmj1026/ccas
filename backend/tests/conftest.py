@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import tempfile
 from collections.abc import Callable, Mapping
 from typing import Any
 from unittest.mock import patch
@@ -9,6 +10,11 @@ from unittest.mock import patch
 import pytest
 
 from ccas.config import Settings
+
+os.environ.setdefault(
+    "GMAIL_TOKEN_PATH",
+    os.path.join(tempfile.mkdtemp(prefix="ccas-test-gmail-"), "token.json"),
+)
 
 
 @pytest.fixture(autouse=True)

@@ -51,6 +51,7 @@ cp .env.example .env
 |------|--------|------|
 | `DATABASE_URL` | `sqlite+aiosqlite:///./data/ccas.db` | 資料庫連線字串 |
 | `INGEST_LOOKBACK_DAYS` | `120` | 未指定年份或月份時向前搜尋的天數；設為 `0` 不限日期 |
+| `GMAIL_OAUTH_TESTING_MODE` | `false` | Google OAuth 應用程式仍為 Testing（refresh token 7 天失效）時設為 `true`，依授權時間在到期前一天提醒重新授權 |
 | `API_HOST` | `0.0.0.0` | API 伺服器綁定位址 |
 | `API_PORT` | `8000` | API 伺服器連接埠 |
 | `FRONTEND_ORIGINS` | `http://127.0.0.1:5173,http://localhost:5173` | CORS 允許來源 |
@@ -421,7 +422,7 @@ uv run ccas-agent get-investment-statement-text 12 --offset 0 --limit 20000
 - 查看 logs：`docker compose logs backend`
 
 ### Pipeline 執行失敗
-- 確認 Gmail 憑證有效：重新執行 OAuth 認證
+- 確認 Gmail 憑證有效：若收到 Telegram「Gmail 授權已失效」通知或頁面頂端出現橫幅，請至 `/setup/gmail` 重新授權（見 [Gmail OAuth 設定指南](gmail-setup.md)）
 - 確認 PDF 密碼正確：檢查 `.env` 中的 `PDF_PASSWORD_<BANK_CODE>`
 - 查看詳細 log：`docker compose logs backend | grep ERROR`
 
@@ -470,7 +471,7 @@ backend/.venv/bin/ccas-agent decrypt-pdf /path/to/statement.pdf --bank-code SINO
 - 若狀態為 `fetch_credentials_missing`：請至「設定 → 登入憑證」補齊 `FUBON_NATIONAL_ID` 與 `FUBON_ROC_BIRTHDAY`。只有來源信件位於 `INGEST_LOOKBACK_DAYS` 匯入回溯期內時，下一次一般匯入才會自動重試；超出回溯期的信件請使用「需要注意的附件」的「重試」按鈕，或在操作中心指定月份執行匯入
 - 手動目錄位置：`backend/data/manual-staging/FUBON/`（Docker 環境下 host 路徑）
 
-### ���端無法載入資料
+### 前端無法載入資料
 - 確認 backend 正常：`curl http://localhost:8000/health`
 - 確認 API token 正確：登入時使用 `.env` 中的 `API_TOKEN`
 
