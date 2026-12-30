@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 from redis import Redis
 from rq import Retry, get_current_job
+from rq.exceptions import AbandonedJobError
 from rq.job import Job
 from rq.timeouts import BaseTimeoutException
 
@@ -243,19 +244,26 @@ def on_failure_handler(
 
     逾時不重試，也不標記附件：重跑會再占用鎖最多一個 ``job_timeout``，而未處理的
     附件留給下一次執行即可。RQ 在本函式之後才決定是否重試，因此歸零 ``retries_left``
-    即可取消。還會重試時只記下這次失敗已處理，供 :func:`_prepare_retry` 判斷。
+    即可取消。整個 worker 被終止後，RQ 清理遺留的 job 時以 ``AbandonedJobError``
+    呼叫本函式，同樣不重試也不標記。
+    還會重試時只記下這次失敗已處理，供 :func:`_prepare_retry` 判斷。
     """
     timed_out = issubclass(typ, BaseTimeoutException)
-    if timed_out:
+    abandoned = issubclass(typ, AbandonedJobError)
+    if timed_out or abandoned:
         job.retries_left = 0
     if getattr(job, "retries_left", 0):
         job.meta[_HANDLED_FAILURES] = job.meta.get(_HANDLED_FAILURES, 0) + 1
         job.save_meta()
     if not hasattr(job, "retries_left") or job.retries_left == 0:
         attachment_id = _extract_attachment_id(job)
-        marks_attachments = attachment_id is None and not timed_out
-        if timed_out:
-            logger.error("Pipeline job %s timed out; not retrying it", job.id)
+        marks_attachments = attachment_id is None and not timed_out and not abandoned
+        if timed_out or abandoned:
+            logger.error(
+                "Pipeline job %s %s; not retrying it",
+                job.id,
+                "timed out" if timed_out else "lost its worker",
+            )
         elif attachment_id is not None:
             logger.warning(
                 "Single attachment retry job %s failed after all retries "
@@ -298,8 +306,12 @@ def on_failure_handler(
 
                 run_id = (getattr(job, "kwargs", None) or {}).get("run_id")
                 if run_id:
+                    store = DbLifecycleStore(session_factory)
                     try:
-                        await DbLifecycleStore(session_factory).persist_terminal(
+                        if abandoned:
+                            await store.persist_interrupted(run_id)
+                            return count
+                        await store.persist_terminal(
                             run_id,
                             LifecycleResult.failed(
                                 f"{typ.__name__}: {value}",

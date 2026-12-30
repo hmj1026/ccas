@@ -158,7 +158,8 @@ async def _run_stage(
     ``reporter.stage_finished`` exactly once with the stage's final stats
     (spec D8 / §3.4 / §3.5). Stage-level exceptions are converted into a
     failed StageSummary so subsequent stages still run, matching the
-    pre-existing CLI / scheduler contract.
+    pre-existing CLI / scheduler contract. A job timeout is the exception: it
+    propagates without ``stage_finished`` and ends the run.
     """
     logger.info("Pipeline stage %d/%d: %s", stage_num, total_stages, stage_name)
 

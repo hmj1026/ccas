@@ -6,11 +6,14 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
+from time import time
 from typing import Any
 
 import pytest
 from fakeredis import FakeStrictRedis
 from rq import Queue, SimpleWorker
+from rq.executions import Execution
+from rq.job import JobStatus
 from rq.timeouts import JobTimeoutException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -223,10 +226,11 @@ def test_timed_out_job_does_not_run_again(harness: Harness) -> None:
 @pytest.mark.parametrize(
     "status", [PipelineRunStatus.QUEUED, PipelineRunStatus.RUNNING]
 )
+@pytest.mark.parametrize("killed", ["work horse", "worker"])
 def test_killed_attempt_does_not_run_again(
-    harness: Harness, status: PipelineRunStatus
+    harness: Harness, status: PipelineRunStatus, killed: str
 ) -> None:
-    """RQ requeues a job whose process was killed without calling the handler."""
+    """RQ requeues a job whose own process was killed without calling the handler."""
     harness.add(_attachment("m1"))
     harness.outcomes = [None]
     harness.submit({})
@@ -242,8 +246,17 @@ def test_killed_attempt_does_not_run_again(
         [harness.queue], timeout=None, connection=harness.queue.connection
     )
     assert dequeued is not None
-    harness.worker().handle_job_failure(dequeued[0], queue=harness.queue)
-    assert len(harness.queue) == 1  # RQ did requeue it
+    job = dequeued[0]
+    if killed == "worker":
+        # The whole worker is gone; the next one cleans up what it left behind.
+        with harness.queue.connection.pipeline() as pipeline:
+            job.set_status(JobStatus.STARTED, pipeline=pipeline)
+            Execution.create(job, ttl=60, pipeline=pipeline)
+            pipeline.execute()
+        harness.queue.started_job_registry.cleanup(timestamp=time() + 100)
+    else:
+        harness.worker().handle_job_failure(job, queue=harness.queue)
+        assert len(harness.queue) == 1  # RQ did requeue it
 
     harness.worker().work(burst=True)
 
