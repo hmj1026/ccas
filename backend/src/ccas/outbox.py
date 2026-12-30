@@ -281,6 +281,7 @@ class ParseFailureClaim:
                 StagedAttachment.id.in_(self.attachment_ids),
                 StagedAttachment.failure_notified_at.is_(None),
                 StagedAttachment.failure_delivery_claimed_at.is_(None),
+                StagedAttachment.ignored_at.is_(None),
             )
             .values(failure_delivery_claimed_at=datetime.now(UTC))
             .returning(StagedAttachment.id)

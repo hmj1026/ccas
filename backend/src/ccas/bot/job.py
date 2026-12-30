@@ -210,6 +210,7 @@ async def _fetch_unnotified_parse_failures(
             StagedAttachment.status == StagedAttachmentStatus.PARSE_FAILED,
             StagedAttachment.failure_notified_at.is_(None),
             StagedAttachment.failure_delivery_claimed_at.is_(None),
+            StagedAttachment.ignored_at.is_(None),
         )
         .order_by(StagedAttachment.id)
     )

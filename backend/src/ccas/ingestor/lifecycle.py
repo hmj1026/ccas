@@ -218,7 +218,8 @@ async def stage_source(
             StagedAttachmentStatus.FAILED,
             StagedAttachmentStatus.FETCH_CREDENTIALS_MISSING,
         )
-        if not force and not is_failed_retry:
+        is_ignored = existing.ignored_at is not None
+        if is_ignored or (not force and not is_failed_retry):
             try:
                 await backfill_part_id(session, existing, source.part_id)
                 await session.commit()
@@ -232,7 +233,7 @@ async def stage_source(
                 return StagingResult(StagingDisposition.FAILED, message)
 
             logger.debug(
-                "略過已存在的附件：%s/%s",
+                "略過已忽略的附件：%s/%s" if is_ignored else "略過已存在的附件：%s/%s",
                 source.message_id,
                 source.attachment_id,
             )

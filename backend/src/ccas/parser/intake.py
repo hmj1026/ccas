@@ -24,7 +24,7 @@ from ccas.parser.candidate_gate import (
     parse_rules,
     select_candidate,
 )
-from ccas.parser.ocr import extract_text_from_pdf
+from ccas.parser.ocr import OcrFailure, ocr_statement_pdf, parse_ocr_text
 from ccas.parser.pages import open_statement_pages
 from ccas.parser.registry import ParserNotFoundError, _ParserRegistry, registry
 from ccas.parser.result import StatementWriteOutcome
@@ -57,15 +57,23 @@ class ParseSummary:
     errors: list[str] = field(default_factory=list)
 
 
+OCR_UNAVAILABLE_REASON = "OCR 不可用：未安裝 tesseract"
+OCR_FAILED_REASON = "OCR 執行失敗"
+OCR_NO_TEXT_REASON = "OCR 未產出文字"
+
+
 class _DefaultOcrFallback:
     async def parse(
         self, pdf_path: PdfInput, candidates: Sequence[BankParser]
     ) -> OcrFallbackResult:
-        text = await run_isolated(extract_text_from_pdf, pdf_path)
+        outcome = await run_isolated(ocr_statement_pdf, pdf_path)
+        if outcome.failure == OcrFailure.UNAVAILABLE:
+            return OcrFallbackResult(None, error=OCR_UNAVAILABLE_REASON)
+        if outcome.failure == OcrFailure.FAILED:
+            return OcrFallbackResult(None, error=OCR_FAILED_REASON)
+        text = outcome.text
         if not text:
-            return OcrFallbackResult(None, error="OCR 未產出文字")
-
-        from ccas.parser.ocr import parse_ocr_text
+            return OcrFallbackResult(None, error=OCR_NO_TEXT_REASON)
 
         generic_result = (
             parse_ocr_text(text, candidates[0].bank_code) if candidates else None
