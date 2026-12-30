@@ -9,6 +9,10 @@
 
 ## [Unreleased]
 
+### 新增
+- `scripts/host-services.sh` 新增 `recover`（含選用 `--with-redis` 私有 loopback Redis 與依賴診斷），在無 systemd 的 supervisord 主機重啟或替換後依序重建並驗證背景服務（#339）。
+- 新增獨立於 supervisord 的 `host_watchdog`（`watchdog-check`／`watchdog-notify`／`watchdog-start`／`watchdog-stop`／`watchdog-status`），探測 Redis、worker、API、scheduler heartbeat、MCP HTTP 與距離上次成功帳單匯入的時間，並在狀態改變與恢復時各發送一次 Telegram 通知（#339）。
+
 ## [0.22.1] - 2026-12-30
 
 ### 修正

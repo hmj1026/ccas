@@ -197,6 +197,12 @@ docker compose -f docker-compose.yaml restart redis
 grep REDIS_URL .env
 ```
 
+### 無 systemd 主機：背景服務全部停止
+
+**症狀：** 無 systemd 主機或容器重啟／替換後，Redis、supervisord 與背景服務皆未啟動。
+執行 `./scripts/host-services.sh --driver=supervisord recover all --with-redis` 依序恢復並驗證（可再接 `watchdog-start`）。
+步驟、持久化項目、依賴診斷與 watchdog 詳見 [`non-docker-host-services.md`](non-docker-host-services.md)。
+
 ### Backend 無法啟動 / Migration 失敗
 
 **症狀：** backend 容器反覆重啟，logs 顯示 migration error

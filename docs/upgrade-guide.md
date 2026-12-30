@@ -108,8 +108,10 @@ cd ..
 # 依序：tools/list → get_payment_due → pipeline_status（timestamp 須帶 Z）
 ```
 
-無 systemd 時 Redis 與 supervisord 重開機後都不會自己起來；開機 checklist 見
-[`non-docker-agent-host.md`](non-docker-agent-host.md) 與
+無 systemd 時 Redis 與 supervisord 重開機後都不會自己起來；開機後可用
+`./scripts/host-services.sh --driver=supervisord recover all`（或加上 `--with-redis`
+讓 supervisord 管理無密碼 loopback Redis）一次恢復並執行 `smoke`。細節、啟動 hook
+範例與 watchdog 設定見 [`non-docker-agent-host.md`](non-docker-agent-host.md) 與
 [`non-docker-host-services.md`](non-docker-host-services.md)。
 `host-services.sh` 不會跑 alembic；有 schema 變更時先在 `backend/` 執行
 `uv run alembic upgrade head`。v0.22.1 無 schema 變更；v0.22.0 含資料庫 schema 變更（新增 `investment_statements` 與 `investment_runs` 表）；v0.21.0 含資料庫 schema 變更（`budget_alerts` 唯一索引，並合併既有重複告警）；v0.20.0 含資料庫 schema 變更（新增 `bank_secret_candidates` 表與其 `updated_at` trigger）；v0.19.0、v0.18.2 與 v0.18.1 無 schema 變更；v0.18.0 含資料庫 schema 變更（`bills.due_date` 可空、`merchant_corrections` 表、`transactions.parsed_merchant` 與補回的 `updated_at` trigger）；v0.17.0 含資料庫 schema 變更（`transactions.kind` 與 `bill_foreign_balances` 表）；v0.15.0 含資料庫 schema 變更（`bills` 表新增可空的 `min_payment` 與 `closing_date`）；v0.16.0、v0.15.3、v0.15.2、v0.15.1 與 v0.14.1 無 schema 變更。自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表；v0.15.0 新增帳單繳款摘要欄位）。

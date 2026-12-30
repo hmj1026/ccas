@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Install and operate non-Docker CCAS worker/scheduler/API services.
-# Redis is intentionally host-managed and is only health-checked here.
+# Redis is host-managed and only health-checked, except 'recover --with-redis'.
+# Recover supervisord services or run an independent watchdog.
 
 set -euo pipefail
 
@@ -23,11 +24,30 @@ USER_ID="$(id -u)"
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/host-services.sh [--driver=systemd|launchd|supervisord] \
-  <install|uninstall|status|restart|smoke> [worker|scheduler|api|mcp-http|all]
+Usage: ./scripts/host-services.sh [--driver=systemd|launchd|supervisord] <install|uninstall|status|restart|smoke> [worker|scheduler|api|mcp-http|all]
+       ./scripts/host-services.sh [--driver=supervisord] recover [target] [--with-redis]
        ./scripts/host-services.sh bootstrap
+       ./scripts/host-services.sh watchdog-check [--json] [watchdog options]
+       ./scripts/host-services.sh watchdog-notify [watchdog options]
+       ./scripts/host-services.sh watchdog-start [watchdog options]
+       ./scripts/host-services.sh watchdog-stop
+       ./scripts/host-services.sh watchdog-status
 
 Commands:
+  recover    supervisord driver only. Re-create what a restarted or replaced
+             host lost, in order: preflight, dependencies, redis, supervisord,
+             services, smoke. Stops at the first failing step and names it.
+             Safe to repeat. Never runs sudo, a package manager, uv sync or
+             alembic, and never creates or edits .env, the database or keys.
+             With --with-redis, and only when Redis does not answer, it runs a
+             loopback Redis as the supervisord program ccas-redis.
+  watchdog-check   Probe Redis, worker, API, scheduler heartbeat, MCP HTTP and
+             the time since the last successful ingestion. Exit 0 healthy,
+             1 failing. Sends nothing; meant for external monitors.
+  watchdog-notify  Probe once and send one Telegram message per state change.
+  watchdog-start   Run watchdog-notify in a background loop outside supervisord.
+  watchdog-stop    Stop that loop.
+  watchdog-status  Exit 0 if that loop is running, 1 otherwise.
   install    Render and enable the selected services.
   uninstall  Stop, disable, and remove the selected service definitions.
   status     Show service-manager status for the selected services.
@@ -41,8 +61,10 @@ Commands:
              Takes no service argument, needs no service manager, is safe to
              repeat, and exits non-zero naming the first failing command.
 
-The default target is all. Redis is installed and upgraded by the host package
-manager; this script never starts a private Redis process.
+The default target is all.
+Redis is installed and upgraded by the host package manager. Only
+'recover --with-redis' starts a private Redis; every other command only
+health-checks it.
 
 Without --driver, Linux prefers a usable systemd user bus and then falls back
 to supervisord. macOS uses launchd. CCAS_HOST_SERVICE_DRIVER is the equivalent
@@ -50,26 +72,52 @@ environment override with lower priority than --driver.
 EOF
 }
 
+RECOVER_STEP=""
+RECOVER_REPORTED=0
+
 die() {
-  printf 'ERROR: %s\n' "$1" >&2
+  if [[ -n "$RECOVER_STEP" ]]; then
+    RECOVER_REPORTED=1
+    printf "ERROR: recover step '%s' failed: %s\n" "$RECOVER_STEP" "$1" >&2
+  else
+    printf 'ERROR: %s\n' "$1" >&2
+  fi
   exit 1
+}
+
+recover_exit_trap() {
+  local rc="$1"
+  if [[ "$rc" -ne 0 && -n "$RECOVER_STEP" && "$RECOVER_REPORTED" == 0 ]]; then
+    printf "ERROR: recover step '%s' failed: a command exited with status %s (see output above)\n" "$RECOVER_STEP" "$rc" >&2
+  fi
+}
+
+recover_step() {
+  RECOVER_STEP="$1"
+  info "==> recover step: $1"
 }
 
 info() {
   printf '%s\n' "$1"
 }
 
+WITH_REDIS=0
+DRIVER_SET=0
 CLI_DRIVER=""
 POSITIONAL=()
 for arg in "$@"; do
   case "$arg" in
     --driver=*)
       [[ -z "$CLI_DRIVER" ]] || die "--driver may only be specified once"
+      DRIVER_SET=1
       CLI_DRIVER="${arg#--driver=}"
       ;;
     --driver)
       usage >&2
       exit 2
+      ;;
+    --with-redis)
+      WITH_REDIS=1
       ;;
     *)
       POSITIONAL+=("$arg")
@@ -77,16 +125,33 @@ for arg in "$@"; do
   esac
 done
 
-if [[ ${#POSITIONAL[@]} -lt 1 || ${#POSITIONAL[@]} -gt 2 ]]; then
-  usage >&2
-  exit 2
-fi
-
-ACTION="${POSITIONAL[0]}"
+ACTION="${POSITIONAL[0]:-}"
 TARGET="${POSITIONAL[1]:-all}"
+case "$ACTION" in
+  watchdog-check|watchdog-notify|watchdog-start|watchdog-stop|watchdog-status)
+    if [[ "$DRIVER_SET" == 1 || "$WITH_REDIS" == 1 ]] ||
+       [[ "$ACTION" =~ ^watchdog-(stop|status)$ && ${#POSITIONAL[@]} -gt 1 ]]; then
+      usage >&2
+      exit 2
+    fi
+    WATCHDOG_ARGS=("${POSITIONAL[@]:1}")
+    TARGET=all
+    ;;
+  *)
+    if [[ "$WITH_REDIS" == 1 && "$ACTION" != recover ]]; then
+      echo 'ERROR: --with-redis is only valid with recover' >&2
+      exit 2
+    fi
+    if [[ ${#POSITIONAL[@]} -gt 2 ]]; then
+      usage >&2
+      exit 2
+    fi
+    ;;
+esac
 
 case "$ACTION" in
-  install|uninstall|status|restart|smoke) ;;
+  watchdog-check|watchdog-notify|watchdog-start|watchdog-stop|watchdog-status) ;;
+  install|uninstall|status|restart|smoke|recover) ;;
   bootstrap)
     if [[ ${#POSITIONAL[@]} -ne 1 ]]; then
       usage >&2
@@ -102,6 +167,11 @@ case "$ACTION" in
     exit 2
     ;;
 esac
+
+if [[ "$ACTION" == recover ]]; then
+  trap 'recover_exit_trap $?' EXIT
+  recover_step preflight
+fi
 
 case "$TARGET" in
   worker|scheduler|api|mcp-http|all) ;;
@@ -625,7 +695,8 @@ smoke() {
   done
   if needs_redis; then
     "$UV_BIN" run --directory "$BACKEND_DIR" --no-sync rq info \
-      --url "$url" --raw -Q >/dev/null
+      --url "$url" --raw -Q >/dev/null \
+      || die "RQ queue check failed"
   fi
   if [[ "$TARGET" == all || "$TARGET" == scheduler ]]; then
     heartbeat="$(heartbeat_path)" || die "cannot load scheduler heartbeat path; check API_TOKEN and .env"
@@ -680,10 +751,296 @@ bootstrap() {
   info "bootstrap complete"
 }
 
+pkg_install_hint() {
+  if command -v apt-get >/dev/null; then
+    case "$1" in
+      redis) echo 'sudo apt-get install -y redis-server redis-tools' ;;
+      tesseract) echo 'sudo apt-get install -y tesseract-ocr tesseract-ocr-chi-tra' ;;
+    esac
+  elif command -v brew >/dev/null; then
+    case "$1" in
+      redis) echo 'brew install redis' ;;
+      tesseract) echo 'brew install tesseract tesseract-lang' ;;
+    esac
+  elif [[ "$1" == redis ]]; then
+    echo 'install redis-server and redis-cli with your package manager'
+  else
+    echo 'install tesseract and its chi_tra language data with your package manager'
+  fi
+}
+
+diagnose_dependencies() {
+  local name path
+  for name in redis-cli redis-server tesseract; do
+    if path="$(command -v "$name")"; then
+      info "dependency $name: ok ($path)"
+    elif [[ "$name" == tesseract ]]; then
+      info "dependency tesseract: MISSING (optional; merchant OCR is skipped without it) - install: $(pkg_install_hint tesseract)"
+    else
+      info "dependency $name: MISSING - install: $(pkg_install_hint redis)"
+    fi
+  done
+  if needs_redis && ! command -v redis-cli >/dev/null; then
+    die "redis-cli is missing; install it with: $(pkg_install_hint redis) (this script never runs sudo or a package manager)"
+  fi
+}
+
+redis_answers() {
+  [[ "$(redis-cli -u "$1" ping 2>/dev/null || true)" == PONG ]]
+}
+
+render_supervisord_redis() {
+  local dir="${XDG_STATE_HOME:-${HOME}/.local/state}/ccas/redis"
+  local output="$SUPERVISORD_CONF_DIR/ccas-redis.conf" command
+  mkdir -p "$dir"
+  command="$(supervisord_quote "$2") --bind 127.0.0.1 --port $1 --protected-mode yes --daemonize no --dir $(supervisord_quote "$dir") --dbfilename dump.rdb"
+  sed -e "s|__CCAS_REDIS_COMMAND__|$(sed_replacement "$command")|g" \
+    -e "s|__CCAS_REDIS_DIR__|$(sed_replacement "$dir")|g" \
+    -e "s|__CCAS_LOGDIR__|$(sed_replacement "$SUPERVISORD_LOG_DIR")|g" \
+    "$SUPERVISORD_TEMPLATE_DIR/ccas-redis.conf.in" > "$output"
+  chmod 0600 "$output"
+}
+
+start_private_redis() {
+  local pattern='^redis://(localhost|127\.0\.0\.1)(:([0-9]+))?(/[0-9]+)?$'
+  local port redis_server_bin deadline timeout="${CCAS_RECOVER_REDIS_TIMEOUT:-10}"
+  [[ "$1" =~ $pattern ]] || die "--with-redis only manages a password-less loopback Redis (redis://localhost:<port>/<db> or redis://127.0.0.1:<port>/<db>); REDIS_URL has another form, so start that Redis yourself"
+  port="${BASH_REMATCH[3]:-6379}"
+  [[ "$timeout" =~ ^[0-9]+$ ]] || die "CCAS_RECOVER_REDIS_TIMEOUT must be a whole number of seconds"
+  redis_server_bin="$(command -v redis-server || true)"
+  [[ -n "$redis_server_bin" ]] || die "redis-server is missing; install it with: $(pkg_install_hint redis) (this script never runs sudo or a package manager)"
+  supervisord_ensure_daemon
+  render_supervisord_redis "$port" "$redis_server_bin"
+  supervisord_ctl reread
+  supervisord_ctl update
+  # update may already have started Redis. PONG determines readiness.
+  supervisord_ctl start ccas-redis || true
+  deadline=$((SECONDS + 10#$timeout))
+  until redis_answers "$1"; do
+    ((SECONDS < deadline)) || die "private Redis did not answer PONG within ${timeout}s; inspect ${SUPERVISORD_LOG_DIR}/ccas-redis.error.log"
+    sleep 1
+  done
+  info "private Redis started under supervisord (ccas-redis, 127.0.0.1:${port})"
+}
+
+recover() {
+  local url service timeout deadline
+  [[ "$DRIVER" == supervisord ]] || die "recover is only supported by the supervisord driver; rerun with --driver=supervisord"
+  [[ -d "$BACKEND_DIR" ]] || die "backend directory not found: $BACKEND_DIR"
+  [[ -f "$ROOT_DIR/.env" ]] || die "create $ROOT_DIR/.env before recovering host services; recover never creates or edits it"
+  supervisord_available || die "supervisord is not available in the backend environment; run: cd backend && uv sync --frozen --extra supervisor"
+
+  recover_step dependencies
+  diagnose_dependencies
+
+  recover_step redis
+  if ! needs_redis; then
+    info "selected services do not need Redis; skipping"
+  else
+    url="$(redis_url)" || die "cannot load CCAS settings; check API_TOKEN and .env"
+    if redis_answers "$url"; then
+      info "Redis already answers PONG; leaving it as is"
+    elif [[ "$WITH_REDIS" != 1 ]]; then
+      die "Redis did not answer PONG and private Redis is not enabled; start the host Redis service, or rerun with --with-redis to run a loopback Redis under supervisord"
+    else
+      start_private_redis "$url"
+    fi
+  fi
+
+  recover_step supervisord
+  supervisord_ensure_daemon
+  info "supervisord is running"
+
+  recover_step services
+  for service in "${SELECTED_SERVICES[@]}"; do install_one "$service"; done
+
+  recover_step smoke
+  timeout="${CCAS_RECOVER_SMOKE_TIMEOUT:-60}"
+  [[ "$timeout" =~ ^[0-9]+$ ]] || die "CCAS_RECOVER_SMOKE_TIMEOUT must be a whole number of seconds"
+  deadline=$((SECONDS + 10#$timeout))
+  while ((SECONDS < deadline)); do
+    # Every failing check inside smoke() calls die (exit 1), so explicit error returns suffice.
+    if (smoke) >/dev/null 2>&1; then break; fi
+    sleep 2
+  done
+  smoke
+  RECOVER_STEP=""
+  info "recover complete"
+}
+
+WATCHDOG_STATE_DIR="${XDG_STATE_HOME:-${HOME}/.local/state}/ccas/watchdog"
+WATCHDOG_PIDFILE="${WATCHDOG_STATE_DIR}/watchdog.pid"
+WATCHDOG_LOG="${WATCHDOG_STATE_DIR}/watchdog.log"
+WATCHDOG_PYTHON="${BACKEND_DIR}/.venv/bin/python"
+WATCHDOG_PROC_DIR="${CCAS_WATCHDOG_PROC_DIR:-/proc}"
+
+watchdog_python() {
+  "$UV_BIN" run --directory "$BACKEND_DIR" --no-sync python -m ccas.tools.host_watchdog "$@"
+}
+
+# Print the live watchdog PID and return 0 when running, 1 when not running,
+# or 2 when neither ps nor /proc/<pid>/cmdline is available to verify the PID.
+watchdog_pid() {
+  local pid args cmdline_file
+  [[ -f "$WATCHDOG_PIDFILE" ]] || return 1
+  pid="$(cat "$WATCHDOG_PIDFILE")"
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  cmdline_file="${WATCHDOG_PROC_DIR}/${pid}/cmdline"
+  if command -v ps >/dev/null 2>&1; then
+    # -ww prevents Linux ps from truncating long args at 80 columns without a tty.
+    args="$(ps -ww -p "$pid" -o args= 2>/dev/null)" || return 1
+  elif [[ -r "$cmdline_file" ]]; then
+    args="$(tr '\0' ' ' <"$cmdline_file" 2>/dev/null)" || return 2
+  else
+    return 2
+  fi
+  grep -Fq 'ccas.tools.host_watchdog' <<<"$args" || return 1
+  printf '%s\n' "$pid"
+}
+
+watchdog_die_no_procps() {
+  die "cannot inspect watchdog process: neither ps nor ${WATCHDOG_PROC_DIR}/<pid>/cmdline is available (install procps)"
+}
+
+pidfile_inode() {
+  [[ -f "$1" ]] || return 1
+  ls -1i "$1" 2>/dev/null | awk 'NR == 1 { print $1 }'
+}
+
+run_watchdog() {
+  local pid existing deadline file_pid pre_inode cur_inode rc
+  [[ -d "$BACKEND_DIR" ]] || die "backend directory not found: $BACKEND_DIR"
+  case "$ACTION" in
+    watchdog-check)
+      [[ -n "$UV_BIN" ]] \
+        || die "uv is not on PATH; run uv sync --frozen from backend/ after installing uv"
+      watchdog_python check ${WATCHDOG_ARGS[@]+"${WATCHDOG_ARGS[@]}"} || exit $?
+      exit 0
+      ;;
+    watchdog-notify)
+      [[ -n "$UV_BIN" ]] \
+        || die "uv is not on PATH; run uv sync --frozen from backend/ after installing uv"
+      watchdog_python notify ${WATCHDOG_ARGS[@]+"${WATCHDOG_ARGS[@]}"} || exit $?
+      exit 0
+      ;;
+    watchdog-start)
+      rc=0
+      pid="$(watchdog_pid)" || rc=$?
+      if [[ "$rc" -eq 2 ]]; then
+        watchdog_die_no_procps
+      elif [[ "$rc" -eq 0 ]]; then
+        info "watchdog already running (pid ${pid})"
+        exit 0
+      fi
+      [[ -x "$WATCHDOG_PYTHON" ]] \
+        || die "backend virtualenv python not found: ${WATCHDOG_PYTHON}; run: cd backend && uv sync --frozen"
+      mkdir -p "$WATCHDOG_STATE_DIR"
+      # Record the pre-launch inode without removing the pidfile (a concurrent
+      # winner may own it). atomic_write_bytes replaces via temp+rename, so a
+      # freshly written pidfile always has a different inode even inside 1s mtime.
+      pre_inode="$(pidfile_inode "$WATCHDOG_PIDFILE" || true)"
+      # Run Python directly (not via uv) so $! is the loop process itself and
+      # cannot leave an orphan child behind. Python writes --pid-file after flock.
+      (
+        cd "$BACKEND_DIR" && exec nohup "$WATCHDOG_PYTHON" -m ccas.tools.host_watchdog loop \
+          ${WATCHDOG_ARGS[@]+"${WATCHDOG_ARGS[@]}"} \
+          --pid-file "$WATCHDOG_PIDFILE"
+      ) </dev/null >>"$WATCHDOG_LOG" 2>&1 &
+      pid=$!
+      deadline=$((SECONDS + 15))
+      while true; do
+        if [[ -f "$WATCHDOG_PIDFILE" ]]; then
+          file_pid="$(cat "$WATCHDOG_PIDFILE" 2>/dev/null || true)"
+          cur_inode="$(pidfile_inode "$WATCHDOG_PIDFILE" || true)"
+          if [[ "$file_pid" == "$pid" && -n "$cur_inode" && "$cur_inode" != "$pre_inode" ]]; then
+            info "watchdog started (pid ${pid}); log: ${WATCHDOG_LOG}"
+            exit 0
+          fi
+        fi
+        if ! kill -0 "$pid" 2>/dev/null; then
+          wait "$pid" 2>/dev/null || true
+          # If a concurrent start won the flock race, wait briefly for its pidfile.
+          if [[ -f "$WATCHDOG_LOG" ]] && grep -Fq 'loop is already running' "$WATCHDOG_LOG"; then
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+              rc=0
+              existing="$(watchdog_pid)" || rc=$?
+              if [[ "$rc" -eq 2 ]]; then
+                watchdog_die_no_procps
+              elif [[ "$rc" -eq 0 ]]; then
+                info "watchdog already running (pid ${existing})"
+                exit 0
+              fi
+              sleep 0.1
+            done
+          fi
+          rc=0
+          existing="$(watchdog_pid)" || rc=$?
+          if [[ "$rc" -eq 2 ]]; then
+            watchdog_die_no_procps
+          elif [[ "$rc" -eq 0 ]]; then
+            info "watchdog already running (pid ${existing})"
+            exit 0
+          fi
+          printf 'ERROR: watchdog failed to start (pid %s exited early)\n' "$pid" >&2
+          if [[ -f "$WATCHDOG_LOG" ]]; then
+            tail -n 20 "$WATCHDOG_LOG" >&2
+          fi
+          exit 1
+        fi
+        if ((SECONDS >= deadline)); then
+          kill "$pid" 2>/dev/null || true
+          wait "$pid" 2>/dev/null || true
+          printf 'ERROR: watchdog did not write pidfile within 15s (killed pid %s)\n' "$pid" >&2
+          if [[ -f "$WATCHDOG_LOG" ]]; then
+            tail -n 20 "$WATCHDOG_LOG" >&2
+          fi
+          exit 1
+        fi
+        sleep 0.1
+      done
+      ;;
+    watchdog-stop)
+      rc=0
+      pid="$(watchdog_pid)" || rc=$?
+      if [[ "$rc" -eq 2 ]]; then
+        watchdog_die_no_procps
+      elif [[ "$rc" -eq 0 ]]; then
+        kill "$pid"
+        rm -f "$WATCHDOG_PIDFILE"
+        info "watchdog stopped"
+      else
+        rm -f "$WATCHDOG_PIDFILE"
+        info "watchdog is not running"
+      fi
+      exit 0
+      ;;
+    watchdog-status)
+      rc=0
+      pid="$(watchdog_pid)" || rc=$?
+      if [[ "$rc" -eq 2 ]]; then
+        watchdog_die_no_procps
+      elif [[ "$rc" -eq 0 ]]; then
+        info "watchdog running (pid ${pid})"
+        exit 0
+      else
+        info "watchdog is not running"
+        exit 1
+      fi
+      ;;
+  esac
+}
+
 if [[ "$ACTION" == bootstrap ]]; then
   bootstrap
   exit 0
 fi
+
+case "$ACTION" in
+  watchdog-check|watchdog-notify|watchdog-start|watchdog-stop|watchdog-status)
+    run_watchdog
+    ;;
+esac
 
 select_driver
 assert_driver_contract
@@ -698,6 +1055,7 @@ fi
 require_runtime
 
 case "$ACTION" in
+  recover) recover ;;
   install)
     preflight
     for service in "${SELECTED_SERVICES[@]}"; do install_one "$service"; done
