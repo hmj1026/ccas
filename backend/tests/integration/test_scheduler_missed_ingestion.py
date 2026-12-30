@@ -574,3 +574,31 @@ async def test_catch_up_runs_when_only_failed_run_exists_since_slot(
     assert missed is not None and missed.catch_up is True
     queue.enqueue.assert_called_once()
     assert _scheduler_database.disposal_probe.dispose_calls == 2
+
+
+async def test_second_check_with_catch_up_disabled_does_not_record_again(
+    _scheduler_database: _SchedulerDatabase,
+) -> None:
+    await _seed_run(
+        _scheduler_database.session_factory,
+        run_id="older-sched",
+        triggered_by="scheduler",
+        status=PipelineRunStatus.SUCCEEDED,
+        created_at=_TWO_DAYS_AGO_UTC,
+        terminal_reason=PipelineRunTerminalReason.SUCCEEDED,
+    )
+
+    async with _scheduler_database.session_factory() as session:
+        first = await detect_and_record(session, now=_NOW, catch_up_enabled=False)
+    async with _scheduler_database.session_factory() as session:
+        second = await detect_and_record(session, now=_NOW, catch_up_enabled=False)
+
+    assert first is not None
+    assert second is None
+    runs = await _saved_runs(_scheduler_database.session_factory)
+    missed_runs = [
+        r
+        for r in runs
+        if r.terminal_reason == PipelineRunTerminalReason.MISSED_SCHEDULE
+    ]
+    assert len(missed_runs) == 1

@@ -232,6 +232,7 @@ if [[ " $* " == *" -p "* ]]; then
   [[ -n "${FAKE_PS_P_ARGS:-}" ]] || exit 1
   emit "$FAKE_PS_P_ARGS"
 else
+  [[ "${FAKE_PS_FAIL:-0}" != 1 ]] || exit 1
   emit "${FAKE_PS_LIST:-}"
 fi
 EOF
@@ -711,6 +712,87 @@ for action in status stop start; do
   [[ -f "$pidfile" ]] || fail "pidfile was removed when ps and /proc were unavailable during watchdog-$action"
 done
 pass 'watchdog-status, stop and start fail naming procps and keep pidfile when ps and /proc are unavailable'
+
+# B3: smoke lists stdio MCP processes started before the last upgrade.
+version_file="${TMP_ROOT}/version.py"
+touch "$version_file"
+prepare_smoke_host() {
+  fresh_host
+  touch "$FAKE_DAEMON" "$FAKE_REDIS_STATE_FILE"
+}
+
+prepare_smoke_host
+CCAS_VERSION_FILE="$version_file" FAKE_PS_LIST='4242 7200 uv run --directory /x/backend ccas-mcp' \
+  host_run 0 "$FULL_PATH" --driver=supervisord smoke all
+assert_contains "$LAST_OUT" 'stale stdio MCP process: pid=4242'
+assert_contains "$LAST_OUT" 'smoke check passed'
+pass 'smoke lists a stdio MCP process that predates the upgrade and still passes'
+
+prepare_smoke_host
+long_stdio='4343 7200 /srv/very/long/deployment/path/to/ccas/releases/2026-12-30/backend/.venv/bin/uv run --directory /srv/very/long/deployment/path/to/ccas/releases/2026-12-30/backend ccas-mcp'
+CCAS_VERSION_FILE="$version_file" FAKE_PS_LIST="$long_stdio" \
+  host_run 0 "$FULL_PATH" --driver=supervisord smoke all
+assert_contains "$LAST_OUT" 'stale stdio MCP process: pid=4343'
+assert_contains "$LAST_OUT" 'smoke check passed'
+pass 'smoke lists a stale stdio MCP process whose command line runs past column 80'
+
+prepare_smoke_host
+ps_ignored="$(printf '%s\n' \
+  '5001 7200 uv run --directory /x/backend ccas-mcp-http' \
+  '5002 7200 uvicorn ccas.mcp.http:create_http_app --factory' \
+  '5003 0 uv run --directory /x/backend ccas-mcp')"
+CCAS_VERSION_FILE="$version_file" FAKE_PS_LIST="$ps_ignored" \
+  host_run 0 "$FULL_PATH" --driver=supervisord smoke all
+assert_not_contains "$LAST_OUT" 'stale stdio MCP process'
+assert_contains "$LAST_OUT" 'smoke check passed'
+old_version_file="${TMP_ROOT}/old_version.py"
+touch -t 202001010000 "$old_version_file"
+prepare_smoke_host
+CCAS_VERSION_FILE="$old_version_file" FAKE_PS_LIST='5004 60 uv run --directory /x/backend ccas-mcp' \
+  host_run 0 "$FULL_PATH" --driver=supervisord smoke all
+assert_not_contains "$LAST_OUT" 'stale stdio MCP process'
+assert_contains "$LAST_OUT" 'smoke check passed'
+pass 'smoke does not list ccas-mcp-http or processes started after the upgrade'
+
+prepare_smoke_host
+CCAS_VERSION_FILE="$version_file" FAKE_PS_LIST="$$ 7200 uv run --directory /x/backend ccas-mcp" \
+  host_run 0 "$FULL_PATH" --driver=supervisord smoke all
+kill -0 "$$"
+assert_contains "$LAST_OUT" "stale stdio MCP process: pid=$$"
+assert_contains "$LAST_OUT" 'smoke check passed'
+pass 'smoke never signals the listed process'
+
+prepare_smoke_host
+CCAS_VERSION_FILE="$version_file" FAKE_PS_FAIL=1 \
+  host_run 0 "$FULL_PATH" --driver=supervisord smoke all
+assert_contains "$LAST_OUT" 'stdio MCP process check skipped'
+assert_contains "$LAST_OUT" 'smoke check passed'
+pass 'smoke skips the stdio check when ps lacks etimes'
+
+prepare_smoke_host
+CCAS_VERSION_FILE="$version_file" \
+  host_run 0 "${no_ps_bin}:${SYS_BIN}:${BIN_REDIS_SERVER}:${BIN_TESSERACT}" --driver=supervisord smoke all
+assert_contains "$LAST_OUT" 'stdio MCP process check skipped: ps is not available'
+assert_contains "$LAST_OUT" 'smoke check passed'
+
+fail_find_bin="${TMP_ROOT}/fail-find-bin"
+rm -rf "$fail_find_bin"
+mkdir -p "$fail_find_bin"
+real_find="$(type -P find)"
+cat > "${fail_find_bin}/find" <<EOF
+#!/usr/bin/env bash
+if [[ "\$*" == *"${version_file}"* ]]; then
+  exit 1
+fi
+exec "${real_find}" "\$@"
+EOF
+chmod +x "${fail_find_bin}/find"
+prepare_smoke_host
+CCAS_VERSION_FILE="$version_file" FAKE_PS_LIST='4242 7200 uv run --directory /x/backend ccas-mcp' \
+  host_run 0 "${fail_find_bin}:${FULL_PATH}" --driver=supervisord smoke all
+assert_not_contains "$LAST_OUT" 'stale stdio MCP process'
+assert_contains "$LAST_OUT" 'smoke check passed'
+pass 'smoke still passes when ps is missing or find fails'
 
 unset FAKE_REDIS_STATE_FILE
 # launchd plist rendering escapes XML metacharacters in HOME paths.

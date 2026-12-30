@@ -678,6 +678,33 @@ service_is_running() {
   "${DRIVER}_is_running" "$1"
 }
 
+report_stale_stdio_mcp() {
+  local version_file="${CCAS_VERSION_FILE:-${BACKEND_DIR}/src/ccas/__init__.py}"
+  local listing pid etimes args minutes found
+  [[ -f "$version_file" ]] || return 0
+  if ! command -v ps >/dev/null 2>&1; then
+    info "stdio MCP process check skipped: ps is not available"
+    return 0
+  fi
+  # -ww prevents Linux ps from truncating long args at 80 columns without a tty.
+  if ! listing="$(ps -ww -eo pid=,etimes=,args= 2>/dev/null)"; then
+    info "stdio MCP process check skipped: this ps does not support 'etimes'"
+    return 0
+  fi
+  while read -r pid etimes args; do
+    [[ "$pid" =~ ^[0-9]+$ && "$etimes" =~ ^[0-9]+$ ]] || continue
+    [[ "$args" == *ccas-mcp* || "$args" == *ccas.mcp* ]] || continue
+    if [[ "$args" == *ccas-mcp-http* || "$args" == *ccas.mcp.http* ]]; then continue; fi
+    minutes=$(((10#$etimes + 59) / 60))
+    ((minutes > 0)) || continue
+    found="$(find "$version_file" -mmin "-${minutes}" -print -quit 2>/dev/null || true)"
+    if [[ -n "$found" ]]; then
+      info "stale stdio MCP process: pid=${pid} started before the last upgrade; reconnect its MCP client (this script does not stop it)"
+    fi
+  done <<<"$listing"
+  return 0
+}
+
 smoke() {
   local url=""
   local heartbeat=""
@@ -723,6 +750,7 @@ smoke() {
     [[ "$code" == 401 ]] \
       || die "MCP HTTP auth check failed (http_code=$code) at $mcp_url"
   fi
+  report_stale_stdio_mcp
   info "smoke check passed"
 }
 

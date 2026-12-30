@@ -372,13 +372,50 @@ done
 
 `$HEARTBEAT_URL` 請填入外部監控服務的心跳接收端點；一段時間未收到 ping 時由外部服務告警。
 
+## 錯過的每日帳單匯入
+
+scheduler 啟動時會對照 `pipeline_runs` 檢查停機期間是否錯過最近一個每日帳單匯入
+時段（與排程器使用相同的本地時區，正確處理夏令時間切換）。若發現錯過，會在
+`pipeline_runs` 寫入一筆紀錄：
+
+- `status`：`failed`；`terminal_reason`：`missed_schedule`；`triggered_by`：`scheduler`。
+- `created_at` 設為該排程時段的 UTC 時間，`completed_at` 設為偵測時間，讓這筆紀錄
+  排在原本應該執行的位置，不會在 `pipeline_status` 遮蔽較新的執行中或成功紀錄。
+- 可在 Pipeline 執行紀錄（`GET /api/pipeline/runs`、Pipeline 頁面）與
+  `pipeline_status` 查看。
+- `error_message` 範例：
+
+  ```text
+  Daily ingestion scheduled for 2026-12-30T00:00:00+08:00 did not run: the scheduler was not running. Last scheduler-triggered run: 2026-12-28T00:00:00Z.
+  ```
+
+  「Last scheduler-triggered run」只取 `terminal_reason` 不是 `missed_schedule`
+  （含 `NULL`）的最後一筆 scheduler 執行時間；若先前沒有任何非 missed 的 scheduler
+  執行紀錄，則顯示 `none`。去重判斷則會考量所有 `triggered_by="scheduler"` 的列
+  （包含已記錄的 missed 紀錄）。
+
+補跑由 `SCHEDULER_CATCHUP_MISSED_PIPELINE` 控制（預設 `false`）：
+
+- 設為 `false` 時只記錄錯過、不補跑，下次依正常排程執行。
+- 設為 `true` 時，先 commit missed 紀錄再透過 RQ 入列一次補跑（at-most-once）。
+- 若該排程時段之後已存在狀態為 `queued`、`running` 或 `succeeded` 的執行（不論
+  觸發來源），會略過補跑；`failed` 的執行不會阻擋補跑。
+- 啟動檢查失敗只會記錄例外，不會阻止 scheduler 啟動。
+
 ## Smoke check 與故障排除
 
 smoke 會依序確認：選定服務若需要 Redis 則 Redis 回 PONG、選定的 service manager
 process 存活、RQ 可以連到 queue（同樣僅在需要 Redis 時），以及在選定 scheduler
 時 heartbeat 在最近兩分鐘內更新。若選定 `api`，也會以同一個 `/health/ready`
 endpoint 確認 API 回傳 HTTP 200。若選定 `mcp-http`，對
-`http://127.0.0.1:<mcp_http_port>/mcp` **不帶** Bearer，預期 HTTP 401：
+`http://127.0.0.1:<mcp_http_port>/mcp` **不帶** Bearer，預期 HTTP 401。
+
+此外，`smoke` 在印出 `smoke check passed` 之前會以 `ps -ww` 檢查在
+`backend/src/ccas/__init__.py` 上次修改之前啟動的 stdio MCP 程序（涵蓋
+`ccas-mcp`、`ccas-mcp-logging-wrapper`、`ccas.mcp`，排除 `ccas-mcp-http` 與
+`ccas.mcp.http`），並輸出 `stale stdio MCP process: pid=<pid> started before the last upgrade; reconnect its MCP client (this script does not stop it)`。
+`smoke` **不會**停止這些程序，也不會改變結束碼（macOS 的 `ps` 不支援 `etimes`，
+因此只會印出 skipped 訊息並略過；`ps` 不存在或 `find` 失敗時同樣維持通過）：
 
 ```bash
 ./scripts/host-services.sh smoke

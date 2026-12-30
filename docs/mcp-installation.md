@@ -303,7 +303,10 @@ CCAS on disk is version {installed}, but this MCP server process is still runnin
 
 `structured_content`、第一個 text block 與錯誤結果維持不變；server 也會在首次
 偵測到不一致時向 stderr 記一行 warning（`MCP server version mismatch: ...`），
-不會寫入 stdout。
+不會寫入 stdout。此外，`./scripts/host-services.sh smoke` 會以 `ps -ww` 檢查並
+列出在 `backend/src/ccas/__init__.py` 上次修改（升級）之前啟動的 stdio MCP 程序
+（`stale stdio MCP process: pid=...`），不會停止這些程序，也不會改變 `smoke` 的
+結束碼（macOS 的 `ps` 不支援 `etimes`，`ps` 不存在或不支援 `etimes` 時會印出 skipped 訊息並略過）。
 
 單靠 Restart **不能**保證載入新碼。每次 CCAS 升級後若仍用 stdio、或懷疑 session
 殘留時：
@@ -379,7 +382,7 @@ stdin 後立即關閉 stdin，server 可能在 pending request 完成前收到 E
 | `mcp-http is only supported by supervisord` | 改 `--driver=supervisord`；不要用 systemd／launchd 跑 MCP HTTP。 |
 | 無 Bearer 的 `/mcp` 不是 401 | HTTP adapter 未起來或聽錯 port；檢查 `MCP_HTTP_PORT` 與 supervisord log。 |
 | client 顯示 JSON parse error（stdio） | 確認 stdout 沒有 shell banner、debug print 或 log。 |
-| Restart 後仍跑舊碼或 `date-time` 錯 | 留意工具結果追加的 `CCAS on disk is version ...` 提示與 stderr 的 `MCP server version mismatch` 警告。HTTP：重裝 `mcp-http`。stdio：殺殘留 PID 再重接。 |
+| Restart 後仍跑舊碼或 `date-time` 錯 | 留意工具結果追加的 `CCAS on disk is version ...` 提示、stderr 的 `MCP server version mismatch` 警告，以及 `host-services.sh smoke` 列出的 `stale stdio MCP process: pid=...`。HTTP：重裝 `mcp-http`。stdio：殺殘留 PID 再重接。 |
 | tools 存在但查不到資料 | 啟動 CCAS backend、確認 data path 與登入狀態，再呼叫 `pipeline_status`。 |
 | 需要寫入或同步 Notion | 目前契約不支援；遵守 ADR 的信任邊界，另行提出變更與授權設計。 |
 | 需要遠端（非 loopback）MCP | 後續 ADR；不要把 `MCP_HTTP_HOST` 設成 `0.0.0.0`。 |
