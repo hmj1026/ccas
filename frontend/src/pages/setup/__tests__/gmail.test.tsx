@@ -277,4 +277,61 @@ describe('GmailSetupPage', () => {
     expect(await screen.findByText('確認 redirect URI')).toBeInTheDocument()
     expect(mockApiPost).toHaveBeenLastCalledWith('/api/setup/gmail/revoke', {})
   })
+
+  it('invalidates the system status query after verify succeeds', async () => {
+    const user = userEvent.setup()
+    mockApiGet.mockResolvedValue(statusResponse(CONNECTED))
+    mockApiPost.mockResolvedValueOnce(statusResponse(CONNECTED))
+    const { queryClient } = renderPage()
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries')
+
+    await user.click(await screen.findByRole('button', { name: '驗證授權' }))
+    await waitFor(() => {
+      expect(invalidateSpy).toHaveBeenCalledWith({
+        queryKey: ['system', 'status'],
+      })
+    })
+  })
+
+  it('shows a neutral retry message for transient refresh_failed below threshold without re-auth prompt', async () => {
+    mockApiGet.mockResolvedValue(
+      statusResponse({
+        ...CONNECTED,
+        credential_valid: true,
+        last_auth_error: 'refresh_failed',
+        last_auth_error_at: '2026-04-10T09:15:00Z',
+      }),
+    )
+    renderPage()
+
+    expect(await screen.findByText('Gmail 已連線')).toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent(
+      '暫時無法驗證 Gmail 授權，系統會自動再試',
+    )
+    expect(
+      screen.queryByRole('button', { name: '重新授權' }),
+    ).not.toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('shows the invalid alert for refresh_failed once threshold is reached', async () => {
+    mockApiGet.mockResolvedValue(
+      statusResponse({
+        ...CONNECTED,
+        credential_valid: false,
+        last_auth_error: 'refresh_failed',
+        last_auth_error_at: '2026-04-10T09:15:00Z',
+      }),
+    )
+    renderPage()
+
+    expect(
+      await screen.findByText('Gmail 授權連續驗證失敗'),
+    ).toBeInTheDocument()
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      '請檢查網路連線，或重新驗證授權。',
+    )
+    expect(screen.getByRole('button', { name: '重新授權' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '立即驗證' })).toBeInTheDocument()
+  })
 })

@@ -45,7 +45,7 @@ class TestSchedulerJobRegistration:
     """5.4: 驗證 scheduler 註冊了 pipeline 觸發與付款提醒兩個工作。"""
 
     def test_scheduler_registers_both_jobs(self):
-        """scheduler.main() 應註冊兩個預設工作。"""
+        """scheduler.main() 應註冊六個預設工作。"""
         mock_scheduler = MagicMock()
         # start() 會 block，所以讓它拋出 KeyboardInterrupt 來結束
         mock_scheduler.start.side_effect = KeyboardInterrupt
@@ -61,8 +61,8 @@ class TestSchedulerJobRegistration:
             except KeyboardInterrupt, SystemExit:
                 pass
 
-        # add_job called five times: pipeline / broker / reminders / budget / heartbeat
-        assert mock_scheduler.add_job.call_count == 5
+        # 包含 Gmail 授權驗證與 heartbeat
+        assert mock_scheduler.add_job.call_count == 6
 
         # 收集註冊的 job IDs
         job_ids = set()
@@ -282,7 +282,8 @@ class TestSchedulerJobRegistration:
                 pass
 
         assert any(
-            "Starting scheduler with 5 jobs:" in rec.getMessage()
+            "Starting scheduler with 6 jobs:" in rec.getMessage()
+            and "gmail_auth_check" in rec.getMessage()
             and "daily_broker_collection" in rec.getMessage()
             and "daily_pipeline" in rec.getMessage()
             for rec in caplog.records
@@ -361,3 +362,15 @@ class TestSchedulerMisfirePolicy:
         message = warnings[0].getMessage()
         assert "daily_pipeline" in message
         assert "2026-06-11 00:00:00+00:00" in message
+
+
+def test_registers_gmail_auth_check_interval_job_running_at_startup():
+    scheduler = _run_main_with_mock_scheduler().scheduler_instance
+    job = next(
+        c
+        for c in scheduler.add_job.call_args_list
+        if c.kwargs["id"] == "gmail_auth_check"
+    )
+    assert job.args[1] == "interval"
+    assert job.kwargs["hours"] == 6
+    assert job.kwargs["next_run_time"] is not None

@@ -1488,3 +1488,52 @@ async def test_non_parsed_attachment_missing_staged_pdf_marks_failed(
     assert summary.skipped_count == 0
     assert len(summary.errors) == 1
     assert "讀取 staged PDF 失敗" in summary.errors[0]
+
+
+@pytest.mark.parametrize(
+    ("kind", "reason"),
+    [
+        ("unavailable", "OCR_UNAVAILABLE_REASON"),
+        ("failed", "OCR_FAILED_REASON"),
+        (None, "OCR_NO_TEXT_REASON"),
+    ],
+)
+async def test_default_ocr_fallback_maps_each_ocr_outcome(monkeypatch, kind, reason):
+    from ccas.parser.ocr import OcrFailure, PdfOcrResult
+
+    outcome = PdfOcrResult("", OcrFailure(kind) if kind else None)
+    monkeypatch.setattr(intake_module, "ocr_statement_pdf", lambda pdf: outcome)
+    result = await intake_module._DefaultOcrFallback().parse(Path("a.pdf"), [])
+    assert result.error == getattr(intake_module, reason)
+    assert result.result is None
+
+
+async def test_ocr_unavailable_and_no_text_store_different_error_reasons(
+    db_session, make_intake, monkeypatch
+):
+    from ccas.parser.ocr import OcrFailure, PdfOcrResult
+
+    registry = _ParserRegistry()
+    registry.register(FakeCannotParseParser("CTBC", "v1"))
+    intake = make_intake(
+        registry=registry, ocr_fallback=intake_module._DefaultOcrFallback()
+    )
+    reasons = set()
+    for name, kind, reason in [
+        ("a", OcrFailure.UNAVAILABLE, "OCR 不可用"),
+        ("b", None, "OCR 未產出文字"),
+        ("c", OcrFailure.FAILED, "OCR 執行失敗"),
+    ]:
+        monkeypatch.setattr(
+            intake_module,
+            "ocr_statement_pdf",
+            MagicMock(return_value=PdfOcrResult("", kind)),
+        )
+        row = _make_attachment(
+            db_session, original_filename=f"{name}.pdf", staged_path=f"CTBC/{name}.pdf"
+        )
+        await intake.process_one(db_session, row, ParseSummary(), None)
+        assert row.status == "parse_failed"
+        assert row.error_reason and reason in row.error_reason
+        reasons.add(row.error_reason)
+    assert len(reasons) == 3

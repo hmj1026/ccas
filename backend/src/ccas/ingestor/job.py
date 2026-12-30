@@ -30,6 +30,8 @@ from ccas.ingestor.gmail_client import (
     GmailMessage,
     build_gmail_service,
     download_attachment,
+    get_message,
+    safe_error_label,
     search_messages,
 )
 from ccas.ingestor.lifecycle import (
@@ -44,7 +46,7 @@ from ccas.ingestor.lifecycle import (
 from ccas.shared.pipeline_types import PipelineOptions
 from ccas.shared.progress import NoopProgressReporter, ProgressReporter
 from ccas.storage.bank_directory import active_configs
-from ccas.storage.models import BankConfig
+from ccas.storage.models import BankConfig, StagedAttachment
 
 logger = logging.getLogger(__name__)
 
@@ -57,8 +59,7 @@ def _missing_credentials_reason(bank_code: str, keys: tuple[str, ...]) -> str:
     names = " 與 ".join(f"{bank_code}_{key}" for key in keys)
     return (
         "fetch_credentials_missing: 請至「設定 → 登入憑證」頁面 "
-        f"(/setup/login-credentials)設定 {names}；"
-        "設定完成後，下一次 Ingestion 會自動重試。"
+        f"(/setup/login-credentials)設定 {names}。"
     )
 
 
@@ -286,6 +287,19 @@ async def run_ingestion_job(
     )
     service = await asyncio.to_thread(build_gmail_service, credentials)
 
+    if options is not None and options.attachment_id is not None:
+        await reporter.stage_started("ingest", total=1)
+        await _ingest_single_attachment(
+            session,
+            service,
+            options.attachment_id,
+            summary,
+            settings,
+            fetcher_lookup=fetcher_lookup or build_fetcher_registry().get,
+        )
+        await reporter.stage_item_done("ingest", processed=1)
+        return summary
+
     active_banks = await _fetch_active_banks(session, options)
     if not active_banks:
         msg = (
@@ -463,3 +477,91 @@ async def run_ingestion_job(
     )
 
     return summary
+
+
+async def _ingest_single_attachment(
+    session: AsyncSession,
+    service,
+    attachment_id: int,
+    summary: IngestionSummary,
+    settings: Settings,
+    *,
+    fetcher_lookup: Callable[[str], BankFetcher | None],
+) -> None:
+    def fail(msg: str) -> None:
+        summary.failed_count += 1
+        summary.errors.append(msg)
+        logger.error(msg)
+
+    record = await session.get(StagedAttachment, attachment_id)
+    if record is None:
+        fail(f"單筆重試失敗：找不到帳單附件 id={attachment_id}")
+        return
+    if record.ignored_at is not None:
+        fail(f"單筆重試失敗：帳單附件已忽略 id={attachment_id}")
+        return
+    bank_code, message_id, part_id = (
+        record.bank_code,
+        record.gmail_message_id,
+        record.gmail_part_id,
+    )
+    filename, source_type = record.original_filename, record.source_type
+    summary.banks_processed = 1
+    prefix = f"單筆重試失敗 ({bank_code}/{filename})"
+    try:
+        message = await asyncio.to_thread(get_message, service, message_id)
+    except Exception as exc:
+        fail(f"{prefix}：無法讀取來源信件 ({safe_error_label(exc)})")
+        return
+    summary.messages_found = 1
+    try:
+        if source_type == "attachment":
+            matches = [
+                a
+                for a in message.pdf_attachments
+                if (a.part_id == part_id if part_id else a.filename == filename)
+            ]
+            if not matches:
+                fail(f"{prefix}：來源信件中找不到這份附件")
+                return
+            if len(matches) > 1:
+                fail(f"{prefix}：來源信件中有 {len(matches)} 份同名附件，無法判定")
+                return
+            result = await _process_attachment(
+                session,
+                service,
+                bank_code,
+                matches[0],
+                settings.staging_dir,
+                force=True,
+            )
+        else:
+            result = None
+            if message.html_body is not None:
+                result = await _process_web_fetch(
+                    session,
+                    bank_code,
+                    message,
+                    settings.staging_dir,
+                    settings,
+                    fetcher=fetcher_lookup(bank_code),
+                    force=True,
+                )
+            if result is None:
+                fail(f"{prefix}：來源信件沒有可下載的帳單連結")
+                return
+            if result.warning_message is not None:
+                logger.warning("%s", result.warning_message)
+    except StagingRollbackError:
+        raise
+    except Exception as exc:
+        try:
+            await session.rollback()
+        except Exception as rollback_error:
+            logger.exception("ingest rollback failed")
+            raise StagingRollbackError(
+                "ingest item rollback failed"
+            ) from rollback_error
+        fail(f"{prefix}: {exc}")
+        return
+    _record_staging_result(summary, result)

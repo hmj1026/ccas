@@ -163,3 +163,28 @@ class TestParseFailureNotification:
 
         assert transport.sent == []
         assert summary.sent_count == 0
+
+    async def test_ignored_parse_failure_is_not_notified_until_restored(
+        self, session: AsyncSession
+    ):
+        [attachment_id] = await _seed_failures(session, 1)
+        row = await session.get_one(StagedAttachment, attachment_id)
+        row.ignored_at = datetime(2026, 5, 2)
+        await session.commit()
+        transport = FakeTransport()
+        outbox = Outbox(session, transport)
+
+        first = await run_notify_job(session, outbox=outbox)
+
+        assert transport.sent == []
+        assert first.sent_count == 0
+
+        row = await session.get_one(StagedAttachment, attachment_id)
+        row.ignored_at = None
+        await session.commit()
+
+        second = await run_notify_job(session, outbox=outbox)
+
+        assert len(transport.sent) == 1
+        assert "s0.pdf" in transport.sent[0]
+        assert second.sent_count == 1

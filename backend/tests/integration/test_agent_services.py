@@ -793,3 +793,17 @@ async def test_budget_assessment_uses_billing_month_and_current_settings(
     assert changed["spent_amount"]["value"] == "850"
     assert changed["percent"] == 42.5
     assert changed["threshold_breached"] is False
+
+
+async def test_pipeline_status_includes_gmail_auth_summary(db_session, tmp_path):
+    from tests.conftest import build_test_settings
+
+    settings = build_test_settings(
+        gmail_token_path=str(tmp_path / "token.json"),
+        master_key_path=tmp_path / "secrets" / "master.key",
+    )
+    db_session.add(PipelineRun(id="run", job_id="job", triggered_by="api"))
+    await db_session.commit()
+    projection = await pipeline_status(db_session, settings=settings)
+    summary = projection.payload.data.gmail_auth
+    assert summary is not None and not summary.connected

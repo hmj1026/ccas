@@ -51,6 +51,7 @@ cp .env.example .env
 |------|--------|------|
 | `DATABASE_URL` | `sqlite+aiosqlite:///./data/ccas.db` | 資料庫連線字串 |
 | `INGEST_LOOKBACK_DAYS` | `120` | 未指定年份或月份時向前搜尋的天數；設為 `0` 不限日期 |
+| `GMAIL_OAUTH_TESTING_MODE` | `false` | Google OAuth 應用程式仍為 Testing（refresh token 7 天失效）時設為 `true`，依授權時間在到期前一天提醒重新授權 |
 | `API_HOST` | `0.0.0.0` | API 伺服器綁定位址 |
 | `API_PORT` | `8000` | API 伺服器連接埠 |
 | `FRONTEND_ORIGINS` | `http://127.0.0.1:5173,http://localhost:5173` | CORS 允許來源 |
@@ -421,7 +422,7 @@ uv run ccas-agent get-investment-statement-text 12 --offset 0 --limit 20000
 - 查看 logs：`docker compose logs backend`
 
 ### Pipeline 執行失敗
-- 確認 Gmail 憑證有效：重新執行 OAuth 認證
+- 確認 Gmail 憑證有效：若收到 Telegram「Gmail 授權已失效」通知或頁面頂端出現橫幅，請至 `/setup/gmail` 重新授權（見 [Gmail OAuth 設定指南](gmail-setup.md)）
 - 確認 PDF 密碼正確：檢查 `.env` 中的 `PDF_PASSWORD_<BANK_CODE>`
 - 查看詳細 log：`docker compose logs backend | grep ERROR`
 
@@ -454,13 +455,23 @@ backend/.venv/bin/ccas-agent decrypt-pdf /path/to/statement.pdf --bank-code SINO
 - 退出碼：`0` 表示成功解開（含原本未加密的 PDF），`1` 表示所有候選密碼皆失敗，`2` 表示參數或檔案錯誤，或文字無法遮罩。
 - 安全保證：遵守 ADR-0001 與 ADR-0003，CLI 永不輸出或記錄任何密碼明文／密文，也不會將明文 PDF 寫入磁碟；`--output` 一律以 `master.key` Fernet 加密（權限 `0o600`）落檔。
 
+### 需要注意的附件
+
+帳單頁上方會列出需要人工關注的帳單附件（含連結已失效、未設定 FUBON 登入資料、解密失敗、下載失敗、解析失敗與需人工確認）。
+
+- **忽略與還原**：可單筆按「忽略」，或勾選多筆後按「忽略所選」批次略過。已忽略的紀錄會保留，之後的帳單匯入（含 `--force`）不會再重新取得或提示；展開「已忽略或已被取代」即可單筆或批次「還原」。
+- **已被取代**：若網銀來源的項目（`fetch_credentials_missing`、`fetch_expired` 或 `failed`，且尚未下載檔案）在同一家銀行的來源信件日期前後 7 天內，剛好對應到唯一一張已解析的信用卡帳單，會另列於「已忽略或已被取代」並標示「已由 YYYY-MM 帳單取代，不需處理」。若同時符合多張帳單或無法確定，則不會自動標記為取代。
+- **匯入回溯期提示**：`failed` 與 `fetch_credentials_missing` 僅在來源信件仍位於 `INGEST_LOOKBACK_DAYS` 匯入回溯期內時，才會於下一次一般匯入自動重試。若已超出回溯期，畫面會明確提示改按「重試」，或至操作中心指定該信件的年份與月份執行匯入。
+- **單筆重試**：支援重試的未忽略項目（`fetch_credentials_missing`、`decrypt_failed`、`failed`、`parse_failed`、`manual_review_needed`；排除一次性連結已失效的 `fetch_expired`）可按「重試」。系統會排入一般背景 worker 工作，只從原本的來源信件重新下載並執行後續流程；重試期間若已有 pipeline 執行中或排隊中，會提示稍後再試。若重試後仍解析失敗，取代產生的新紀錄會視為新的失敗事件並再次發送解析失敗通知。
+
 ### FUBON fetch 失敗
 
 - 若錯誤訊息包含 `manual_staging_empty`：表示 SPA 自動下載失敗且手動目錄無檔案。請依照「FUBON 手動下載步驟」放入 PDF 後重試
 - 若錯誤訊息包含 `manual_staging_ambiguous`：手動目錄有多個 PDF 無法判斷月份。請保留單一檔案或以 `fubon-YYYY-MM.pdf` 命名
+- 若狀態為 `fetch_credentials_missing`：請至「設定 → 登入憑證」補齊 `FUBON_NATIONAL_ID` 與 `FUBON_ROC_BIRTHDAY`。只有來源信件位於 `INGEST_LOOKBACK_DAYS` 匯入回溯期內時，下一次一般匯入才會自動重試；超出回溯期的信件請使用「需要注意的附件」的「重試」按鈕，或在操作中心指定月份執行匯入
 - 手動目錄位置：`backend/data/manual-staging/FUBON/`（Docker 環境下 host 路徑）
 
-### ���端無法載入資料
+### 前端無法載入資料
 - 確認 backend 正常：`curl http://localhost:8000/health`
 - 確認 API token 正確：登入時使用 `.env` 中的 `API_TOKEN`
 

@@ -221,9 +221,9 @@ class TestMissingFubonCredentials:
                     assert record.status == "fetch_credentials_missing"
                     assert record.error_reason is not None
                     assert "/setup/login-credentials" in record.error_reason
-                    assert "下一次 Ingestion 會自動重試" in record.error_reason
+                    assert "自動重試" not in record.error_reason
                     assert outcome.warning_message is not None
-                    assert "下一次 Ingestion 會自動重試" in outcome.warning_message
+                    assert "自動重試" not in outcome.warning_message
                 else:
                     assert outcome.disposition == StagingDisposition.FAILED
                     assert record.status == "failed"
@@ -337,7 +337,7 @@ class TestMissingFubonCredentials:
                 assert first.errors == []
                 assert len(first_warnings) == 1
                 assert "/setup/login-credentials" in first_warnings[0].getMessage()
-                assert "下一次 Ingestion 會自動重試" in first_warnings[0].getMessage()
+                assert "自動重試" not in first_warnings[0].getMessage()
                 run_result = RunLifecycle.classify(
                     PipelineSummary(
                         stages=(_ingest_stage_summary(first),), total_seconds=0

@@ -159,7 +159,19 @@ docker compose -f docker-compose.yaml restart worker scheduler bot
 
 ### Gmail OAuth Token 過期
 
-**症狀：** ingest 階段失敗，logs 顯示 `invalid_grant` 或 `Token has been expired`
+**症狀：** Telegram 收到「Gmail 授權已失效」告警、所有登入後頁面頂端出現警示橫幅，或 ingest 階段／排程驗證 logs 顯示 `invalid_grant`、`token_invalid` 或 `Token has been expired`。
+
+**狀態查詢與告警規則：**
+- 以需登入的 `GET /api/system/status` 查詢 `gmail.alert_active`、`gmail.last_verified_at`、`gmail.last_successful_ingest_at`（不含信箱與憑證）。
+- `/health/ready` **只檢查資料庫與 Redis**，Gmail 授權失效時仍會回傳 `200`。
+- 永久性錯誤（`invalid_grant`、`token_invalid`）首次記錄即告警；暫時性錯誤（`refresh_failed`）連續 3 次才告警。
+- Telegram 投遞結果未確認（逾時、5xx）時保留認領、不自動重送，但 Web UI 橫幅仍會持續顯示。
+
+**若約一週內反覆失效：**
+- 多半是 Google OAuth 應用程式仍為 **External + Testing**（refresh token 自授權同意起 **7 天後失效**，詳見 [Refresh token 失效條件](https://developers.google.com/identity/protocols/oauth2#expiration)）。
+- 改為 **In production**：Google Cloud Console → APIs & Services → OAuth consent screen（新版介面為 Google Auth Platform → Audience）→ Publishing status → **Publish app** → 確認（個人使用不需送審；授權時若出現未驗證警示，點 Advanced（進階）→ Go to CCAS (unsafe)（前往 CCAS（不安全）），見 [Publishing status](https://support.google.com/cloud/answer/15549945)、[未驗證的應用程式](https://support.google.com/cloud/answer/7454865)）。
+- Google 未說明切換為 In production 後既有 token 是否會延長，**建議切換後到 `/setup/gmail` 解除連線並重新授權一次**。
+- 若暫時維持 Testing，可在 `.env` 設定 `GMAIL_OAUTH_TESTING_MODE=true`，到期前一天會提醒（v0.22.1 以前完成的授權需重新授權一次才會記錄授權時間）。
 
 ```bash
 # 確認 token 存在
@@ -171,6 +183,8 @@ docker compose exec backend ls /data/credentials.json /data/token.json
 # 將新 token 複製到 volume
 docker cp backend/data/token.json ccas-backend-1:/data/token.json
 ```
+
+> 手動 `docker cp` 更新 `token.json` 後，請至 `/setup/gmail` 按「**立即驗證**」，驗證成功後才會清除告警與橫幅。
 
 **或透過 Setup Wizard（前端 `/setup/gmail`）：**
 
@@ -246,6 +260,11 @@ docker compose exec backend cat /data/secrets/api-token
 ### OCR 功能缺失
 
 **症狀：** logs 顯示 `tesseract OCR 未安裝`，merchant 欄位空白
+
+解析失敗附件的 `error_reason` 會區分三種 OCR 結果：
+- `OCR 不可用：未安裝 tesseract`：環境缺少 tesseract；安裝並確認下方檢查為 `True` 後，可在帳單頁「需要注意的附件」逐筆按「重試」
+- `OCR 執行失敗`：PDF 無法開啟，或至少有一頁 OCR 執行失敗且沒有其他頁面產出文字
+- `OCR 未產出文字`：OCR 正常執行完畢，但未辨識出任何文字
 
 ```bash
 # 確認使用 production image（非 dev）

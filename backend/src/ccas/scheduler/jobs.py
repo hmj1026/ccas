@@ -197,3 +197,37 @@ def trigger_broker_collection_via_rq() -> str | None:
             await get_engine().dispose()
 
     return asyncio.run(_submit())
+
+
+def run_gmail_auth_check_sync() -> dict[str, int]:
+    """同步執行 Gmail 授權驗證與告警投遞（供 APScheduler 呼叫）；不觸發帳單匯入。"""
+
+    from ccas.gmail_auth_alerts import run_gmail_auth_check
+    from ccas.outbox import Outbox
+    from ccas.storage.database import get_engine, get_session_factory
+
+    async def _run() -> dict[str, int]:
+        try:
+            settings = get_settings()
+            async with get_session_factory()() as session:
+                result = await run_gmail_auth_check(
+                    settings, Outbox.from_settings(settings, session)
+                )
+            if result is None:
+                return {"sent": 0, "failed": 0, "skipped": 1}
+            return {"sent": result.sent, "failed": result.failed, "skipped": 0}
+        finally:
+            await get_engine().dispose()
+
+    try:
+        counts = asyncio.run(_run())
+    except Exception:
+        logger.exception("Scheduler Gmail auth check failed")
+        raise
+    logger.info(
+        "Gmail auth check: sent=%d, failed=%d, skipped=%d",
+        counts["sent"],
+        counts["failed"],
+        counts["skipped"],
+    )
+    return counts

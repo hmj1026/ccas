@@ -74,3 +74,22 @@ async def test_trigger_bank_pipeline_rejects_only_a_recently_queued_run() -> Non
         runner.assert_awaited_once()
     finally:
         await engine.dispose()
+
+
+async def test_active_pipeline_run_id(db_session):
+    from ccas.services.operations import active_pipeline_run_id
+
+    run = PipelineRun(
+        id="r", job_id="r", triggered_by="api", params={}, stage_summary=[]
+    )
+    db_session.add(run)
+    for status, age, expected in [
+        ("running", 40, "r"),
+        ("queued", 29, "r"),
+        ("queued", 31, None),
+        ("succeeded", 1, None),
+    ]:
+        run.status = status
+        run.created_at = datetime.now(UTC) - timedelta(minutes=age)
+        await db_session.flush()
+        assert await active_pipeline_run_id(db_session) == expected

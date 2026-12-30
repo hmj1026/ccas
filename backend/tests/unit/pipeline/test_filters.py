@@ -50,3 +50,10 @@ class TestApplyPipelineFilters:
         opts = PipelineOptions(force=True)
         result = apply_pipeline_filters(stmt, opts)
         assert str(result.compile()) == str(stmt.compile())
+
+
+def test_attachment_id_adds_id_filter():
+    stmt = apply_pipeline_filters(
+        select(StagedAttachment), PipelineOptions(attachment_id=7)
+    )
+    assert "staged_attachments.id =" in str(stmt.compile())

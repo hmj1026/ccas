@@ -11,14 +11,38 @@ import { renderWithProviders } from '@/test-utils'
 
 vi.mock('@/lib/api-client', () => ({
   apiDelete: vi.fn(),
+  apiGet: vi.fn(),
 }))
 
-import { apiDelete } from '@/lib/api-client'
+import { apiDelete, apiGet } from '@/lib/api-client'
 
 const mockApiDelete = vi.mocked(apiDelete)
+const mockApiGet = vi.mocked(apiGet)
+
+const HEALTHY_SYSTEM_STATUS = {
+  success: true,
+  message: '',
+  data: {
+    gmail: {
+      connected: true,
+      credential_valid: true,
+      alert_active: false,
+      last_auth_error: null,
+      last_auth_error_at: null,
+      consecutive_failures: 0,
+      last_verified_at: null,
+      authorized_at: null,
+      testing_mode: false,
+      authorization_expires_at: null,
+      expiry_reminder_active: false,
+      last_successful_ingest_at: null,
+    },
+  },
+}
 
 beforeEach(() => {
   vi.clearAllMocks()
+  mockApiGet.mockResolvedValue(HEALTHY_SYSTEM_STATUS)
 })
 
 describe('Layout', () => {
@@ -146,5 +170,41 @@ describe('Layout', () => {
     queryClient.setQueryData(['bills'], [{ id: 1 }])
     await expect(logoutAndClearCache(queryClient)).rejects.toThrow('network')
     expect(queryClient.getQueryData(['bills'])).toBeUndefined()
+  })
+
+  it('renders the Gmail authorization banner above page content on main routes', async () => {
+    mockApiGet.mockResolvedValue({
+      success: true,
+      message: '',
+      data: {
+        gmail: {
+          connected: true,
+          credential_valid: false,
+          alert_active: true,
+          last_auth_error: 'invalid_grant',
+          last_auth_error_at: '2027-01-06T00:40:00Z',
+          consecutive_failures: 1,
+          last_verified_at: '2027-01-06T00:40:00Z',
+          authorized_at: null,
+          testing_mode: false,
+          authorization_expires_at: null,
+          expiry_reminder_active: false,
+          last_successful_ingest_at: null,
+        },
+      },
+    })
+
+    for (const route of ['/overview', '/transactions', '/bills', '/operations']) {
+      const { unmount } = renderWithProviders(<Layout />, {
+        initialEntries: [route],
+      })
+      const alert = await screen.findByRole('alert')
+      expect(alert).toHaveTextContent('Gmail 授權已失效')
+      expect(screen.getByRole('link', { name: '前往 Gmail 設定' })).toHaveAttribute(
+        'href',
+        '/setup/gmail',
+      )
+      unmount()
+    }
   })
 })

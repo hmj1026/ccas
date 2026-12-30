@@ -20,6 +20,8 @@ CCAS 需要從你的 Gmail 收取信用卡帳單 PDF。先到 Google Cloud Conso
 完整步驟見 [docs/gmail-setup.md](gmail-setup.md)（建立 GCP project → 啟用 Gmail API →
 設定 OAuth consent screen → 建立 OAuth client → 下載 credentials.json）。
 
+> **重要提醒**：Google OAuth 應用程式若為 **External + Testing**，refresh token 會在 **7 天後失效**。建議授權前先將發布狀態改為 **In production**（個人使用不需送審），步驟與說明見 [docs/gmail-setup.md 的 A.3.1](gmail-setup.md#a31-發布狀態testing-與-in-production)。
+
 ## 步驟 1：建立工作目錄
 
 ```bash

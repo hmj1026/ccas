@@ -48,7 +48,8 @@ def run_pipeline_sync(opts: dict | None = None, run_id: str | None = None) -> di
         run_id: 可選的 PipelineRun id（由 API trigger 建 row 後傳入）。
 
     若執行失敗且重試次數已達上限，將所有 staging 項目
-    標記為 manual_review_needed。
+    標記為 manual_review_needed；單筆重試（opts 含 attachment_id）
+    不會將其他列標記為 manual_review_needed。
     """
     from ccas.bot.job import run_notify_job
     from ccas.pipeline.options import PipelineOptions
@@ -131,15 +132,31 @@ async def mark_manual_review(session, bank_code: str | None = None) -> int:
     return result.rowcount  # type: ignore[return-value]
 
 
-def _extract_bank_code(job: Job) -> str | None:
-    """從 RQ job 取出觸發時的 bank_code（opts 以第一個位置參數 enqueue）。"""
+def _extract_job_opts(job: Job) -> dict | None:
+    """從 RQ job 取出 opts dict（可能位於 kwargs['opts'] 或第一個位置參數）。"""
     opts = (getattr(job, "kwargs", None) or {}).get("opts")
     if opts is None:
         args = getattr(job, "args", None) or ()
         opts = args[0] if args else None
-    if isinstance(opts, dict):
+    return opts if isinstance(opts, dict) else None
+
+
+def _extract_bank_code(job: Job) -> str | None:
+    """從 RQ job 取出觸發時的 bank_code（opts 以第一個位置參數 enqueue）。"""
+    opts = _extract_job_opts(job)
+    if opts is not None:
         bank_code = opts.get("bank_code")
         return bank_code if isinstance(bank_code, str) else None
+    return None
+
+
+def _extract_attachment_id(job: Job) -> int | None:
+    """從 RQ job 取出單筆重試的 attachment_id。"""
+    opts = _extract_job_opts(job)
+    if opts is not None:
+        attachment_id = opts.get("attachment_id")
+        if isinstance(attachment_id, int) and not isinstance(attachment_id, bool):
+            return attachment_id
     return None
 
 
@@ -154,28 +171,41 @@ def on_failure_handler(
 
     兩個標記步驟各自使用獨立 session 與獨立錯誤處理，
     確保 mark_manual_review 失敗不會阻斷 lifecycle 的 terminal 標記。
+    單筆重試（opts 含 attachment_id）因 ingest 可能已重建列並更換 id，
+    不執行整家銀行的批次標記，只記錄警告並更新 run 終態。
     """
     if not hasattr(job, "retries_left") or job.retries_left == 0:
-        logger.error(
-            "Pipeline job %s failed after all retries, marking items for manual review",
-            job.id,
-        )
+        attachment_id = _extract_attachment_id(job)
+        if attachment_id is not None:
+            logger.warning(
+                "Single attachment retry job %s failed after all retries "
+                "(attachment_id=%d); no attachment status was changed",
+                job.id,
+                attachment_id,
+            )
+        else:
+            logger.error(
+                "Pipeline job %s failed after all retries, "
+                "marking items for manual review",
+                job.id,
+            )
         from ccas.storage.database import get_engine, get_session_factory
 
         async def _mark() -> int:
             session_factory = get_session_factory()
             count = 0
             try:
-                try:
-                    async with session_factory() as session:
-                        count = await mark_manual_review(
-                            session, bank_code=_extract_bank_code(job)
+                if attachment_id is None:
+                    try:
+                        async with session_factory() as session:
+                            count = await mark_manual_review(
+                                session, bank_code=_extract_bank_code(job)
+                            )
+                    except Exception:
+                        logger.error(
+                            "Failed to mark staging items for manual review",
+                            exc_info=True,
                         )
-                except Exception:
-                    logger.error(
-                        "Failed to mark staging items for manual review",
-                        exc_info=True,
-                    )
 
                 run_id = (getattr(job, "kwargs", None) or {}).get("run_id")
                 if run_id:
@@ -203,7 +233,8 @@ def on_failure_handler(
             # requires reworking this handler first, or the RuntimeError
             # would be swallowed below and the run would stay RUNNING.
             count = asyncio.run(_mark())
-            logger.info("Marked %d staging items as manual_review_needed", count)
+            if attachment_id is None:
+                logger.info("Marked %d staging items as manual_review_needed", count)
         except Exception:
             logger.error(
                 "Failed to mark staging items for manual review", exc_info=True
