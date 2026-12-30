@@ -11,6 +11,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 
+from rq.timeouts import BaseTimeoutException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -166,6 +167,9 @@ async def _run_stage(
         summary = await _dispatch_stage(
             stage_name, session, options, reporter, notify_job
         )
+    except BaseTimeoutException:
+        # The job is out of time; the next stages must not start.
+        raise
     except Exception as exc:
         logger.error("Pipeline stage %s crashed: %s", stage_name, exc, exc_info=True)
         summary = StageSummary(

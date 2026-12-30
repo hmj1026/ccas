@@ -23,7 +23,7 @@
 
 #### Scenario: 重試達上限後標記為 manual_review_needed
 - **WHEN** pipeline job 的重試次數達到 3 次仍失敗
-- **THEN** 系統將該 job 篩選範圍（銀行、月份）內未忽略且尚未處理完的 staging 項目狀態標記為 `manual_review_needed`，停止進一步自動重試，管理者可手動檢視並補救
+- **THEN** 系統將該 job 篩選範圍（銀行、月份）內、其階段範圍會處理且未忽略的未完成 staging 項目狀態標記為 `manual_review_needed`，停止進一步自動重試，管理者可手動檢視並補救
 
 #### Scenario: 標記時另一個執行已開始
 - **WHEN** 重試用盡時，另一個帳單處理執行持有執行鎖
@@ -32,6 +32,10 @@
 #### Scenario: 逾時不重試
 - **WHEN** job 超過 RQ `job_timeout`
 - **THEN** 系統將該執行標記為 `failed`，不重試，也不變更附件狀態；未處理的附件由下一次執行處理
+
+#### Scenario: 執行 job 的行程被強制終止
+- **WHEN** 行程在寫入結果前被終止（例如逾時後仍未結束，或記憶體不足），而 RQ 重新排入該 job
+- **THEN** 系統 SHALL NOT 再次執行，將該執行標記為 `failed`，不變更附件狀態
 
 #### Scenario: 重試間隔採用指數退避
 - **WHEN** 重試次數為 0, 1, 2

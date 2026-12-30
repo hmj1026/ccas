@@ -32,6 +32,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 MAX_RETRIES = 3
+#: ``job.meta`` 中，已由 ``on_failure_handler`` 處理過的失敗次數。
+_HANDLED_FAILURES = "handled_failures"
 _LOCK_TIMEOUT_MESSAGE = "等待前一個帳單處理執行結束逾時，本次沒有執行。"
 
 
@@ -44,17 +46,27 @@ def get_retry() -> Retry:
     """建立 RQ Retry 設定：最多 3 次，立即排回佇列。
 
     不設 ``interval``：有間隔的重試只有以 ``--with-scheduler`` 啟動的 worker 會
-    執行，否則 job 永遠停在 scheduled。間隔由 :func:`_wait_before_retry` 處理。
+    執行，否則 job 永遠停在 scheduled。間隔由 :func:`_prepare_retry` 處理。
+    重試排在佇列最前面，避免 run 在其他 job 執行期間一直顯示失敗。
     """
-    return Retry(max=MAX_RETRIES)
+    return Retry(max=MAX_RETRIES, enqueue_at_front=True)
 
 
-def _wait_before_retry() -> None:
-    """目前的 job 是重試時，先等待該次的退避秒數。"""
+def _prepare_retry() -> bool:
+    """目前的 job 是重試時，先等待該次的退避秒數；回傳是否可以執行。
+
+    前一次嘗試被強制終止（逾時後仍不結束、記憶體不足）時不執行：RQ 不會呼叫
+    ``on_failure_handler`` 就直接重排，再跑一次很可能同樣占住鎖直到被終止。
+    """
     job = get_current_job()
     if job is None or job.retries_left is None:
-        return
+        return True
     retry_number = MAX_RETRIES - job.retries_left
+    if retry_number > job.meta.get(_HANDLED_FAILURES, 0):
+        logger.error(
+            "The last attempt of pipeline job %s was killed; not retrying it", job.id
+        )
+        return False
     if retry_number > 0:
         delay = _calculate_retry_delays()[retry_number - 1]
         logger.warning(
@@ -65,6 +77,7 @@ def _wait_before_retry() -> None:
             delay,
         )
         sleep(delay)
+    return True
 
 
 def run_pipeline_sync(opts: dict | None, run_id: str) -> dict:
@@ -92,12 +105,15 @@ def run_pipeline_sync(opts: dict | None, run_id: str) -> dict:
     from ccas.storage.database import get_engine, get_session_factory
 
     options = PipelineOptions.from_dict(opts)
-    _wait_before_retry()
+    may_run = _prepare_retry()
 
     async def _run() -> PipelineSummary:
         session_factory = get_session_factory()
         try:
             store = DbLifecycleStore(session_factory)
+            if not may_run:
+                await store.persist_interrupted(run_id)
+                return PipelineSummary(stages=(), total_seconds=0.0)
             try:
                 async with run_lock.hold_pipeline_lock(
                     session_factory, wait_seconds=run_lock.WORKER_WAIT_SECONDS
@@ -149,23 +165,33 @@ async def mark_manual_review(session, options: PipelineOptions | None = None) ->
 
     Args:
         session: 非同步 DB Session。
-        options: 失敗 run 的參數；僅標記符合其銀行與月份的項目。``None``
-            或沒有篩選條件表示全部。使用者已忽略的項目不標記。
+        options: 失敗 run 的參數；僅標記符合其銀行與月份，且其階段範圍會處理的
+            項目。``None`` 或沒有篩選條件表示全部。使用者已忽略的項目不標記。
 
     Returns:
         受影響的記錄數。
     """
     from sqlalchemy import select, update
 
+    from ccas.pipeline.orchestrator import _validate_stage_range
     from ccas.shared.filters import apply_pipeline_filters
     from ccas.storage.models import StagedAttachment, StagedAttachmentStatus
     from ccas.storage.write_transaction import write_transaction
 
+    stages = _validate_stage_range(
+        options.from_stage if options else None, options.to_stage if options else None
+    )
+    statuses = [
+        status
+        for stage, status in (
+            ("decrypt", StagedAttachmentStatus.STAGED),
+            ("parse", StagedAttachmentStatus.DECRYPTED),
+        )
+        if stage in stages
+    ]
     in_scope = apply_pipeline_filters(
         select(StagedAttachment).where(
-            StagedAttachment.status.in_(
-                [StagedAttachmentStatus.STAGED, StagedAttachmentStatus.DECRYPTED]
-            ),
+            StagedAttachment.status.in_(statuses),
             StagedAttachment.ignored_at.is_(None),
         ),
         options,
@@ -217,11 +243,14 @@ def on_failure_handler(
 
     逾時不重試，也不標記附件：重跑會再占用鎖最多一個 ``job_timeout``，而未處理的
     附件留給下一次執行即可。RQ 在本函式之後才決定是否重試，因此歸零 ``retries_left``
-    即可取消。
+    即可取消。還會重試時只記下這次失敗已處理，供 :func:`_prepare_retry` 判斷。
     """
     timed_out = issubclass(typ, BaseTimeoutException)
     if timed_out:
         job.retries_left = 0
+    if getattr(job, "retries_left", 0):
+        job.meta[_HANDLED_FAILURES] = job.meta.get(_HANDLED_FAILURES, 0) + 1
+        job.save_meta()
     if not hasattr(job, "retries_left") or job.retries_left == 0:
         attachment_id = _extract_attachment_id(job)
         marks_attachments = attachment_id is None and not timed_out

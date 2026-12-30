@@ -455,6 +455,7 @@ class TestOnFailureHandlerPipelineRunStatus:
         job = MagicMock(spec=Job)
         job.id = "job-1"
         job.retries_left = 1
+        job.meta = {}
         job.kwargs = {"run_id": "run-1"}
 
         on_failure_handler(

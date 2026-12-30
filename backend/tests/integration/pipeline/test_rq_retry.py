@@ -61,8 +61,7 @@ class Harness:
 
         asyncio.run(_add())
 
-    def work(self, params: dict[str, Any], *outcomes: BaseException | None) -> None:
-        self.outcomes = list(outcomes)
+    def submit(self, params: dict[str, Any]) -> None:
         self.add(
             PipelineRun(
                 id="run-1",
@@ -74,7 +73,14 @@ class Harness:
             )
         )
         RqPipelineQueue(self.queue).enqueue(params, run_id="run-1")
-        SimpleWorker([self.queue], connection=self.queue.connection).work(burst=True)
+
+    def worker(self) -> SimpleWorker:
+        return SimpleWorker([self.queue], connection=self.queue.connection)
+
+    def work(self, params: dict[str, Any], *outcomes: BaseException | None) -> None:
+        self.outcomes = list(outcomes)
+        self.submit(params)
+        self.worker().work(burst=True)
 
     def run(self) -> PipelineRun:
         async def _get() -> PipelineRun:
@@ -212,3 +218,74 @@ def test_timed_out_job_does_not_run_again(harness: Harness) -> None:
     assert run.terminal_reason == PipelineRunTerminalReason.WORKER_EXCEPTION
     assert run.error_message is not None and "timeout" in run.error_message.lower()
     assert len(harness.queue.failed_job_registry) == 1
+
+
+@pytest.mark.parametrize(
+    "status", [PipelineRunStatus.QUEUED, PipelineRunStatus.RUNNING]
+)
+def test_killed_attempt_does_not_run_again(
+    harness: Harness, status: PipelineRunStatus
+) -> None:
+    """RQ requeues a job whose process was killed without calling the handler."""
+    harness.add(_attachment("m1"))
+    harness.outcomes = [None]
+    harness.submit({})
+
+    async def _start() -> None:
+        async with harness.factory() as session:
+            run = await session.get_one(PipelineRun, "run-1")
+            run.status = status
+            await session.commit()
+
+    asyncio.run(_start())
+    dequeued = Queue.dequeue_any(
+        [harness.queue], timeout=None, connection=harness.queue.connection
+    )
+    assert dequeued is not None
+    harness.worker().handle_job_failure(dequeued[0], queue=harness.queue)
+    assert len(harness.queue) == 1  # RQ did requeue it
+
+    harness.worker().work(burst=True)
+
+    assert (harness.attempts, harness.waits, len(harness.queue)) == (0, [], 0)
+    assert harness.statuses() == {"m1": "staged"}
+    run = harness.run()
+    assert run.status == PipelineRunStatus.FAILED
+    assert run.terminal_reason == PipelineRunTerminalReason.INTERRUPTED
+
+
+def test_retry_runs_before_other_queued_jobs(harness: Harness) -> None:
+    waiting: list[int] = []
+    harness.on_attempt = lambda: waiting.append(len(harness.queue))
+    harness.outcomes = [RuntimeError("database is locked"), None]
+    harness.submit({})
+    harness.queue.enqueue("time.time")
+
+    harness.worker().work(burst=True)
+
+    assert waiting == [1, 1]  # the other job is still queued at the retry
+
+
+@pytest.mark.parametrize(
+    ("params", "marked"),
+    [
+        ({"to_stage": "ingest"}, set()),
+        ({"from_stage": "decrypt", "to_stage": "decrypt"}, {"staged"}),
+        ({"from_stage": "parse"}, {"decrypted"}),
+        ({"from_stage": "classify"}, set()),
+    ],
+)
+def test_only_attachments_of_the_requested_stages_need_a_person(
+    harness: Harness, params: dict[str, Any], marked: set[str]
+) -> None:
+    before = {
+        "staged": StagedAttachmentStatus.STAGED,
+        "decrypted": StagedAttachmentStatus.DECRYPTED,
+    }
+    harness.add(*(_attachment(name, status=s) for name, s in before.items()))
+
+    harness.work(params, RuntimeError("disk full"))
+
+    assert harness.statuses() == {
+        name: "manual_review_needed" if name in marked else name for name in before
+    }

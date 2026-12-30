@@ -274,6 +274,32 @@ class DbLifecycleStore:
             terminal_reason=PipelineRunTerminalReason.LOCK_TIMEOUT,
         )
 
+    async def persist_interrupted(self, run_id: str) -> None:
+        """將被強制終止而沒有結果的 run 標記為失敗；已有終態的 run 保持原狀。"""
+
+        async def _write() -> None:
+            async with self._session_factory() as session:
+                await session.execute(
+                    update(PipelineRun)
+                    .where(
+                        PipelineRun.id == run_id,
+                        PipelineRun.status.in_(
+                            [PipelineRunStatus.QUEUED, PipelineRunStatus.RUNNING]
+                        ),
+                    )
+                    .values(
+                        status=PipelineRunStatus.FAILED,
+                        completed_at=datetime.now(UTC),
+                        error_message=run_lock.INTERRUPTED_MESSAGE,
+                        terminal_reason=PipelineRunTerminalReason.INTERRUPTED,
+                    )
+                )
+                await session.commit()
+
+        await retry_on_sqlite_lock(
+            _write, op_name="persist_interrupted", log_extra={"run_id": run_id}
+        )
+
     async def _update_unless_rejected(
         self, run_id: str, *, op_name: str, **values: object
     ) -> bool:
