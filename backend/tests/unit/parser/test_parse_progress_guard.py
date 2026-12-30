@@ -48,7 +48,8 @@ async def test_reporter_failure_does_not_abort_parse_batch(
     session = AsyncMock()
     session.execute = AsyncMock(return_value=MagicMock(all=MagicMock(return_value=[])))
 
-    attachments = [MagicMock(id=i, bank_code="CTBC") for i in range(3)]
+    attachments = [MagicMock(id=i, bank_code="CTBC", ignored_at=None) for i in range(3)]
+    session.get = AsyncMock(side_effect=lambda _model, row_id: attachments[row_id])
     process_mock = AsyncMock(return_value=None)
 
     with (

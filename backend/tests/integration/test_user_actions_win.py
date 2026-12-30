@@ -45,6 +45,7 @@ from ccas.classifier.job import (
     run_reclassify_job,
 )
 from ccas.decryptor import job as decrypt_job
+from ccas.decryptor import staging as decryptor_staging
 from ccas.decryptor.decrypt import DecryptResult
 from ccas.ingestor.lifecycle import (
     FetchExpiredError,
@@ -53,6 +54,7 @@ from ccas.ingestor.lifecycle import (
     stage_source,
 )
 from ccas.outbox import PaymentReminderClaim
+from ccas.parser import staging as parser_staging
 from ccas.parser.candidate_gate import Accepted
 from ccas.parser.intake import ParserIntake, ParseSummary
 from ccas.parser.result import ParseResult, TransactionItem
@@ -435,6 +437,40 @@ async def test_attachment_ignored_during_parsing_is_left_alone(
     assert row is not None
     assert row.status == StagedAttachmentStatus.PARSE_FAILED
     assert await _all(factory, Bill) == []
+
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize(
+    ("fetch", "status"),
+    [
+        (parser_staging.fetch_parseable_attachments, "parse_failed"),
+        (parser_staging.fetch_parseable_attachments, "decrypted"),
+        (decryptor_staging.fetch_pending_attachments, "decrypt_failed"),
+        (decryptor_staging.fetch_pending_attachments, "staged"),
+    ],
+)
+async def test_ignored_attachment_is_not_selected_until_restored(
+    factory: Factory, fetch: Callable[..., Awaitable[Any]], status: str, force: bool
+) -> None:
+    await _add(
+        factory,
+        _attachment(id=1, status=status, ignored_at=datetime(2026, 3, 2)),
+        _attachment(id=2, status=status, gmail_part_id="2", gmail_attachment_id="a2"),
+    )
+
+    async def selected() -> set[int]:
+        async with factory() as session:
+            return {
+                row.id for row in await fetch(session, PipelineOptions(force=force))
+            }
+
+    before = await selected()
+    async with factory() as session:
+        await staged_attachments.set_ignored(session, [1], ignored=False)
+    after = await selected()
+
+    picked = force or not status.endswith("_failed")
+    assert (before, after) == (({2}, {1, 2}) if picked else (set(), set()))
 
 
 async def _parsed_bill(

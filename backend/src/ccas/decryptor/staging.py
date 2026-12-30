@@ -44,6 +44,8 @@ async def fetch_pending_attachments(
         stmt = select(StagedAttachment).where(
             StagedAttachment.status == StagedAttachmentStatus.STAGED
         )
+    # force 也不處理使用者已忽略的附件；要重新處理須先還原。
+    stmt = stmt.where(StagedAttachment.ignored_at.is_(None))
     stmt = apply_pipeline_filters(stmt, options)
     result = await session.execute(stmt)
     return result.scalars().all()

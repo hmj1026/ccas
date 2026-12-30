@@ -19,23 +19,23 @@ from ccas.storage.write_transaction import write_transaction
 logger = logging.getLogger(__name__)
 
 
-def _left_alone(current: StagedAttachment | None, *, was_ignored: bool) -> bool:
+def _left_alone(current: StagedAttachment | None) -> bool:
     """Gone, or ignored by the user since the stage selected it."""
-    return current is None or (current.ignored_at is not None and not was_ignored)
+    return current is None or current.ignored_at is not None
 
 
 @asynccontextmanager
 async def attachment_write(
-    session: AsyncSession, attachment_id: int, *, was_ignored: bool
+    session: AsyncSession, attachment_id: int
 ) -> AsyncIterator[StagedAttachment | None]:
     """Write transaction on the reloaded attachment.
 
-    Yields ``None`` when the attachment is gone or was ignored since it was
-    selected (``was_ignored`` is its state then); write nothing in that case.
+    Yields ``None`` when the attachment is gone or ignored; write nothing in
+    that case.
     """
     async with write_transaction(session):
         current = await session.get(StagedAttachment, attachment_id)
-        if _left_alone(current, was_ignored=was_ignored):
+        if _left_alone(current):
             logger.info("帳單附件已刪除或忽略，不更動：id=%d", attachment_id)
             current = None
         yield current
@@ -59,14 +59,13 @@ async def persist_attachment_batch[T](
     ``skip`` counts an attachment that was gone or ignored before its turn.
     """
     items = [
-        (row.id, f"{row.bank_code}/{row.original_filename}", row.ignored_at is not None)
-        for row in attachments
+        (row.id, f"{row.bank_code}/{row.original_filename}") for row in attachments
     ]
     failed = 0
-    for processed, (row_id, label, was_ignored) in enumerate(items, start=1):
+    for processed, (row_id, label) in enumerate(items, start=1):
         try:
             row = await session.get(StagedAttachment, row_id)
-            if row is None or _left_alone(row, was_ignored=was_ignored):
+            if row is None or _left_alone(row):
                 skip()
                 continue
             outcome = await process(row)
@@ -85,7 +84,7 @@ async def persist_attachment_batch[T](
             )
             try:
                 row = await session.get(StagedAttachment, row_id)
-                if row is not None and not _left_alone(row, was_ignored=was_ignored):
+                if row is not None and not _left_alone(row):
                     await record_failure(row, message)
                     await session.commit()
             except Exception:

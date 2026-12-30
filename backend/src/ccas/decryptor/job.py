@@ -50,14 +50,11 @@ class DecryptionSummary:
 async def _save_status(
     session: AsyncSession,
     attachment_id: int,
-    was_ignored: bool,
     status: StagedAttachmentStatus,
     error_reason: str | None = None,
 ) -> bool:
     """寫入解密結果；附件已刪除或在處理期間被忽略時不更動並回傳 ``False``。"""
-    async with attachment_write(
-        session, attachment_id, was_ignored=was_ignored
-    ) as current:
+    async with attachment_write(session, attachment_id) as current:
         if current is None:
             return False
         await update_attachment_status(
@@ -77,10 +74,7 @@ async def _process_attachment(
     ``passwords`` 由呼叫端的 per-bank 快取預先解析後傳入（避免每筆附件
     重複 Fernet 解密）。密碼解析失敗的銀行已在外層被跳過，不會進到這裡。
     """
-    # 解密期間使用者可能忽略附件；先記下挑選時的狀態。
-    save = partial(
-        _save_status, session, attachment.id, attachment.ignored_at is not None
-    )
+    save = partial(_save_status, session, attachment.id)
     settings = get_settings()
     raw_path = attachment.staged_path
 
@@ -210,7 +204,6 @@ async def run_decryption_job(
             written = await _save_status(
                 session,
                 attachment.id,
-                attachment.ignored_at is not None,
                 StagedAttachmentStatus.DECRYPT_FAILED,
                 str(cached),
             )
@@ -222,7 +215,6 @@ async def run_decryption_job(
         await _save_status(
             session,
             attachment.id,
-            attachment.ignored_at is not None,
             StagedAttachmentStatus.DECRYPT_FAILED,
             message,
         )
