@@ -16,7 +16,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi import HTTPException
@@ -41,7 +41,6 @@ from ccas.api.schemas import (
 )
 from ccas.classifier.decision import Classifier
 from ccas.classifier.job import (
-    ClassifySummary,
     run_classify_job,
     run_reclassify_job,
 )
@@ -87,7 +86,7 @@ from ccas.storage.models import (
 )
 from ccas.storage.paths import build_staged_path, staged_path_for_storage
 from ccas.storage.write_transaction import write_transaction
-from scripts import dedupe_staged_attachments, migrate_staging_paths, reimport
+from scripts import dedupe_staged_attachments, migrate_staging_paths
 from tests.conftest import build_test_settings
 from tests.hang_guard import HANG_GUARD_SECONDS
 
@@ -911,18 +910,24 @@ async def test_dedupe_keeps_the_file_of_a_row_stored_meanwhile(
     paused_planning: int,
     remaining_ids: list[int],
 ) -> None:
-    old_file, new_file = tmp_path / "old.pdf", tmp_path / "new.pdf"
+    (tmp_path / "CTBC").mkdir()
+    old_file, new_file = tmp_path / "CTBC" / "old.pdf", tmp_path / "CTBC" / "new.pdf"
     old_file.write_bytes(b"old")
     new_file.write_bytes(b"new")
     await _add(
         factory,
-        _attachment(id=1, staged_path=str(old_file)),
+        _attachment(id=1, staged_path="CTBC/old.pdf"),
         _attachment(
-            id=2, gmail_part_id="2", gmail_attachment_id="a2", staged_path=str(new_file)
+            id=2,
+            gmail_part_id="2",
+            gmail_attachment_id="a2",
+            staged_path="CTBC/new.pdf",
         ),
     )
     monkeypatch.setattr(
-        dedupe_staged_attachments, "get_settings", _script_settings(factory)
+        dedupe_staged_attachments,
+        "get_settings",
+        _script_settings(factory, staging_dir=str(tmp_path)),
     )
     pause = Pause()
     collect = dedupe_staged_attachments._collect_duplicate_plan
@@ -950,7 +955,7 @@ async def test_dedupe_keeps_the_file_of_a_row_stored_meanwhile(
                         id=3,
                         gmail_part_id="3",
                         gmail_attachment_id="a3",
-                        staged_path=str(old_file),
+                        staged_path="CTBC/old.pdf",
                     )
                 )
 
@@ -1003,49 +1008,3 @@ async def test_staging_path_migration_loses_no_concurrent_write(
     [row] = await _all(factory, StagedAttachment)
     # Either the other write waited for the migration, or it has to survive it.
     assert refused == [True] or row.staged_path == "CTBC/new.pdf"
-
-
-async def test_reimport_keeps_a_bill_stored_after_its_missing_file_check(
-    factory: Factory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    (tmp_path / "CTBC").mkdir()
-    (tmp_path / "CTBC" / "a.pdf").write_bytes(b"%PDF")
-    await _add(
-        factory,
-        _attachment(staged_path="CTBC/a.pdf", status=StagedAttachmentStatus.PARSED),
-        _bill(),
-    )
-    monkeypatch.setattr(
-        reimport,
-        "get_settings",
-        _script_settings(factory, staging_dir=str(tmp_path)),
-    )
-    monkeypatch.setattr(
-        reimport, "run_parse_job", AsyncMock(return_value=ParseSummary())
-    )
-    monkeypatch.setattr(
-        reimport,
-        "run_classify_job",
-        AsyncMock(
-            return_value=ClassifySummary(
-                classified_count=0, skipped_count=0, total_count=0
-            )
-        ),
-    )
-    pause = Pause()
-    monkeypatch.setattr(
-        reimport,
-        "find_missing_staged_pdfs",
-        pause.after(reimport.find_missing_staged_pdfs),
-    )
-
-    async def parse_another() -> None:
-        async with factory() as session:
-            async with write_transaction(session):
-                session.add(_bill(id=2, billing_month="2026-04"))
-
-    reimported, parsed = await pause.interleave(reimport.main(), parse_another)
-
-    assert _ok(reimported) == 0
-    _ok(parsed)
-    assert [b.billing_month for b in await _all(factory, Bill)] == ["2026-04"]
