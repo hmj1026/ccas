@@ -2,19 +2,22 @@
 
 import asyncio
 import os
-import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 
 from ccas.config import Settings
+from tests import checkout_guard
 
-os.environ.setdefault(
-    "GMAIL_TOKEN_PATH",
-    os.path.join(tempfile.mkdtemp(prefix="ccas-test-gmail-"), "token.json"),
-)
+checkout_guard.install()
+
+
+@pytest.fixture(autouse=True)
+def _no_checkout_access() -> Iterator[None]:
+    with checkout_guard.fail_on_checkout_access():
+        yield
 
 
 @pytest.fixture(autouse=True)
