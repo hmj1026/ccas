@@ -19,11 +19,16 @@ x-shared-env: &shared-env
   LOG_DIR: "/logs"
   BANK_CONFIG_DIR: "/config"
 
+# Every service that runs the backend image builds it from this one definition.
+x-backend-build: &backend-build
+  context: ./backend
+  target: production
+  additional_contexts:
+    ccas-repo-root: .
+
 services:
   backend:
-    build:
-      context: ./backend
-      target: production
+    build: *backend-build
     init: true  # reap processes left by a killed PDF parse (#328)
     ports:
       - "127.0.0.1:8000:8000"
@@ -53,9 +58,7 @@ services:
     restart: unless-stopped
 
   worker:
-    build:
-      context: ./backend
-      target: production
+    build: *backend-build
     init: true  # reap processes left by a killed PDF parse (#328)
     volumes:
       - ./backend/data:/data
@@ -80,9 +83,7 @@ services:
       disable: true
 
   scheduler:
-    build:
-      context: ./backend
-      target: production
+    build: *backend-build
     init: true  # reap processes left by a killed PDF parse (#328)
     volumes:
       - ./backend/data:/data
@@ -106,9 +107,7 @@ services:
       disable: true
 
   bot:
-    build:
-      context: ./backend
-      target: production
+    build: *backend-build
     init: true  # reap processes left by a killed PDF parse (#328)
     volumes:
       - ./backend/data:/data

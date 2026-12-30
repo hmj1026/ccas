@@ -119,7 +119,6 @@ Agent 客戶端設定與已安裝 skills 不納入版控；所有開發者若要
 | `test.sh` | Docker 內 pytest 入口 |
 | `check-env.sh` | 比對 `.env` 與 `.env.example`，缺漏 / 弱密碼即 fail-fast |
 | `check-env-sync.sh` | CI 用：確認 `.env.example` 與 `Settings` 欄位無漂移 |
-| `sync-docker-image-assets.sh` | SSOT 檔案同步至各 Docker stage（觸發後須一併 commit mirrors） |
 | `get-telegram-chat-id.sh` | `/getUpdates` 解析 chat_id helper |
 
 ### Frontend（`pnpm` in `frontend/`）

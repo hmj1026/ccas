@@ -56,13 +56,9 @@ def test_python_services_reap_orphaned_processes(name: str) -> None:
         assert services[service].get("init") is True, service
 
 
-def test_statement_pdf_migration_runs_in_both_docker_entrypoints() -> None:
+def test_statement_pdf_migration_runs_in_the_docker_entrypoint() -> None:
     source_entrypoint = (_REPO_ROOT / "scripts/docker-entrypoint.sh").read_text()
-    image_entrypoint = (
-        _REPO_ROOT / "backend/docker-image/scripts/docker-entrypoint.sh"
-    ).read_text()
 
-    assert source_entrypoint == image_entrypoint
     assert "uv run python -m ccas.tools.encrypt_statement_pdfs" in source_entrypoint
     assert "conversion_status=$?" in source_entrypoint
     assert '"${conversion_status}" -eq 3' in source_entrypoint

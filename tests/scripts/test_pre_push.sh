@@ -42,7 +42,7 @@ import sys
 
 sys.exit(int(os.environ.get("COMMIT_CHECK_EXIT", "0")))
 PY
-for script in check-env-sync.sh check-csp-sync.sh sync-docker-image-assets.sh; do
+for script in check-env-sync.sh check-csp-sync.sh; do
     printf '#!/usr/bin/env bash\nexit 0\n' > "scripts/$script"
     chmod +x "scripts/$script"
 done
