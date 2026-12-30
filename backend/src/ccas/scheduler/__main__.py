@@ -30,6 +30,7 @@ from ccas.scheduler.jobs import (
 )
 from ccas.scheduler.missed import (
     DAILY_PIPELINE_HOUR,
+    DAILY_PIPELINE_JOB_ID,
     DAILY_PIPELINE_MINUTE,
     run_missed_ingestion_check,
 )
@@ -45,12 +46,22 @@ def _touch_heartbeat(path: Path) -> None:
 
 
 def _on_job_missed(event: JobExecutionEvent) -> None:
-    """Log missed jobs (misfire beyond grace time) so operators can see them."""
+    """Log missed jobs (misfire beyond grace time) so operators can see them.
+
+    A missed daily ingestion is also recorded in ``pipeline_runs``, as it is when
+    the scheduler was down at that time.
+    """
     logger.warning(
         "Scheduler job missed: job_id=%s scheduled_run_time=%s",
         event.job_id,
         event.scheduled_run_time,
     )
+    if event.job_id != DAILY_PIPELINE_JOB_ID:
+        return
+    try:
+        run_missed_ingestion_check(missed_slot=event.scheduled_run_time)
+    except Exception:
+        logger.exception("Recording the missed daily ingestion failed")
 
 
 def _on_job_error(event: JobExecutionEvent) -> None:
@@ -94,7 +105,7 @@ def main() -> None:
         "cron",
         hour=DAILY_PIPELINE_HOUR,
         minute=DAILY_PIPELINE_MINUTE,
-        id="daily_pipeline",
+        id=DAILY_PIPELINE_JOB_ID,
         name="Daily pipeline trigger",
         replace_existing=True,
     )

@@ -53,7 +53,14 @@ def test_latest_daily_slot_uses_dst_offset_on_spring_forward_day() -> None:
 def test_run_missed_ingestion_check_uses_apscheduler_local_zone() -> None:
     captured: list[datetime] = []
 
-    async def _fake_detect(_session, *, now: datetime, catch_up_enabled: bool):
+    async def _fake_detect(
+        _session,
+        *,
+        now: datetime,
+        catch_up_enabled: bool,
+        missed_slot: datetime | None,
+    ):
+        assert missed_slot is None
         captured.append(now)
         return None
 
