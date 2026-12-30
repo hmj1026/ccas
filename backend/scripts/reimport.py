@@ -36,6 +36,7 @@ from ccas.storage.models import (
     Transaction,
 )
 from ccas.storage.paths import resolve_staged_path
+from ccas.storage.write_transaction import write_transaction
 
 _REIMPORT_STATUSES = (
     StagedAttachmentStatus.PARSED,
@@ -90,7 +91,7 @@ async def find_missing_staged_pdfs(
 
 
 async def clear_bills_and_transactions(session: AsyncSession) -> tuple[int, int]:
-    """清空 Bills 與 Transactions（依 FK 順序）。
+    """清空 Bills 與 Transactions（依 FK 順序）；由呼叫端的寫入交易提交。
 
     Returns:
         (bill_count, txn_count) 已刪除的筆數。
@@ -104,7 +105,6 @@ async def clear_bills_and_transactions(session: AsyncSession) -> tuple[int, int]
 
     await session.execute(delete(Transaction))
     await session.execute(delete(Bill))
-    await session.commit()
 
     return bill_count, txn_count
 
@@ -131,7 +131,6 @@ async def reset_staged_statuses(
         stmt = stmt.where(StagedAttachment.bank_code == bank_code)
 
     result = await session.execute(stmt)
-    await session.commit()
     return cast(CursorResult[Any], result).rowcount
 
 
@@ -166,9 +165,17 @@ async def main(*, bank_code: str | None = None) -> int:
             print("Checking prerequisites...")
             await _check_prerequisites(session, bank_code)
 
-            missing_ids = await find_missing_staged_pdfs(
-                session, settings.staging_dir, bank_code
-            )
+            # 缺檔檢查與清空在同一個寫入交易，期間其他服務無法寫入（ADR-0008）。
+            bill_count = txn_count = reset_count = 0
+            async with write_transaction(session):
+                missing_ids = await find_missing_staged_pdfs(
+                    session, settings.staging_dir, bank_code
+                )
+                if not missing_ids:
+                    print("Clearing bills and transactions...")
+                    bill_count, txn_count = await clear_bills_and_transactions(session)
+                    print("Resetting staged attachment statuses...")
+                    reset_count = await reset_staged_statuses(session, bank_code)
             if missing_ids:
                 print(
                     f"  [錯誤] 發現 {len(missing_ids)} 筆目標附件缺少 staged PDF，"
@@ -177,12 +184,7 @@ async def main(*, bank_code: str | None = None) -> int:
                 )
                 return 1
 
-            print("Clearing bills and transactions...")
-            bill_count, txn_count = await clear_bills_and_transactions(session)
             print(f"  Deleted {bill_count} bill(s) and {txn_count} transaction(s)")
-
-            print("Resetting staged attachment statuses...")
-            reset_count = await reset_staged_statuses(session, bank_code)
             print(f"  Reset {reset_count} attachment(s) to 'decrypted'")
 
             print("Running parse job...")

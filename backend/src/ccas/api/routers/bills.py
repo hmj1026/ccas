@@ -30,6 +30,7 @@ from ccas.storage.paths import resolve_staged_path
 from ccas.storage.queries import fetch_bank_names
 from ccas.storage.secrets import MasterKeyMismatchError
 from ccas.storage.statement_pdfs import InvalidStatementPdfError, read_statement_pdf
+from ccas.storage.write_transaction import write_transaction
 
 router = APIRouter(prefix="/api/bills", tags=["bills"], route_class=AgentQueryRoute)
 logger = logging.getLogger(__name__)
@@ -136,17 +137,17 @@ async def update_bill(
     session: AsyncSession = Depends(get_db_session),
 ):
     """更新帳單付款狀態。"""
-    bill = await _get_bill_or_404(session, bill_id)
-    bank_names = await fetch_bank_names(session)
+    async with write_transaction(session):
+        bill = await _get_bill_or_404(session, bill_id)
+        bank_names = await fetch_bank_names(session)
 
-    if bill.due_date is None and not body.is_paid:
-        # Nothing is owed on a bill the bank marked 無需繳款, so it stays settled
-        # and out of every unpaid list and reminder.
-        raise HTTPException(
-            status_code=409, detail=f"帳單 #{bill_id} 無需繳款，無法標為未繳"
-        )
-    bill.is_paid = body.is_paid
-    await session.commit()
+        if bill.due_date is None and not body.is_paid:
+            # Nothing is owed on a bill the bank marked 無需繳款, so it stays
+            # settled and out of every unpaid list and reminder.
+            raise HTTPException(
+                status_code=409, detail=f"帳單 #{bill_id} 無需繳款，無法標為未繳"
+            )
+        bill.is_paid = body.is_paid
 
     native_bill = BillRead.from_bill(
         bill,

@@ -114,9 +114,9 @@ async def test_timed_out_parse_stops_and_the_batch_continues(
     registry = _ParserRegistry()
     registry.register(HeartbeatParser(heartbeat))
     poison = _attachment(db_session, "poison")
-    await db_session.flush()
+    await db_session.commit()
     good = _attachment(db_session, "good")
-    await db_session.flush()
+    await db_session.commit()
 
     async def run_until_poison_hangs(
         *args: Any, pdf_filename: str, **kwargs: Any
@@ -139,6 +139,8 @@ async def test_timed_out_parse_stops_and_the_batch_continues(
     assert heartbeat.stat().st_size == beats, "the parser is still running"
     assert (summary.failed_count, summary.parsed_count) == (1, 1)
     assert "逾時" in summary.errors[0]
+    await db_session.refresh(poison)
+    await db_session.refresh(good)
     assert poison.status == StagedAttachmentStatus.PARSE_FAILED
     assert good.status == StagedAttachmentStatus.PARSED
 
@@ -151,13 +153,14 @@ async def test_crashed_parse_is_reported_and_the_batch_continues(
     registry = _ParserRegistry()
     registry.register(HeartbeatParser(staging / "heartbeat"))
     crash = _attachment(db_session, "crash")
-    await db_session.flush()
+    await db_session.commit()
     _attachment(db_session, "good")
-    await db_session.flush()
+    await db_session.commit()
 
     summary = await _intake(staging, registry, timeout=30.0).run(db_session)
 
     assert (summary.failed_count, summary.parsed_count) == (1, 1)
+    await db_session.refresh(crash)
     assert crash.status == StagedAttachmentStatus.PARSE_FAILED
     assert "子行程異常結束" in (crash.error_reason or "")
     assert "code 9" in (crash.error_reason or "")
@@ -182,7 +185,7 @@ async def test_every_bank_parser_runs_in_the_child(
         versions.append(f"CTBC/v{number}: can_parse=False")
         registry.register(parser)
     row = _attachment(db_session, "other")
-    await db_session.flush()
+    await db_session.commit()
 
     summary = await _intake(staging, registry, timeout=30.0).run(db_session)
 

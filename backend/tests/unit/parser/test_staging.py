@@ -26,8 +26,8 @@ from ccas.parser.staging import (
     fetch_parseable_attachments,
     get_bank_config,
     update_attachment_status,
-    write_parsed_statement,
 )
+from ccas.parser.staging import write_parsed_statement as _write_parsed_statement
 from ccas.shared.payment_rows import TransactionKind
 from ccas.shared.pipeline_types import PipelineOptions
 from ccas.storage.models import (
@@ -44,6 +44,24 @@ from ccas.storage.models import (
     StagedAttachmentStatus,
     Transaction,
 )
+from ccas.storage.write_transaction import write_transaction
+
+
+async def write_parsed_statement(
+    session: AsyncSession,
+    attachment: StagedAttachment,
+    result: ParseResult,
+    *,
+    file_path: str | None,
+    force: bool,
+) -> StatementWriteOutcome:
+    """Call it as the parse stage does: committed rows, reloaded under the lock."""
+    await session.commit()
+    async with write_transaction(session):
+        await session.refresh(attachment)
+        return await _write_parsed_statement(
+            session, attachment, result, file_path=file_path, force=force
+        )
 
 
 @pytest.fixture
@@ -544,7 +562,7 @@ class TestWriteParsedStatement:
     async def test_force_preserves_or_omits_custom_reminder_setting(self, db_session):
         old_bill = await _seed_existing_bill(db_session)
         old_bill_id = old_bill.id
-        # 另一張較晚建立的帳單佔住下一個 id，確保重建後的帳單不會沿用舊 id。
+        # 另一張較晚建立的帳單佔住下一個 id；重建後的帳單仍沿用舊 id。
         db_session.add(
             Bill(
                 bank_code="CTBC",
@@ -575,7 +593,7 @@ class TestWriteParsedStatement:
             )
         ).scalar_one()
         settings = (await db_session.execute(select(ReminderSetting))).scalars().all()
-        assert new_bill.id != old_bill_id
+        assert new_bill.id == old_bill_id
         assert len(settings) == 1
         assert settings[0].bill_id == new_bill.id
         assert settings[0].enabled is False
@@ -609,22 +627,26 @@ class TestUpdateAttachmentStatus:
     async def test_sets_and_clears_status_and_error_reason(self, db_session):
         attachment = _make_attachment("decrypted")
         db_session.add(attachment)
-        await db_session.flush()
+        await db_session.commit()
 
-        await update_attachment_status(
-            db_session,
-            attachment,
-            status=StagedAttachmentStatus.PARSE_FAILED,
-            error_reason="boom",
-        )
+        async with write_transaction(db_session):
+            await db_session.refresh(attachment)
+            await update_attachment_status(
+                db_session,
+                attachment,
+                status=StagedAttachmentStatus.PARSE_FAILED,
+                error_reason="boom",
+            )
         assert attachment.status == StagedAttachmentStatus.PARSE_FAILED
         assert attachment.error_reason == "boom"
 
-        await update_attachment_status(
-            db_session,
-            attachment,
-            status=StagedAttachmentStatus.PARSED,
-        )
+        async with write_transaction(db_session):
+            await db_session.refresh(attachment)
+            await update_attachment_status(
+                db_session,
+                attachment,
+                status=StagedAttachmentStatus.PARSED,
+            )
         assert attachment.status == StagedAttachmentStatus.PARSED
         assert attachment.error_reason is None
 
@@ -1065,10 +1087,18 @@ class TestDeliveryStateSurvivesForcedReparse:
 
         rebuilt = (await db_session.execute(select(Bill))).scalar_one()
         assert rebuilt.is_notified is True
+        # The unconfirmed 1day claim is carried too: its send may still be running.
         assert await _sent_reminders(db_session) == [
+            (rebuilt.id, "1day"),
             (rebuilt.id, "3day"),
             (rebuilt.id, "new_bill"),
         ]
+        claimed = await db_session.scalar(
+            select(PaymentReminder.reminder_type).where(
+                PaymentReminder.delivery_claimed_at.is_not(None)
+            )
+        )
+        assert claimed == "1day"
 
     async def test_changed_statement_resets_payment_and_delivery(self, db_session):
         result = _result_with(_item("甲店", 100))

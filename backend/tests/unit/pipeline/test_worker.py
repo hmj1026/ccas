@@ -24,6 +24,7 @@ from ccas.pipeline.worker import (
     run_pipeline_sync,
 )
 from ccas.storage.models import PipelineRunStatus
+from tests.fake_write_transaction import fake_write_transaction
 
 
 class _FakeSession:
@@ -225,6 +226,13 @@ class TestRunPipelineSyncExecution:
 
 class TestMarkManualReview:
     """驗證 mark_manual_review 的 SQL 更新邏輯與 bank_code 過濾分支。"""
+
+    @pytest.fixture(autouse=True)
+    def _mock_session_write_transaction(self):
+        with patch(
+            "ccas.storage.write_transaction.write_transaction", fake_write_transaction
+        ):
+            yield
 
     async def test_executes_update_and_commits(self):
         mock_result = MagicMock()

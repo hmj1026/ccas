@@ -85,7 +85,10 @@ async def _deliver_telegram(
 ) -> None:
     render = partial(render_reminder_message, reminder, bank_name)
     outcome = await outbox.deliver(
-        PaymentReminderClaim(reminder.bill_id, reminder.reminder_type), render
+        PaymentReminderClaim(
+            reminder.bill_id, reminder.reminder_type, require_unpaid=True
+        ),
+        render,
     )
     match outcome.status:
         case DeliveryStatus.SENT:
@@ -113,11 +116,12 @@ async def _write_banner(
     session: AsyncSession, reminder: DueReminder, stats: dict[str, int]
 ) -> None:
     try:
-        await record_banner(
+        written = await record_banner(
             session,
             reminder.bill_id,
             reminder.reminder_type,
             ttl=SCHEDULED_BANNER_TTL,
+            require_unpaid=True,
         )
     except Exception:
         # 橫幅失敗不阻斷其他帳單或 Telegram；清掉失敗交易並記錄。
@@ -128,4 +132,4 @@ async def _write_banner(
             reminder.bill_id,
         )
         return
-    stats["banners"] += 1
+    stats["banners" if written else "skipped"] += 1

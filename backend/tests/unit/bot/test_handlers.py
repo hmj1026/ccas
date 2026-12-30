@@ -17,11 +17,18 @@ from ccas.bot.handlers import (
     handle_summary,
     handle_upcoming,
 )
+from tests.fake_write_transaction import fake_write_transaction
 
 
 @pytest.fixture(autouse=True)
 def bank_names():
     with patch("ccas.bot.handlers.fetch_bank_names", return_value=BANK_NAMES):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def mock_session_write_transaction():
+    with patch("ccas.bot.handlers.write_transaction", fake_write_transaction):
         yield
 
 
@@ -286,7 +293,8 @@ class TestHandlePaid:
         await handle_paid(update, ctx, session)
 
         mock_fmt.format_paid_already.assert_called_once_with(bill, BANK_NAMES)
-        session.commit.assert_not_awaited()
+        # The write transaction that did the check ends, but nothing is marked.
+        mock_fmt.format_paid_success.assert_not_called()
         update.message.reply_text.assert_awaited_once_with("already paid")
 
     @patch("ccas.bot.handlers.formatting")

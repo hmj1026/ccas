@@ -7,6 +7,7 @@
 
 import logging
 from dataclasses import dataclass, field
+from functools import partial
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,7 +17,10 @@ from ccas.decryptor.password import resolve_passwords
 from ccas.decryptor.staging import fetch_pending_attachments, update_attachment_status
 from ccas.errors import DecryptError
 from ccas.ingestor.staging import resolve_staged_path
-from ccas.shared.attachment_persistence import persist_attachment_batch
+from ccas.shared.attachment_persistence import (
+    attachment_write,
+    persist_attachment_batch,
+)
 from ccas.shared.pipeline_types import PipelineOptions
 from ccas.shared.progress import NoopProgressReporter, ProgressReporter
 from ccas.storage.models import StagedAttachment, StagedAttachmentStatus
@@ -43,17 +47,40 @@ class DecryptionSummary:
     errors: list[str] = field(default_factory=list)
 
 
+async def _save_status(
+    session: AsyncSession,
+    attachment_id: int,
+    was_ignored: bool,
+    status: StagedAttachmentStatus,
+    error_reason: str | None = None,
+) -> bool:
+    """寫入解密結果；附件已刪除或在處理期間被忽略時不更動並回傳 ``False``。"""
+    async with attachment_write(
+        session, attachment_id, was_ignored=was_ignored
+    ) as current:
+        if current is None:
+            return False
+        await update_attachment_status(
+            session, current, status=status, error_reason=error_reason
+        )
+    return True
+
+
 async def _process_attachment(
     attachment: StagedAttachment,
     session: AsyncSession,
     summary: DecryptionSummary,
     passwords: tuple[str, ...],
-) -> None:
-    """處理單一附件的解密。
+) -> bool:
+    """處理單一附件的解密；回傳結果是否已寫入。
 
     ``passwords`` 由呼叫端的 per-bank 快取預先解析後傳入（避免每筆附件
     重複 Fernet 解密）。密碼解析失敗的銀行已在外層被跳過，不會進到這裡。
     """
+    # 解密期間使用者可能忽略附件；先記下挑選時的狀態。
+    save = partial(
+        _save_status, session, attachment.id, attachment.ignored_at is not None
+    )
     settings = get_settings()
     raw_path = attachment.staged_path
 
@@ -65,13 +92,7 @@ async def _process_attachment(
         summary.failed_count += 1
         summary.errors.append(error_msg)
         logger.error(error_msg)
-        await update_attachment_status(
-            session,
-            attachment,
-            status=StagedAttachmentStatus.DECRYPT_FAILED,
-            error_reason=error_msg,
-        )
-        return
+        return await save(StagedAttachmentStatus.DECRYPT_FAILED, error_msg)
 
     try:
         staged_path = resolve_staged_path(settings.staging_dir, raw_path)
@@ -83,13 +104,7 @@ async def _process_attachment(
         summary.failed_count += 1
         summary.errors.append(error_msg)
         logger.error(error_msg)
-        await update_attachment_status(
-            session,
-            attachment,
-            status=StagedAttachmentStatus.DECRYPT_FAILED,
-            error_reason=error_msg,
-        )
-        return
+        return await save(StagedAttachmentStatus.DECRYPT_FAILED, error_msg)
 
     try:
         result = await decrypt_pdf_multi(
@@ -105,13 +120,7 @@ async def _process_attachment(
         summary.failed_count += 1
         summary.errors.append(error_msg)
         logger.error(error_msg)
-        await update_attachment_status(
-            session,
-            attachment,
-            status=StagedAttachmentStatus.DECRYPT_FAILED,
-            error_reason=str(exc),
-        )
-        return
+        return await save(StagedAttachmentStatus.DECRYPT_FAILED, str(exc))
     except Exception as exc:
         error_msg = (
             f"解密異常 ({attachment.bank_code}/{attachment.original_filename}): {exc}"
@@ -119,13 +128,7 @@ async def _process_attachment(
         summary.failed_count += 1
         summary.errors.append(error_msg)
         logger.error(error_msg)
-        await update_attachment_status(
-            session,
-            attachment,
-            status=StagedAttachmentStatus.DECRYPT_FAILED,
-            error_reason=str(exc),
-        )
-        return
+        return await save(StagedAttachmentStatus.DECRYPT_FAILED, str(exc))
 
     if result.needed_decryption:
         summary.decrypted_count += 1
@@ -142,9 +145,7 @@ async def _process_attachment(
             attachment.original_filename,
         )
 
-    await update_attachment_status(
-        session, attachment, status=StagedAttachmentStatus.DECRYPTED
-    )
+    return await save(StagedAttachmentStatus.DECRYPTED)
 
 
 async def run_decryption_job(
@@ -206,22 +207,24 @@ async def run_decryption_job(
             item.failed_count += 1
             item.errors.append(error_msg)
             logger.error(error_msg)
-            await update_attachment_status(
+            written = await _save_status(
                 session,
-                attachment,
-                status=StagedAttachmentStatus.DECRYPT_FAILED,
-                error_reason=str(cached),
+                attachment.id,
+                attachment.ignored_at is not None,
+                StagedAttachmentStatus.DECRYPT_FAILED,
+                str(cached),
             )
         else:
-            await _process_attachment(attachment, session, item, cached)
-        return item
+            written = await _process_attachment(attachment, session, item, cached)
+        return item if written else DecryptionSummary(skipped_count=1)
 
     async def record_failure(attachment: StagedAttachment, message: str) -> None:
-        await update_attachment_status(
+        await _save_status(
             session,
-            attachment,
-            status=StagedAttachmentStatus.DECRYPT_FAILED,
-            error_reason=message,
+            attachment.id,
+            attachment.ignored_at is not None,
+            StagedAttachmentStatus.DECRYPT_FAILED,
+            message,
         )
 
     def accept(item: DecryptionSummary) -> None:
@@ -231,6 +234,9 @@ async def run_decryption_job(
         summary.failed_count += item.failed_count
         summary.errors.extend(item.errors)
 
+    def skip() -> None:
+        summary.skipped_count += 1
+
     persistence_failures = await persist_attachment_batch(
         session,
         attachments,
@@ -239,6 +245,7 @@ async def run_decryption_job(
         process=process,
         record_failure=record_failure,
         accept=accept,
+        skip=skip,
         errors=summary.errors,
     )
     summary.failed_count += persistence_failures

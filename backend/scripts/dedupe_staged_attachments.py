@@ -32,6 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from ccas.config import get_settings
 from ccas.storage.models import StagedAttachment
+from ccas.storage.write_transaction import write_transaction
 
 logger = logging.getLogger("dedupe_staged_attachments")
 
@@ -105,40 +106,42 @@ def _print_plan(
 
 async def _apply_deletions(
     session: AsyncSession,
-    to_keep: list[StagedAttachment],
-    to_delete: list[StagedAttachment],
     keep_files: bool,
-) -> int:
+) -> tuple[int, int]:
     """Delete duplicate DB rows and optionally orphaned files.
 
+    The plan is made again under the write lock: a running service may have
+    stored a row that uses one of the files since the plan was printed.
+
     Returns:
-        Number of files removed from disk.
+        Numbers of rows deleted and of files removed from disk.
     """
-    kept_paths = {row.staged_path for row in to_keep if row.staged_path}
-    delete_ids = [row.id for row in to_delete]
+    async with write_transaction(session):
+        to_keep, to_delete, _ = await _collect_duplicate_plan(session)
+        kept_paths = {row.staged_path for row in to_keep if row.staged_path}
+        delete_ids = [row.id for row in to_delete]
 
-    files_removed = 0
-    if not keep_files:
-        for row in to_delete:
-            if not row.staged_path:
-                continue
-            if row.staged_path in kept_paths:
-                continue
-            path = Path(row.staged_path)
-            if path.exists():
-                try:
-                    path.unlink()
-                    files_removed += 1
-                except OSError as exc:
-                    logger.warning("Failed to delete %s: %s", path, exc)
+        files_removed = 0
+        if not keep_files:
+            for row in to_delete:
+                if not row.staged_path:
+                    continue
+                if row.staged_path in kept_paths:
+                    continue
+                path = Path(row.staged_path)
+                if path.exists():
+                    try:
+                        path.unlink()
+                        files_removed += 1
+                    except OSError as exc:
+                        logger.warning("Failed to delete %s: %s", path, exc)
 
-    if delete_ids:
-        await session.execute(
-            delete(StagedAttachment).where(StagedAttachment.id.in_(delete_ids))
-        )
-        await session.commit()
+        if delete_ids:
+            await session.execute(
+                delete(StagedAttachment).where(StagedAttachment.id.in_(delete_ids))
+            )
 
-    return files_removed
+    return len(delete_ids), files_removed
 
 
 async def main_async(args: argparse.Namespace) -> None:
@@ -158,11 +161,11 @@ async def main_async(args: argparse.Namespace) -> None:
             print("\n[DRY-RUN] No changes written. Re-run with --apply to execute.")
             return
 
-        files_removed = await _apply_deletions(
-            session, to_keep, to_delete, keep_files=args.keep_files
+        deleted, files_removed = await _apply_deletions(
+            session, keep_files=args.keep_files
         )
         print(
-            f"\n[APPLIED] Deleted {len(to_delete)} DB rows, "
+            f"\n[APPLIED] Deleted {deleted} DB rows, "
             f"removed {files_removed} orphan files."
         )
 

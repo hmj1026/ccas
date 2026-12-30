@@ -20,6 +20,7 @@ from ccas.storage.models import (
     StagedAttachment,
     StagedAttachmentStatus,
 )
+from ccas.storage.write_transaction import write_transaction
 
 os.environ.setdefault("TELEGRAM_BOT_TOKEN", "test")
 os.environ.setdefault("TELEGRAM_CHAT_ID", "12345")
@@ -335,19 +336,19 @@ class TestRetryFailureUpdatesErrorReason:
         engine, session_factory = await _create_test_session()
         async with session_factory() as session:
             # 既有 failed 紀錄，帶舊的 error_reason。
-            existing = await create_staged_record(
-                session,
-                bank_code="UBOT",
-                message_id="msg-retry",
-                attachment_id="att-old",
-                message_date=datetime(2026, 3, 10),
-                original_filename="bill.pdf",
-                staged_path=None,
-                status=StagedAttachmentStatus.FAILED,
-                error_reason="OLD stale reason",
-                part_id="1",
-            )
-            await session.commit()
+            async with write_transaction(session):
+                existing = await create_staged_record(
+                    session,
+                    bank_code="UBOT",
+                    message_id="msg-retry",
+                    attachment_id="att-old",
+                    message_date=datetime(2026, 3, 10),
+                    original_filename="bill.pdf",
+                    staged_path=None,
+                    status=StagedAttachmentStatus.FAILED,
+                    error_reason="OLD stale reason",
+                    part_id="1",
+                )
             existing_id = existing.id
 
             attachment = GmailAttachmentMeta(

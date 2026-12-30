@@ -3,8 +3,8 @@
 - 解析時套用：``parser.staging`` 每張帳單以 :func:`load_corrections` 載入一次該
   銀行的更正，逐筆以 :func:`correct_merchant` 完全相等比對解析商家文字。
 - 建立、修改、刪除：:func:`create_correction`、:func:`update_correction`、
-  :func:`delete_correction` 驗證規則，並在同一個資料庫交易內以
-  :func:`sync_transactions` 改寫既有交易後 commit。
+  :func:`delete_correction` 驗證規則，並在同一個寫入交易
+  （``ccas.storage.write_transaction``）內以 :func:`sync_transactions` 改寫既有交易。
 - 查詢：:func:`list_parsed_texts`、:func:`list_corrections`。
 
 比對一律用解析商家文字（``COALESCE(parsed_merchant, merchant)``），所以更正不會
@@ -27,6 +27,7 @@ from ccas.services.identity import contains_sensitive_data
 from ccas.shared.merchants import UNREADABLE_MERCHANT_PLACEHOLDER, parsed_text_of
 from ccas.shared.payment_rows import classify_transaction
 from ccas.storage.models import Bill, MerchantCorrection, Transaction
+from ccas.storage.write_transaction import write_transaction
 
 __all__ = [
     "AppliedCorrection",
@@ -220,16 +221,12 @@ async def _get(session: AsyncSession, correction_id: int) -> MerchantCorrection:
     return correction
 
 
-async def _write(session: AsyncSession, *, commit: bool) -> None:
-    """Flush or commit; the unique ``(bank_code, parsed_text)`` key becomes a
-    :class:`DuplicateCorrectionError` after rolling back."""
+async def _insert(session: AsyncSession) -> None:
+    """Flush the new correction; the unique ``(bank_code, parsed_text)`` key
+    becomes a :class:`DuplicateCorrectionError`."""
     try:
-        if commit:
-            await session.commit()
-        else:
-            await session.flush()
+        await session.flush()
     except IntegrityError as exc:
-        await session.rollback()
         # Only the unique key can fire here: the text check ran above. Log the
         # raw error; the domain error carries a sanitised message.
         logger.warning("Merchant correction IntegrityError: %s", exc.orig)
@@ -249,30 +246,29 @@ async def create_correction(
             "商家名稱無法辨識不是解析商家文字，請逐筆編輯交易"
         )
     _validate_corrected_text(parsed_text, corrected_text)
-    existing = await session.scalar(
-        select(MerchantCorrection.id).where(
-            MerchantCorrection.bank_code == bank_code,
-            MerchantCorrection.parsed_text == parsed_text,
+    async with write_transaction(session):
+        existing = await session.scalar(
+            select(MerchantCorrection.id).where(
+                MerchantCorrection.bank_code == bank_code,
+                MerchantCorrection.parsed_text == parsed_text,
+            )
         )
-    )
-    if existing is not None:
-        raise DuplicateCorrectionError()
+        if existing is not None:
+            raise DuplicateCorrectionError()
 
-    correction = MerchantCorrection(
-        bank_code=bank_code, parsed_text=parsed_text, corrected_text=corrected_text
-    )
-    session.add(correction)
-    # Insert now: a concurrent request can pass the check above, and the query
-    # in sync_transactions would otherwise autoflush this insert and raise the
-    # duplicate outside the mapping.
-    await _write(session, commit=False)
-    counts = await sync_transactions(
-        session,
-        bank_code=bank_code,
-        parsed_text=parsed_text,
-        corrected_text=corrected_text,
-    )
-    await _write(session, commit=True)
+        correction = MerchantCorrection(
+            bank_code=bank_code, parsed_text=parsed_text, corrected_text=corrected_text
+        )
+        session.add(correction)
+        # Insert now: the query in sync_transactions would otherwise autoflush
+        # this insert and raise a duplicate outside the mapping.
+        await _insert(session)
+        counts = await sync_transactions(
+            session,
+            bank_code=bank_code,
+            parsed_text=parsed_text,
+            corrected_text=corrected_text,
+        )
     await session.refresh(correction)
     return AppliedCorrection(correction=correction, counts=counts)
 
@@ -281,31 +277,31 @@ async def update_correction(
     session: AsyncSession, correction_id: int, *, corrected_text: str
 ) -> AppliedCorrection:
     """修改更正後的商家名稱，並把已套用的交易改為新名稱。"""
-    correction = await _get(session, correction_id)
-    _validate_corrected_text(correction.parsed_text, corrected_text)
-    correction.corrected_text = corrected_text
-    counts = await sync_transactions(
-        session,
-        bank_code=correction.bank_code,
-        parsed_text=correction.parsed_text,
-        corrected_text=corrected_text,
-    )
-    await _write(session, commit=True)
+    async with write_transaction(session):
+        correction = await _get(session, correction_id)
+        _validate_corrected_text(correction.parsed_text, corrected_text)
+        correction.corrected_text = corrected_text
+        counts = await sync_transactions(
+            session,
+            bank_code=correction.bank_code,
+            parsed_text=correction.parsed_text,
+            corrected_text=corrected_text,
+        )
     await session.refresh(correction)
     return AppliedCorrection(correction=correction, counts=counts)
 
 
 async def delete_correction(session: AsyncSession, correction_id: int) -> int:
     """把套用的交易還原為解析商家文字後刪除更正；回傳還原筆數。"""
-    correction = await _get(session, correction_id)
-    counts = await sync_transactions(
-        session,
-        bank_code=correction.bank_code,
-        parsed_text=correction.parsed_text,
-        corrected_text=None,
-    )
-    await session.delete(correction)
-    await session.commit()
+    async with write_transaction(session):
+        correction = await _get(session, correction_id)
+        counts = await sync_transactions(
+            session,
+            bank_code=correction.bank_code,
+            parsed_text=correction.parsed_text,
+            corrected_text=None,
+        )
+        await session.delete(correction)
     return counts.updated_count
 
 

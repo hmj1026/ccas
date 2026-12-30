@@ -49,7 +49,7 @@ async def _seed_bill_with_transactions(
             amount=100,
         )
         session.add(txn)
-    await session.flush()
+    await session.commit()
     return bill
 
 
@@ -74,7 +74,7 @@ class TestLoadRulesIntegration:
 
         # 新增一筆規則
         db_session.add(Category(keyword="全聯", category="超市"))
-        await db_session.flush()
+        await db_session.commit()
 
         new_rules = await load_rules(db_session)
         assert new_rules.count == 5
@@ -113,7 +113,7 @@ class TestRunClassifyJob:
         result = await db_session.execute(select(Transaction))
         txn = result.scalar_one()
         txn.category = "手動分類"
-        await db_session.flush()
+        await db_session.commit()
 
         summary = await run_classify_job(db_session)
         assert summary.total_count == 0  # 沒有未分類交易
@@ -159,7 +159,7 @@ class TestRunReclassifyJob:
         )
         cat = cat_result.scalar_one()
         cat.category = "飲料"
-        await db_session.flush()
+        await db_session.commit()
 
         # 重跑分類
         summary = await run_reclassify_job(db_session)

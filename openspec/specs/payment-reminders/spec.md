@@ -36,6 +36,10 @@ TBD - created by archiving change pipeline-scheduler. Update Purpose after archi
 - **WHEN** 排程工作再次執行，且某張帳單已收到過 3 天提醒
 - **THEN** 該帳單不會再次觸發 3 天提醒通知，工作略過該筆記錄
 
+#### Scenario: 發送前帳單已繳
+- **WHEN** 提醒列出後、認領或寫入橫幅前，帳單被標記已繳或已刪除
+- **THEN** 系統 SHALL NOT 發送該提醒或寫入橫幅，並計為略過
+
 #### Scenario: 不同提前天數的提醒互相獨立
 - **WHEN** 某張帳單已收到 3 天提醒通知
 - **THEN** 當 1 天提醒的條件符合時，該帳單仍會收到 1 天提醒通知，不受 3 天提醒狀態影響

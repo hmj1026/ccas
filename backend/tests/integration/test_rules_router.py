@@ -559,6 +559,8 @@ class TestReDoSValidation:
         assert resp.status_code == 422
 
         # 既有的危險 regex（早於此檢查寫入）仍須能停用。
+        # The shared session's objects expired under the update's write lock.
+        await db_session.refresh(cat)
         legacy = UserClassificationRule(
             pattern=r"(b+)+", pattern_type=PatternType.REGEX, category_id=cat.id
         )

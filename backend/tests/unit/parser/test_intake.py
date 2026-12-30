@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -220,6 +221,37 @@ def _make_attachment(
 
 async def _bill(session: AsyncSession) -> Bill:
     return (await session.scalars(select(Bill))).one()
+
+
+@pytest.fixture(autouse=True)
+def _store_attachment_before_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The parse stage only ever hands ``process_one`` a committed row."""
+    real = ParserIntake.process_one
+
+    async def process_one(
+        self: ParserIntake,
+        session: AsyncSession,
+        attachment: StagedAttachment,
+        *args: Any,
+        **kwargs: Any,
+    ) -> None:
+        if session.new:
+            await session.commit()
+        await real(self, session, attachment, *args, **kwargs)
+
+    monkeypatch.setattr(ParserIntake, "process_one", process_one)
+
+    real_run = ParserIntake.run
+
+    async def run(
+        self: ParserIntake, session: AsyncSession, *args: Any, **kwargs: Any
+    ) -> Any:
+        # Only close a set-up transaction: some tests listen for the next commit.
+        if session.new or session.in_transaction():
+            await session.commit()
+        return await real_run(self, session, *args, **kwargs)
+
+    monkeypatch.setattr(ParserIntake, "run", run)
 
 
 @pytest.fixture

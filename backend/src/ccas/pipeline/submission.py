@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 from uuid import uuid4
@@ -16,6 +17,7 @@ from ccas.storage.models import (
     PipelineRunStatus,
     PipelineRunTerminalReason,
 )
+from ccas.storage.write_transaction import write_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +74,7 @@ async def submit_pipeline(
     params: dict[str, Any],
     *,
     triggered_by: str,
+    pre_insert: Callable[[AsyncSession], Awaitable[object]] | None = None,
 ) -> PipelineSubmission:
     """Commit a queued run, submit it, then persist the queue's job id.
 
@@ -82,19 +85,27 @@ async def submit_pipeline(
     Redis can accept a job although the reply times out. The run is therefore
     rejected only while it is still QUEUED; if a worker already has it, the
     submission counts as accepted, with the run id as job id.
+
+    ``pre_insert`` rejects the submission by raising. It runs in the same write
+    transaction as the insert of the QUEUED run, so two submissions cannot both
+    pass it; that transaction expires objects loaded before. Enqueue is outside.
     """
     run_id = str(uuid4())
-    session.add(
-        PipelineRun(
-            id=run_id,
-            job_id=run_id,
-            status=PipelineRunStatus.QUEUED,
-            triggered_by=triggered_by,
-            params=params,
-            stage_summary=[],
-        )
+    run = PipelineRun(
+        id=run_id,
+        job_id=run_id,
+        status=PipelineRunStatus.QUEUED,
+        triggered_by=triggered_by,
+        params=params,
+        stage_summary=[],
     )
-    await session.commit()
+    if pre_insert is None:
+        session.add(run)
+        await session.commit()
+    else:
+        async with write_transaction(session):
+            await pre_insert(session)
+            session.add(run)
 
     try:
         job_id = await asyncio.to_thread(queue.enqueue, params, run_id=run_id)

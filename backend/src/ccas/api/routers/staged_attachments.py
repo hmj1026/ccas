@@ -179,14 +179,12 @@ async def _change_ignore(
     try:
         n = await set_ignored(session, body.ids, ignored=ignored)
     except (AttachmentsNotFoundError, AttachmentsNotIgnorableError) as exc:
-        await session.rollback()
         ids = ", ".join(map(str, exc.ids))
         if isinstance(exc, AttachmentsNotFoundError):
             raise HTTPException(404, detail=f"找不到帳單附件：id={ids}") from exc
         raise HTTPException(
             409, detail=f"只有待注意的帳單附件可以忽略：id={ids}"
         ) from exc
-    await session.commit()
     action = "忽略" if ignored else "還原"
     return ApiResponse(
         data=StagedAttachmentBulkResult(updated=n), message=f"已{action} {n} 筆附件"
@@ -215,15 +213,24 @@ async def restore_attachments(
 async def retry_attachment(
     attachment_id: int, session: AsyncSession = Depends(get_db_session)
 ) -> ApiResponse[PipelineTriggerData] | JSONResponse:
-    row = await session.get(StagedAttachment, attachment_id)
-    if row is None:
-        raise HTTPException(404, detail="找不到帳單附件")
-    if row.ignored_at is not None:
-        raise HTTPException(409, detail="已忽略的帳單附件請先還原再重試")
-    if row.status not in RETRYABLE_STATUSES:
-        raise HTTPException(409, detail=f"此狀態的帳單附件不支援單筆重試：{row.status}")
-    if await active_pipeline_run_id(session) is not None:
-        raise HTTPException(409, detail="已有 pipeline 正在執行或排隊中，請稍後再試")
+    async def check_retryable(session: AsyncSession) -> StagedAttachment:
+        row = await session.get(StagedAttachment, attachment_id)
+        if row is None:
+            raise HTTPException(404, detail="找不到帳單附件")
+        if row.ignored_at is not None:
+            raise HTTPException(409, detail="已忽略的帳單附件請先還原再重試")
+        if row.status not in RETRYABLE_STATUSES:
+            raise HTTPException(
+                409, detail=f"此狀態的帳單附件不支援單筆重試：{row.status}"
+            )
+        if await active_pipeline_run_id(session) is not None:
+            raise HTTPException(
+                409, detail="已有 pipeline 正在執行或排隊中，請稍後再試"
+            )
+        return row
+
+    # Fails fast; the same check runs again in the transaction that queues the run.
+    row = await check_retryable(session)
     params = {
         "force": False,
         "bank_code": row.bank_code,
@@ -236,7 +243,11 @@ async def retry_attachment(
     queue = Queue(connection=get_redis_client())
     try:
         result = await submit_pipeline(
-            session, RqPipelineQueue(queue), params, triggered_by="api"
+            session,
+            RqPipelineQueue(queue),
+            params,
+            triggered_by="api",
+            pre_insert=check_retryable,
         )
     except PipelineEnqueueError as exc:
         return JSONResponse(

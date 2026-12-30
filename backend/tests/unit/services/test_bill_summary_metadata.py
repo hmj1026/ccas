@@ -17,6 +17,7 @@ from ccas.parser.result import ParseResult
 from ccas.parser.staging import write_parsed_statement
 from ccas.services import bills as bill_service
 from ccas.storage.models import BankConfig, Base, Bill, StagedAttachment
+from ccas.storage.write_transaction import write_transaction
 
 
 @pytest.mark.parametrize(
@@ -113,23 +114,25 @@ async def test_database_bill_metadata_reaches_rest_and_all_agent_bill_reads() ->
                 status="decrypted",
             )
             session.add(attachment)
-            await session.flush()
+            await session.commit()
 
-            outcome = await write_parsed_statement(
-                session,
-                attachment,
-                ParseResult(
-                    bank_code="CTBC",
-                    billing_month="2026-03",
-                    total_amount=12345,
-                    due_date=date(2026, 4, 15),
-                    transactions=(),
-                    min_payment=1250,
-                    closing_date=date(2026, 3, 25),
-                ),
-                file_path=None,
-                force=False,
-            )
+            async with write_transaction(session):
+                await session.refresh(attachment)
+                outcome = await write_parsed_statement(
+                    session,
+                    attachment,
+                    ParseResult(
+                        bank_code="CTBC",
+                        billing_month="2026-03",
+                        total_amount=12345,
+                        due_date=date(2026, 4, 15),
+                        transactions=(),
+                        min_payment=1250,
+                        closing_date=date(2026, 3, 25),
+                    ),
+                    file_path=None,
+                    force=False,
+                )
             assert outcome.value == "created"
             stored = await session.scalar(
                 select(Bill).where(

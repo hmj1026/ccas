@@ -20,6 +20,7 @@ from ccas.parser.staging import write_parsed_statement
 from ccas.services.bills import get_payment_due, list_bills
 from ccas.services.payment_reminders import active_banners, plan_due_reminders
 from ccas.storage.models import Bill, StagedAttachment
+from ccas.storage.write_transaction import write_transaction
 from tests.integration.conftest import auth_headers
 
 _BILLING_MONTH = "2026-02"
@@ -35,25 +36,27 @@ async def _seed_bill_without_due_date(session: AsyncSession) -> Bill:
         status="decrypted",
     )
     session.add(attachment)
-    await write_parsed_statement(
-        session,
-        attachment,
-        ParseResult(
-            bank_code="UBOT",
-            billing_month=_BILLING_MONTH,
-            total_amount=0,
-            due_date=None,
-            no_payment_due=True,
-            transactions=(
-                TransactionItem(
-                    trans_date=date(2026, 2, 3), merchant="測試商店", amount=500
+    await session.commit()
+    async with write_transaction(session):
+        await session.refresh(attachment)
+        await write_parsed_statement(
+            session,
+            attachment,
+            ParseResult(
+                bank_code="UBOT",
+                billing_month=_BILLING_MONTH,
+                total_amount=0,
+                due_date=None,
+                no_payment_due=True,
+                transactions=(
+                    TransactionItem(
+                        trans_date=date(2026, 2, 3), merchant="測試商店", amount=500
+                    ),
                 ),
             ),
-        ),
-        file_path=None,
-        force=False,
-    )
-    await session.commit()
+            file_path=None,
+            force=False,
+        )
     return (
         await session.scalars(
             select(Bill).where(
@@ -156,14 +159,14 @@ async def test_overview_and_reminder_settings_leave_it_out(
 async def test_reminder_endpoints_refuse_it(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
-    bill = await _seed_bill_without_due_date(db_session)
+    bill_id = (await _seed_bill_without_due_date(db_session)).id
 
     update = await client.put(
-        f"/api/reminders/{bill.id}/settings",
+        f"/api/reminders/{bill_id}/settings",
         json={"enabled": True},
         headers=auth_headers(),
     )
-    push = await client.post(f"/api/reminders/{bill.id}/test", headers=auth_headers())
+    push = await client.post(f"/api/reminders/{bill_id}/test", headers=auth_headers())
 
     assert update.status_code == 409
     assert push.status_code == 409

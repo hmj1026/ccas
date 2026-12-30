@@ -5,6 +5,8 @@
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
 from ccas.pipeline.summary import FailedItem, PipelineSummary, StageSummary
 from ccas.pipeline.worker import (
     mark_manual_review,
@@ -12,6 +14,7 @@ from ccas.pipeline.worker import (
     run_pipeline_sync,
 )
 from ccas.storage import models as storage_models
+from tests.fake_write_transaction import fake_write_transaction
 
 
 def _make_summary() -> PipelineSummary:
@@ -94,6 +97,13 @@ class TestRunPipelineSync:
 
 class TestMarkManualReview:
     """驗證 mark_manual_review 的 SQL 更新邏輯。"""
+
+    @pytest.fixture(autouse=True)
+    def _mock_session_write_transaction(self):
+        with patch(
+            "ccas.storage.write_transaction.write_transaction", fake_write_transaction
+        ):
+            yield
 
     async def test_executes_update_and_commits(self):
         mock_result = MagicMock()
