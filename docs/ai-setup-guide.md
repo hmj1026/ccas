@@ -26,7 +26,7 @@ CCAS（Credit Card Automation System）是一套信用卡帳單自動化系統�
 |------|------|
 | backend | FastAPI REST API，port 8000 |
 | worker | RQ 非同步工作排隊，消費 Redis job queue 執行 pipeline 任務 |
-| scheduler | APScheduler，每日午夜觸發 pipeline，早上 9 點發送 Telegram 付款提醒 |
+| scheduler | APScheduler，每日午夜觸發 pipeline，早上 9 點發送 Telegram 付款提醒，啟動時與每 6 小時驗證 Gmail 授權 |
 | bot | Telegram Bot（token 未設定時自動略過，不影響其他服務） |
 | frontend | React 儀表板，dev 模式 port 5173 |
 | redis | Job queue 與快取，供 worker/scheduler 使用 |
@@ -222,6 +222,11 @@ TELEGRAM_ALLOWED_CHAT_IDS=
 5. 「範圍」頁直接點「儲存並繼續」
 6. 「測試使用者」頁 → 點「新增使用者」→ 填入自己的 Gmail → 儲存
 
+> **重要（Testing 7 天限制）**：External 且發布狀態為 **Testing** 時，Google 簽發的 refresh token（含 `gmail.readonly`）**7 天後失效**。完成設定後，請將發布狀態改為 **In production**：Google Cloud Console → APIs & Services → OAuth consent screen（新版介面為 Google Auth Platform → Audience）→ Publishing status → **Publish app** → 確認（個人使用不需送審；授權時看到「Google 尚未驗證這個應用程式」，點 Advanced（進階）→ Go to CCAS (unsafe)（前往 CCAS（不安全））繼續）。
+> Google 說明 Testing 授權自同意時起 7 天失效，但未說明切換為 In production 後既有 token 是否會延長，因此**建議切換後到 `/setup/gmail` 解除連線並重新授權一次**。
+> 若暫時維持 Testing，可在 `.env` 設定 `GMAIL_OAUTH_TESTING_MODE=true` 啟用到期前一天提醒（v0.22.1 以前完成的授權需重新授權一次才會記錄授權時間）。
+> 官方說明：[Refresh token 失效條件](https://developers.google.com/identity/protocols/oauth2#expiration)、[Publishing status](https://support.google.com/cloud/answer/15549945)、[未驗證的應用程式](https://support.google.com/cloud/answer/7454865)。
+
 ### 步驟 4-4：建立 OAuth 憑證
 
 1. 左側選單 → 「API 和服務」→「憑證」
@@ -341,7 +346,7 @@ backend 容器啟動時會自動執行：
 ```bash
 docker compose ps
 curl -fsS http://127.0.0.1:8000/health
-docker compose logs scheduler --tail=30 | grep -E 'Starting scheduler with 5 jobs|heartbeat'
+docker compose logs scheduler --tail=30 | grep -E 'Starting scheduler with 6 jobs|heartbeat'
 ```
 
 `backend` health 回 200、frontend 顯示 Vite ready、Redis/worker 正常運作即可；bot
@@ -373,10 +378,10 @@ curl http://127.0.0.1:8000/health
 docker compose logs scheduler --tail=30
 ```
 
-**通過條件：** log 顯示 scheduler 已以 5 個 jobs 啟動，且 heartbeat 檔案持續更新：
+**通過條件：** log 顯示 scheduler 已以 6 個 jobs 啟動，且 heartbeat 檔案持續更新：
 
 ```bash
-docker compose logs scheduler --tail=50 | grep 'Starting scheduler with 5 jobs'
+docker compose logs scheduler --tail=50 | grep 'Starting scheduler with 6 jobs'
 docker compose exec scheduler test -f /data/scheduler-heartbeat
 ```
 
@@ -468,12 +473,15 @@ docker compose down
 
 ### Gmail OAuth token 過期或失效
 
-**症狀：** backend 或 worker 日誌出現 `Token has been expired or revoked`、`invalid_grant` 等 OAuth 錯誤
+**症狀：** Telegram 收到「Gmail 授權已失效」通知、Web UI 頁面頂端出現授權失效橫幅，或 backend／worker 日誌出現 `Token has been expired or revoked`、`invalid_grant` 等 OAuth 錯誤。
 
-**處理：** 重新執行 OAuth 授權
+**處理：**
+1. 優先登入 Web UI 前往 `/setup/gmail` 重新授權（授權恢復後會自動清除告警與橫幅）。
+2. 若約一週內反覆失效，請檢查 Google Cloud Console 的 OAuth 發布狀態是否仍為 **Testing**（Testing 的 refresh token 7 天後失效），並依 [步驟 4-3](#步驟-4-3設定-oauth-同意畫面) 與 [`gmail-setup.md`](gmail-setup.md#a31-發布狀態testing-與-in-production) 改為 **In production**（切換後建議重新授權一次）；暫時維持 Testing 時可在 `.env` 設定 `GMAIL_OAUTH_TESTING_MODE=true` 啟用到期前一天提醒。
+3. 若無法使用 Web flow，才改用 CLI fallback 重新授權：
 
 ```bash
-docker compose run --rm backend uv run python -m ccas.tools.gmail_auth
+docker compose run --rm backend uv run python -m ccas.tools.gmail_auth --force
 ```
 
 完成瀏覽器授權後，重啟相關服務：

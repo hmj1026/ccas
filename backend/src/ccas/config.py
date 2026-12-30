@@ -36,6 +36,7 @@ class Settings(BaseSettings):
         telegram_bot_token: Telegram Bot API 權杖。
         telegram_chat_id: Telegram 通知目標聊天室 ID。
         gmail_credentials_path: Gmail API OAuth 憑證檔路徑。
+        gmail_oauth_testing_mode: 是否依 Testing 模式提醒授權到期。
         gmail_token_path: Gmail API Token 檔路徑。
         staging_dir: Gmail 附件 staging 目錄根路徑。
         log_level: 日誌等級（DEBUG / INFO / WARNING / ERROR）。
@@ -71,6 +72,9 @@ class Settings(BaseSettings):
         ge=0,
         validation_alias=AliasChoices("INGEST_LOOKBACK_DAYS", "ingest_lookback_days"),
     )
+    # Google OAuth 應用程式為 External + Testing 時 refresh token 7 天失效；設為 true
+    # 會依記錄的授權時間在到期前一天提醒重新授權。
+    gmail_oauth_testing_mode: bool = False
     # 單筆 PDF 解密與解析各自的逾時（秒）。毒藥 PDF 讓 pikepdf 或 pdfplumber
     # 無限阻塞時，worker 標記 DECRYPT_FAILED 或 PARSE_FAILED 並繼續下一筆。
     pdf_parse_timeout_seconds: float = 60.0

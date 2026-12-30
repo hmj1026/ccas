@@ -25,6 +25,7 @@ import {
 import { useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router'
 import { apiGet, apiPost, apiPostFormData } from '@/lib/api-client'
+import { SYSTEM_STATUS_QUERY_KEY } from '@/lib/system-status'
 import type {
   ApiResponse,
   GmailAuthorizeUrl,
@@ -75,6 +76,7 @@ function GmailSetupPage() {
   useEffect(() => {
     if (callbackStatus === 'connected') {
       void queryClient.invalidateQueries({ queryKey: STATUS_QUERY_KEY })
+      void queryClient.invalidateQueries({ queryKey: SYSTEM_STATUS_QUERY_KEY })
       // 清掉 query string，避免 reload 重複觸發
       const next = new URLSearchParams(searchParams)
       next.delete('status')
@@ -122,6 +124,7 @@ function GmailSetupPage() {
     onSuccess: (response) => {
       setVerifyError('')
       queryClient.setQueryData(STATUS_QUERY_KEY, response)
+      void queryClient.invalidateQueries({ queryKey: SYSTEM_STATUS_QUERY_KEY })
     },
     onError: (error: Error) => {
       setVerifyError(error.message)
@@ -141,6 +144,7 @@ function GmailSetupPage() {
       setRevokeError('')
       setRevokeOpen(false)
       void queryClient.invalidateQueries({ queryKey: STATUS_QUERY_KEY })
+      void queryClient.invalidateQueries({ queryKey: SYSTEM_STATUS_QUERY_KEY })
     },
     onError: (error: Error) => {
       setRevokeError(error.message)
@@ -411,6 +415,8 @@ function ConnectedView({
     ? formatAuthErrorTime(lastAuthErrorAt)
     : null
   const verifyLabel = credentialValid ? '驗證授權' : '立即驗證'
+  const isTransientExhausted =
+    !credentialValid && lastAuthError === 'refresh_failed'
 
   return (
     <section
@@ -428,18 +434,30 @@ function ConnectedView({
           <>
             <AlertTriangle className="size-5 text-amber-600 dark:text-amber-400" />
             <h2 className="text-base font-semibold text-amber-800 dark:text-amber-200">
-              Gmail 授權已失效，請重新授權
+              {isTransientExhausted
+                ? 'Gmail 授權連續驗證失敗'
+                : 'Gmail 授權已失效，請重新授權'}
             </h2>
           </>
         )}
       </header>
+      {credentialValid && lastAuthError === 'refresh_failed' ? (
+        <div
+          role="status"
+          className="rounded-md border border-border bg-muted px-3 py-2 text-sm text-muted-foreground"
+        >
+          暫時無法驗證 Gmail 授權，系統會自動再試
+        </div>
+      ) : null}
       {!credentialValid ? (
         <div
           role="alert"
           className="space-y-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-800 dark:text-amber-200"
         >
           <p>
-            最近一次授權檢查失敗，系統可能無法自動拉取 Gmail 帳單附件。
+            {isTransientExhausted
+              ? '請檢查網路連線，或重新驗證授權。'
+              : '最近一次授權檢查失敗，系統可能無法自動拉取 Gmail 帳單附件。'}
           </p>
           {lastAuthError ? (
             <p className="text-xs">

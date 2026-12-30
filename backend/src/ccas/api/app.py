@@ -37,6 +37,7 @@ from ccas.api.routers import (
     rules,
     settings,
     staged_attachments,
+    system_status,
     transactions,
     transactions_edit,
 )
@@ -232,6 +233,7 @@ def create_app() -> FastAPI:
     # 所有業務 API 路由，統一加上 Bearer Token 認證
     api_dependencies = [Depends(verify_token)]
     app.include_router(overview.router, dependencies=api_dependencies)
+    app.include_router(system_status.router, dependencies=api_dependencies)
     app.include_router(transactions.router, dependencies=api_dependencies)
     # Register exports BEFORE transactions_edit so the static /transactions/export
     # path resolves before the {transaction_id} dynamic segment in transactions_edit.

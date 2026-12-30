@@ -362,6 +362,9 @@ async def test_pipeline_projection_whitelists_and_sanitizes_all_agent_text(
         AsyncMock(return_value=run),
     )
 
+    monkeypatch.setattr(
+        pipeline, "build_gmail_auth_summary", AsyncMock(return_value=None)
+    )
     try:
         projection = await pipeline.pipeline_status(cast(Any, object()))
     except AgentQueryError as error:

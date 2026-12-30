@@ -317,3 +317,44 @@ async def test_confirmation_mode_sends_only_once(status, error):
             )
     assert type(result.value) is error
     assert transport.call_count == 1
+
+
+def test_render_gmail_auth_alert_permanent():
+    from ccas import messaging
+
+    assert messaging.render_gmail_auth_alert("invalid_grant", 1) == (
+        "Gmail 授權已失效，"
+        "帳單匯入已停止\n\n"
+        "原因代碼：invalid_grant\n"
+        "請至設定頁重新授權：/setup/gmail"
+    )
+
+
+def test_render_gmail_auth_alert_transient():
+    from ccas import messaging
+
+    assert messaging.render_gmail_auth_alert("refresh_failed", 3) == (
+        "Gmail 授權連續驗證失敗（3 次），"
+        "帳單匯入可能已停止\n\n"
+        "原因代碼：refresh_failed\n"
+        "請檢查網路連線，"
+        "或至設定頁重新驗證授權：/setup/gmail"
+    )
+
+
+def test_render_gmail_expiry_reminder():
+    from datetime import UTC, datetime
+
+    from ccas import messaging
+
+    assert messaging.render_gmail_expiry_reminder(
+        datetime(2027, 1, 6, 8, tzinfo=UTC)
+    ) == (
+        "Gmail 授權即將到期\n\n"
+        "此部署標示為 Google OAuth Testing 模式，"
+        "授權將於 2027-01-06 08:00 UTC 前後失效。\n"
+        "請至設定頁重新授權：/setup/gmail\n"
+        "若要長期使用，"
+        "請將 OAuth 應用程式改為 "
+        "In production（見 docs/gmail-setup.md）。"
+    )

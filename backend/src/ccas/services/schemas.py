@@ -262,6 +262,7 @@ class PipelineStatus(AgentModel):
     created_at: datetime
     updated_at: datetime
     needs_human: bool
+    gmail_auth: GmailAuthSummary | None = None
 
 
 # --- Success Envelope Classes ---
@@ -382,6 +383,25 @@ class BudgetStatusInput(BaseModel):
 # --- Opt-in Operational Tool DTOs ---
 
 PipelineStageName = PipelineStageLiteral
+
+
+class GmailAuthSummary(AgentModel):
+    """不含信箱與憑證的 Gmail 授權運作摘要。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    connected: bool
+    credential_valid: bool
+    alert_active: bool
+    last_auth_error: str | None = None
+    last_auth_error_at: datetime | None = None
+    consecutive_failures: int = Field(default=0, ge=0)
+    last_verified_at: datetime | None = None
+    authorized_at: datetime | None = None
+    testing_mode: bool = False
+    authorization_expires_at: datetime | None = None
+    expiry_reminder_active: bool = False
+    last_successful_ingest_at: datetime | None = None
 
 
 class GmailAuthStatus(AgentModel):

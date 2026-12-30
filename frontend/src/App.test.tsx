@@ -36,6 +36,28 @@ describe('App', () => {
           message: '',
         })
       }
+      if (path === '/api/system/status') {
+        return Promise.resolve({
+          success: true,
+          message: '',
+          data: {
+            gmail: {
+              connected: true,
+              credential_valid: true,
+              alert_active: false,
+              last_auth_error: null,
+              last_auth_error_at: null,
+              consecutive_failures: 0,
+              last_verified_at: null,
+              authorized_at: null,
+              testing_mode: false,
+              authorization_expires_at: null,
+              expiry_reminder_active: false,
+              last_successful_ingest_at: null,
+            },
+          },
+        })
+      }
       return new Promise(() => {})
     })
 
@@ -83,6 +105,28 @@ describe('App', () => {
       if (path === '/api/overview') {
         overviewCalls += 1
         return Promise.reject(new ApiError('Session expired', 401))
+      }
+      if (path === '/api/system/status') {
+        return Promise.resolve({
+          success: true,
+          message: '',
+          data: {
+            gmail: {
+              connected: true,
+              credential_valid: true,
+              alert_active: false,
+              last_auth_error: null,
+              last_auth_error_at: null,
+              consecutive_failures: 0,
+              last_verified_at: null,
+              authorized_at: null,
+              testing_mode: false,
+              authorization_expires_at: null,
+              expiry_reminder_active: false,
+              last_successful_ingest_at: null,
+            },
+          },
+        })
       }
       return Promise.resolve({ success: true, data: [], message: '' })
     })
