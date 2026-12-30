@@ -160,8 +160,8 @@ def _derive_pipeline_error_message(
         return "Pipeline enqueue failed; manual review and check required."
     if term_val == "missed_schedule":
         return (
-            "Scheduled daily ingestion did not run because the scheduler was "
-            "not running; trigger a pipeline run or enable catch-up."
+            "Scheduled daily ingestion did not run at its scheduled time; "
+            "trigger a pipeline run or enable catch-up."
         )
     if term_val == "cancelled" or status_val == "cancelled":
         return "Pipeline execution was cancelled."

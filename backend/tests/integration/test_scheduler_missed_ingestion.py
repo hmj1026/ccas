@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.pool import NullPool
 
+from ccas.scheduler.__main__ import _on_job_missed
 from ccas.scheduler.missed import detect_and_record, run_missed_ingestion_check
 from ccas.services.pipeline import list_pipeline_runs, pipeline_status
 from ccas.storage.models import (
@@ -193,8 +194,8 @@ async def test_missed_record_is_visible_through_the_pipeline_run_list(
 
     assert any(r.id == missed.run_id for r in page.runs)
     assert status_proj.payload.data.error_message == (
-        "Scheduled daily ingestion did not run because the scheduler was "
-        "not running; trigger a pipeline run or enable catch-up."
+        "Scheduled daily ingestion did not run at its scheduled time; "
+        "trigger a pipeline run or enable catch-up."
     )
 
 
@@ -602,3 +603,92 @@ async def test_second_check_with_catch_up_disabled_does_not_record_again(
         if r.terminal_reason == PipelineRunTerminalReason.MISSED_SCHEDULE
     ]
     assert len(missed_runs) == 1
+
+
+@pytest.mark.parametrize("has_earlier_run", [True, False])
+async def test_slot_missed_by_a_running_scheduler_is_recorded_once(
+    _scheduler_database: _SchedulerDatabase, has_earlier_run: bool
+) -> None:
+    if has_earlier_run:
+        await _seed_run(
+            _scheduler_database.session_factory,
+            run_id="older-sched",
+            triggered_by="scheduler",
+            status=PipelineRunStatus.SUCCEEDED,
+            created_at=_TWO_DAYS_AGO_UTC,
+        )
+    results = []
+    # The live event first, then the startup check after a restart.
+    for missed_slot in (_SLOT, None):
+        async with _scheduler_database.session_factory() as session:
+            results.append(
+                await detect_and_record(
+                    session, now=_NOW, catch_up_enabled=True, missed_slot=missed_slot
+                )
+            )
+
+    assert results[0] is not None and results[0].catch_up is True
+    assert results[1] is None
+    runs = await _saved_runs(_scheduler_database.session_factory)
+    [missed] = [
+        r
+        for r in runs
+        if r.terminal_reason == PipelineRunTerminalReason.MISSED_SCHEDULE
+    ]
+    assert missed.created_at.replace(tzinfo=UTC) == _SLOT_UTC
+    assert missed.error_message is not None
+    assert "the scheduler could not start it in time" in missed.error_message
+
+
+async def test_two_schedulers_detecting_at_once_record_and_catch_up_once(
+    _scheduler_database: _SchedulerDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _seed_run(
+        _scheduler_database.session_factory,
+        run_id="older-sched",
+        triggered_by="scheduler",
+        status=PipelineRunStatus.SUCCEEDED,
+        created_at=_TWO_DAYS_AGO_UTC,
+    )
+    # Both finish every query before either commits.
+    barrier = asyncio.Barrier(2)
+    real_commit = AsyncSession.commit
+
+    async def commit_together(self: AsyncSession) -> None:
+        await barrier.wait()
+        await real_commit(self)
+
+    monkeypatch.setattr(AsyncSession, "commit", commit_together)
+
+    async def detect():
+        async with _scheduler_database.session_factory() as session:
+            return await detect_and_record(session, now=_NOW, catch_up_enabled=True)
+
+    results = await asyncio.wait_for(asyncio.gather(detect(), detect()), 20)
+
+    assert [r.catch_up for r in results if r is not None] == [True]
+    runs = await _saved_runs(_scheduler_database.session_factory)
+    assert len(runs) == 2
+
+
+async def test_missed_event_without_history_is_recorded_and_caught_up(
+    _scheduler_database: _SchedulerDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = build_test_settings(scheduler_catchup_missed_pipeline=True)
+    monkeypatch.setattr("ccas.scheduler.missed.get_settings", lambda: settings)
+    queue, _redis_client, _from_url = _mock_scheduler_queue(
+        monkeypatch, job_id="catchup-job-1"
+    )
+    event = MagicMock(job_id="daily_pipeline", scheduled_run_time=_SLOT)
+
+    await asyncio.to_thread(_on_job_missed, event)
+
+    queue.enqueue.assert_called_once()
+    runs = await _saved_runs(_scheduler_database.session_factory)
+    [missed] = [
+        r
+        for r in runs
+        if r.terminal_reason == PipelineRunTerminalReason.MISSED_SCHEDULE
+    ]
+    assert missed.created_at.replace(tzinfo=UTC) == _SLOT_UTC
+    assert "could not start it in time" in (missed.error_message or "")
