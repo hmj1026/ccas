@@ -29,6 +29,7 @@ from ccas.investments.collector import (
     collect_broker_statements,
 )
 from ccas.investments.config import load_brokers_config
+from ccas.investments.run_lock import hold_broker_lock
 from ccas.investments.runs import execute_investment_run
 from ccas.storage import bank_credentials as bc
 from ccas.storage.investments import read_statement_text
@@ -1099,14 +1100,16 @@ async def test_force_rules_and_failed_force_preserves_exported_row(
 
         # Unknown statement id -> StatementNotFoundError
         with pytest.raises(StatementNotFoundError):
-            async with factory() as session:
-                await collect_broker_statements(
-                    session,
-                    settings,
-                    load_brokers_config(settings),
-                    statement_id=99999,
-                    gmail_service=fake_gmail,
-                )
+            async with hold_broker_lock(factory, wait_seconds=0) as lease:
+                async with factory() as session:
+                    await collect_broker_statements(
+                        session,
+                        settings,
+                        load_brokers_config(settings),
+                        lease=lease,
+                        statement_id=99999,
+                        gmail_service=fake_gmail,
+                    )
 
         # Disabled source -> UnknownBrokerSourceError (keep cfg_path enabled)
         disabled_cfg = tmp_path / "disabled_brokers.yaml"
@@ -1119,14 +1122,16 @@ async def test_force_rules_and_failed_force_preserves_exported_row(
             master_key_path=tmp_path / "master.key",
         )
         with pytest.raises(UnknownBrokerSourceError):
-            async with factory() as session:
-                await collect_broker_statements(
-                    session,
-                    disabled_settings,
-                    load_brokers_config(disabled_settings),
-                    statement_id=exp_id,
-                    gmail_service=fake_gmail,
-                )
+            async with hold_broker_lock(factory, wait_seconds=0) as lease:
+                async with factory() as session:
+                    await collect_broker_statements(
+                        session,
+                        disabled_settings,
+                        load_brokers_config(disabled_settings),
+                        lease=lease,
+                        statement_id=exp_id,
+                        gmail_service=fake_gmail,
+                    )
 
         # Terminal row without force is left alone (no download)
         fake_gmail.download_calls.clear()

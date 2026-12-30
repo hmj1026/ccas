@@ -164,18 +164,17 @@ def test_collect_investments_envelopes_and_exit_codes(tmp_path: Path) -> None:
 
         assert asyncio.run(_count_runs()) == 0
 
-        # Active run -> run_in_progress (exit 2)
+        # A waiting run -> run_in_progress (exit 2)
         async def _seed_active() -> None:
             async with factory() as session:
                 session.add(
                     InvestmentRun(
                         id="active-run",
                         job_id="active-job",
-                        status=PipelineRunStatus.RUNNING,
+                        status=PipelineRunStatus.QUEUED,
                         triggered_by="scheduler",
                         params={},
                         source_summary=[],
-                        started_at=datetime.now(UTC),
                         created_at=datetime.now(UTC),
                     )
                 )

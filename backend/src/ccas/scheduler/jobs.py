@@ -117,13 +117,14 @@ def run_budget_evaluator_sync() -> dict[str, int]:
 
 
 def trigger_broker_collection_via_rq() -> str | None:
-    """Enqueue broker statement collection when enabled and no run is active."""
+    """Enqueue broker collection if enabled, unless a run is already QUEUED."""
     from ccas.ingestor.gmail_client import safe_error_label
     from ccas.investments.config import BrokersConfigError, load_brokers_config
+    from ccas.investments.run_lock import BROKER_JOB_TIMEOUT_SECONDS
     from ccas.investments.runs import (
         InvestmentRunInProgressError,
         create_queued_run,
-        mark_run_failed,
+        mark_queued_run_failed,
     )
     from ccas.investments.worker import collect_investments_sync
     from ccas.storage.database import get_engine, get_session_factory
@@ -170,19 +171,25 @@ def trigger_broker_collection_via_rq() -> str | None:
                             collect_investments_sync,
                             run_id=run_id,
                             job_id=run_id,
-                            job_timeout="30m",
+                            job_timeout=BROKER_JOB_TIMEOUT_SECONDS,
                         )
                     except Exception as exc:
-                        await mark_run_failed(
+                        # Redis can accept a job although the reply times out.
+                        if await mark_queued_run_failed(
                             session_factory,
                             run_id,
                             error_message=(
                                 "Broker collection enqueue failed "
                                 f"({safe_error_label(exc)})"
                             ),
-                            session=session,
+                        ):
+                            raise
+                        logger.warning(
+                            "A worker already has broker run %s; treating the "
+                            "submission as accepted",
+                            run_id,
                         )
-                        raise
+                        return run_id
                 finally:
                     if redis_client is not None:
                         redis_client.close()
