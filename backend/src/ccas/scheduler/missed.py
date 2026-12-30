@@ -1,4 +1,4 @@
-"""Detect and optionally catch up missed daily ingestion runs at startup."""
+"""Record and optionally catch up missed daily ingestion runs."""
 
 from __future__ import annotations
 
@@ -6,11 +6,12 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid5
 
 from apscheduler.schedulers.base import get_localzone
 from apscheduler.util import astimezone as apscheduler_astimezone
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.config import get_settings
@@ -20,6 +21,7 @@ from ccas.storage.models import (
     PipelineRunTerminalReason,
 )
 
+DAILY_PIPELINE_JOB_ID = "daily_pipeline"
 DAILY_PIPELINE_HOUR = 0
 DAILY_PIPELINE_MINUTE = 0
 
@@ -28,7 +30,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class MissedIngestion:
-    """Record of one missed daily ingestion slot detected on startup."""
+    """Record of one missed daily ingestion slot."""
 
     slot: datetime
     run_id: str
@@ -70,14 +72,26 @@ def _as_utc(value: datetime) -> datetime:
     return value.astimezone(UTC)
 
 
+def missed_run_id(slot: datetime) -> str:
+    """Return the run id of a missed slot; equal slots always share one id."""
+    return str(
+        uuid5(NAMESPACE_URL, f"ccas:missed-schedule:{slot.astimezone(UTC).isoformat()}")
+    )
+
+
 async def detect_and_record(
     session: AsyncSession,
     *,
     now: datetime,
     catch_up_enabled: bool,
+    missed_slot: datetime | None = None,
 ) -> MissedIngestion | None:
-    """Record a missed daily ingestion slot in ``pipeline_runs`` at most once."""
-    slot = latest_daily_slot(now)
+    """Record a missed daily ingestion slot in ``pipeline_runs`` at most once.
+
+    ``missed_slot`` is the slot a running scheduler reported as missed. Without
+    it, the latest slot is inferred from ``now`` as part of the startup check.
+    """
+    slot = missed_slot if missed_slot is not None else latest_daily_slot(now)
     slot_utc = slot.astimezone(UTC)
     detected_at = now.astimezone(UTC)
 
@@ -86,15 +100,14 @@ async def detect_and_record(
             PipelineRun.triggered_by == "scheduler"
         )
     )
-    if last_scheduler is None:
+    if last_scheduler is None and missed_slot is None:
         logger.info(
             "Scheduler missed-ingestion check: no earlier scheduler-triggered run; "
             "nothing to compare"
         )
         return None
 
-    last_scheduler_utc = _as_utc(last_scheduler)
-    if last_scheduler_utc >= slot_utc:
+    if last_scheduler is not None and _as_utc(last_scheduler) >= slot_utc:
         return None
 
     blocking = (
@@ -131,10 +144,15 @@ async def detect_and_record(
         else "none"
     )
 
-    run_id = str(uuid4())
+    run_id = missed_run_id(slot)
+    reason = (
+        "the scheduler was not running"
+        if missed_slot is None
+        else "the scheduler could not start it in time"
+    )
     error_message = (
         f"Daily ingestion scheduled for {slot.isoformat()} did not run: "
-        "the scheduler was not running. "
+        f"{reason}. "
         f"Last scheduler-triggered run: {last_run_text}."
     )
     session.add(
@@ -152,7 +170,17 @@ async def detect_and_record(
             created_at=slot_utc,
         )
     )
-    await session.commit()
+    try:
+        await session.commit()
+    except IntegrityError:
+        # The id is derived from the slot, so another scheduler recorded it first
+        # and also owns the catch-up decision.
+        await session.rollback()
+        logger.info(
+            "Scheduler missed ingestion already recorded: scheduled_run_time=%s",
+            slot.isoformat(),
+        )
+        return None
     logger.warning(
         "Scheduler missed daily ingestion: scheduled_run_time=%s "
         "last_scheduler_run=%s recorded_run_id=%s",
@@ -176,8 +204,14 @@ async def detect_and_record(
     return MissedIngestion(slot=slot, run_id=run_id, catch_up=catch_up)
 
 
-def run_missed_ingestion_check(now: datetime | None = None) -> MissedIngestion | None:
-    """Run startup missed-ingestion detection and enqueue at most one catch-up run."""
+def run_missed_ingestion_check(
+    now: datetime | None = None, *, missed_slot: datetime | None = None
+) -> MissedIngestion | None:
+    """Record a missed ingestion and enqueue at most one catch-up run.
+
+    Called at startup, and with ``missed_slot`` when a running scheduler
+    reports that the daily pipeline exceeded its misfire grace time.
+    """
     from ccas.scheduler.jobs import trigger_pipeline_via_rq
     from ccas.storage.database import get_engine, get_session_factory
 
@@ -195,6 +229,7 @@ def run_missed_ingestion_check(now: datetime | None = None) -> MissedIngestion |
                     session,
                     now=current_time,
                     catch_up_enabled=settings.scheduler_catchup_missed_pipeline,
+                    missed_slot=missed_slot,
                 )
         finally:
             await get_engine().dispose()

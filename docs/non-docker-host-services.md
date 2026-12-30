@@ -402,6 +402,11 @@ scheduler 啟動時會對照 `pipeline_runs` 檢查停機期間是否錯過最�
   觸發來源），會略過補跑；`failed` 的執行不會阻擋補跑。
 - 啟動檢查失敗只會記錄例外，不會阻止 scheduler 啟動。
 
+scheduler 執行中也可能錯過：主機休眠等原因讓每日帳單匯入延遲超過一小時的寬限時，
+會留下相同格式的紀錄並遵守相同的補跑設定，`error_message` 的原因改為
+`the scheduler could not start it in time`。紀錄的 ID 由排程時段算出，因此同一時段
+最多一筆紀錄、最多補跑一次，即使兩個 scheduler 同時偵測到也一樣。
+
 ## Smoke check 與故障排除
 
 smoke 會依序確認：選定服務若需要 Redis 則 Redis 回 PONG、選定的 service manager

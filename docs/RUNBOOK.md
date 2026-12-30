@@ -133,7 +133,7 @@ curl -s -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: applicat
 ```
 
 > `pipeline_runs` 表記錄 stage_summary（JSON），由 `pipeline.progress.stage_finished()` 寫入；前端 `/operations` 頁短輪詢同一資料。
-> 若出現 `status=failed` 且 `terminal_reason=missed_schedule` 的紀錄，代表 scheduler 在停機期間錯過每日帳單匯入（`created_at` 為原排程時段、`completed_at` 為偵測時間）；若需啟動時自動補跑一次，請設定 `SCHEDULER_CATCHUP_MISSED_PIPELINE=true`（預設 `false`，該時段已有 `queued`、`running` 或 `succeeded` 執行時略過）。
+> 若出現 `status=failed` 且 `terminal_reason=missed_schedule` 的紀錄，代表 scheduler 停機，或執行中因主機休眠等原因延遲超過一小時，而錯過每日帳單匯入（`created_at` 為原排程時段、`completed_at` 為偵測時間）；若需自動補跑一次，請設定 `SCHEDULER_CATCHUP_MISSED_PIPELINE=true`（預設 `false`，該時段已有 `queued`、`running` 或 `succeeded` 執行時略過）。
 
 ### SQLite database is locked / busy timeout
 

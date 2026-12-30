@@ -4,9 +4,11 @@
 """
 
 import os
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
 from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_MISSED
 
 from ccas.scheduler.__main__ import (
@@ -362,7 +364,10 @@ class TestSchedulerMisfirePolicy:
         event.job_id = "daily_pipeline"
         event.scheduled_run_time = "2026-06-11 00:00:00+00:00"
 
-        with caplog.at_level(logging.WARNING, logger="ccas.scheduler.__main__"):
+        with (
+            patch("ccas.scheduler.__main__.run_missed_ingestion_check"),
+            caplog.at_level(logging.WARNING, logger="ccas.scheduler.__main__"),
+        ):
             _on_job_missed(event)
 
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
@@ -370,6 +375,27 @@ class TestSchedulerMisfirePolicy:
         message = warnings[0].getMessage()
         assert "daily_pipeline" in message
         assert "2026-06-11 00:00:00+00:00" in message
+
+    @pytest.mark.parametrize(
+        ("job_id", "recorded"), [("daily_pipeline", True), ("payment_reminders", False)]
+    )
+    def test_only_a_missed_daily_pipeline_is_recorded(self, job_id, recorded):
+        slot = datetime(2026, 6, 11, tzinfo=UTC)
+        event = MagicMock(job_id=job_id, scheduled_run_time=slot)
+        with patch("ccas.scheduler.__main__.run_missed_ingestion_check") as check:
+            _on_job_missed(event)
+        assert [c.kwargs for c in check.call_args_list] == (
+            [{"missed_slot": slot}] if recorded else []
+        )
+
+    def test_failure_to_record_a_missed_pipeline_is_logged_not_raised(self, caplog):
+        event = MagicMock(job_id="daily_pipeline")
+        with patch(
+            "ccas.scheduler.__main__.run_missed_ingestion_check",
+            side_effect=RuntimeError("db down"),
+        ):
+            _on_job_missed(event)
+        assert "Recording the missed daily ingestion failed" in caplog.text
 
 
 def test_registers_gmail_auth_check_interval_job_running_at_startup():
