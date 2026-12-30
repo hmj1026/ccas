@@ -10,6 +10,7 @@ from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.storage.models import Bill, StagedAttachment
+from ccas.storage.write_transaction import write_transaction
 
 logger = logging.getLogger(__name__)
 RETRYABLE_STATUSES = frozenset(
@@ -146,24 +147,25 @@ async def describe_attention(
 async def set_ignored(
     session: AsyncSession, ids: Sequence[int], *, ignored: bool
 ) -> int:
+    """忽略或還原帳單附件並提交；回傳實際變更筆數。"""
     keys = set(ids)
-    rows = (
-        await session.scalars(
-            select(StagedAttachment).where(StagedAttachment.id.in_(keys))
-        )
-    ).all()
-    missing = keys - {r.id for r in rows}
-    if missing:
-        raise AttachmentsNotFoundError(sorted(missing))
-    if ignored:
-        invalid = [r.id for r in rows if r.status not in IGNORABLE_STATUSES]
-        if invalid:
-            raise AttachmentsNotIgnorableError(invalid)
-    stamp = datetime.now(UTC) if ignored else None
-    changed = 0
-    for row in rows:
-        if (row.ignored_at is not None) != ignored:
-            row.ignored_at = stamp
-            changed += 1
-    await session.flush()
+    async with write_transaction(session):
+        rows = (
+            await session.scalars(
+                select(StagedAttachment).where(StagedAttachment.id.in_(keys))
+            )
+        ).all()
+        missing = keys - {r.id for r in rows}
+        if missing:
+            raise AttachmentsNotFoundError(sorted(missing))
+        if ignored:
+            invalid = [r.id for r in rows if r.status not in IGNORABLE_STATUSES]
+            if invalid:
+                raise AttachmentsNotIgnorableError(invalid)
+        stamp = datetime.now(UTC) if ignored else None
+        changed = 0
+        for row in rows:
+            if (row.ignored_at is not None) != ignored:
+                row.ignored_at = stamp
+                changed += 1
     return changed

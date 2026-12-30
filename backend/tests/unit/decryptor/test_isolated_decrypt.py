@@ -71,7 +71,7 @@ async def _attachment(session: AsyncSession, name: str) -> StagedAttachment:
         status=StagedAttachmentStatus.STAGED,
     )
     session.add(row)
-    await session.flush()
+    await session.commit()
     return row
 
 
@@ -125,6 +125,9 @@ async def test_hung_decrypt_stops_and_the_batch_continues(
     await asyncio.sleep(0.5)
     assert heartbeat.stat().st_size == beats, "decryption is still running"
     assert (summary.failed_count, summary.decrypted_count) == (1, 1)
+    # The stage wrote under a write lock: reload what it stored.
+    await db_session.refresh(poison)
+    await db_session.refresh(good)
     assert poison.status == StagedAttachmentStatus.DECRYPT_FAILED
     assert "逾時" in (poison.error_reason or "")
     assert good.status == StagedAttachmentStatus.DECRYPTED
@@ -163,6 +166,8 @@ async def test_child_outcomes_match_the_documented_error_reasons(
         with pikepdf.open(BytesIO(content)) as pdf:
             assert len(pdf.pages) == 1
             assert not pdf.is_encrypted
+    for row in rows.values():
+        await db_session.refresh(row)
     assert "Invalid password (tried 1 candidates)" in (rows["wrong"].error_reason or "")
     assert rows["broken"].status == StagedAttachmentStatus.DECRYPT_FAILED
     assert rows["broken"].error_reason

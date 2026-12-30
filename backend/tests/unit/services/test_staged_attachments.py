@@ -34,7 +34,7 @@ async def _pair(session, days=3, bank="FUBON", *, with_bill=True):
     session.add_all([w, parsed])
     if with_bill:
         session.add(bill)
-    await session.flush()
+    await session.commit()
     return w, bill
 
 
@@ -96,24 +96,28 @@ async def test_not_superseded_when_parsed_row_has_no_bill(db_session):
 async def test_attachment_source_row_is_never_superseded(db_session):
     w, _ = await _pair(db_session)
     w.source_type = "attachment"
+    await db_session.commit()
     assert not await service.find_superseding_bills(db_session, [w])
 
 
 async def test_web_fetch_row_with_staged_file_is_never_superseded(db_session):
     w, _ = await _pair(db_session)
     w.staged_path = "b.pdf"
+    await db_session.commit()
     assert not await service.find_superseding_bills(db_session, [w])
 
 
 async def test_parsed_web_fetch_row_is_never_superseded(db_session):
     w, _ = await _pair(db_session)
     w.status = "parsed"
+    await db_session.commit()
     assert not await service.find_superseding_bills(db_session, [w])
 
 
 async def test_superseded_handles_mixed_aware_and_naive_dates(db_session):
     w, b = await _pair(db_session)
     w.message_date = NOW.replace(tzinfo=UTC)
+    await db_session.commit()
     assert (await service.find_superseding_bills(db_session, [w]))[w.id].bill_id == b.id
 
 
@@ -164,6 +168,7 @@ async def test_retryable_rules(db_session):
         await db_session.flush()
         for stamp in (None, NOW):
             row.ignored_at = stamp
+            await db_session.commit()
             info = await service.describe_attention(
                 db_session, [row], lookback_days=0, today=NOW.date()
             )
@@ -182,6 +187,7 @@ async def test_set_ignored_marks_and_restores(db_session):
 async def test_set_ignored_keeps_first_timestamp(db_session):
     w, _ = await _pair(db_session)
     w.ignored_at = NOW
+    await db_session.commit()
     assert await service.set_ignored(db_session, [w.id], ignored=True) == 0
     assert w.ignored_at == NOW
 
@@ -190,6 +196,8 @@ async def test_set_ignored_unknown_id_changes_nothing(db_session):
     w, _ = await _pair(db_session)
     with pytest.raises(service.AttachmentsNotFoundError) as exc:
         await service.set_ignored(db_session, [w.id, 99, 98], ignored=True)
+    # A refused call rolls back and expires the test's objects: reload them.
+    await db_session.refresh(w)
     assert exc.value.ids == (98, 99) and w.ignored_at is None
 
 
@@ -197,15 +205,18 @@ async def test_set_ignored_rejects_non_attention_status(db_session):
     w, _ = await _pair(db_session)
     p = _row("x", "parsed")
     db_session.add(p)
-    await db_session.flush()
+    await db_session.commit()
+    p_id = p.id
     with pytest.raises(service.AttachmentsNotIgnorableError) as exc:
-        await service.set_ignored(db_session, [w.id, p.id], ignored=True)
-    assert exc.value.ids == (p.id,) and w.ignored_at is None
+        await service.set_ignored(db_session, [w.id, p_id], ignored=True)
+    await db_session.refresh(w)
+    assert exc.value.ids == (p_id,) and w.ignored_at is None
 
 
 async def test_restore_accepts_any_status(db_session):
     w, _ = await _pair(db_session)
     w.status = "parsed"
     w.ignored_at = NOW
+    await db_session.commit()
     assert await service.set_ignored(db_session, [w.id], ignored=False) == 1
     assert w.ignored_at is None

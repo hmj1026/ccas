@@ -14,6 +14,7 @@ from ccas.ingestor.staging import (
     find_existing_staged,
 )
 from ccas.storage.models import Base, StagedAttachment, StagedAttachmentStatus
+from ccas.storage.write_transaction import write_transaction
 
 
 @pytest.fixture
@@ -203,9 +204,11 @@ class TestBackfillPartId:
             status="staged",
         )
         db_session.add(record)
-        await db_session.flush()
+        await db_session.commit()
 
-        await backfill_part_id(db_session, record, part_id="1")
+        async with write_transaction(db_session):
+            await db_session.refresh(record)
+            await backfill_part_id(db_session, record, part_id="1")
         assert record.gmail_part_id == "1"
 
     async def test_no_op_when_part_id_already_set(self, db_session):
@@ -250,16 +253,17 @@ class TestCreateStagedRecord:
 
     async def test_persists_staged_record(self, db_session):
         """成功建立並持久化 staging 記錄。"""
-        record = await create_staged_record(
-            db_session,
-            bank_code="CTBC",
-            message_id="msg-001",
-            attachment_id="att-001",
-            message_date=datetime(2026, 3, 10),
-            original_filename="bill.pdf",
-            staged_path="/data/staging/CTBC/msg-001_bill.pdf",
-            status=StagedAttachmentStatus.STAGED,
-        )
+        async with write_transaction(db_session):
+            record = await create_staged_record(
+                db_session,
+                bank_code="CTBC",
+                message_id="msg-001",
+                attachment_id="att-001",
+                message_date=datetime(2026, 3, 10),
+                original_filename="bill.pdf",
+                staged_path="/data/staging/CTBC/msg-001_bill.pdf",
+                status=StagedAttachmentStatus.STAGED,
+            )
 
         assert record.id is not None
 
@@ -273,17 +277,18 @@ class TestCreateStagedRecord:
 
     async def test_persists_failed_record_with_error(self, db_session):
         """失敗記錄包含 error_reason。"""
-        record = await create_staged_record(
-            db_session,
-            bank_code="CATHAY",
-            message_id="msg-002",
-            attachment_id="att-002",
-            message_date=datetime(2026, 3, 15),
-            original_filename="statement.pdf",
-            staged_path=None,
-            status=StagedAttachmentStatus.FAILED,
-            error_reason="HttpError 500: Internal Server Error",
-        )
+        async with write_transaction(db_session):
+            record = await create_staged_record(
+                db_session,
+                bank_code="CATHAY",
+                message_id="msg-002",
+                attachment_id="att-002",
+                message_date=datetime(2026, 3, 15),
+                original_filename="statement.pdf",
+                staged_path=None,
+                status=StagedAttachmentStatus.FAILED,
+                error_reason="HttpError 500: Internal Server Error",
+            )
 
         assert record.status == "failed"
         assert record.error_reason == "HttpError 500: Internal Server Error"

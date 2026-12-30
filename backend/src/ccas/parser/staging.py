@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 
 from sqlalchemy import delete as sa_delete
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.parser.result import ParseResult, StatementWriteOutcome
@@ -106,19 +106,21 @@ async def _get_existing_bill(
 
 async def _snapshot_sent_reminders(
     session: AsyncSession, bill_id: int
-) -> list[tuple[str, datetime]]:
-    """讀取帳單已確認送出的通知與提醒（reminder_type、sent_at）。
+) -> list[tuple[str, datetime, datetime | None]]:
+    """讀取帳單的通知與提醒紀錄（reminder_type、sent_at、delivery_claimed_at）。
 
     force 重建會刪除寄送紀錄，呼叫端以此快照寫回新帳單，避免重複通知
-    （#283）。仍在投遞中的認領（``delivery_claimed_at`` 非空）不沿用。
+    （#283）。投遞中的認領（``delivery_claimed_at`` 非空）一併沿用：帳單 id
+    不變，送出後會在寫回的列上確認；結果未確認的認領仍需人工查核。
     """
     rows = await session.execute(
-        select(PaymentReminder.reminder_type, PaymentReminder.sent_at).where(
-            PaymentReminder.bill_id == bill_id,
-            PaymentReminder.delivery_claimed_at.is_(None),
-        )
+        select(
+            PaymentReminder.reminder_type,
+            PaymentReminder.sent_at,
+            PaymentReminder.delivery_claimed_at,
+        ).where(PaymentReminder.bill_id == bill_id)
     )
-    return [(kind, sent_at) for kind, sent_at in rows.all()]
+    return [(kind, sent_at, claimed_at) for kind, sent_at, claimed_at in rows.all()]
 
 
 async def _delete_existing_bill(session: AsyncSession, bill: Bill) -> None:
@@ -140,9 +142,17 @@ async def _create_bill_and_transactions(
     session: AsyncSession,
     parse_result: ParseResult,
     file_path: str | None,
+    *,
+    bill_id: int | None = None,
+    after_transaction_id: int | None = None,
 ) -> tuple[Bill, list[Transaction]]:
-    """建立帳單，並依帳單順序回傳交易供重解析時配對。"""
+    """建立帳單，並依帳單順序回傳交易供重解析時配對。
+
+    重建時 ``bill_id`` 沿用舊帳單的 id；``after_transaction_id`` 讓新交易的 id
+    全部大於它。SQLite 會重用刪除的 id，舊頁面上的 id 會指到另一筆交易。
+    """
     bill = Bill(
+        id=bill_id,
         bank_code=parse_result.bank_code,
         billing_month=parse_result.billing_month,
         total_amount=parse_result.total_amount,
@@ -197,6 +207,10 @@ async def _create_bill_and_transactions(
         )
         transactions.append(txn)
 
+    if after_transaction_id is not None:
+        for txn_id, txn in enumerate(transactions, start=after_transaction_id + 1):
+            txn.id = txn_id
+
     session.add_all(transactions)
     return bill, transactions
 
@@ -232,7 +246,11 @@ async def write_parsed_statement(
     """寫入一份已通過解析判定的帳單，並將帳單附件標為已解析。
 
     同銀行同帳單月份已有帳單時，非 force 略過，force 重建並還原可沿用的狀態。
-    所有路徑皆由附件狀態更新負責最後一次 flush，提交或回滾由呼叫端負責。
+    重建沿用帳單 id，新交易取得比以往都大的 id。
+    所有路徑皆由附件狀態更新負責最後一次 flush。
+
+    呼叫端必須在 ``ccas.storage.write_transaction`` 內呼叫（經
+    ``attachment_write``），使用者的操作才不會被覆蓋。
     """
     existing = await _get_existing_bill(
         session, parse_result.bank_code, parse_result.billing_month
@@ -264,9 +282,15 @@ async def write_parsed_statement(
             snapshot = await _BillRebuildSnapshot.capture(
                 session, existing, same_statement=same_statement
             )
+            bill_id = existing.id
+            last_transaction_id = await session.scalar(select(func.max(Transaction.id)))
             await _delete_existing_bill(session, existing)
             bill, transactions = await _create_bill_and_transactions(
-                session, parse_result, file_path
+                session,
+                parse_result,
+                file_path,
+                bill_id=bill_id,
+                after_transaction_id=last_transaction_id,
             )
             snapshot.restore(session, bill, transactions)
             outcome = StatementWriteOutcome.REBUILT
@@ -309,7 +333,7 @@ class _BillRebuildSnapshot:
     rows: list[_SnapshotRow]
     paid: bool
     notified: bool
-    sent_reminders: list[tuple[str, datetime]]
+    sent_reminders: list[tuple[str, datetime, datetime | None]]
 
     @classmethod
     async def capture(
@@ -351,8 +375,13 @@ class _BillRebuildSnapshot:
         if self.notified:
             bill.is_notified = True
         session.add_all(
-            PaymentReminder(bill_id=bill.id, reminder_type=kind, sent_at=sent_at)
-            for kind, sent_at in self.sent_reminders
+            PaymentReminder(
+                bill_id=bill.id,
+                reminder_type=kind,
+                sent_at=sent_at,
+                delivery_claimed_at=claimed_at,
+            )
+            for kind, sent_at, claimed_at in self.sent_reminders
         )
         if self.setting is not None:
             enabled, days_before, channel = self.setting

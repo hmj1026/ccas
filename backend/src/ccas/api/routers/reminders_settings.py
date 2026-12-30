@@ -50,6 +50,7 @@ from ccas.storage.models import (
     ReminderSetting,
 )
 from ccas.storage.queries import fetch_bank_names
+from ccas.storage.write_transaction import write_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -163,30 +164,30 @@ async def update_reminder_setting(
     session: AsyncSession = Depends(get_db_session),
 ) -> ApiResponse[ReminderSettingItem]:
     """Upsert reminder setting for the given bill。"""
-    bill, due_date = await _get_remindable_bill(session, bill_id)
+    async with write_transaction(session):
+        bill, due_date = await _get_remindable_bill(session, bill_id)
 
-    setting = await session.get(ReminderSetting, bill_id)
-    if setting is None:
-        setting = ReminderSetting(
-            bill_id=bill_id,
-            enabled=body.enabled if body.enabled is not None else True,
-            days_before=body.days_before
-            if body.days_before is not None
-            else list(DEFAULT_DAYS_BEFORE),
-            channel=ReminderChannel(body.channel)
-            if body.channel is not None
-            else DEFAULT_CHANNEL,
-        )
-        session.add(setting)
-    else:
-        if body.enabled is not None:
-            setting.enabled = body.enabled
-        if body.days_before is not None:
-            setting.days_before = body.days_before
-        if body.channel is not None:
-            setting.channel = ReminderChannel(body.channel)
+        setting = await session.get(ReminderSetting, bill_id)
+        if setting is None:
+            setting = ReminderSetting(
+                bill_id=bill_id,
+                enabled=body.enabled if body.enabled is not None else True,
+                days_before=body.days_before
+                if body.days_before is not None
+                else list(DEFAULT_DAYS_BEFORE),
+                channel=ReminderChannel(body.channel)
+                if body.channel is not None
+                else DEFAULT_CHANNEL,
+            )
+            session.add(setting)
+        else:
+            if body.enabled is not None:
+                setting.enabled = body.enabled
+            if body.days_before is not None:
+                setting.days_before = body.days_before
+            if body.channel is not None:
+                setting.channel = ReminderChannel(body.channel)
 
-    await session.commit()
     await session.refresh(setting)
 
     bank_names = await fetch_bank_names(session)

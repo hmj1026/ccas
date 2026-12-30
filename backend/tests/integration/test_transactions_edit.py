@@ -408,6 +408,7 @@ class TestManualOverridePreservedAfterReclassify:
 
         await run_classify_job(db_session)
         await db_session.refresh(txn)
+        await db_session.refresh(purchase_cat)
         assert txn.category == "餐飲"
 
         # 4. 編輯 category 為「購物」，manual_override=true

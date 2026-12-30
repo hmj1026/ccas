@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from ccas.decryptor.staging import fetch_pending_attachments, update_attachment_status
 from ccas.storage.models import Base, StagedAttachment, StagedAttachmentStatus
+from ccas.storage.write_transaction import write_transaction
 
 
 @pytest.fixture
@@ -92,11 +93,13 @@ class TestUpdateAttachmentStatus:
         """成功更新狀態為 decrypted。"""
         att = _make_attachment()
         db_session.add(att)
-        await db_session.flush()
+        await db_session.commit()
 
-        await update_attachment_status(
-            db_session, att, status=StagedAttachmentStatus.DECRYPTED
-        )
+        async with write_transaction(db_session):
+            await db_session.refresh(att)
+            await update_attachment_status(
+                db_session, att, status=StagedAttachmentStatus.DECRYPTED
+            )
         assert att.status == "decrypted"
         assert att.error_reason is None
 
@@ -104,13 +107,15 @@ class TestUpdateAttachmentStatus:
         """更新為 decrypt_failed 並寫入 error_reason。"""
         att = _make_attachment()
         db_session.add(att)
-        await db_session.flush()
+        await db_session.commit()
 
-        await update_attachment_status(
-            db_session,
-            att,
-            status=StagedAttachmentStatus.DECRYPT_FAILED,
-            error_reason="Invalid password",
-        )
+        async with write_transaction(db_session):
+            await db_session.refresh(att)
+            await update_attachment_status(
+                db_session,
+                att,
+                status=StagedAttachmentStatus.DECRYPT_FAILED,
+                error_reason="Invalid password",
+            )
         assert att.status == "decrypt_failed"
         assert att.error_reason == "Invalid password"

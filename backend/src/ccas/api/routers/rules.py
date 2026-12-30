@@ -41,6 +41,7 @@ from ccas.storage.models import (
     PatternType,
     UserClassificationRule,
 )
+from ccas.storage.write_transaction import write_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -128,8 +129,6 @@ async def create_rule(
     session: AsyncSession = Depends(get_db_session),
 ) -> ApiResponse[ClassificationRuleItem]:
     """新增規則；FK violation → 422。"""
-    category_name = await _resolve_category_name(session, body.category_id)
-
     rule = UserClassificationRule(
         pattern=body.pattern,
         pattern_type=PatternType(body.pattern_type),
@@ -137,11 +136,11 @@ async def create_rule(
         priority=body.priority,
         enabled=body.enabled,
     )
-    session.add(rule)
     try:
-        await session.commit()
+        async with write_transaction(session):
+            category_name = await _resolve_category_name(session, body.category_id)
+            session.add(rule)
     except IntegrityError as exc:
-        await session.rollback()
         raise _integrity_error_to_http(exc) from exc
     await session.refresh(rule)
     return ApiResponse(data=_to_item(rule, category_name))
@@ -154,43 +153,43 @@ async def update_rule(
     session: AsyncSession = Depends(get_db_session),
 ) -> ApiResponse[ClassificationRuleItem]:
     """更新規則；不存在 → 404；FK violation → 422。"""
-    rule = await session.get(UserClassificationRule, rule_id)
-    if rule is None:
-        raise HTTPException(status_code=404, detail=f"rule_id={rule_id} 不存在")
-
-    effective_pattern = body.pattern if body.pattern is not None else rule.pattern
-    effective_pattern_type = (
-        body.pattern_type
-        if body.pattern_type is not None
-        else (
-            rule.pattern_type.value
-            if isinstance(rule.pattern_type, PatternType)
-            else str(rule.pattern_type)
-        )
-    )
-    # 只在 pattern / 類型有變時檢查，否則既有的危險規則會連停用都被擋下。
-    if body.pattern is not None or body.pattern_type is not None:
-        try:
-            _reject_redos_regex(effective_pattern, effective_pattern_type)
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-    if body.pattern is not None:
-        rule.pattern = body.pattern
-    if body.pattern_type is not None:
-        rule.pattern_type = PatternType(body.pattern_type)
-    if body.category_id is not None:
-        await _resolve_category_name(session, body.category_id)
-        rule.category_id = body.category_id
-    if body.priority is not None:
-        rule.priority = body.priority
-    if body.enabled is not None:
-        rule.enabled = body.enabled
-
     try:
-        await session.commit()
+        async with write_transaction(session):
+            rule = await session.get(UserClassificationRule, rule_id)
+            if rule is None:
+                raise HTTPException(status_code=404, detail=f"rule_id={rule_id} 不存在")
+
+            effective_pattern = (
+                body.pattern if body.pattern is not None else rule.pattern
+            )
+            effective_pattern_type = (
+                body.pattern_type
+                if body.pattern_type is not None
+                else (
+                    rule.pattern_type.value
+                    if isinstance(rule.pattern_type, PatternType)
+                    else str(rule.pattern_type)
+                )
+            )
+            # 只在 pattern / 類型有變時檢查，否則既有的危險規則會連停用都被擋下。
+            if body.pattern is not None or body.pattern_type is not None:
+                try:
+                    _reject_redos_regex(effective_pattern, effective_pattern_type)
+                except ValueError as exc:
+                    raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+            if body.pattern is not None:
+                rule.pattern = body.pattern
+            if body.pattern_type is not None:
+                rule.pattern_type = PatternType(body.pattern_type)
+            if body.category_id is not None:
+                await _resolve_category_name(session, body.category_id)
+                rule.category_id = body.category_id
+            if body.priority is not None:
+                rule.priority = body.priority
+            if body.enabled is not None:
+                rule.enabled = body.enabled
     except IntegrityError as exc:
-        await session.rollback()
         raise _integrity_error_to_http(exc) from exc
     await session.refresh(rule)
     category_name = await _resolve_category_name(session, rule.category_id)
@@ -203,11 +202,11 @@ async def delete_rule(
     session: AsyncSession = Depends(get_db_session),
 ) -> ApiResponse[dict[str, int]]:
     """刪除規則；不存在 → 404。"""
-    rule = await session.get(UserClassificationRule, rule_id)
-    if rule is None:
-        raise HTTPException(status_code=404, detail=f"rule_id={rule_id} 不存在")
-    await session.delete(rule)
-    await session.commit()
+    async with write_transaction(session):
+        rule = await session.get(UserClassificationRule, rule_id)
+        if rule is None:
+            raise HTTPException(status_code=404, detail=f"rule_id={rule_id} 不存在")
+        await session.delete(rule)
     return ApiResponse(data={"deleted_id": rule_id})
 
 

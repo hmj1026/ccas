@@ -33,6 +33,7 @@ from ccas.services.identity import sanitize_text
 from ccas.shared.progress import NoopProgressReporter, ProgressReporter
 from ccas.storage.models import Bill, StagedAttachment, StagedAttachmentStatus
 from ccas.storage.queries import fetch_bank_names
+from ccas.storage.write_transaction import write_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -194,10 +195,10 @@ async def _mark_notified(session: AsyncSession, bill_id: int) -> None:
     """標記 is_notified；失敗可容忍：認領保留，下次執行判定為已投遞而跳過。"""
     try:
         # UPDATE query avoids touching expired ORM objects.
-        await session.execute(
-            sa_update(Bill).where(Bill.id == bill_id).values(is_notified=True)
-        )
-        await session.commit()
+        async with write_transaction(session):
+            await session.execute(
+                sa_update(Bill).where(Bill.id == bill_id).values(is_notified=True)
+            )
     except Exception:
         await session.rollback()
         logger.exception(

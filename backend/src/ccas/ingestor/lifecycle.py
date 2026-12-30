@@ -21,12 +21,13 @@ from ccas.ingestor.staging import (
     update_staged_record_failure,
 )
 from ccas.storage.atomic import atomic_write_bytes
-from ccas.storage.models import StagedAttachmentStatus
+from ccas.storage.models import StagedAttachment, StagedAttachmentStatus
 from ccas.storage.paths import (
     build_staged_path,
     resolve_staged_path,
     staged_path_for_storage,
 )
+from ccas.storage.write_transaction import write_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -98,10 +99,28 @@ async def _rollback(session: AsyncSession, *, context: str) -> None:
         raise StagingRollbackError(f"ingestion rollback failed ({context})") from error
 
 
+async def _find_source_row(
+    session: AsyncSession, source: StagedSource
+) -> StagedAttachment | None:
+    return await find_existing_staged(
+        session,
+        source.message_id,
+        source.part_id,
+        source.original_filename,
+    )
+
+
+def _log_ignored(source: StagedSource) -> None:
+    logger.info(
+        "附件在取得期間已被忽略，不更動：%s/%s",
+        source.message_id,
+        source.attachment_id,
+    )
+
+
 async def _persist_acquisition_failure(
     session: AsyncSession,
     source: StagedSource,
-    existing,
     error: Exception,
     *,
     status: StagedAttachmentStatus,
@@ -109,28 +128,32 @@ async def _persist_acquisition_failure(
 ) -> StagingResult:
     message = _failure_message(source, error)
     try:
-        if existing is None:
-            await create_staged_record(
-                session,
-                bank_code=source.bank_code,
-                message_id=source.message_id,
-                attachment_id=source.attachment_id,
-                message_date=source.message_date,
-                original_filename=source.original_filename,
-                staged_path=None,
-                status=status,
-                error_reason=error_reason,
-                source_type=source.source_type,
-                part_id=source.part_id,
-            )
-        else:
-            await update_staged_record_failure(
-                session,
-                existing,
-                status=status,
-                error_reason=error_reason,
-            )
-        await session.commit()
+        async with write_transaction(session):
+            current = await _find_source_row(session, source)
+            if current is not None and current.ignored_at is not None:
+                _log_ignored(source)
+                return StagingResult(StagingDisposition.SKIPPED)
+            if current is None:
+                await create_staged_record(
+                    session,
+                    bank_code=source.bank_code,
+                    message_id=source.message_id,
+                    attachment_id=source.attachment_id,
+                    message_date=source.message_date,
+                    original_filename=source.original_filename,
+                    staged_path=None,
+                    status=status,
+                    error_reason=error_reason,
+                    source_type=source.source_type,
+                    part_id=source.part_id,
+                )
+            else:
+                await update_staged_record_failure(
+                    session,
+                    current,
+                    status=status,
+                    error_reason=error_reason,
+                )
     except Exception as persist_error:
         await _rollback(session, context="persisting acquisition failure")
         combined_message = (
@@ -199,14 +222,13 @@ async def stage_source(
     commit succeeds. A persistence failure always rolls back before returning
     and is never followed by an attempt to create a failure row in that
     transaction.
+
+    The download runs outside any transaction. The row is then read again under
+    the write lock: an attachment the user ignored meanwhile keeps its file and
+    row.
     """
     try:
-        existing = await find_existing_staged(
-            session,
-            source.message_id,
-            source.part_id,
-            source.original_filename,
-        )
+        existing = await _find_source_row(session, source)
     except Exception as error:
         await _rollback(session, context="looking up staged source")
         message = _failure_message(source, error)
@@ -221,8 +243,12 @@ async def stage_source(
         is_ignored = existing.ignored_at is not None
         if is_ignored or (not force and not is_failed_retry):
             try:
-                await backfill_part_id(session, existing, source.part_id)
-                await session.commit()
+                # Most items need no write, so only a legacy row takes the lock.
+                if source.part_id and existing.gmail_part_id is None:
+                    async with write_transaction(session):
+                        current = await _find_source_row(session, source)
+                        if current is not None:
+                            await backfill_part_id(session, current, source.part_id)
             except Exception as error:
                 await _rollback(session, context="backfilling staged source")
                 message = _failure_message(source, error)
@@ -253,17 +279,12 @@ async def stage_source(
                 source.attachment_id,
             )
 
-    # ORM values needed after database calls are copied before any commit or
-    # rollback can expire the row.
-    old_staged_path = existing.staged_path if existing is not None else None
-
     try:
         pdf_bytes = await acquire_pdf()
     except FetchExpiredError as error:
         return await _persist_acquisition_failure(
             session,
             source,
-            existing,
             error,
             status=StagedAttachmentStatus.FETCH_EXPIRED,
             error_reason=error.error_reason,
@@ -272,7 +293,6 @@ async def stage_source(
         return await _persist_acquisition_failure(
             session,
             source,
-            existing,
             error,
             status=StagedAttachmentStatus.FETCH_CREDENTIALS_MISSING,
             error_reason=error.error_reason,
@@ -290,57 +310,69 @@ async def stage_source(
         return await _persist_acquisition_failure(
             session,
             source,
-            existing,
             error,
             status=StagedAttachmentStatus.FAILED,
             error_reason=str(error),
         )
 
+    write_error: Exception | None = None
+    old_staged_path: str | None = None
+    # Both are set on every path that reaches their use after the transaction.
+    staged_path = None
+    new_staged_path = ""
     try:
-        staged_path = build_staged_path(
-            staging_dir,
-            source.bank_code,
-            source.message_id,
-            source.original_filename,
-        )
-        await asyncio.to_thread(
-            staged_path.parent.mkdir,
-            parents=True,
-            exist_ok=True,
-        )
-        await asyncio.to_thread(atomic_write_bytes, staged_path, pdf_bytes)
-        new_staged_path = staged_path_for_storage(staging_dir, staged_path)
-    except Exception as error:
-        return await _persist_acquisition_failure(
-            session,
-            source,
-            existing,
-            error,
-            status=StagedAttachmentStatus.FAILED,
-            error_reason=str(error),
-        )
-
-    try:
-        if existing is not None:
-            await delete_staged_record(session, existing)
-        await create_staged_record(
-            session,
-            bank_code=source.bank_code,
-            message_id=source.message_id,
-            attachment_id=source.attachment_id,
-            message_date=source.message_date,
-            original_filename=source.original_filename,
-            staged_path=new_staged_path,
-            status=StagedAttachmentStatus.STAGED,
-            source_type=source.source_type,
-            part_id=source.part_id,
-        )
-        await session.commit()
+        async with write_transaction(session):
+            current = await _find_source_row(session, source)
+            if current is not None and current.ignored_at is not None:
+                _log_ignored(source)
+                return StagingResult(StagingDisposition.SKIPPED)
+            old_staged_path = current.staged_path if current is not None else None
+            # A quick local write, inside the lock so the file and row agree.
+            try:
+                staged_path = build_staged_path(
+                    staging_dir,
+                    source.bank_code,
+                    source.message_id,
+                    source.original_filename,
+                )
+                await asyncio.to_thread(
+                    staged_path.parent.mkdir,
+                    parents=True,
+                    exist_ok=True,
+                )
+                await asyncio.to_thread(atomic_write_bytes, staged_path, pdf_bytes)
+                new_staged_path = staged_path_for_storage(staging_dir, staged_path)
+            except Exception as error:
+                write_error = error
+            else:
+                if current is not None:
+                    await delete_staged_record(session, current)
+                await create_staged_record(
+                    session,
+                    bank_code=source.bank_code,
+                    message_id=source.message_id,
+                    attachment_id=source.attachment_id,
+                    message_date=source.message_date,
+                    original_filename=source.original_filename,
+                    staged_path=new_staged_path,
+                    status=StagedAttachmentStatus.STAGED,
+                    source_type=source.source_type,
+                    part_id=source.part_id,
+                )
     except Exception as error:
         await _rollback(session, context="committing staged source")
         message = _failure_message(source, error)
         logger.error(message, exc_info=(type(error), error, error.__traceback__))
         return StagingResult(StagingDisposition.FAILED, message)
+
+    if write_error is not None:
+        return await _persist_acquisition_failure(
+            session,
+            source,
+            write_error,
+            status=StagedAttachmentStatus.FAILED,
+            error_reason=str(write_error),
+        )
 
     if old_staged_path and not _same_staged_file(
         staging_dir,

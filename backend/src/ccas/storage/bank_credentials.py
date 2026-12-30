@@ -27,9 +27,9 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
-from sqlalchemy import select
+from sqlalchemy import CursorResult, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -160,6 +160,21 @@ async def _upsert_encrypted(
     )
     await session.execute(stmt)
     await session.commit()
+
+
+async def _insert_if_absent(
+    session: AsyncSession,
+    model: type[BankSecret] | type[BankLoginCredential],
+    **values: str,
+) -> bool:
+    """Insert unless the entry exists, so a value the user stored meanwhile stays."""
+    result = cast(
+        "CursorResult[Any]",
+        await session.execute(
+            sqlite_insert(model).values(**values).on_conflict_do_nothing()
+        ),
+    )
+    return bool(result.rowcount)
 
 
 async def _delete_row(session: AsyncSession, model: type[Any], key: Any) -> None:
@@ -471,15 +486,16 @@ async def import_pdf_passwords_from_env(
         plaintext = settings.get_pdf_password(code)
         if not plaintext:
             continue
-        session.add(
-            BankSecret(
-                bank_code=code,
-                encrypted_password=settings.master_key_manager.encrypt(plaintext),
-            )
-        )
-        imported.append(code)
-    if imported:
-        await session.commit()
+        if await _insert_if_absent(
+            session,
+            BankSecret,
+            bank_code=code,
+            encrypted_password=settings.master_key_manager.encrypt(plaintext),
+        ):
+            imported.append(code)
+        else:
+            skipped += 1
+    await session.commit()
     return EnvImportReport(imported=tuple(imported), skipped_already_in_db=skipped)
 
 
@@ -602,14 +618,15 @@ async def import_login_credentials_from_env(
         plaintext = _env_login_credential(settings, bank_code, credential_key)
         if plaintext is None:
             continue
-        session.add(
-            BankLoginCredential(
-                bank_code=bank_code,
-                credential_key=credential_key,
-                encrypted_value=settings.master_key_manager.encrypt(plaintext),
-            )
-        )
-        imported.append(f"{bank_code}_{credential_key}")
-    if imported:
-        await session.commit()
+        if await _insert_if_absent(
+            session,
+            BankLoginCredential,
+            bank_code=bank_code,
+            credential_key=credential_key,
+            encrypted_value=settings.master_key_manager.encrypt(plaintext),
+        ):
+            imported.append(f"{bank_code}_{credential_key}")
+        else:
+            skipped += 1
+    await session.commit()
     return EnvImportReport(imported=tuple(imported), skipped_already_in_db=skipped)

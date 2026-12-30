@@ -130,6 +130,7 @@ async def mark_manual_review(session, bank_code: str | None = None) -> int:
     from sqlalchemy import update
 
     from ccas.storage.models import StagedAttachment, StagedAttachmentStatus
+    from ccas.storage.write_transaction import write_transaction
 
     stmt = (
         update(StagedAttachment)
@@ -142,8 +143,8 @@ async def mark_manual_review(session, bank_code: str | None = None) -> int:
     )
     if bank_code is not None:
         stmt = stmt.where(StagedAttachment.bank_code == bank_code)
-    result = await session.execute(stmt)
-    await session.commit()
+    async with write_transaction(session):
+        result = await session.execute(stmt)
     return result.rowcount  # type: ignore[return-value]
 
 

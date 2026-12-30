@@ -28,7 +28,10 @@ from ccas.parser.ocr import OcrFailure, ocr_statement_pdf, parse_ocr_text
 from ccas.parser.pages import open_statement_pages
 from ccas.parser.registry import ParserNotFoundError, _ParserRegistry, registry
 from ccas.parser.result import StatementWriteOutcome
-from ccas.shared.attachment_persistence import persist_attachment_batch
+from ccas.shared.attachment_persistence import (
+    attachment_write,
+    persist_attachment_batch,
+)
 from ccas.shared.isolated import IsolatedCallError, run_isolated
 from ccas.shared.pipeline_types import PipelineOptions
 from ccas.shared.progress import NoopProgressReporter, ProgressReporter
@@ -148,6 +151,22 @@ class ParserIntake:
         bank_code = attachment.bank_code
         raw_path = attachment.staged_path
         pdf_filename = attachment.original_filename or "unknown"
+        original_filename = attachment.original_filename
+        # 解析期間使用者可能忽略附件；寫入前與挑選時的狀態比對。
+        attachment_id = attachment.id
+        was_ignored = attachment.ignored_at is not None
+
+        async def save(status: StagedAttachmentStatus, error_reason: str) -> bool:
+            async with attachment_write(
+                session, attachment_id, was_ignored=was_ignored
+            ) as current:
+                if current is None:
+                    summary.skipped_count += 1
+                    return False
+                await staging.update_attachment_status(
+                    session, current, status=status, error_reason=error_reason
+                )
+            return True
 
         async def fail(
             message: str,
@@ -156,6 +175,8 @@ class ParserIntake:
             error_type: str | None = None,
             cause: Exception | None = None,
         ) -> None:
+            if not await save(StagedAttachmentStatus.PARSE_FAILED, detail or message):
+                return
             summary.failed_count += 1
             summary.errors.append(message)
             logger.error(
@@ -171,12 +192,6 @@ class ParserIntake:
                     "error_type": error_type,
                     "error_detail": detail,
                 },
-            )
-            await staging.update_attachment_status(
-                session,
-                attachment,
-                status=StagedAttachmentStatus.PARSE_FAILED,
-                error_reason=detail or message,
             )
 
         if raw_path is None:
@@ -240,19 +255,14 @@ class ParserIntake:
 
         if isinstance(verdict, ZeroBalance):
             error_detail = verdict.reason
-            summary.skipped_count += 1
-            logger.info(
-                "略過零額歷史帳單: bank_code=%s pdf=%s detail=%s",
-                bank_code,
-                pdf_filename,
-                error_detail,
-            )
-            await staging.update_attachment_status(
-                session,
-                attachment,
-                status=StagedAttachmentStatus.PARSE_SKIPPED,
-                error_reason=error_detail,
-            )
+            if await save(StagedAttachmentStatus.PARSE_SKIPPED, error_detail):
+                summary.skipped_count += 1
+                logger.info(
+                    "略過零額歷史帳單: bank_code=%s pdf=%s detail=%s",
+                    bank_code,
+                    pdf_filename,
+                    error_detail,
+                )
             return
         if isinstance(verdict, Rejected):
             return await fail(
@@ -266,13 +276,19 @@ class ParserIntake:
         else:
             assert_never(verdict)
         stored_file_path = staged_path_for_storage(self.staging_root, staged_path)
-        outcome = await staging.write_parsed_statement(
-            session,
-            attachment,
-            parse_result,
-            file_path=stored_file_path,
-            force=force,
-        )
+        async with attachment_write(
+            session, attachment_id, was_ignored=was_ignored
+        ) as current:
+            if current is None:
+                summary.skipped_count += 1
+                return
+            outcome = await staging.write_parsed_statement(
+                session,
+                current,
+                parse_result,
+                file_path=stored_file_path,
+                force=force,
+            )
         if outcome is StatementWriteOutcome.SKIPPED:
             summary.skipped_count += 1
             logger.info(
@@ -292,7 +308,7 @@ class ParserIntake:
         logger.info(
             "解析成功：%s/%s (%s)",
             bank_code,
-            attachment.original_filename,
+            original_filename,
             parse_result.billing_month,
         )
 
@@ -355,12 +371,21 @@ class ParserIntake:
             return item
 
         async def record_failure(attachment: StagedAttachment, message: str) -> None:
-            await staging.update_attachment_status(
+            async with attachment_write(
                 session,
-                attachment,
-                status=StagedAttachmentStatus.PARSE_FAILED,
-                error_reason=message,
-            )
+                attachment.id,
+                was_ignored=attachment.ignored_at is not None,
+            ) as current:
+                if current is not None:
+                    await staging.update_attachment_status(
+                        session,
+                        current,
+                        status=StagedAttachmentStatus.PARSE_FAILED,
+                        error_reason=message,
+                    )
+
+        def skip() -> None:
+            summary.skipped_count += 1
 
         def accept(item: ParseSummary) -> None:
             summary.parsed_count += item.parsed_count
@@ -376,6 +401,7 @@ class ParserIntake:
             process=process,
             record_failure=record_failure,
             accept=accept,
+            skip=skip,
             errors=summary.errors,
         )
         summary.failed_count += persistence_failures

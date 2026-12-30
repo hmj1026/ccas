@@ -21,6 +21,12 @@ from ccas.classifier.rules import ClassificationRule, RuleSet
 from ccas.classifier.user_rules import UserRuleMatcher
 from ccas.errors import ClassifyError
 from ccas.storage.models import Transaction
+from tests.fake_write_transaction import fake_write_transaction
+
+
+@pytest.fixture(autouse=True)
+def _mock_session_write_transaction(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("ccas.classifier.job.write_transaction", fake_write_transaction)
 
 
 def _txn(
@@ -99,6 +105,8 @@ async def test_classify_batches_rows_into_one_update_per_category() -> None:
     classifier = _classifier(
         {"星巴克": "餐飲", "路易莎": "餐飲", "台灣大哥大": "通訊", "中華電信": "通訊"}
     )
+    # The re-read under the write lock finds the rows unchanged.
+    session.scalars.return_value = txns
 
     with patch(
         "ccas.classifier.job.fetch_unclassified_transactions",
@@ -129,6 +137,8 @@ async def test_reclassify_batches_and_preserves_skip_logic() -> None:
         _txn(3, "路易莎", category="自訂", manual_override=True),
     ]
     classifier = _classifier({"星巴克": "餐飲", "台灣大哥大": "通訊"})
+    # Only the row with a pending change is read again.
+    session.scalars.return_value = [txns[1]]
 
     with patch(
         "ccas.classifier.job.fetch_all_transactions",
@@ -152,6 +162,7 @@ async def test_classify_flush_failure_rolls_back_and_raises(caplog) -> None:
 
     txns = [_txn(1, "星巴克"), _txn(2, "路易莎")]
     classifier = _classifier({"星巴克": "餐飲", "路易莎": "餐飲"})
+    session.scalars.return_value = txns
     with (
         patch(
             "ccas.classifier.job.fetch_unclassified_transactions",
@@ -173,6 +184,7 @@ async def test_reclassify_flush_failure_rolls_back_and_raises(caplog) -> None:
 
     txns = [_txn(1, "台灣大哥大", category="餐飲")]
     classifier = _classifier({"台灣大哥大": "通訊"})
+    session.scalars.return_value = txns
     with (
         patch(
             "ccas.classifier.job.fetch_all_transactions",

@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pikepdf
-from sqlalchemy import inspect, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
@@ -451,14 +451,14 @@ class TestCommitFailure:
             mock_decrypt.side_effect = fake_decrypt
 
             fail_first_commit(monkeypatch, session)
-            refresh = session.refresh
+            get = session.get
 
-            async def fail_second_attachment(instance, *args, **kwargs):
-                if inspect(instance).identity == (2,):
-                    raise RuntimeError("injected refresh failure")
-                await refresh(instance, *args, **kwargs)
+            async def fail_second_attachment(entity, ident, *args, **kwargs):
+                if ident == 2:
+                    raise RuntimeError("injected reload failure")
+                return await get(entity, ident, *args, **kwargs)
 
-            monkeypatch.setattr(session, "refresh", fail_second_attachment)
+            monkeypatch.setattr(session, "get", fail_second_attachment)
             summary = await run_decryption_job(session)
 
             assert summary.failed_count == 2

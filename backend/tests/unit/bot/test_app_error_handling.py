@@ -14,6 +14,7 @@ import pytest
 
 from ccas.bot.app import _with_auth_and_session
 from ccas.bot.handlers import handle_paid
+from tests.fake_write_transaction import fake_write_transaction
 
 ALLOWED = frozenset({123})
 
@@ -108,6 +109,7 @@ class TestHandlePaidReplyFailure:
             ),
             patch("ccas.bot.handlers.queries") as mock_queries,
             patch("ccas.bot.handlers.formatting") as mock_fmt,
+            patch("ccas.bot.handlers.write_transaction", fake_write_transaction),
         ):
             mock_queries.fetch_bill_by_id = AsyncMock(return_value=bill)
             mock_fmt.format_paid_success.return_value = "marked paid"

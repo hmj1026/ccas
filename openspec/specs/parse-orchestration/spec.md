@@ -36,19 +36,27 @@ TBD - created by archiving change parser-engine. Update Purpose after archive.
 - **THEN** 系統 SHALL 將附件標記為 `parse_failed` 並保存錯誤原因，且不得讓 pipeline 因單一附件中斷
 
 ### Requirement: Force 模式繞過 parse 去重
-當 `PipelineOptions.force = True` 時，系統 SHALL 在發現已存在的 `Bill`（以 `bank_code + billing_month` 識別）後，刪除該舊 `Bill` 及其關聯的 `Transaction` 記錄，再重新執行 parser 建立新的 Bill 與 Transaction。
+當 `PipelineOptions.force = True` 時，系統 SHALL 在發現已存在的 `Bill`（以 `bank_code + billing_month` 識別）後，以重新解析的結果重建該帳單與其 `Transaction`。重建 SHALL 在單一寫入交易內完成：帳單沿用原 id，交易取得大於重建前所有交易的新 id。
 
 #### Scenario: Force 模式重新解析已存在的帳單
 - **WHEN** `force = True` 且某附件解析結果的 `(bank_code, billing_month)` 已存在於 `Bill` 表
-- **THEN** 系統刪除舊的 `Bill`（cascade 刪除其 `Transaction`），再建立新的 `Bill` 和 `Transaction` 記錄
+- **THEN** 系統刪除舊的 `Bill`（cascade 刪除其 `Transaction`），再以原帳單 id 建立 `Bill` 和新 id 的 `Transaction` 記錄
+
+#### Scenario: 解析期間的使用者操作保留
+- **WHEN** 重新解析進行中，使用者標記已繳或編輯交易且回應成功
+- **THEN** 重建後的帳單與交易 SHALL 依重建規則保留該操作
 
 #### Scenario: 非 Force 模式維持去重行為
 - **WHEN** `force = False`（預設）且某帳單已存在於 `Bill` 表
 - **THEN** 系統跳過該帳單的 parse，行為與變更前完全一致
 
-#### Scenario: Force 模式下通知以新 Bill ID 觸發
-- **WHEN** `force = True` 且舊 Bill 被刪除重建
-- **THEN** 新 Bill 獲得新的 ID，notification 階段以新 ID 判斷是否已通知（自然去重）
+#### Scenario: 同一份帳單的投遞狀態沿用
+- **WHEN** `force = True` 重建後的應繳金額與到期日和原帳單相同
+- **THEN** 已繳、已通知與付款提醒紀錄 SHALL 沿用，包含尚未確認的投遞認領（仍保留供人工查核，不自動重送）
+
+#### Scenario: 帳單內容改變
+- **WHEN** 重建後的應繳金額或到期日不同
+- **THEN** 已繳、已通知與付款提醒紀錄 SHALL NOT 沿用
 
 ### Requirement: Hybrid 路由順序為 rules → ocr →（可選）llm
 

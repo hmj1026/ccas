@@ -8,7 +8,7 @@ import logging
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import set_committed_value
 
@@ -20,6 +20,7 @@ from ccas.classifier.staging import (
 from ccas.errors import ClassifyError
 from ccas.shared.progress import NoopProgressReporter, ProgressReporter
 from ccas.storage.models import Transaction
+from ccas.storage.write_transaction import write_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -55,33 +56,86 @@ async def _flush_category_updates(
             set_committed_value(txn, "category", category)
 
 
+_Seen = tuple[str, str, str | None, bool]
+
+
+def _seen(txn: Transaction) -> _Seen:
+    """What a category decision was based on."""
+    return (txn.merchant, txn.kind, txn.category, bool(txn.manual_category_override))
+
+
+@dataclass(frozen=True)
+class _Pending:
+    """One category assignment decided outside the write transaction."""
+
+    txn: Transaction
+    txn_id: int
+    seen: _Seen
+    source: DecisionSource
+
+
+async def _unchanged_rows(
+    session: AsyncSession, items: list[_Pending]
+) -> dict[int, Transaction]:
+    """Re-read the decided rows; keep those nobody changed or overrode since."""
+    seen = {item.txn_id: item.seen for item in items}
+    ids = list(seen)
+    unchanged: dict[int, Transaction] = {}
+    for start in range(0, len(ids), _UPDATE_CHUNK_SIZE):
+        chunk = ids[start : start + _UPDATE_CHUNK_SIZE]
+        for txn in await session.scalars(
+            select(Transaction).where(Transaction.id.in_(chunk))
+        ):
+            if not txn.manual_category_override and _seen(txn) == seen[txn.id]:
+                unchanged[txn.id] = txn
+    return unchanged
+
+
 async def _flush_commit_or_rollback(
     session: AsyncSession,
-    pending: dict[str, list[Transaction]],
-) -> None:
-    """Flush accumulated category updates and commit, rolling back on failure.
+    pending: dict[str, list[_Pending]],
+) -> list[_Pending]:
+    """Write the decisions that still apply; return the ones left out.
 
     The batch is all-or-nothing: any flush/commit error rolls the whole batch
     back and raises ``ClassifyError`` so the pipeline stage is marked failed
     instead of leaving a polluted session for the downstream notify stage. The
     number of affected (un-written) transactions is logged for diagnosis.
+
+    The user may have edited a row while the decisions were made, so each row is
+    read again under the write lock and a changed one is left alone.
     """
-    if not pending:
+    items = [item for group in pending.values() for item in group]
+    if not items:
         # Nothing changed (e.g. all rows manual_override / already correct);
         # skip the no-op commit so a commit error can't misreport 0 rows.
-        return
+        return []
     try:
-        await _flush_category_updates(session, pending)
-        await session.commit()
+        async with write_transaction(session):
+            unchanged = await _unchanged_rows(session, items)
+            await _flush_category_updates(
+                session,
+                {
+                    category: [
+                        unchanged[item.txn_id]
+                        for item in group
+                        if item.txn_id in unchanged
+                    ]
+                    for category, group in pending.items()
+                },
+            )
     except Exception as exc:
-        affected = sum(len(txns) for txns in pending.values())
         logger.error(
             "classify flush 失敗，%d 筆交易分類結果未寫入，將 rollback",
-            affected,
+            len(items),
             exc_info=True,
         )
         await session.rollback()
         raise ClassifyError("分類結果寫入失敗", reason="flush/commit error") from exc
+    stale = [item for item in items if item.txn_id not in unchanged]
+    if stale:
+        logger.info("%d 筆交易在分類期間已變更，保留現況", len(stale))
+    return stale
 
 
 @dataclass(frozen=True)
@@ -148,14 +202,17 @@ async def run_classify_job(
 
     # Accumulate {category: [transactions]} so writes collapse into one UPDATE
     # per distinct category instead of one per row.
-    pending_updates: defaultdict[str, list[Transaction]] = defaultdict(list)
+    pending_updates: defaultdict[str, list[_Pending]] = defaultdict(list)
 
     for txn in transactions:
         try:
+            seen = _seen(txn)
             decision = await classifier.decide(txn)
             counts[decision.source] += 1
             if decision.category is not None:
-                pending_updates[decision.category].append(txn)
+                pending_updates[decision.category].append(
+                    _Pending(txn, txn.id, seen, decision.source)
+                )
         finally:
             processed += 1
             # Progress reporting is pure UI and non-business-critical: a reporter
@@ -171,7 +228,8 @@ async def run_classify_job(
                     exc_info=True,
                 )
 
-    await _flush_commit_or_rollback(session, pending_updates)
+    stale = await _flush_commit_or_rollback(session, pending_updates)
+    counts.subtract(item.source for item in stale)
 
     manual_override_count = counts[DecisionSource.MANUAL_OVERRIDE]
     user_rule_hits = counts[DecisionSource.USER_RULE]
@@ -190,7 +248,7 @@ async def run_classify_job(
     )
     return ClassifySummary(
         classified_count=classified_count,
-        skipped_count=manual_override_count,
+        skipped_count=manual_override_count + len(stale),
         total_count=len(transactions),
         manual_override_count=manual_override_count,
         user_rule_hits=user_rule_hits,
@@ -229,19 +287,23 @@ async def run_reclassify_job(
     manual_override_count = 0
     # Accumulate {category: [transactions]} so writes collapse into one UPDATE
     # per distinct category instead of one per row.
-    pending_updates: defaultdict[str, list[Transaction]] = defaultdict(list)
+    pending_updates: defaultdict[str, list[_Pending]] = defaultdict(list)
     for txn in transactions:
+        seen = _seen(txn)
         decision = await classifier.decide(txn)
         if decision.category is None:
             manual_override_count += 1
         elif txn.category == decision.category:
             unchanged_count += 1
         else:
-            pending_updates[decision.category].append(txn)
+            pending_updates[decision.category].append(
+                _Pending(txn, txn.id, seen, decision.source)
+            )
             classified_count += 1
-    skipped_count = manual_override_count + unchanged_count
 
-    await _flush_commit_or_rollback(session, pending_updates)
+    stale = await _flush_commit_or_rollback(session, pending_updates)
+    classified_count -= len(stale)
+    skipped_count = manual_override_count + unchanged_count + len(stale)
 
     logger.info(
         "重跑分類完成：%d 筆更新, %d 筆未變動（含 %d 筆 manual_override 跳過）",

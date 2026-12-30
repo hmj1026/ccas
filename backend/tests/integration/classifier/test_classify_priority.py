@@ -44,7 +44,7 @@ class TestClassifyPriority:
         """(a) manual_category_override=True 即使 user_rules / engine 命中也不改。"""
         food = Category(keyword="星巴克", category="餐飲")
         db_session.add(food)
-        await db_session.flush()
+        await db_session.commit()
 
         bill = await _seed_bill(db_session)
         manual_txn = Transaction(
@@ -56,7 +56,7 @@ class TestClassifyPriority:
             manual_category_override=True,
         )
         db_session.add(manual_txn)
-        await db_session.flush()
+        await db_session.commit()
 
         # 為了讓 fetch_unclassified_transactions 看得到 row，category 必須 NULL；
         # 建立另一筆 manual_override=True 但 category 未填的 row 驗證 skip 行為。
@@ -69,7 +69,7 @@ class TestClassifyPriority:
             manual_category_override=True,
         )
         db_session.add(manual_unclassified)
-        await db_session.flush()
+        await db_session.commit()
 
         summary = await run_classify_job(db_session)
 
@@ -88,7 +88,7 @@ class TestClassifyPriority:
         engine_cat = Category(keyword="星巴克", category="餐飲")
         user_cat = Category(keyword="user-cat-key", category="精品咖啡")
         db_session.add_all([engine_cat, user_cat])
-        await db_session.flush()
+        await db_session.commit()
 
         db_session.add(
             UserClassificationRule(
@@ -99,7 +99,7 @@ class TestClassifyPriority:
                 enabled=True,
             )
         )
-        await db_session.flush()
+        await db_session.commit()
 
         bill = await _seed_bill(db_session)
         txn = Transaction(
@@ -109,7 +109,7 @@ class TestClassifyPriority:
             amount=150,
         )
         db_session.add(txn)
-        await db_session.flush()
+        await db_session.commit()
 
         summary = await run_classify_job(db_session)
 
@@ -125,7 +125,7 @@ class TestClassifyPriority:
         engine_cat = Category(keyword="加油", category="交通")
         gym_cat = Category(keyword="gym-key", category="健身")
         db_session.add_all([engine_cat, gym_cat])
-        await db_session.flush()
+        await db_session.commit()
 
         db_session.add(
             UserClassificationRule(
@@ -136,7 +136,7 @@ class TestClassifyPriority:
                 enabled=True,
             )
         )
-        await db_session.flush()
+        await db_session.commit()
 
         bill = await _seed_bill(db_session)
         txn = Transaction(
@@ -146,7 +146,7 @@ class TestClassifyPriority:
             amount=500,
         )
         db_session.add(txn)
-        await db_session.flush()
+        await db_session.commit()
 
         summary = await run_classify_job(db_session)
 
@@ -161,7 +161,7 @@ class TestClassifyPriority:
         """(d) 兩者皆不命中 → DEFAULT_CATEGORY。"""
         cat = Category(keyword="加油", category="交通")
         db_session.add(cat)
-        await db_session.flush()
+        await db_session.commit()
 
         db_session.add(
             UserClassificationRule(
@@ -172,7 +172,7 @@ class TestClassifyPriority:
                 enabled=True,
             )
         )
-        await db_session.flush()
+        await db_session.commit()
 
         bill = await _seed_bill(db_session)
         txn = Transaction(
@@ -182,7 +182,7 @@ class TestClassifyPriority:
             amount=300,
         )
         db_session.add(txn)
-        await db_session.flush()
+        await db_session.commit()
 
         summary = await run_classify_job(db_session)
 
@@ -199,7 +199,7 @@ class TestClassifyPriority:
         food = Category(keyword="星巴克", category="餐飲")
         gym = Category(keyword="gym-key", category="健身")
         db_session.add_all([food, gym])
-        await db_session.flush()
+        await db_session.commit()
 
         db_session.add(
             UserClassificationRule(
@@ -210,7 +210,7 @@ class TestClassifyPriority:
                 enabled=True,
             )
         )
-        await db_session.flush()
+        await db_session.commit()
 
         bill = await _seed_bill(db_session)
         rows = [
@@ -242,7 +242,7 @@ class TestClassifyPriority:
         ]
         for row in rows:
             db_session.add(row)
-        await db_session.flush()
+        await db_session.commit()
 
         summary = await run_classify_job(db_session)
 

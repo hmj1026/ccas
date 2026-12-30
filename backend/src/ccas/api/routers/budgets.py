@@ -46,6 +46,7 @@ from ccas.storage.models import (
     Category,
 )
 from ccas.storage.paths import normalize_bank_code
+from ccas.storage.write_transaction import write_transaction
 
 router = APIRouter(prefix="/api/budgets", tags=["budgets"], route_class=AgentQueryRoute)
 
@@ -162,17 +163,16 @@ async def create_budget(
     session: AsyncSession = Depends(get_db_session),
 ) -> ApiResponse[BudgetItem]:
     """新增預算；scope/scope_ref 不一致 → 422。"""
-    normalized_ref = await _validate_scope_ref(session, body.scope, body.scope_ref)
-
-    b = Budget(
-        scope=BudgetScope(body.scope),
-        scope_ref=normalized_ref,
-        amount_ntd=body.amount_ntd,
-        alert_threshold_percent=body.alert_threshold_percent,
-        enabled=body.enabled,
-    )
-    session.add(b)
-    await session.commit()
+    async with write_transaction(session):
+        normalized_ref = await _validate_scope_ref(session, body.scope, body.scope_ref)
+        b = Budget(
+            scope=BudgetScope(body.scope),
+            scope_ref=normalized_ref,
+            amount_ntd=body.amount_ntd,
+            alert_threshold_percent=body.alert_threshold_percent,
+            enabled=body.enabled,
+        )
+        session.add(b)
     await session.refresh(b)
     return ApiResponse(data=_to_item(BudgetRead.from_budget(b)))
 
@@ -184,33 +184,33 @@ async def update_budget(
     session: AsyncSession = Depends(get_db_session),
 ) -> ApiResponse[BudgetItem]:
     """更新預算；不存在 → 404。"""
-    b = await session.get(Budget, budget_id)
-    if b is None:
-        raise HTTPException(status_code=404, detail=f"budget_id={budget_id} 不存在")
+    async with write_transaction(session):
+        b = await session.get(Budget, budget_id)
+        if b is None:
+            raise HTTPException(status_code=404, detail=f"budget_id={budget_id} 不存在")
 
-    scope_provided = "scope" in body.model_fields_set and body.scope is not None
-    ref_provided = "scope_ref" in body.model_fields_set
+        scope_provided = "scope" in body.model_fields_set and body.scope is not None
+        ref_provided = "scope_ref" in body.model_fields_set
 
-    if scope_provided or ref_provided:
-        new_scope = (
-            body.scope
-            if scope_provided and body.scope is not None
-            else _scope_str(b.scope)
-        )
-        new_ref = body.scope_ref if ref_provided else b.scope_ref
-        normalized_ref = await _validate_scope_ref(session, new_scope, new_ref)
-        if scope_provided and body.scope is not None:
-            b.scope = BudgetScope(body.scope)
-        b.scope_ref = normalized_ref
+        if scope_provided or ref_provided:
+            new_scope = (
+                body.scope
+                if scope_provided and body.scope is not None
+                else _scope_str(b.scope)
+            )
+            new_ref = body.scope_ref if ref_provided else b.scope_ref
+            normalized_ref = await _validate_scope_ref(session, new_scope, new_ref)
+            if scope_provided and body.scope is not None:
+                b.scope = BudgetScope(body.scope)
+            b.scope_ref = normalized_ref
 
-    if body.amount_ntd is not None:
-        b.amount_ntd = body.amount_ntd
-    if body.alert_threshold_percent is not None:
-        b.alert_threshold_percent = body.alert_threshold_percent
-    if body.enabled is not None:
-        b.enabled = body.enabled
+        if body.amount_ntd is not None:
+            b.amount_ntd = body.amount_ntd
+        if body.alert_threshold_percent is not None:
+            b.alert_threshold_percent = body.alert_threshold_percent
+        if body.enabled is not None:
+            b.enabled = body.enabled
 
-    await session.commit()
     await session.refresh(b)
     return ApiResponse(data=_to_item(BudgetRead.from_budget(b)))
 
@@ -221,16 +221,18 @@ async def delete_budget(
     session: AsyncSession = Depends(get_db_session),
 ) -> ApiResponse[dict[str, int]]:
     """刪除預算；不存在 → 404。"""
-    b = await session.get(Budget, budget_id)
-    if b is None:
-        raise HTTPException(status_code=404, detail=f"budget_id={budget_id} 不存在")
-    # 先清除子表 BudgetAlert（FK 無 ON DELETE CASCADE，且 foreign_keys=ON 會
-    # 阻擋帶子列的刪除）。alert 為內部通知去重記錄，無獨立保留價值，隨 budget
-    # 一併清除。以 bulk DELETE 取代 ORM relationship cascade，避免 async 下
-    # lazy-load 子集合觸發 MissingGreenlet。
-    await session.execute(delete(BudgetAlert).where(BudgetAlert.budget_id == budget_id))
-    await session.delete(b)
-    await session.commit()
+    async with write_transaction(session):
+        b = await session.get(Budget, budget_id)
+        if b is None:
+            raise HTTPException(status_code=404, detail=f"budget_id={budget_id} 不存在")
+        # 先清除子表 BudgetAlert（FK 無 ON DELETE CASCADE，且 foreign_keys=ON 會
+        # 阻擋帶子列的刪除）。alert 為內部通知去重記錄，無獨立保留價值，隨 budget
+        # 一併清除。以 bulk DELETE 取代 ORM relationship cascade，避免 async 下
+        # lazy-load 子集合觸發 MissingGreenlet。
+        await session.execute(
+            delete(BudgetAlert).where(BudgetAlert.budget_id == budget_id)
+        )
+        await session.delete(b)
     return ApiResponse(data={"deleted_id": budget_id})
 
 
