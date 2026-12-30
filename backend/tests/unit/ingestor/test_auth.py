@@ -22,6 +22,7 @@ from ccas.ingestor.auth import (
 )
 from ccas.storage.oauth_secrets import write_encrypted_token_file
 from ccas.storage.secrets import MasterKeyManager
+from tests.hang_guard import HANG_GUARD_SECONDS
 
 _TOKEN_JSON = json.dumps(
     {
@@ -547,17 +548,17 @@ class TestAuthAlertState:
         )
         holder.start()
         try:
-            assert holder_entered.wait(timeout=5)
+            assert holder_entered.wait(timeout=HANG_GUARD_SECONDS)
             waiter.start()
-            assert waiter_started.wait(timeout=5)
+            assert waiter_started.wait(timeout=HANG_GUARD_SECONDS)
             assert not waiter_done.wait(timeout=0.3)
         finally:
             release_holder.set()
-            holder.join(timeout=5)
+            holder.join(timeout=HANG_GUARD_SECONDS)
             if waiter.pid is not None:
-                waiter.join(timeout=5)
+                waiter.join(timeout=HANG_GUARD_SECONDS)
         assert waiter_done.is_set()
-        assert result_queue.get(timeout=5)[0] == "acquired"
+        assert result_queue.get(timeout=HANG_GUARD_SECONDS)[0] == "acquired"
         assert holder.exitcode == 0
         assert waiter.exitcode == 0
 

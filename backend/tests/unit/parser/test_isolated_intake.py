@@ -11,6 +11,7 @@ import os
 import time
 from datetime import date, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fpdf import FPDF
@@ -22,8 +23,10 @@ from ccas.parser.intake import ParserIntake
 from ccas.parser.pages import StatementPages
 from ccas.parser.registry import _ParserRegistry
 from ccas.parser.result import ParseResult, TransactionItem
+from ccas.shared.isolated import run_isolated
 from ccas.storage.models import StagedAttachment, StagedAttachmentStatus
 from ccas.storage.secrets import MasterKeyManager
+from tests.hang_guard import HANG_GUARD_SECONDS, wait_until
 
 BACKEND_ROOT = Path(__file__).resolve().parents[3]
 
@@ -103,7 +106,7 @@ def _intake(root: Path, registry: _ParserRegistry, timeout: float) -> ParserInta
 
 
 async def test_timed_out_parse_stops_and_the_batch_continues(
-    db_session: AsyncSession, staging: Path
+    db_session: AsyncSession, staging: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (staging / "CTBC" / "poison.pdf").write_bytes(_pdf("poison"))
     (staging / "CTBC" / "good.pdf").write_bytes(_pdf("good"))
@@ -115,7 +118,23 @@ async def test_timed_out_parse_stops_and_the_batch_continues(
     good = _attachment(db_session, "good")
     await db_session.flush()
 
-    summary = await _intake(staging, registry, timeout=5.0).run(db_session)
+    async def run_until_poison_hangs(
+        *args: Any, pdf_filename: str, **kwargs: Any
+    ) -> object:
+        """Time out the poison only, and only once its parser is running."""
+        call = asyncio.create_task(
+            run_isolated(*args, pdf_filename=pdf_filename, **kwargs)
+        )
+        if pdf_filename == "poison.pdf":
+            await asyncio.to_thread(wait_until, heartbeat.exists, "poison parse")
+            return await asyncio.wait_for(call, timeout=0.05)
+        return await call
+
+    monkeypatch.setattr("ccas.parser.intake.run_isolated", run_until_poison_hangs)
+
+    summary = await _intake(staging, registry, timeout=HANG_GUARD_SECONDS).run(
+        db_session
+    )
 
     beats = heartbeat.stat().st_size
     assert beats > 0

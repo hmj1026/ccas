@@ -36,6 +36,7 @@ from ccas.storage.models import (
     Transaction,
 )
 from ccas.storage.secrets import MasterKeyManager, MasterKeyMismatchError
+from tests.hang_guard import HANG_GUARD_SECONDS
 
 from .conftest import make_mock_page, make_statement_pages
 
@@ -109,7 +110,7 @@ class SlowParser(BankParser):
         return True
 
     def parse(self, pages: StatementPages) -> ParseResult:
-        self._release.wait(timeout=5.0)
+        self._release.wait(timeout=HANG_GUARD_SECONDS)
         return _make_parse_result()
 
 

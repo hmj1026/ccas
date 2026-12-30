@@ -38,6 +38,23 @@ export default defineConfig([
     },
   },
   {
+    files: ['src/**/*.{test,spec}.{ts,tsx}'],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        ...[
+          'CallExpression[callee.name=/^(it|test|(before|after)(Each|All))$/] > Literal[raw=/^[0-9]/]',
+          "CallExpression[callee.name=/^(it|test|waitFor|waitForElementToBeRemoved)$/] > ObjectExpression > Property[key.name='timeout']",
+          "CallExpression[callee.property.name=/^find(All)?By/] > ObjectExpression > Property[key.name='timeout']",
+        ].map((selector) => ({
+          selector,
+          message:
+            'Remove this limit: tests share testTimeout in vite.config.ts and asyncUtilTimeout in src/test-setup.ts, so a busy machine does not fail them.',
+        })),
+      ],
+    },
+  },
+  {
     files: [
       'src/lib/download.ts',
       'src/lib/__tests__/download.test.ts',

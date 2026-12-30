@@ -32,6 +32,7 @@ from ccas.storage.models import (
     PipelineRunTerminalReason,
 )
 from tests.conftest import build_test_settings
+from tests.hang_guard import HANG_GUARD_SECONDS
 
 _TW_TZ = timezone(timedelta(hours=8))
 _NOW = datetime(2026, 12, 30, 10, 0, tzinfo=_TW_TZ)
@@ -664,7 +665,9 @@ async def test_two_schedulers_detecting_at_once_record_and_catch_up_once(
         async with _scheduler_database.session_factory() as session:
             return await detect_and_record(session, now=_NOW, catch_up_enabled=True)
 
-    results = await asyncio.wait_for(asyncio.gather(detect(), detect()), 20)
+    results = await asyncio.wait_for(
+        asyncio.gather(detect(), detect()), HANG_GUARD_SECONDS
+    )
 
     assert [r.catch_up for r in results if r is not None] == [True]
     runs = await _saved_runs(_scheduler_database.session_factory)

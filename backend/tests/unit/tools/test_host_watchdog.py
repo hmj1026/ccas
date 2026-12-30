@@ -4,7 +4,6 @@ import os
 import signal
 import subprocess
 import sys
-import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -16,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from ccas.storage.models import Base, PipelineRun
 from ccas.tools import host_watchdog as wd
 from tests.conftest import build_test_settings
+from tests.hang_guard import HANG_GUARD_SECONDS, wait_until
 
 NOW = datetime.now(UTC).replace(microsecond=0)
 BAD = wd.Report(NOW, (wd.CheckResult("redis", False, "no PONG from Redis"),), None)
@@ -387,11 +387,9 @@ def test_second_loop_exits_nonzero_when_lock_is_held(tmp_path):
     )
     try:
         # Wait briefly for the first loop to emit its initial report line.
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline and first.poll() is None:
-            if state_file.exists():
-                break
-            time.sleep(0.1)
+        wait_until(
+            lambda: state_file.exists() or first.poll() is not None, "first loop start"
+        )
         assert first.poll() is None, first.stderr.read() if first.stderr else "exited"
         second = subprocess.run(
             cmd,
@@ -399,14 +397,14 @@ def test_second_loop_exits_nonzero_when_lock_is_held(tmp_path):
             env=env,
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=HANG_GUARD_SECONDS,
         )
         assert second.returncode != 0
         assert "already running" in second.stderr.lower()
     finally:
         first.terminate()
         try:
-            first.wait(timeout=5)
+            first.wait(timeout=HANG_GUARD_SECONDS)
         except subprocess.TimeoutExpired:
             first.kill()
 
@@ -556,11 +554,9 @@ def test_loop_writes_pid_file_after_lock_and_removes_on_sigterm(tmp_path):
         text=True,
     )
     try:
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline and first.poll() is None:
-            if pid_file.exists():
-                break
-            time.sleep(0.1)
+        wait_until(
+            lambda: pid_file.exists() or first.poll() is not None, "first loop start"
+        )
         assert first.poll() is None, first.stderr.read() if first.stderr else "exited"
         assert pid_file.read_text(encoding="ascii").strip() == str(first.pid)
         assert (pid_file.stat().st_mode & 0o777) == 0o600
@@ -572,16 +568,16 @@ def test_loop_writes_pid_file_after_lock_and_removes_on_sigterm(tmp_path):
             env=env,
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=HANG_GUARD_SECONDS,
         )
         assert second.returncode != 0
         assert "already running" in second.stderr.lower()
         assert pid_file.read_text(encoding="ascii").strip() == str(first.pid)
 
         first.send_signal(signal.SIGTERM)
-        assert first.wait(timeout=5) == 0
+        assert first.wait(timeout=HANG_GUARD_SECONDS) == 0
         assert not pid_file.exists()
     finally:
         if first.poll() is None:
             first.kill()
-            first.wait(timeout=5)
+            first.wait(timeout=HANG_GUARD_SECONDS)
