@@ -10,6 +10,8 @@
 ## [Unreleased]
 
 ### 新增
+- `scripts/host-services.sh` 新增 `recover`（含選用 `--with-redis` 私有 loopback Redis 與依賴診斷），在無 systemd 的 supervisord 主機重啟或替換後依序重建並驗證背景服務（#339）。
+- 新增獨立於 supervisord 的 `host_watchdog`（`watchdog-check`／`watchdog-notify`／`watchdog-start`／`watchdog-stop`／`watchdog-status`），探測 Redis、worker、API、scheduler heartbeat、MCP HTTP 與距離上次成功帳單匯入的時間，並在狀態改變與恢復時各發送一次 Telegram 通知（#339）。
 - Gmail 授權失效主動告警：排程啟動時與每 6 小時驗證授權，Telegram 一次性通知、全站橫幅，授權恢復後自動清除（#340）。
 - 新增需登入的 `GET /api/system/status` 運作狀態端點，並在 `pipeline_status` 回應附帶 `gmail_auth` 摘要（不含信箱與憑證）（#340）。
 - 新增 `GMAIL_OAUTH_TESTING_MODE` 設定與到期前提醒，依記錄的授權時間提前一天通知；既有授權需重新授權一次才會記錄授權時間（#340）。

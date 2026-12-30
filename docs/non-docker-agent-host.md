@@ -181,9 +181,13 @@ brew services list | grep redis
 ### Linux（無 systemd／policy-rc.d）
 
 當 `systemctl` 不存在，或 `systemctl enable --now redis-server` 被 `policy-rc.d`
-擋住時，不要改走 Docker，也不要讓 `host-services.sh` 啟動私有 Redis。改用
-loopback 上的 `redis-server --daemonize`。`--dir` 不要設成 `/tmp`，否則重開機會
-丟掉 RDB：
+擋住時，不要改走 Docker。有兩條路：
+
+1. 由 `recover --with-redis` 在 Redis 不通時於 supervisord 下啟動無密碼 loopback
+   Redis（`ccas-redis`，資料目錄同下；詳見
+   [`non-docker-host-services.md`](non-docker-host-services.md)）。
+2. 手動以 loopback 上的 `redis-server --daemonize` 啟動。`--dir` 不要設成 `/tmp`，
+   否則重開機會丟掉 RDB：
 
 ```bash
 STATE="${XDG_STATE_HOME:-$HOME/.local/state}/ccas/redis"
@@ -194,11 +198,10 @@ redis-cli ping
 ```
 
 預期輸出是 `PONG`。此行程與 supervisord daemon 一樣不會在主機重開機後自動起來。
-開機後 checklist：重跑上面的 daemonize →
-`./scripts/host-services.sh --driver=supervisord install all` →
-`./scripts/host-services.sh --driver=supervisord smoke all`。
-可選把 daemonize 與 `host-services.sh ... install all` 放進 `cron @reboot`；
-這不是 `host-services.sh` 的自動能力。
+開機後建議直接執行：
+`./scripts/host-services.sh --driver=supervisord recover all --with-redis`
+（或自行 daemonize 後再執行不帶 `--with-redis` 的 `recover all`）。`cron @reboot`
+與其他啟動 hook 範例見 [`non-docker-host-services.md`](non-docker-host-services.md)。
 
 若 Redis 啟用密碼，將完整連線字串（例如
 `redis://:password@localhost:6379/0`）同步寫入 `REDIS_URL`，不要只設定
@@ -353,7 +356,7 @@ origin 存取；frontend 與 `/api` 經同一個 origin 轉送時，瀏覽器不
 | tools 存在但查不到資料 | 確認 `DATABASE_URL`、資料庫檔案權限，以及 client 的 backend 路徑。 |
 | worker/scheduler 連不上 queue | 確認 `REDIS_URL`、`redis-cli ping` 與 host service 狀態。 |
 | macOS 沒有 `systemctl` | 使用 `brew services` 管理 Homebrew Redis。 |
-| Linux `systemctl` 被擋或不存在 | 使用本文件「Linux（無 systemd／policy-rc.d）」的 `redis-server --daemonize`；不要改走 Docker。 |
+| Linux `systemctl` 被擋或不存在 | 使用本文件「Linux（無 systemd／policy-rc.d）」的 `redis-server --daemonize`，或 `./scripts/host-services.sh --driver=supervisord recover all --with-redis`；不要改走 Docker。 |
 | Corepack permission denied | 使用 `--install-directory "$HOME/.local/bin"` 並更新 PATH。 |
 
 MCP 的 tools、資料投影與安全邊界仍以 [`mcp-installation.md`](mcp-installation.md)
