@@ -511,3 +511,63 @@ class TestOnFailureHandlerPipelineRunStatus:
         run = asyncio.run(_get_run(worker_db))
         assert run.status == PipelineRunStatus.FAILED
         assert run.error_message is not None
+
+    def test_single_retry_failure_skips_bulk_manual_review_and_marks_run_failed(
+        self,
+        worker_db,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        asyncio.run(_insert_run(worker_db))
+        asyncio.run(_insert_staged(worker_db, bank_code="CTBC", message_id="other"))
+        job = MagicMock(spec=Job)
+        job.id = "job-retry"
+        job.retries_left = 0
+        job.args = ({"bank_code": "CTBC", "attachment_id": 42},)
+        job.kwargs = {"run_id": "run-1"}
+
+        with caplog.at_level("WARNING", logger="ccas.pipeline.worker"):
+            on_failure_handler(
+                job,
+                MagicMock(),
+                RuntimeError,
+                RuntimeError("retry exploded"),
+                None,
+            )
+
+        statuses = asyncio.run(_get_staged_statuses(worker_db))
+        assert statuses["other"] == StagedAttachmentStatus.STAGED
+        run = asyncio.run(_get_run(worker_db))
+        assert run.status == PipelineRunStatus.FAILED
+        assert (
+            run.terminal_reason
+            == storage_models.PipelineRunTerminalReason.RETRIES_EXHAUSTED
+        )
+        assert any(
+            record.levelname == "WARNING" and "42" in record.getMessage()
+            for record in caplog.records
+        )
+
+    def test_failure_without_attachment_id_still_marks_manual_review(
+        self,
+        worker_db,
+    ):
+        asyncio.run(_insert_run(worker_db))
+        asyncio.run(_insert_staged(worker_db, bank_code="CTBC", message_id="other"))
+        job = MagicMock(spec=Job)
+        job.id = "job-batch"
+        job.retries_left = 0
+        job.args = ({"bank_code": "CTBC"},)
+        job.kwargs = {"run_id": "run-1"}
+
+        on_failure_handler(
+            job,
+            MagicMock(),
+            RuntimeError,
+            RuntimeError("batch exploded"),
+            None,
+        )
+
+        statuses = asyncio.run(_get_staged_statuses(worker_db))
+        assert statuses["other"] == StagedAttachmentStatus.MANUAL_REVIEW_NEEDED
+        run = asyncio.run(_get_run(worker_db))
+        assert run.status == PipelineRunStatus.FAILED

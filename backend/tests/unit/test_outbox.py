@@ -355,6 +355,40 @@ class TestParseFailureClaim:
         assert outcome.status is DeliveryStatus.ALREADY_DELIVERED
         assert transport.sent == []
 
+    async def test_skips_rows_ignored_before_claim(self, session: AsyncSession):
+        ids = await self._seed_failures(session, 2)
+        ignored = await session.get_one(StagedAttachment, ids[0])
+        ignored.ignored_at = datetime.now(UTC)
+        await session.commit()
+
+        claim = ParseFailureClaim(ids)
+        transport = FakeTransport()
+        outcome = await Outbox(session, transport).deliver(
+            claim, lambda: ",".join(map(str, claim.claimed_ids))
+        )
+
+        assert outcome.status is DeliveryStatus.SENT
+        assert claim.claimed_ids == [ids[1]]
+        assert transport.sent == [str(ids[1])]
+        assert await self._notified(session) == {ids[0]: False, ids[1]: True}
+
+    async def test_all_ignored_before_claim_is_not_unconfirmed(
+        self, session: AsyncSession
+    ):
+        ids = await self._seed_failures(session, 1)
+        ignored = await session.get_one(StagedAttachment, ids[0])
+        ignored.ignored_at = datetime.now(UTC)
+        await session.commit()
+
+        claim = ParseFailureClaim(ids)
+        transport = FakeTransport()
+        outcome = await Outbox(session, transport).deliver(claim, lambda: "ignored")
+
+        assert outcome.status is DeliveryStatus.ALREADY_DELIVERED
+        assert claim.claimed_ids == []
+        assert transport.sent == []
+        assert await self._notified(session) == {ids[0]: False}
+
 
 async def test_ambiguous_send_retains_claim_across_runs(session: AsyncSession):
     bill_id = await _seed_bill(session)

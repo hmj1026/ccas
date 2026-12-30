@@ -34,8 +34,12 @@ class PipelineOptions:
     month: int | None = None
     from_stage: str | None = None
     to_stage: str | None = None
+    # 僅處理這一筆帳單附件（單筆重試）；只由 staged-attachments API 設定
+    attachment_id: int | None = None
 
     def __post_init__(self) -> None:
+        if self.attachment_id is not None and self.attachment_id < 1:
+            raise ValueError("attachment_id must be positive")
         if self.month is not None and not (1 <= self.month <= 12):
             raise ValueError(f"month must be 1-12, got {self.month}")
         if self.year is not None and not (2000 <= self.year <= 2099):
@@ -113,7 +117,7 @@ class PipelineOptions:
 
     def to_dict(self) -> dict[str, object]:
         """Serialize to dict for RQ job kwargs."""
-        return {
+        params: dict[str, object] = {
             "force": self.force,
             "bank_code": self.bank_code,
             "year": self.year,
@@ -121,6 +125,9 @@ class PipelineOptions:
             "from_stage": self.from_stage,
             "to_stage": self.to_stage,
         }
+        if self.attachment_id is not None:
+            params["attachment_id"] = self.attachment_id
+        return params
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object] | None) -> PipelineOptions:
@@ -128,6 +135,7 @@ class PipelineOptions:
         if not data:
             return cls()
         return cls(
+            attachment_id=data.get("attachment_id"),  # type: ignore[arg-type]
             force=bool(data.get("force", False)),
             bank_code=data.get("bank_code"),  # type: ignore[arg-type]
             year=data.get("year"),  # type: ignore[arg-type]

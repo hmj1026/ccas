@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import Literal
 
+AttachmentAttentionLiteral = Literal["active", "ignored", "superseded"]
 StagedAttachmentStatusLiteral = Literal[
     "staged",
     "decrypted",
@@ -57,6 +58,7 @@ InvestmentErrorCodeLiteral = Literal[
 ]
 
 __all__ = [
+    "AttachmentAttentionLiteral",
     "BudgetScopeLiteral",
     "InvestmentErrorCodeLiteral",
     "InvestmentStatementStatusLiteral",

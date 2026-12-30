@@ -159,7 +159,7 @@ export interface BillUpdateRequest {
  * - manual_review_needed：pipeline 偵測到需人工介入
  * - failed：下載 / ingest 失敗（可重試）
  * - fetch_expired：下載連結已一次性使用過期（不可自動重試）
- * - fetch_credentials_missing：FUBON 憑證未設定（補齊後會自動重試）
+ * - fetch_credentials_missing：FUBON 憑證未設定（補齊後，匯入回溯期內的信件會自動重試）
  */
 export type StagedAttachmentStatus =
   | 'staged'
@@ -173,6 +173,13 @@ export type StagedAttachmentStatus =
   | 'fetch_expired'
   | 'fetch_credentials_missing'
 
+export type StagedAttachmentAttention = 'active' | 'ignored' | 'superseded'
+
+export interface StagedAttachmentSupersededBy {
+  readonly bill_id: number
+  readonly billing_month: string
+}
+
 /** Gmail staging 附件狀態，包含可重試的 FUBON 憑證略過結果。 */
 export interface StagedAttachmentItem {
   readonly id: number
@@ -184,6 +191,16 @@ export interface StagedAttachmentItem {
   readonly error_reason: string | null
   readonly source_type: string
   readonly created_at: string
+  readonly ignored_at: string | null
+  readonly attention: StagedAttachmentAttention | null
+  readonly superseded_by: StagedAttachmentSupersededBy | null
+  readonly outside_lookback: boolean
+  readonly retryable: boolean
+}
+
+/** 批次忽略或還原帳單附件的結果。 */
+export interface StagedAttachmentBulkResult {
+  readonly updated: number
 }
 
 // -- Settings: Banks --

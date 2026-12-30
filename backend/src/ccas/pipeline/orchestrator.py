@@ -9,12 +9,15 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.classifier.job import ClassifySummary, run_classify_job
 from ccas.decryptor.job import DecryptionSummary, run_decryption_job
 from ccas.ingestor.job import IngestionSummary, run_ingestion_job
+from ccas.ingestor.staging import find_existing_staged
 from ccas.parser.job import ParseSummary, run_parse_job
 from ccas.pipeline.lifecycle import RunLifecycle
 from ccas.pipeline.options import PipelineOptions
@@ -25,6 +28,7 @@ from ccas.pipeline.summary import (
     PipelineSummary,
     StageSummary,
 )
+from ccas.storage.models import StagedAttachment
 
 logger = logging.getLogger(__name__)
 
@@ -212,6 +216,43 @@ async def _dispatch_stage(
     return _notify_stage_summary(result)
 
 
+async def _single_retry_key(
+    session: AsyncSession, attachment_id: int
+) -> tuple[str, str, str] | None:
+    row = await session.get(StagedAttachment, attachment_id)
+    if row is None:
+        return None
+    return row.gmail_message_id, row.gmail_part_id or "", row.original_filename
+
+
+async def _retarget_single_retry(
+    session: AsyncSession, options: PipelineOptions, key: tuple[str, str, str]
+) -> PipelineOptions:
+    """Ingest replaces the row; follow its stable source key."""
+    row = await find_existing_staged(session, *key)
+    if row is None and not key[1]:
+        # A legacy NULL part id may now have a Gmail part id.
+        # Only follow a unique filename match.
+        candidates = (
+            await session.scalars(
+                select(StagedAttachment)
+                .where(
+                    StagedAttachment.gmail_message_id == key[0],
+                    StagedAttachment.original_filename == key[2],
+                )
+                .limit(2)
+            )
+        ).all()
+        if len(candidates) == 1:
+            row = candidates[0]
+    if row is None:
+        logger.warning(
+            "單筆重試：重新下載後找不到帳單附件 id=%d", options.attachment_id
+        )
+        return options
+    return replace(options, attachment_id=row.id)
+
+
 async def run_pipeline(
     session: AsyncSession,
     options: PipelineOptions | None = None,
@@ -246,11 +287,18 @@ async def run_pipeline(
 
     start = time.monotonic()
 
+    retry_key = (
+        await _single_retry_key(session, options.attachment_id)
+        if options is not None and options.attachment_id is not None
+        else None
+    )
     stage_summaries: list[StageSummary] = []
     for i, stage_name in enumerate(stages_to_run, 1):
         ss = await _run_stage(
             stage_name, session, options, i, len(stages_to_run), reporter, notify_job
         )
+        if stage_name == "ingest" and retry_key is not None and options is not None:
+            options = await _retarget_single_retry(session, options, retry_key)
         stage_summaries.append(ss)
 
     elapsed = time.monotonic() - start

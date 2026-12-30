@@ -18,6 +18,7 @@ from pydantic import (
 
 from ccas.services.schemas import ForeignCurrencyBalanceSchema
 from ccas.shared.schema_literals import (
+    AttachmentAttentionLiteral,
     BudgetScopeLiteral,
     PatternTypeLiteral,
     PipelineRunStatusLiteral,
@@ -243,6 +244,11 @@ class BillUpdateRequest(BaseModel):
 # -- Staged Attachments --
 
 
+class StagedAttachmentSupersededBy(BaseModel):
+    bill_id: int
+    billing_month: str
+
+
 class StagedAttachmentItem(BaseModel):
     """Gmail staging 附件處理狀態。
 
@@ -260,6 +266,20 @@ class StagedAttachmentItem(BaseModel):
     error_reason: str | None
     source_type: str
     created_at: datetime
+    ignored_at: datetime | None = None
+    attention: AttachmentAttentionLiteral | None = None
+    superseded_by: StagedAttachmentSupersededBy | None = None
+    outside_lookback: bool = False
+    retryable: bool = False
+
+
+class StagedAttachmentIdsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ids: list[Annotated[int, Field(ge=1)]] = Field(min_length=1, max_length=100)
+
+
+class StagedAttachmentBulkResult(BaseModel):
+    updated: int
 
 
 # -- Settings: Banks --

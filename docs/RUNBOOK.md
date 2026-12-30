@@ -255,6 +255,11 @@ docker compose exec backend cat /data/secrets/api-token
 
 **症狀：** logs 顯示 `tesseract OCR 未安裝`，merchant 欄位空白
 
+解析失敗附件的 `error_reason` 會區分三種 OCR 結果：
+- `OCR 不可用：未安裝 tesseract`：環境缺少 tesseract；安裝並確認下方檢查為 `True` 後，可在帳單頁「需要注意的附件」逐筆按「重試」
+- `OCR 執行失敗`：PDF 無法開啟，或至少有一頁 OCR 執行失敗且沒有其他頁面產出文字
+- `OCR 未產出文字`：OCR 正常執行完畢，但未辨識出任何文字
+
 ```bash
 # 確認使用 production image（非 dev）
 docker compose -f docker-compose.yaml build --no-cache backend
