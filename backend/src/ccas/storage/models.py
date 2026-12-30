@@ -596,6 +596,7 @@ class PipelineRunTerminalReason(StrEnum):
     worker_exception: worker 執行時未預期例外
     retries_exhausted: RQ retry 次數耗盡
     enqueue_failure: 入列失敗（如 Redis 無法連線）
+    missed_schedule: scheduler 停機期間錯過每日排程
     """
 
     SUCCEEDED = "succeeded"
@@ -603,6 +604,7 @@ class PipelineRunTerminalReason(StrEnum):
     WORKER_EXCEPTION = "worker_exception"
     RETRIES_EXHAUSTED = "retries_exhausted"
     ENQUEUE_FAILURE = "enqueue_failure"
+    MISSED_SCHEDULE = "missed_schedule"
 
 
 class PipelineRun(Base):
@@ -627,7 +629,7 @@ class PipelineRun(Base):
     - ``stage_summary``: 已完成階段陣列，每筆 ``{stage, ok, fail, elapsed_ms}``
     - ``error_message``: 階段 crash 或 RQ timeout 訊息
     - ``terminal_reason``: 終態原因（succeeded / stage_failure /
-      worker_exception / retries_exhausted / enqueue_failure）
+      worker_exception / retries_exhausted / enqueue_failure / missed_schedule）
     - ``started_at`` / ``completed_at`` / ``created_at`` / ``updated_at``: 時間戳
 
     SQLite trigger 確保 ``updated_at`` 在 Core-style bulk UPDATE 下亦自動刷新

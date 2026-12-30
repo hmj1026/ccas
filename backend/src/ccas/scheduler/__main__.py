@@ -28,6 +28,11 @@ from ccas.scheduler.jobs import (
     trigger_broker_collection_via_rq,
     trigger_pipeline_via_rq,
 )
+from ccas.scheduler.missed import (
+    DAILY_PIPELINE_HOUR,
+    DAILY_PIPELINE_MINUTE,
+    run_missed_ingestion_check,
+)
 
 _GMAIL_AUTH_CHECK_INTERVAL_HOURS = 6
 logger = logging.getLogger(__name__)
@@ -87,8 +92,8 @@ def main() -> None:
     scheduler.add_job(
         trigger_pipeline_via_rq,
         "cron",
-        hour=0,
-        minute=0,
+        hour=DAILY_PIPELINE_HOUR,
+        minute=DAILY_PIPELINE_MINUTE,
         id="daily_pipeline",
         name="Daily pipeline trigger",
         replace_existing=True,
@@ -167,7 +172,8 @@ def main() -> None:
 
     def _shutdown(signum, frame):
         logger.info("Received signal %d, shutting down scheduler", signum)
-        scheduler.shutdown(wait=False)
+        if scheduler.running:
+            scheduler.shutdown(wait=False)
         sys.exit(0)
 
     signal.signal(signal.SIGINT, _shutdown)
@@ -184,6 +190,10 @@ def main() -> None:
         len(registered_job_ids),
         ", ".join(registered_job_ids),
     )
+    try:
+        run_missed_ingestion_check()
+    except Exception:
+        logger.exception("Scheduler missed-ingestion check failed; continuing startup")
     scheduler.start()
 
 

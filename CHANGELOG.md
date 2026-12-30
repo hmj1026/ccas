@@ -13,6 +13,9 @@
 - Gmail 授權失效主動告警：排程啟動時與每 6 小時驗證授權，Telegram 一次性通知、全站橫幅，授權恢復後自動清除（#340）。
 - 新增需登入的 `GET /api/system/status` 運作狀態端點，並在 `pipeline_status` 回應附帶 `gmail_auth` 摘要（不含信箱與憑證）（#340）。
 - 新增 `GMAIL_OAUTH_TESTING_MODE` 設定與到期前提醒，依記錄的授權時間提前一天通知；既有授權需重新授權一次才會記錄授權時間（#340）。
+- 排程器啟動時偵測停機期間錯過的每日帳單匯入，寫入一筆 `failed`（`terminal_reason=missed_schedule`）的 `pipeline_runs` 紀錄並記錄 warning，可透過 Pipeline 執行紀錄與 `pipeline_status` 查看（#339）。
+- 新增 `SCHEDULER_CATCHUP_MISSED_PIPELINE` 設定（預設 `false`）：啟用時對錯過的每日帳單匯入補跑一次（at-most-once），若該時段已有排隊、執行中或成功的執行則略過（#339）。
+- MCP server（stdio 與 loopback HTTP）在磁碟版本與啟動版本不一致時，於成功的工具結果追加重新連線提示並寫入一次 stderr warning，不改動 `structured_content` 與 stdout（#339）。
 
 ### 文件
 - 設定與疑難排解文件補充 Google OAuth Testing 7 天失效限制與切換為 In production 的說明（#340）。

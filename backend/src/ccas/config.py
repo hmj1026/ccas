@@ -147,6 +147,8 @@ class Settings(BaseSettings):
     # 判斷 scheduler 是否仍在跑。Docker 部署時透過 CCAS_DATA_LOCATION 掛在
     # /data/scheduler-heartbeat。
     scheduler_heartbeat_path: Path = Path("./data/scheduler-heartbeat")
+    # scheduler 啟動時若偵測到錯過的每日帳單匯入，補跑一次；預設關閉。
+    scheduler_catchup_missed_pipeline: bool = False
 
     # 對外可見的 base URL（oauth-onboarding-ui §3.7）；用於組成 Gmail OAuth
     # callback ``redirect_uri``。預設假設透過 nginx proxy 暴露於 8080；
