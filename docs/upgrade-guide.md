@@ -14,7 +14,7 @@
 cd ~/ccas    # 你 docker-compose.yml 所在的目錄
 
 # 1) 修改 .env 的版本
-sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.22.1/' .env
+sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.23.0/' .env
 
 # 2) 拉新 image 並重啟
 docker compose -f docker-compose.yml pull
@@ -79,7 +79,7 @@ if uv run --directory backend --no-sync supervisorctl \
 fi
 
 git fetch --tags
-git checkout v0.22.1    # 改成目標 tag
+git checkout v0.23.0    # 改成目標 tag
 
 cd backend
 uv sync --frozen --extra supervisor
@@ -115,7 +115,7 @@ cd ..
 範例與 watchdog 設定見 [`non-docker-agent-host.md`](non-docker-agent-host.md) 與
 [`non-docker-host-services.md`](non-docker-host-services.md)。
 `host-services.sh` 不會跑 alembic；有 schema 變更時先在 `backend/` 執行
-`uv run alembic upgrade head`。v0.22.1 無 schema 變更；v0.22.0 含資料庫 schema 變更（新增 `investment_statements` 與 `investment_runs` 表）；v0.21.0 含資料庫 schema 變更（`budget_alerts` 唯一索引，並合併既有重複告警）；v0.20.0 含資料庫 schema 變更（新增 `bank_secret_candidates` 表與其 `updated_at` trigger）；v0.19.0、v0.18.2 與 v0.18.1 無 schema 變更；v0.18.0 含資料庫 schema 變更（`bills.due_date` 可空、`merchant_corrections` 表、`transactions.parsed_merchant` 與補回的 `updated_at` trigger）；v0.17.0 含資料庫 schema 變更（`transactions.kind` 與 `bill_foreign_balances` 表）；v0.15.0 含資料庫 schema 變更（`bills` 表新增可空的 `min_payment` 與 `closing_date`）；v0.16.0、v0.15.3、v0.15.2、v0.15.1 與 v0.14.1 無 schema 變更。自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表；v0.15.0 新增帳單繳款摘要欄位）。
+`uv run alembic upgrade head`。v0.23.0 含資料庫 schema 變更（`staged_attachments` 新增可空的 `ignored_at`）；v0.22.1 無 schema 變更；v0.22.0 含資料庫 schema 變更（新增 `investment_statements` 與 `investment_runs` 表）；v0.21.0 含資料庫 schema 變更（`budget_alerts` 唯一索引，並合併既有重複告警）；v0.20.0 含資料庫 schema 變更（新增 `bank_secret_candidates` 表與其 `updated_at` trigger）；v0.19.0、v0.18.2 與 v0.18.1 無 schema 變更；v0.18.0 含資料庫 schema 變更（`bills.due_date` 可空、`merchant_corrections` 表、`transactions.parsed_merchant` 與補回的 `updated_at` trigger）；v0.17.0 含資料庫 schema 變更（`transactions.kind` 與 `bill_foreign_balances` 表）；v0.15.0 含資料庫 schema 變更（`bills` 表新增可空的 `min_payment` 與 `closing_date`）；v0.16.0、v0.15.3、v0.15.2、v0.15.1 與 v0.14.1 無 schema 變更。自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表；v0.15.0 新增帳單繳款摘要欄位）。
 
 升級後**不必**重跑 seed 命令，但重跑無害：已初始化的資料庫升級時沿用既有資料；只有
 全新資料庫（migration 後資料表為空）必須執行一次 `./scripts/host-services.sh bootstrap`。
@@ -140,15 +140,41 @@ CCAS 採 [SemVer](https://semver.org/)：
 
 ---
 
-## 未發布 — 同一時間只執行一個帳單處理
+## v0.23.0（Minor）— 2026-12-30 — 同一時間只執行一個帳單處理、Gmail 授權告警、附件處理與主機恢復
 
-**適用對象**：v0.22.1 之後的版本。無資料庫 schema 變更，不需執行 migration。升級時請先停止 worker、API、scheduler、bot 與執行中的 pipeline CLI／MCP，再以新版一起啟動；舊版行程不會取得鎖。
+**適用對象**：v0.22.1 升級至 v0.23.0。**含資料庫 schema 變更**；Docker 會在 backend 啟動時自動執行 alembic，非 Docker 須在 `backend/` 執行 `uv run alembic upgrade head`。升級前請**備份** `${CCAS_DATA_LOCATION}`（含 `master.key`）。建議所有 v0.22.1 部署升級。
 
-**行為變更（ADR-0008）**：
+**升級前先停止所有服務**：請先停止 worker、API、scheduler、bot 與執行中的 pipeline CLI／MCP，再以新版一起啟動；舊版行程不會取得鎖。Docker 部署請在拉取新 image 後、`up -d` 之前執行 `docker compose -f docker-compose.yml down`。`docker-compose.yml` 與 v0.22.1 相同，不需更新。
+
+**資料庫（#341）**：
+- `staged_attachments` 新增可空的 `ignored_at`（Alembic `b3d5f7a9c1e2`），並移除既有錯誤訊息中不正確的「會自動重試」說明。
+- 降級會刪除此欄位，已忽略的附件會重新出現在「需要注意的附件」。
+
+**同一時間只執行一個帳單處理（ADR-0008）**：
 - 已有帳單處理執行時，`python -m ccas.pipeline` 與 MCP `trigger_bank_pipeline` 會拒絕並指出執行中的 run id；CLI 以 1 結束。
 - 排程與網頁觸發的執行最多等 20 分鐘；RQ `job_timeout` 由 30 分鐘改為 50 分鐘。
 - 新增終態原因 `interrupted`（行程中斷）與 `lock_timeout`（等待逾時）。
+- 券商對帳單收取套用相同規則，但使用另一把鎖。
 - 只支援單一部署：只能有一個 worker、一個 API 行程，Docker 與 host 服務不可同時啟動。資料庫所在目錄須支援 `flock`。
+
+**重試與 `--force` 行為變更**：
+- 因例外失敗的帳單處理現在會實際自動重試；逾時或被強制終止的工作不重試（#354）。
+- `--force` 不再處理已忽略的帳單附件，要重新處理時請先還原。
+- 帳單強制重新解析後，停留在舊畫面的交易編輯會回傳 409，請重新整理頁面。
+
+**移除 `backend/scripts/reimport.py`**：請改用 `./scripts/pipeline.sh --from parse --to classify --force --bank <BANK_CODE>`；非 Docker 部署在 `backend/` 執行 `uv run python -m ccas.pipeline`，參數相同。
+
+**Gmail 授權告警（#340）**：
+- 排程啟動時與每 6 小時驗證授權，失效時顯示全站橫幅，並在已設定 Telegram 時通知一次。不需修改設定。
+- OAuth 應用程式仍為 Testing 時，可設定 `GMAIL_OAUTH_TESTING_MODE=true`，在到期前一天提醒；既有授權須重新授權一次才會開始提醒。建議改為 In production，見 [`gmail-setup.md`](gmail-setup.md)。
+
+**錯過的每日帳單匯入（#339、#347）**：停機或主機休眠而錯過時，會留下一筆 `missed_schedule` 失敗紀錄。預設不補跑；要自動補跑一次請設定 `SCHEDULER_CATCHUP_MISSED_PIPELINE=true`。
+
+**非 Docker 主機（#339）**：
+- 新增 `host-services.sh recover` 與獨立的 watchdog，兩者都須自行啟用，見 [`non-docker-host-services.md`](non-docker-host-services.md)。
+- 使用 stdio MCP 的 client 升級後請重新連線；日後版本不一致時，工具結果會附上提示。
+
+**從原始碼建置 image（#353）**：`docker-compose.yaml` 改用 `additional_contexts`，Docker Compose 須支援此設定。手動建置請在 repo 根目錄執行 `docker build --target production --build-context ccas-repo-root=. backend/`。
 
 ---
 

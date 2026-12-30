@@ -9,6 +9,8 @@
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-30
+
 ### 新增
 - `scripts/host-services.sh` 新增 `recover`（含選用 `--with-redis` 私有 loopback Redis 與依賴診斷），在無 systemd 的 supervisord 主機重啟或替換後依序重建並驗證背景服務（#339）。
 - 新增獨立於 supervisord 的 `host_watchdog`（`watchdog-check`／`watchdog-notify`／`watchdog-start`／`watchdog-stop`／`watchdog-status`），探測 Redis、worker、API、scheduler heartbeat、MCP HTTP 與距離上次成功帳單匯入的時間，並在狀態改變與恢復時各發送一次 Telegram 通知（#339）。
@@ -37,6 +39,12 @@
 - `dedupe_staged_attachments.py` 改以 staging 目錄解析檔案路徑；先前從其他目錄執行時不會清除重複項目的檔案。帳單仍在使用的檔案不會刪除。
 - 單筆重試連點兩次只排入一次；已繳帳單不再收到排定中的付款提醒；首次同時儲存提醒設定與匯入 `.env` 密碼時不再回應錯誤（ADR-0008）。
 - 同一時間只執行一個券商對帳單收取，避免重複下載：排程的收取最多等前一個 20 分鐘，CLI 與 MCP 直接拒絕；中斷後遺留的 `running` 紀錄在下一次收取時改為失敗，不再等 60 分鐘（ADR-0008）。
+
+### 變更
+- backend image 直接從 repo 根目錄取用 entrypoint、`.env.example` 與設定範本，移除 `backend/docker-image/` 副本與同步腳本；手動建置須加上 `--build-context ccas-repo-root=.`（#353）。
+
+### 安全性
+- Gmail API 失敗時，日誌與執行摘要只保留 HTTP 狀態碼，不再包含銀行搜尋條件與 Google 回應內容；`LOG_LEVEL=DEBUG` 時也不再記錄 Gmail 請求網址（#353）。
 
 ### 文件
 - 設定與疑難排解文件補充 Google OAuth Testing 7 天失效限制與切換為 In production 的說明（#340）。
@@ -430,7 +438,8 @@
 ### 新增
 - CCAS 首次正式發布：涵蓋 Gmail 帳單 PDF 抓取、解密、多銀行解析、交易分類、REST API、React 儀表板、Telegram Bot 通知與 Docker Compose 部署流程。
 
-[Unreleased]: https://github.com/hmj1026/ccas/compare/v0.22.1...develop
+[Unreleased]: https://github.com/hmj1026/ccas/compare/v0.23.0...develop
+[0.23.0]: https://github.com/hmj1026/ccas/compare/v0.22.1...v0.23.0
 [0.22.1]: https://github.com/hmj1026/ccas/compare/v0.22.0...v0.22.1
 [0.22.0]: https://github.com/hmj1026/ccas/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/hmj1026/ccas/compare/v0.20.0...v0.21.0
