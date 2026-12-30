@@ -12,12 +12,13 @@ from uuid import uuid4
 import anyio
 from google.auth.exceptions import RefreshError
 from rq.timeouts import BaseTimeoutException
-from sqlalchemy import select
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ccas.config import Settings
 from ccas.ingestor.auth import GmailAuthError
 from ccas.ingestor.gmail_client import safe_error_label
+from ccas.investments import run_lock
 from ccas.investments.collector import (
     CollectionResult,
     collect_broker_statements,
@@ -27,12 +28,16 @@ from ccas.storage.models import InvestmentRun, PipelineRunStatus
 
 logger = logging.getLogger(__name__)
 
-ACTIVE_RUNNING_WINDOW = timedelta(minutes=60)
-ACTIVE_QUEUED_WINDOW = timedelta(minutes=30)
+#: Age after which a QUEUED row's job is presumed lost. RQ counts its timeout from the
+#: start of the job, not from enqueueing, so this is a guess; a wrong one only makes
+#: two runs execute one after the other.
+ACTIVE_QUEUED_WINDOW = timedelta(seconds=run_lock.BROKER_JOB_TIMEOUT_SECONDS)
 
 CollectorFn = Callable[..., Awaitable[CollectionResult]]
 
-_CREATE_LOCK = asyncio.Lock()
+_LOCK_TIMEOUT_MESSAGE = (
+    "Broker collection gave up waiting for the previous run; nothing was collected."
+)
 # Their DEBUG output has PDF content, the request URL with the Gmail filter, and SQL
 # parameters such as subjects.
 _CONTENT_LOGGERS = ("pdfminer", "googleapiclient", "aiosqlite")
@@ -50,61 +55,18 @@ def _utcnow() -> datetime:
     return datetime.now(UTC)
 
 
-def _as_utc(value: datetime | None) -> datetime | None:
-    if value is None:
-        return None
+def _as_utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
-async def _find_active_runs(
-    session: AsyncSession,
-    *,
-    now: datetime | None = None,
-    exclude_run_id: str | None = None,
-    running_only: bool = False,
-) -> bool:
-    current = _as_utc(now) or _utcnow()
-    running_cutoff = current - ACTIVE_RUNNING_WINDOW
-    queued_cutoff = current - ACTIVE_QUEUED_WINDOW
-
-    statuses = (
-        (PipelineRunStatus.RUNNING,)
-        if running_only
-        else (PipelineRunStatus.RUNNING, PipelineRunStatus.QUEUED)
+async def _has_queued_run(session: AsyncSession) -> bool:
+    cutoff = _utcnow() - ACTIVE_QUEUED_WINDOW
+    created = await session.scalars(
+        select(InvestmentRun.created_at).where(
+            InvestmentRun.status == PipelineRunStatus.QUEUED
+        )
     )
-    stmt = select(
-        InvestmentRun.id,
-        InvestmentRun.status,
-        InvestmentRun.started_at,
-        InvestmentRun.created_at,
-    ).where(InvestmentRun.status.in_(statuses))
-    if exclude_run_id is not None:
-        stmt = stmt.where(InvestmentRun.id != exclude_run_id)
-
-    for _run_id, status, started_at, created_at in (await session.execute(stmt)).all():
-        if status == PipelineRunStatus.RUNNING:
-            started_utc = _as_utc(started_at)
-            if started_utc is not None and started_utc >= running_cutoff:
-                return True
-        elif status == PipelineRunStatus.QUEUED:
-            created_utc = _as_utc(created_at)
-            if created_utc is not None and created_utc >= queued_cutoff:
-                return True
-    return False
-
-
-async def has_active_run(session: AsyncSession, *, now: datetime | None = None) -> bool:
-    """Return True when a RUNNING (<=60m) or QUEUED (<=30m) run exists."""
-    return await _find_active_runs(session, now=now)
-
-
-async def has_other_running_run(
-    session: AsyncSession, run_id: str, *, now: datetime | None = None
-) -> bool:
-    """Return True when another RUNNING run started within 60 minutes."""
-    return await _find_active_runs(
-        session, now=now, exclude_run_id=run_id, running_only=True
-    )
+    return any(_as_utc(value) >= cutoff for value in created)
 
 
 async def _shielded[T](operation: Awaitable[T]) -> T:
@@ -118,14 +80,9 @@ async def _shielded[T](operation: Awaitable[T]) -> T:
     raise AssertionError("unreachable: only the outer scope is ever cancelled")
 
 
-async def _create_run_exclusively(
-    session: AsyncSession, *, triggered_by: str, params: dict[str, Any]
-) -> InvestmentRun:
-    """Keep the active-run check and the insert together within this process."""
-    async with _CREATE_LOCK:
-        return await create_queued_run(
-            session, triggered_by=triggered_by, params=params
-        )
+async def _begin_immediate(session: AsyncSession) -> None:
+    """Take SQLite's write lock before reading; needs no open transaction."""
+    await session.execute(text("BEGIN IMMEDIATE"))
 
 
 async def create_queued_run(
@@ -134,24 +91,34 @@ async def create_queued_run(
     triggered_by: str,
     params: dict[str, Any],
 ) -> InvestmentRun:
-    """Create and commit a QUEUED run unless another run is still active."""
-    if await has_active_run(session):
-        raise InvestmentRunInProgressError(
-            "Another broker collection run is already in progress."
+    """Create and commit a QUEUED run unless one is already waiting.
+
+    A RUNNING run does not count: the broker lock, not this row, says whether a
+    collection is under way, and a queued job waits for it. *session* must have
+    no open transaction.
+    """
+    await _begin_immediate(session)
+    try:
+        if await _has_queued_run(session):
+            raise InvestmentRunInProgressError(
+                "Another broker collection run is already in progress."
+            )
+        # Not str(uuid4()): its hyphenated digit groups can look like a card number,
+        # and the Agent payload check would then reject the finished run's result.
+        run_id = uuid4().hex
+        run = InvestmentRun(
+            id=run_id,
+            job_id=run_id,
+            status=PipelineRunStatus.QUEUED,
+            triggered_by=triggered_by,
+            params=params,
+            source_summary=[],
         )
-    # Not str(uuid4()): its hyphenated digit groups can look like a card number,
-    # and the Agent payload check would then reject the finished run's result.
-    run_id = uuid4().hex
-    run = InvestmentRun(
-        id=run_id,
-        job_id=run_id,
-        status=PipelineRunStatus.QUEUED,
-        triggered_by=triggered_by,
-        params=params,
-        source_summary=[],
-    )
-    session.add(run)
-    await session.commit()
+        session.add(run)
+        await session.commit()
+    except BaseException:
+        await session.rollback()
+        raise
     return run
 
 
@@ -215,6 +182,72 @@ async def mark_run_failed(
     )
 
 
+async def mark_queued_run_failed(
+    session_factory: async_sessionmaker[AsyncSession],
+    run_id: str,
+    *,
+    error_message: str,
+) -> bool:
+    """Mark the run FAILED only while it is still QUEUED; report whether it was."""
+
+    async def _write() -> bool:
+        async with session_factory() as session:
+            rejected = await session.scalar(
+                update(InvestmentRun)
+                .where(
+                    InvestmentRun.id == run_id,
+                    InvestmentRun.status == PipelineRunStatus.QUEUED,
+                )
+                .values(
+                    status=PipelineRunStatus.FAILED,
+                    error_message=error_message,
+                    completed_at=_utcnow(),
+                )
+                .returning(InvestmentRun.id)
+            )
+            await session.commit()
+            return rejected is not None
+
+    return await _shielded(_write())
+
+
+async def _get_run(
+    session_factory: async_sessionmaker[AsyncSession], run_id: str
+) -> InvestmentRun:
+    async with session_factory() as session:
+        run = await session.get(InvestmentRun, run_id)
+    if run is None:
+        raise InvestmentRunNotFoundError(f"InvestmentRun not found: {run_id}")
+    # A loaded row carries the column's plain string; callers read ``.value``.
+    run.status = PipelineRunStatus(run.status)
+    return run
+
+
+async def _is_queued(
+    session_factory: async_sessionmaker[AsyncSession], run_id: str
+) -> bool:
+    async with session_factory() as session:
+        status = await session.scalar(
+            select(InvestmentRun.status).where(InvestmentRun.id == run_id)
+        )
+    return status == PipelineRunStatus.QUEUED
+
+
+async def _claim(session: AsyncSession, run_id: str) -> bool:
+    """Move the run from QUEUED to RUNNING; False when it is not QUEUED any more."""
+    claimed = await session.scalar(
+        update(InvestmentRun)
+        .where(
+            InvestmentRun.id == run_id,
+            InvestmentRun.status == PipelineRunStatus.QUEUED,
+        )
+        .values(status=PipelineRunStatus.RUNNING, started_at=_utcnow())
+        .returning(InvestmentRun.id)
+    )
+    await session.commit()
+    return claimed is not None
+
+
 async def execute_investment_run(
     session_factory: async_sessionmaker[AsyncSession],
     settings: Settings,
@@ -229,133 +262,210 @@ async def execute_investment_run(
     collector: CollectorFn | None = None,
     gmail_service: Any = None,
 ) -> InvestmentRun:
-    """Execute a broker collection run and guarantee a terminal status."""
+    """Execute a broker collection run while holding the broker lock.
+
+    With *run_id* (the worker) the queued run waits for the lock; a run that is no
+    longer QUEUED is returned as it is. Without it (CLI, MCP) the run is created
+    once the lock is held.
+
+    Raises:
+        InvestmentRunInProgressError: No *run_id* and another collection is active.
+        InvestmentRunNotFoundError: *run_id* does not exist.
+    """
     _silence_content_loggers()
-    params: dict[str, Any] = {}
-    if source_code is not None:
-        params["source_code"] = source_code
-    if statement_id is not None:
-        params["statement_id"] = statement_id
-    if force:
-        params["force"] = True
-    if year is not None:
-        params["year"] = year
-    if month is not None:
-        params["month"] = month
+    options: dict[str, Any] = {
+        "source_code": source_code,
+        "statement_id": statement_id,
+        "force": force,
+        "year": year,
+        "month": month,
+        "gmail_service": gmail_service,
+    }
+    run_collector = collector or collect_broker_statements
 
-    async with session_factory() as session:
-        if run_id is None:
-            row = await _shielded(
-                _create_run_exclusively(
-                    session, triggered_by=triggered_by, params=params
-                )
-            )
-            active_run_id = row.id
-        else:
-            row = None
-            active_run_id = run_id
-
-        partial_summary: list[dict[str, Any]] = []
+    if run_id is None:
+        params = {
+            key: options[key]
+            for key in ("source_code", "statement_id", "year", "month")
+            if options[key] is not None
+        }
+        if force:
+            params["force"] = True
         try:
-            if row is None:
-                row = await session.get(InvestmentRun, active_run_id)
-                if row is None:
-                    raise InvestmentRunNotFoundError(
-                        f"InvestmentRun not found: {active_run_id}"
+            async with run_lock.hold_broker_lock(
+                session_factory, wait_seconds=run_lock.SHORT_WAIT_SECONDS
+            ) as lease:
+                async with session_factory() as session:
+                    row = await _shielded(
+                        create_queued_run(
+                            session, triggered_by=triggered_by, params=params
+                        )
                     )
-                if await has_other_running_run(session, active_run_id):
-                    return await mark_run_failed(
+                    return await _run_locked(
+                        session,
                         session_factory,
-                        active_run_id,
-                        error_message=(
-                            "Another broker collection run is already running"
-                        ),
-                        session=session,
+                        settings,
+                        row.id,
+                        lease,
+                        run_collector,
+                        options,
                     )
+        except run_lock.BrokerCollectionRunningError:
+            raise InvestmentRunInProgressError(
+                "Another broker collection run is already in progress."
+            ) from None
 
-            row.status = PipelineRunStatus.RUNNING
-            row.started_at = _utcnow()
-            await session.commit()
-
-            config = load_brokers_config(settings)
-            if not config.enabled or not any(
-                source.enabled for source in config.sources
-            ):
-                return await _shielded(
-                    _persist_terminal(
-                        session_factory,
-                        active_run_id,
-                        status=PipelineRunStatus.SUCCEEDED,
-                        source_summary=[],
-                        error_message=None,
-                        session=session,
-                    )
+    try:
+        async with run_lock.hold_broker_lock(
+            session_factory,
+            wait_seconds=run_lock.WORKER_WAIT_SECONDS,
+            keep_waiting=lambda: _is_queued(session_factory, run_id),
+        ) as lease:
+            async with session_factory() as session:
+                return await _run_locked(
+                    session,
+                    session_factory,
+                    settings,
+                    run_id,
+                    lease,
+                    run_collector,
+                    options,
                 )
+    except run_lock.BrokerCollectionRunningError:
+        # Returns normally: the run was rejected meanwhile, or the wait ran out.
+        if await mark_queued_run_failed(
+            session_factory, run_id, error_message=_LOCK_TIMEOUT_MESSAGE
+        ):
+            logger.error("Broker collection run %s gave up waiting", run_id)
+        return await _get_run(session_factory, run_id)
+    except InvestmentRunNotFoundError:
+        raise
+    except (BaseTimeoutException, asyncio.CancelledError) as exc:
+        await mark_queued_run_failed(
+            session_factory,
+            run_id,
+            error_message=f"Broker collection failed ({safe_error_label(exc)})",
+        )
+        raise
+    except Exception as exc:
+        label = safe_error_label(exc)
+        logger.error("Broker collection run failed (%s)", label)
+        # ``from None`` below: RQ stores the traceback, and earlier errors in the
+        # chain may quote broker text.
+        try:
+            await mark_queued_run_failed(
+                session_factory,
+                run_id,
+                error_message=f"Broker collection failed ({label})",
+            )
+            run = await _get_run(session_factory, run_id)
+        except InvestmentRunNotFoundError:
+            raise
+        except Exception as write_exc:
+            logger.error(
+                "Could not record the broker collection failure (%s)",
+                safe_error_label(write_exc),
+            )
+            raise exc from None
+        if run.status == PipelineRunStatus.RUNNING:
+            # No terminal status could be written: RQ must not record success.
+            raise exc from None
+        return run
 
-            run_collector = collector or collect_broker_statements
-            result = await run_collector(
-                session,
-                settings,
-                config,
-                source_code=source_code,
-                statement_id=statement_id,
-                force=force,
-                year=year,
-                month=month,
-                gmail_service=gmail_service,
-                source_summary=partial_summary,
+
+async def _run_locked(
+    session: AsyncSession,
+    session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    run_id: str,
+    lease: run_lock.BrokerCollectionLease,
+    run_collector: CollectorFn,
+    options: dict[str, Any],
+) -> InvestmentRun:
+    """Claim and execute one run, guaranteeing a terminal status."""
+    partial_summary: list[dict[str, Any]] = []
+    try:
+        if await session.get(InvestmentRun, run_id) is None:
+            raise InvestmentRunNotFoundError(f"InvestmentRun not found: {run_id}")
+        if not await _claim(session, run_id):
+            logger.warning(
+                "Broker collection run %s is not queued any more; not running it",
+                run_id,
             )
-            terminal_status = (
-                PipelineRunStatus.FAILED
-                if result.has_source_error
-                else PipelineRunStatus.SUCCEEDED
-            )
+            return await _get_run(session_factory, run_id)
+
+        config = load_brokers_config(settings)
+        if not config.enabled or not any(source.enabled for source in config.sources):
             return await _shielded(
                 _persist_terminal(
                     session_factory,
-                    active_run_id,
-                    status=terminal_status,
-                    source_summary=result.source_summary,
+                    run_id,
+                    status=PipelineRunStatus.SUCCEEDED,
+                    source_summary=[],
                     error_message=None,
                     session=session,
                 )
             )
-        except InvestmentRunNotFoundError:
-            raise
-        except (BaseTimeoutException, asyncio.CancelledError) as exc:
-            await mark_run_failed(
+
+        result = await run_collector(
+            session,
+            settings,
+            config,
+            lease=lease,
+            source_summary=partial_summary,
+            **options,
+        )
+        terminal_status = (
+            PipelineRunStatus.FAILED
+            if result.has_source_error
+            else PipelineRunStatus.SUCCEEDED
+        )
+        return await _shielded(
+            _persist_terminal(
                 session_factory,
-                active_run_id,
-                error_message=f"Broker collection failed ({safe_error_label(exc)})",
-                source_summary=partial_summary,
+                run_id,
+                status=terminal_status,
+                source_summary=result.source_summary,
+                error_message=None,
                 session=session,
             )
-            raise
-        except BrokersConfigError as exc:
-            return await mark_run_failed(
-                session_factory,
-                active_run_id,
-                error_message=str(exc),
-                source_summary=partial_summary,
-                session=session,
-            )
-        except (GmailAuthError, RefreshError) as exc:
-            label = safe_error_label(exc)
-            logger.error("Broker collection Gmail auth failed (%s)", label)
-            return await mark_run_failed(
-                session_factory,
-                active_run_id,
-                error_message=f"Gmail authentication failed ({label})",
-                source_summary=partial_summary,
-                session=session,
-            )
-        except Exception as exc:
-            label = safe_error_label(exc)
-            logger.error("Broker collection run failed (%s)", label)
-            return await mark_run_failed(
-                session_factory,
-                active_run_id,
-                error_message=f"Broker collection failed ({label})",
-                source_summary=partial_summary,
-                session=session,
-            )
+        )
+    except InvestmentRunNotFoundError:
+        raise
+    except (BaseTimeoutException, asyncio.CancelledError) as exc:
+        await mark_run_failed(
+            session_factory,
+            run_id,
+            error_message=f"Broker collection failed ({safe_error_label(exc)})",
+            source_summary=partial_summary,
+            session=session,
+        )
+        raise
+    except BrokersConfigError as exc:
+        return await mark_run_failed(
+            session_factory,
+            run_id,
+            error_message=str(exc),
+            source_summary=partial_summary,
+            session=session,
+        )
+    except (GmailAuthError, RefreshError) as exc:
+        label = safe_error_label(exc)
+        logger.error("Broker collection Gmail auth failed (%s)", label)
+        return await mark_run_failed(
+            session_factory,
+            run_id,
+            error_message=f"Gmail authentication failed ({label})",
+            source_summary=partial_summary,
+            session=session,
+        )
+    except Exception as exc:
+        label = safe_error_label(exc)
+        logger.error("Broker collection run failed (%s)", label)
+        return await mark_run_failed(
+            session_factory,
+            run_id,
+            error_message=f"Broker collection failed ({label})",
+            source_summary=partial_summary,
+            session=session,
+        )
