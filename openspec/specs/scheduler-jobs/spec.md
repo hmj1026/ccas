@@ -15,7 +15,7 @@
 - **THEN** 系統將 `run_pipeline()` 加入 RQ 工作隊列，立即回傳 job ID，工作在背景執行
 
 ### Requirement: Pipeline 工作失敗重試機制
-系統 SHALL 為每個 pipeline RQ job 設定重試邏輯：最多重試 3 次，每次重試間隔採用指數退避（2^retry_count 秒，最多 60 秒）。重試計數器應記錄在 staging 表中。
+系統 SHALL 為每個 pipeline RQ job 設定重試邏輯：最多重試 3 次，每次重試間隔採用指數退避（2^retry_count 秒，最多 60 秒）。重試計數由 RQ job 保存，各次重試沿用同一筆 `pipeline_runs`。重試 SHALL NOT 依賴 worker 以 `--with-scheduler` 啟動。
 
 #### Scenario: Job 首次失敗自動重試
 - **WHEN** RQ job 執行 `run_pipeline()` 並拋出例外
@@ -23,7 +23,15 @@
 
 #### Scenario: 重試達上限後標記為 manual_review_needed
 - **WHEN** pipeline job 的重試次數達到 3 次仍失敗
-- **THEN** 系統將該 job 對應的所有 staging 項目狀態標記為 `manual_review_needed`，停止進一步自動重試，管理者可手動檢視並補救
+- **THEN** 系統將該 job 篩選範圍（銀行、月份）內未忽略且尚未處理完的 staging 項目狀態標記為 `manual_review_needed`，停止進一步自動重試，管理者可手動檢視並補救
+
+#### Scenario: 標記時另一個執行已開始
+- **WHEN** 重試用盡時，另一個帳單處理執行持有執行鎖
+- **THEN** 系統 SHALL NOT 變更任何附件狀態，留給該執行或之後的執行處理
+
+#### Scenario: 逾時不重試
+- **WHEN** job 超過 RQ `job_timeout`
+- **THEN** 系統將該執行標記為 `failed`，不重試，也不變更附件狀態；未處理的附件由下一次執行處理
 
 #### Scenario: 重試間隔採用指數退避
 - **WHEN** 重試次數為 0, 1, 2

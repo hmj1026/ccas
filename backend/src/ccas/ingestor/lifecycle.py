@@ -345,6 +345,8 @@ async def stage_source(
             except Exception as error:
                 write_error = error
             else:
+                # The id stays: a retry of this one attachment finds it by id.
+                record_id = current.id if current is not None else None
                 if current is not None:
                     await delete_staged_record(session, current)
                 await create_staged_record(
@@ -358,6 +360,7 @@ async def stage_source(
                     status=StagedAttachmentStatus.STAGED,
                     source_type=source.source_type,
                     part_id=source.part_id,
+                    record_id=record_id,
                 )
     except Exception as error:
         await _rollback(session, context="committing staged source")

@@ -105,6 +105,7 @@ docker compose exec backend tail -f /logs/ccas.log
 
 - 排程與網頁觸發的執行由 worker 等前一個結束，期間停在 `queued`，最多 20 分鐘；逾時記為 `failed`（`terminal_reason=lock_timeout`），附件狀態不變，重新觸發即可。
 - CLI 與 MCP 不等待，直接拒絕並指出執行中的 run id。
+- worker 的執行因例外失敗時自動重試最多 3 次（間隔 1、2、4 秒），沿用同一筆紀錄，期間可能短暫顯示 `failed`。全部失敗後記為 `terminal_reason=retries_exhausted`，範圍內尚未處理完的附件改為 `manual_review_needed`，可在帳單頁逐筆按「重試」。逾時（50 分鐘）不重試，附件狀態不變。
 - 行程被強制終止後，紀錄會暫時停在 `running`；下一次執行開始時改為 `failed`（`terminal_reason=interrupted`），不需手動改資料庫。
 - 只支援單一部署：只能有一個 worker、一個 API 行程，Docker 與 host 服務不可同時啟動。
 - 鎖檔是資料庫旁的 `pipeline-run.lock`，行程結束時由作業系統釋放鎖，**不要刪除**這個檔案。

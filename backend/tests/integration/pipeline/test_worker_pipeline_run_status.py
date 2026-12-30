@@ -12,6 +12,7 @@ from rq.job import Job
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from ccas.pipeline.options import PipelineOptions
 from ccas.pipeline.summary import PipelineSummary, StageSummary
 from ccas.pipeline.worker import (
     mark_manual_review,
@@ -377,7 +378,9 @@ class TestMarkManualReviewScope:
 
         async def _mark() -> int:
             async with worker_db() as session:
-                return await mark_manual_review(session, bank_code="CTBC")
+                return await mark_manual_review(
+                    session, PipelineOptions(bank_code="CTBC")
+                )
 
         count = asyncio.run(_mark())
 
@@ -485,7 +488,7 @@ class TestOnFailureHandlerPipelineRunStatus:
 
         mark_mock.assert_awaited_once()
         assert mark_mock.await_args is not None
-        assert mark_mock.await_args.kwargs.get("bank_code") == "CTBC"
+        assert mark_mock.await_args.args[1].bank_code == "CTBC"
 
     def test_run_still_marked_failed_when_manual_review_marking_raises(
         self,
