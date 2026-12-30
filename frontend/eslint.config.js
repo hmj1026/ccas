@@ -46,14 +46,14 @@ export default defineConfig([
           // it(), it.only(), it.each([])(), it.each``()
           ...['callee', 'callee.object', 'callee.callee.object', 'callee.tag.object'].flatMap(
             (path) => [
-              `CallExpression[${path}.name=/^(it|test|describe)$/] > :function ~ Literal[raw=/^[0-9]/]`,
+              `CallExpression[${path}.name=/^(it|test|describe)$/] > Literal[raw=/^[0-9]/]`,
               `CallExpression[${path}.name=/^(it|test|describe)$/] > ObjectExpression > Property[key.name='timeout']`,
             ],
           ),
           'CallExpression[callee.name=/^(before|after)(Each|All)$/] > Literal[raw=/^[0-9]/]',
           // waitFor(), vi.waitFor(), screen.findByRole(), findByRole()
           ...['callee', 'callee.property'].flatMap((path) => [
-            `CallExpression[${path}.name=/^(waitFor|waitUntil|waitForElementToBeRemoved)$/] > :function ~ Literal[raw=/^[0-9]/]`,
+            `CallExpression[${path}.name=/^(waitFor|waitUntil|waitForElementToBeRemoved)$/] > Literal[raw=/^[0-9]/]`,
             `CallExpression[${path}.name=/^(waitFor|waitUntil|waitForElementToBeRemoved|find(All)?By.*)$/] > ObjectExpression > Property[key.name='timeout']`,
           ]),
         ].map((selector) => ({
