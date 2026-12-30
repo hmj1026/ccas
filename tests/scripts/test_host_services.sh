@@ -6,11 +6,19 @@
 
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+REAL_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+TMP_ROOT="$(mktemp -d)"
+
+# The scripts derive every path from their own location. Run copies in a
+# throwaway root so the suite never writes the checkout's real .env (#346).
+ROOT_DIR="${TMP_ROOT}/repo"
 SCRIPT="${ROOT_DIR}/scripts/host-services.sh"
 RUNNER="${ROOT_DIR}/scripts/host-service-runner.sh"
+mkdir -p "${ROOT_DIR}/scripts" "${ROOT_DIR}/deploy" "${ROOT_DIR}/backend/src/ccas"
+cp "${REAL_ROOT}/scripts/host-services.sh" "${REAL_ROOT}/scripts/host-service-runner.sh" "${ROOT_DIR}/scripts/"
+cp -R "${REAL_ROOT}/deploy/host-services" "${ROOT_DIR}/deploy/host-services"
+cp "${REAL_ROOT}/backend/src/ccas/__init__.py" "${ROOT_DIR}/backend/src/ccas/__init__.py"
 
-TMP_ROOT="$(mktemp -d)"
 FAKE_BIN="${TMP_ROOT}/bin"
 FAKE_HOME="${TMP_ROOT}/home"
 STATE_DIR="${TMP_ROOT}/state"
@@ -18,18 +26,19 @@ FAKE_LOG="${TMP_ROOT}/commands.log"
 FAKE_DAEMON="${TMP_ROOT}/supervisord.alive"
 mkdir -p "$FAKE_BIN" "$FAKE_HOME" "$STATE_DIR"
 
-ENV_BACKUP="${TMP_ROOT}/env.backup"
-HAD_ENV=0
-if [[ -e "${ROOT_DIR}/.env" ]]; then
-  cp "${ROOT_DIR}/.env" "$ENV_BACKUP"
-  HAD_ENV=1
-fi
+# Identity of the checkout's .env (inode, size, mtime), or "absent". Never its content.
+# A symlink is reported with its target: writes go through the link.
+real_env_state() {
+  if [[ -e "${REAL_ROOT}/.env" || -L "${REAL_ROOT}/.env" ]]; then
+    ls -lid "${REAL_ROOT}/.env"
+    ls -lidL "${REAL_ROOT}/.env" 2>/dev/null || true
+  else
+    printf 'absent\n'
+  fi
+}
+REAL_ENV_BEFORE="$(real_env_state)"
 
 cleanup() {
-  rm -f "${ROOT_DIR}/.env"
-  if [[ "$HAD_ENV" == 1 ]]; then
-    cp "$ENV_BACKUP" "${ROOT_DIR}/.env"
-  fi
   rm -rf "$TMP_ROOT"
 }
 trap cleanup EXIT
@@ -327,6 +336,7 @@ pass 'unsupported api target fails before manager commands'
 
 # Prepare the minimum host environment for supervisord lifecycle commands.
 printf 'API_TOKEN=test-token\nREDIS_URL=redis://localhost:6379/0\n' > "${ROOT_DIR}/.env"
+[[ "$(real_env_state)" == "$REAL_ENV_BEFORE" ]] || fail 'the suite touched the real .env'
 FAKE_CURL_CODE=200
 run_capture bash "$SCRIPT" --driver=supervisord status worker
 [[ "$LAST_RC" -ne 0 ]] || fail 'status without a supervisord daemon should fail'
@@ -814,4 +824,6 @@ python3 -c 'import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1])' "$PL
   || fail "rendered launchd plist is not valid XML: $(cat "$PLIST_OUT")"
 pass 'launchd plist rendering XML-escapes special characters in paths'
 
+[[ "$(real_env_state)" == "$REAL_ENV_BEFORE" ]] || fail 'the suite touched the real .env'
+pass "the suite leaves the checkout's .env alone"
 printf "\n${GREEN}All host-services tests passed.${NC}\n"
