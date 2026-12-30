@@ -9,6 +9,9 @@
 
 ## [Unreleased]
 
+### 修正
+- 發布版 Docker 部署的 frontend 與 proxy 健康檢查改連 `127.0.0.1`：容器內 `localhost` 先解析成 IPv6 時，frontend 會一直是 unhealthy，proxy 不會啟動，網頁無法開啟。
+
 ## [0.23.0] - 2026-12-30
 
 ### 新增
