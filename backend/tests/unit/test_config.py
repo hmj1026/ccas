@@ -324,3 +324,25 @@ def test_gmail_oauth_testing_mode_defaults_false_and_reads_env(monkeypatch, tmp_
         ).gmail_oauth_testing_mode
         is True
     )
+
+
+def test_scheduler_catchup_missed_pipeline_defaults_to_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("API_TOKEN", "test-token")
+    monkeypatch.delenv("SCHEDULER_CATCHUP_MISSED_PIPELINE", raising=False)
+
+    settings = Settings(_env_file=None)
+
+    assert settings.scheduler_catchup_missed_pipeline is False
+
+
+def test_scheduler_catchup_missed_pipeline_reads_true_from_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("API_TOKEN", "test-token")
+    monkeypatch.setenv("SCHEDULER_CATCHUP_MISSED_PIPELINE", "true")
+
+    settings = Settings(_env_file=None)
+
+    assert settings.scheduler_catchup_missed_pipeline is True

@@ -101,7 +101,8 @@ cd ..
 # 可選 type: "streamable-http"；不要把真實 token 寫進 git
 # systemd／launchd 不能跑 mcp-http
 
-# stdio 後援才需要回收子行程；不要 pkill -f ccas-mcp（會誤殺 ccas-mcp-http）
+# stdio 後援才需要回收子行程；smoke 會列出升級前啟動的 stdio 程序（不會停止它們；macOS 的 ps 無 etimes，會略過並印出提示）
+# 不要 pkill -f ccas-mcp（會誤殺 ccas-mcp-http）
 # pgrep -af 'ccas-mcp-logging-wrapper|ccas-mcp'
 # 然後在仍用 stdio 的 MCP client Restart：
 # uv run --directory /absolute/path/to/ccas/backend ccas-mcp

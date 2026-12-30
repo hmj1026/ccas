@@ -31,6 +31,7 @@ def _run_main_with_mock_scheduler() -> MagicMock:
             "ccas.scheduler.__main__.BlockingScheduler", return_value=mock_scheduler
         ) as mock_cls,
         patch("ccas.scheduler.__main__.signal.signal"),
+        patch("ccas.scheduler.__main__.run_missed_ingestion_check"),
     ):
         try:
             main()
@@ -55,6 +56,7 @@ class TestSchedulerJobRegistration:
                 "ccas.scheduler.__main__.BlockingScheduler", return_value=mock_scheduler
             ),
             patch("ccas.scheduler.__main__.signal.signal"),
+            patch("ccas.scheduler.__main__.run_missed_ingestion_check"),
         ):
             try:
                 main()
@@ -84,6 +86,7 @@ class TestSchedulerJobRegistration:
                 "ccas.scheduler.__main__.BlockingScheduler", return_value=mock_scheduler
             ),
             patch("ccas.scheduler.__main__.signal.signal"),
+            patch("ccas.scheduler.__main__.run_missed_ingestion_check"),
         ):
             try:
                 main()
@@ -112,6 +115,7 @@ class TestSchedulerJobRegistration:
                 "ccas.scheduler.__main__.BlockingScheduler", return_value=mock_scheduler
             ),
             patch("ccas.scheduler.__main__.signal.signal"),
+            patch("ccas.scheduler.__main__.run_missed_ingestion_check"),
         ):
             try:
                 main()
@@ -140,6 +144,7 @@ class TestSchedulerJobRegistration:
                 "ccas.scheduler.__main__.BlockingScheduler", return_value=mock_scheduler
             ),
             patch("ccas.scheduler.__main__.signal.signal"),
+            patch("ccas.scheduler.__main__.run_missed_ingestion_check"),
         ):
             try:
                 main()
@@ -197,6 +202,7 @@ class TestSchedulerJobRegistration:
                 "ccas.scheduler.__main__._touch_heartbeat",
                 side_effect=[PermissionError(13, "Permission denied")],
             ),
+            patch("ccas.scheduler.__main__.run_missed_ingestion_check"),
             caplog.at_level(logging.WARNING, logger="ccas.scheduler.__main__"),
         ):
             try:
@@ -228,6 +234,7 @@ class TestSchedulerJobRegistration:
                 "ccas.scheduler.__main__.BlockingScheduler", return_value=mock_scheduler
             ),
             patch("ccas.scheduler.__main__.signal.signal"),
+            patch("ccas.scheduler.__main__.run_missed_ingestion_check"),
         ):
             try:
                 main()
@@ -274,6 +281,7 @@ class TestSchedulerJobRegistration:
             patch.object(BlockingScheduler, "start", side_effect=KeyboardInterrupt),
             patch("ccas.scheduler.__main__.signal.signal"),
             patch("ccas.scheduler.__main__.configure_logging"),
+            patch("ccas.scheduler.__main__.run_missed_ingestion_check"),
             caplog.at_level(logging.INFO, logger="ccas.scheduler.__main__"),
         ):
             try:
@@ -374,3 +382,75 @@ def test_registers_gmail_auth_check_interval_job_running_at_startup():
     assert job.args[1] == "interval"
     assert job.kwargs["hours"] == 6
     assert job.kwargs["next_run_time"] is not None
+
+
+def test_main_runs_missed_check_before_start_and_survives_its_failure(caplog):
+    import logging
+
+    mock_scheduler = MagicMock()
+    call_order: list[str] = []
+
+    def _fail_missed() -> None:
+        call_order.append("missed_check")
+        raise RuntimeError("db unavailable")
+
+    def _start() -> None:
+        call_order.append("start")
+        raise KeyboardInterrupt
+
+    mock_scheduler.start.side_effect = _start
+
+    with (
+        patch("ccas.scheduler.__main__.BlockingScheduler", return_value=mock_scheduler),
+        patch("ccas.scheduler.__main__.signal.signal"),
+        patch("ccas.scheduler.__main__.configure_logging"),
+        patch(
+            "ccas.scheduler.__main__.run_missed_ingestion_check",
+            side_effect=_fail_missed,
+        ),
+        caplog.at_level(logging.ERROR, logger="ccas.scheduler.__main__"),
+    ):
+        try:
+            main()
+        except KeyboardInterrupt, SystemExit:
+            pass
+
+    assert call_order == ["missed_check", "start"]
+    assert any(
+        "Scheduler missed-ingestion check failed" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+def test_sigterm_during_missed_check_exits_without_calling_start():
+    import signal
+
+    import pytest
+
+    mock_scheduler = MagicMock()
+    mock_scheduler.running = False
+    handlers: dict[int, object] = {}
+
+    def _capture_signal(signum, handler):
+        handlers[signum] = handler
+
+    def _receive_sigterm_during_check() -> None:
+        handler = handlers[signal.SIGTERM]
+        assert callable(handler)
+        handler(signal.SIGTERM, None)
+
+    with (
+        patch("ccas.scheduler.__main__.BlockingScheduler", return_value=mock_scheduler),
+        patch("ccas.scheduler.__main__.signal.signal", side_effect=_capture_signal),
+        patch("ccas.scheduler.__main__.configure_logging"),
+        patch(
+            "ccas.scheduler.__main__.run_missed_ingestion_check",
+            side_effect=_receive_sigterm_during_check,
+        ),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        main()
+
+    assert exc_info.value.code == 0
+    mock_scheduler.shutdown.assert_not_called()
+    mock_scheduler.start.assert_not_called()
