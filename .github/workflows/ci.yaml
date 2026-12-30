@@ -260,9 +260,6 @@ jobs:
       - name: CSP nginx.conf == api/app.py sync
         run: ./scripts/check-csp-sync.sh
 
-      - name: backend/docker-image SSOT sync
-        run: ./scripts/sync-docker-image-assets.sh --check
-
       - name: Python / Node / pnpm / uv toolchain version sync
         run: python3 scripts/check_toolchain_sync.py
 

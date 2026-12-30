@@ -10,15 +10,18 @@ import asyncio
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
+from typing import Any
 
 import pikepdf
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ccas.decryptor.job import run_decryption_job
+from ccas.shared.isolated import run_isolated
 from ccas.storage.models import StagedAttachment, StagedAttachmentStatus
 from ccas.storage.secrets import MasterKeyManager
 from tests.conftest import build_test_settings
+from tests.hang_guard import HANG_GUARD_SECONDS, time_out_once_started
 
 pytestmark = pytest.mark.real_isolation
 
@@ -79,7 +82,7 @@ def staging(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     settings = build_test_settings(
         staging_dir=str(root),
         master_key_path=tmp_path / "master.key",
-        pdf_parse_timeout_seconds=3.0,
+        pdf_parse_timeout_seconds=HANG_GUARD_SECONDS,
         pdf_password_overrides={"CTBC": "bank-password"},
     )
     monkeypatch.setattr("ccas.decryptor.job.get_settings", lambda: settings)
@@ -99,6 +102,16 @@ async def test_hung_decrypt_stops_and_the_batch_continues(
         _HANG_ON_POISON.format(heartbeat=str(heartbeat))
     )
     monkeypatch.setenv("PYTHONPATH", str(hook))
+
+    async def run_until_poison_hangs(
+        fn: Any, source: Any, *args: Any, **kw: Any
+    ) -> Any:
+        call = run_isolated(fn, source, *args, **kw)
+        if "poison" in str(source):
+            return await time_out_once_started(call, heartbeat)
+        return await call
+
+    monkeypatch.setattr("ccas.decryptor.decrypt.run_isolated", run_until_poison_hangs)
     source = _pdf(password="bank-password")
     (staging / "CTBC" / "poison.pdf").write_bytes(source)
     (staging / "CTBC" / "good.pdf").write_bytes(source)

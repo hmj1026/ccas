@@ -18,6 +18,7 @@ from ccas.ingestor import auth
 from ccas.ingestor.gmail_connection import GmailConnectionService, GmailOAuthConfig
 from ccas.storage.oauth_secrets import read_token_payload, write_encrypted_token_file
 from ccas.storage.secrets import MasterKeyManager
+from tests.hang_guard import HANG_GUARD_SECONDS
 
 _OLD = "1//old-refresh"
 _NEW = "1//new-refresh"
@@ -113,7 +114,7 @@ def test_change_during_refresh_write_back_wins(
         auth, "_token_matches_refresh_token", change_right_after_comparison
     )
     _refresh(entry, token, manager, _credentials())
-    worker.join(10)
+    worker.join(HANG_GUARD_SECONDS)
 
     assert done.is_set()
     assert finished_early == [False]

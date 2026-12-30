@@ -19,6 +19,7 @@ import pytest
 from ccas.errors import DecryptError
 from ccas.log import JsonFormatter
 from ccas.shared.isolated import IsolatedCallError, run_isolated
+from tests.hang_guard import wait_until
 
 BACKEND_ROOT = Path(__file__).resolve().parents[3]
 
@@ -53,13 +54,13 @@ def _log_with_traceback() -> None:
 
 def _hang_with_grandchild(pid_file: Path) -> None:
     """Start a process, as pytesseract does, then never return."""
-    child = subprocess.Popen(["sleep", "60"])
+    child = subprocess.Popen(["sleep", "600"])
     pid_file.write_text(f"{os.getpid()} {child.pid}")
-    time.sleep(60)
+    time.sleep(600)
 
 
 def _hang_holding_the_gil(pid_file: Path) -> None:
-    child = subprocess.Popen(["sleep", "60"])
+    child = subprocess.Popen(["sleep", "600"])
     pid_file.write_text(f"{os.getpid()} {child.pid}")
     re.match(r"(a+)+$", "a" * 64 + "b")
 
@@ -89,19 +90,15 @@ def _is_running(pid: int) -> bool:
 
 
 def _wait_for_pids(pid_file: Path) -> list[int]:
-    deadline = time.monotonic() + 20
-    while time.monotonic() < deadline:
-        if pid_file.exists() and len(pids := pid_file.read_text().split()) == 2:
-            return [int(pid) for pid in pids]
-        time.sleep(0.05)
-    raise AssertionError("the child never started")
+    wait_until(
+        lambda: pid_file.exists() and len(pid_file.read_text().split()) == 2,
+        "child start",
+    )
+    return [int(pid) for pid in pid_file.read_text().split()]
 
 
 def _assert_all_stop(pids: list[int]) -> None:
-    deadline = time.monotonic() + 5
-    while any(_is_running(pid) for pid in pids):
-        assert time.monotonic() < deadline, "a process is still running"
-        time.sleep(0.05)
+    wait_until(lambda: not any(_is_running(pid) for pid in pids), "process exit")
 
 
 async def test_large_arguments_and_results_cross_the_boundary() -> None:

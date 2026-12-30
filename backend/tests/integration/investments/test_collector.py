@@ -692,7 +692,7 @@ async def test_search_failure_partial_search_and_ref_conflict_isolation(
         assert run.status == PipelineRunStatus.FAILED
         by_src = {e["source_code"]: e for e in run.source_summary}
         assert by_src["YUANTA_SEC_MONTHLY"]["error"] is not None
-        assert "HttpError" in by_src["YUANTA_SEC_MONTHLY"]["error"]
+        assert "GmailApiError" in by_src["YUANTA_SEC_MONTHLY"]["error"]
         assert "500" in by_src["YUANTA_SEC_MONTHLY"]["error"]
         assert by_src["SINOPAC_SEC_MONTHLY"]["error"] is not None
         assert "1" in by_src["SINOPAC_SEC_MONTHLY"]["error"]

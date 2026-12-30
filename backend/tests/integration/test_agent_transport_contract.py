@@ -8,7 +8,6 @@ import socket
 import sqlite3
 import subprocess
 import sys
-import time
 from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
 from datetime import date, datetime
@@ -31,6 +30,7 @@ from ccas.storage.models import (
     PipelineRunTerminalReason,
     Transaction,
 )
+from tests.hang_guard import HANG_GUARD_SECONDS, wait_until
 from tests.integration import test_agent_cli as cli_wire
 from tests.integration import test_agent_mcp as mcp_wire
 
@@ -520,28 +520,24 @@ def _loopback_listener(db_path: Path, tmp_path: Path) -> Iterator[str]:
                 import httpx
 
                 url = f"http://127.0.0.1:{port}/mcp"
-                deadline = time.monotonic() + 10
-                while time.monotonic() < deadline:
+
+                def _listening() -> bool:
                     assert process.poll() is None, "HTTP server exited during startup"
                     try:
                         response = httpx.get(url, timeout=0.2, trust_env=False)
-                        if response.status_code == 401:
-                            break
                     except httpx.TransportError:
-                        pass
-                    time.sleep(0.05)
-                else:
-                    raise AssertionError(
-                        "HTTP listener did not start within 10 seconds"
-                    )
+                        return False
+                    return response.status_code == 401
+
+                wait_until(_listening, "HTTP listener start")
                 yield url
             finally:
                 process.terminate()
                 try:
-                    process.wait(timeout=5)
+                    process.wait(timeout=HANG_GUARD_SECONDS)
                 except subprocess.TimeoutExpired:
                     process.kill()
-                    process.wait(timeout=5)
+                    process.wait(timeout=HANG_GUARD_SECONDS)
                 diagnostics.seek(0)
                 _assert_no_sensitive_values(diagnostics.read())
 
@@ -774,7 +770,7 @@ def test_stdio_stdout_frames_and_eof_and_unsupported_version(tmp_path: Path):
         text=True,
         cwd=mcp_wire._BACKEND_ROOT,
         env=mcp_wire._test_environment(db_path, tmp_path),
-        timeout=10,
+        timeout=HANG_GUARD_SECONDS,
     )
     assert process.returncode == 0, process.stderr
     frames = [json.loads(line) for line in process.stdout.splitlines()]

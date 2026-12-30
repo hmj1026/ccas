@@ -209,7 +209,7 @@ docker compose restart backend
 需要本機驗證 production image（例如貢獻者改了 Dockerfile 想驗結果）時：
 
 ```bash
-docker build --target production -t ghcr.io/<owner>/ccas-backend:local backend/
+docker build --target production --build-context ccas-repo-root=. -t ghcr.io/<owner>/ccas-backend:local backend/
 docker build --target production -t ghcr.io/<owner>/ccas-frontend:local frontend/
 docker build -t ghcr.io/<owner>/ccas-proxy:local docker/proxy/
 

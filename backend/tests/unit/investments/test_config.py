@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from ccas import config as app_config
 from ccas.investments.config import (
     BrokersConfigError,
     load_brokers_config,
@@ -35,7 +36,10 @@ def test_path_precedence_and_missing_file(
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("BANK_CONFIG_DIR", raising=False)
     default = build_test_settings()
-    assert resolve_brokers_config_path(default) == ROOT / "config/brokers.yaml"
+    assert (
+        resolve_brokers_config_path(default)
+        == app_config._APP_ROOT.parent / "config/brokers.yaml"
+    )
     monkeypatch.setenv("BANK_CONFIG_DIR", str(tmp_path))
     assert resolve_brokers_config_path(default) == tmp_path / "brokers.yaml"
     caplog.set_level(logging.WARNING)

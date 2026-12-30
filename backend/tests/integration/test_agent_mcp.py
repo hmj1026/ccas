@@ -17,19 +17,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from ccas.storage.models import Base, Bill
+from tests.hang_guard import HANG_GUARD_SECONDS
 
 _BACKEND_ROOT = Path(__file__).resolve().parents[2]
 _SOURCE_ROOT = _BACKEND_ROOT / "src"
 _PROTOCOL_VERSION = "2026-07-28"
-_RESPONSE_TIMEOUT_SECONDS = 30
-
-
-def _mcp_response_wait_timeout_message() -> str:
-    return (
-        f"MCP server did not return a response within "
-        f"{_RESPONSE_TIMEOUT_SECONDS} seconds"
-    )
-
 
 _READ_TOOLS = (
     "list_bills",
@@ -178,9 +170,9 @@ class _McpProcess:
         self._process.stdin.flush()
 
         ready, _, _ = io_select.select(
-            [self._process.stdout], [], [], _RESPONSE_TIMEOUT_SECONDS
+            [self._process.stdout], [], [], HANG_GUARD_SECONDS
         )
-        assert ready, _mcp_response_wait_timeout_message()
+        assert ready, "MCP server did not return a response"
         line = self._process.stdout.readline()
         if not line:
             stderr = ""
@@ -206,10 +198,10 @@ class _McpProcess:
         if self._process.stdin is not None and not self._process.stdin.closed:
             self._process.stdin.close()
         try:
-            self._process.wait(timeout=_RESPONSE_TIMEOUT_SECONDS)
+            self._process.wait(timeout=HANG_GUARD_SECONDS)
         except subprocess.TimeoutExpired:
             self._process.kill()
-            self._process.wait(timeout=_RESPONSE_TIMEOUT_SECONDS)
+            self._process.wait(timeout=HANG_GUARD_SECONDS)
             raise AssertionError("MCP server did not exit promptly after stdin EOF")
 
         if self._process.stdout is not None:
@@ -234,13 +226,6 @@ class _McpProcess:
 
     def __exit__(self, *_exc: object) -> None:
         self.close()
-
-
-def test_mcp_response_wait_timeout_message_reports_configured_limit() -> None:
-    assert _mcp_response_wait_timeout_message() == (
-        f"MCP server did not return a response within "
-        f"{_RESPONSE_TIMEOUT_SECONDS} seconds"
-    )
 
 
 def test_mcp_discovery_and_tools_list_expose_six_validated_read_tools(

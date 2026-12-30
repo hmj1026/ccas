@@ -334,7 +334,7 @@ describe('OperationsPage', () => {
     // run 結束：清單不再含進行中 run，詳情轉為 failed。
     setupMocks({ runs: [FAILED_DETAIL], detail: FAILED_DETAIL })
     expect(
-      await screen.findByRole('alert', undefined, { timeout: 4000 }),
+      await screen.findByRole('alert'),
     ).toHaveTextContent('boom failure')
     for (const key of ['overview', 'bills', 'transactions', 'staged-attachments']) {
       const calls = invalidate.mock.calls.filter(
@@ -402,9 +402,8 @@ describe('OperationsPage', () => {
     renderWithProviders(<OperationsPage />)
 
     const first = (await screen.findByText(/^已過 \d+s$/)).textContent
-    await waitFor(
-      () => expect(screen.getByText(/^已過/).textContent).not.toBe(first),
-      { timeout: 4000 },
+    await waitFor(() =>
+      expect(screen.getByText(/^已過/).textContent).not.toBe(first),
     )
   })
 

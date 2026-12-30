@@ -16,6 +16,7 @@ from ccas.investments.worker import collect_investments_sync
 from ccas.scheduler.jobs import trigger_broker_collection_via_rq
 from ccas.storage.models import Base, InvestmentRun, PipelineRunStatus
 from tests.conftest import build_test_settings
+from tests.hang_guard import HANG_GUARD_SECONDS
 
 
 def _write_cfg(
@@ -400,7 +401,7 @@ def test_worker_real_rq_death_penalty_fails_run_and_stops_later_items(
     def _blocking_get_message(_service: object, msg_id: str) -> object:
         fetched.append(msg_id)
         entered.set()
-        release.wait(timeout=5.0)
+        release.wait(timeout=HANG_GUARD_SECONDS)
         raise RuntimeError("should have timed out")
 
     from ccas.storage.database import get_engine, get_session_factory

@@ -108,6 +108,8 @@ jobs:
           - image: ccas-backend
             context: backend
             dockerfile: backend/Dockerfile
+            # The image also holds root files (entrypoint, env and config templates).
+            build_contexts: ccas-repo-root=.
             target: production
           - image: ccas-frontend
             context: frontend
@@ -181,18 +183,11 @@ jobs:
             echo "platforms=linux/amd64" >> "$GITHUB_OUTPUT"
           fi
 
-      # backend image 需要 root 的 scripts/ + .env.example + config/*.example.yaml；
-      # 本 workflow 採用 backend/ 為 build context（spec §4.4），透過事前同步腳本
-      # 將 SSOT 複製進 backend/docker-image/。同步漂移檢查由 ci.yaml 的 scripts-checks
-      # job 把關，本 workflow 仍多執行一次以確保 release artifact 與 source 一致。
-      - name: Sync image-baked deploy assets (backend only)
-        if: matrix.image == 'ccas-backend'
-        run: ./scripts/sync-docker-image-assets.sh
-
       - name: Build and push
         uses: docker/build-push-action@v7
         with:
           context: ${{ matrix.context }}
+          build-contexts: ${{ matrix.build_contexts }}
           file: ${{ matrix.dockerfile }}
           target: ${{ matrix.target }}
           platforms: ${{ steps.platforms.outputs.platforms }}
