@@ -101,6 +101,14 @@ docker compose exec backend tail -f /logs/ccas.log
 
 **症狀：** 排程到期但 pipeline 未執行，或 job 停在 `queued`
 
+同一時間只會有一個帳單處理執行（[ADR-0008](adr/0008-single-pipeline-run-and-user-actions-win.md)）：
+
+- 排程與網頁觸發的執行由 worker 等前一個結束，期間停在 `queued`，最多 20 分鐘；逾時記為 `failed`（`terminal_reason=lock_timeout`），附件狀態不變，重新觸發即可。
+- CLI 與 MCP 不等待，直接拒絕並指出執行中的 run id。
+- 行程被強制終止後，紀錄會暫時停在 `running`；下一次執行開始時改為 `failed`（`terminal_reason=interrupted`），不需手動改資料庫。
+- 只支援單一部署：只能有一個 worker、一個 API 行程，Docker 與 host 服務不可同時啟動。
+- 鎖檔是資料庫旁的 `pipeline-run.lock`，行程結束時由作業系統釋放鎖，**不要刪除**這個檔案。
+
 ```bash
 # 確認 worker 是否存活
 docker compose ps worker

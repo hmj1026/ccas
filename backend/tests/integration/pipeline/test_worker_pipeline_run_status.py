@@ -97,7 +97,7 @@ class TestRunPipelineSyncPipelineRunStatus:
         seen = {}
 
         async def fake_run_pipeline(
-            session, options, progress_reporter=None, *, notify_job
+            session, options, progress_reporter=None, *, lease, notify_job
         ):
             assert progress_reporter is not None
             seen["progress_reporter"] = progress_reporter
@@ -185,7 +185,7 @@ class TestRunPipelineSyncFailurePath:
         """run_pipeline 拋例外時 PipelineRun 必須是 FAILED 而非 RUNNING。"""
         asyncio.run(_insert_run(worker_db))
 
-        async def boom(session, options, progress_reporter=None, *, notify_job):
+        async def boom(session, options, progress_reporter=None, *, lease, notify_job):
             raise exc
 
         monkeypatch.setattr("ccas.pipeline.orchestrator.run_pipeline", boom)
@@ -218,7 +218,7 @@ class TestRunPipelineSyncFailurePath:
             )
         )
 
-        async def retry(session, options, progress_reporter=None, *, notify_job):
+        async def retry(session, options, progress_reporter=None, *, lease, notify_job):
             run = (await session.scalars(select(PipelineRun))).one()
             assert run.id == "retry-run"
             assert run.job_id == "job-1"
@@ -246,7 +246,7 @@ class TestRunPipelineSyncFailurePath:
         asyncio.run(_insert_run(worker_db))
 
         async def fake_run_pipeline(
-            session, options, progress_reporter=None, *, notify_job
+            session, options, progress_reporter=None, *, lease, notify_job
         ):
             # 模擬 orchestrator._run_stage 捕捉 ClassifyError 後的階段摘要：
             # classify 整批 rollback，counts 只剩 failed。
@@ -286,7 +286,7 @@ class TestRunPipelineSyncFailurePath:
         asyncio.run(_insert_run(worker_db))
 
         async def fake_run_pipeline(
-            session, options, progress_reporter=None, *, notify_job
+            session, options, progress_reporter=None, *, lease, notify_job
         ):
             return PipelineSummary(
                 stages=(
@@ -319,7 +319,7 @@ class TestRunPipelineSyncFailurePath:
         asyncio.run(_insert_run(worker_db))
 
         async def fake_run_pipeline(
-            session, options, progress_reporter=None, *, notify_job
+            session, options, progress_reporter=None, *, lease, notify_job
         ):
             return PipelineSummary(
                 stages=(
@@ -352,7 +352,7 @@ class TestRunPipelineSyncFailurePath:
         asyncio.run(_insert_run(worker_db))
 
         async def fake_run_pipeline(
-            session, options, progress_reporter=None, *, notify_job
+            session, options, progress_reporter=None, *, lease, notify_job
         ):
             return PipelineSummary(
                 stages=(StageSummary(stage="classify", counts={"classified": 0}),),

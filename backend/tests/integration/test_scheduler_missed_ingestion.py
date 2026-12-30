@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.pool import NullPool
 
+from ccas.pipeline.run_lock import hold_pipeline_lock
 from ccas.scheduler.__main__ import _on_job_missed
 from ccas.scheduler.missed import detect_and_record, run_missed_ingestion_check
 from ccas.services.pipeline import list_pipeline_runs, pipeline_status
@@ -484,24 +486,25 @@ async def test_missed_record_does_not_hide_newer_running_run_from_pipeline_statu
         created_at=_TWO_DAYS_AGO_UTC,
         terminal_reason=PipelineRunTerminalReason.SUCCEEDED,
     )
-    await _seed_run(
-        _scheduler_database.session_factory,
-        run_id="newer-running",
-        triggered_by="api",
-        status=PipelineRunStatus.RUNNING,
-        created_at=_SLOT_UTC + timedelta(minutes=10),
-    )
     settings = build_test_settings(
         master_key_path=tmp_path / "master.key",
         gmail_credentials_path=str(tmp_path / "credentials.json"),
         gmail_token_path=str(tmp_path / "token.json"),
     )
 
-    async with _scheduler_database.session_factory() as session:
-        missed = await detect_and_record(session, now=_NOW, catch_up_enabled=True)
-        assert missed is not None
-        assert missed.catch_up is False
-        status_proj = await pipeline_status(session, settings=settings)
+    async with hold_pipeline_lock(_scheduler_database.session_factory, wait_seconds=0):
+        await _seed_run(
+            _scheduler_database.session_factory,
+            run_id="newer-running",
+            triggered_by="api",
+            status=PipelineRunStatus.RUNNING,
+            created_at=_SLOT_UTC + timedelta(minutes=10),
+        )
+        async with _scheduler_database.session_factory() as session:
+            missed = await detect_and_record(session, now=_NOW, catch_up_enabled=True)
+            assert missed is not None
+            assert missed.catch_up is False
+            status_proj = await pipeline_status(session, settings=settings)
 
     assert status_proj.payload.data.id == "newer-running"
     assert status_proj.payload.data.status == "running"
@@ -525,24 +528,62 @@ async def test_catch_up_skipped_for_queued_and_running_runs_since_slot(
         created_at=_TWO_DAYS_AGO_UTC,
         terminal_reason=PipelineRunTerminalReason.SUCCEEDED,
     )
-    await _seed_run(
-        _scheduler_database.session_factory,
-        run_id="blocking-run",
-        triggered_by="api",
-        status=blocking_status,
-        created_at=_SLOT_UTC + timedelta(minutes=5),
-    )
     settings = build_test_settings(scheduler_catchup_missed_pipeline=True)
     monkeypatch.setattr("ccas.scheduler.missed.get_settings", lambda: settings)
     queue, _redis_client, _from_url = _mock_scheduler_queue(
         monkeypatch, job_id="unused-job"
     )
+    # A RUNNING row means a live run only while its process holds the lock.
+    live_run = (
+        hold_pipeline_lock(_scheduler_database.session_factory, wait_seconds=0)
+        if blocking_status == PipelineRunStatus.RUNNING
+        else contextlib.nullcontext()
+    )
 
-    missed = await asyncio.to_thread(run_missed_ingestion_check, _NOW)
+    async with live_run:
+        await _seed_run(
+            _scheduler_database.session_factory,
+            run_id="blocking-run",
+            triggered_by="api",
+            status=blocking_status,
+            created_at=_SLOT_UTC + timedelta(minutes=5),
+        )
+        missed = await asyncio.to_thread(run_missed_ingestion_check, _NOW)
 
     assert missed is not None and missed.catch_up is False
     queue.enqueue.assert_not_called()
     assert _scheduler_database.disposal_probe.dispose_calls == 1
+
+
+async def test_catch_up_runs_over_a_running_row_left_by_a_killed_process(
+    _scheduler_database: _SchedulerDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _seed_run(
+        _scheduler_database.session_factory,
+        run_id="older-sched",
+        triggered_by="scheduler",
+        status=PipelineRunStatus.SUCCEEDED,
+        created_at=_TWO_DAYS_AGO_UTC,
+        terminal_reason=PipelineRunTerminalReason.SUCCEEDED,
+    )
+    await _seed_run(
+        _scheduler_database.session_factory,
+        run_id="left-over",
+        triggered_by="api",
+        status=PipelineRunStatus.RUNNING,
+        created_at=_SLOT_UTC + timedelta(minutes=5),
+    )
+    settings = build_test_settings(scheduler_catchup_missed_pipeline=True)
+    monkeypatch.setattr("ccas.scheduler.missed.get_settings", lambda: settings)
+    queue, _redis_client, _from_url = _mock_scheduler_queue(
+        monkeypatch, job_id="catchup-after-kill"
+    )
+
+    missed = await asyncio.to_thread(run_missed_ingestion_check, _NOW)
+
+    assert missed is not None and missed.catch_up is True
+    queue.enqueue.assert_called_once()
 
 
 async def test_catch_up_runs_when_only_failed_run_exists_since_slot(

@@ -163,6 +163,16 @@ def _derive_pipeline_error_message(
             "Scheduled daily ingestion did not run at its scheduled time; "
             "trigger a pipeline run or enable catch-up."
         )
+    if term_val == "interrupted":
+        return (
+            "Pipeline run was interrupted before it recorded a result; "
+            "trigger a new run."
+        )
+    if term_val == "lock_timeout":
+        return (
+            "Pipeline run did not start because another run held the pipeline "
+            "lock for too long; trigger a new run."
+        )
     if term_val == "cancelled" or status_val == "cancelled":
         return "Pipeline execution was cancelled."
     if status_val == "failed":

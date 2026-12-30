@@ -10,7 +10,6 @@ CLI、MCP 與 RQ 各自負責啟動，進入 RUNNING 後共用執行與終態處
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -18,9 +17,10 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from uuid import uuid4
 
-from sqlalchemy import update
+from sqlalchemy import or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ccas.pipeline import run_lock
 from ccas.pipeline.progress import retry_on_sqlite_lock
 from ccas.pipeline.summary import PipelineSummary, StageSummary
 from ccas.storage.models import (
@@ -49,6 +49,7 @@ class TrackedPipelineRunner(Protocol):
         options: PipelineOptions | None = None,
         progress_reporter: ProgressReporter | None = None,
         *,
+        lease: run_lock.PipelineRunLease,
         notify_job: NotifyJob,
     ) -> PipelineSummary: ...
 
@@ -246,6 +247,58 @@ class DbLifecycleStore:
             log_extra={"run_id": run_id},
         )
 
+    async def claim(self, run_id: str) -> bool:
+        """以單一條件式 UPDATE 將 run 改為 RUNNING，回傳是否取得該 run。
+
+        入列失敗（``enqueue_failure``）的 run 已回報給使用者為失敗，不得再執行；
+        其他原因失敗的 run 由 RQ 重試沿用。
+        """
+        return await self._update_unless_rejected(
+            run_id,
+            op_name="claim_run",
+            status=PipelineRunStatus.RUNNING,
+            started_at=datetime.now(UTC),
+            completed_at=None,
+            error_message=None,
+            terminal_reason=None,
+        )
+
+    async def persist_lock_timeout(self, run_id: str, message: str) -> None:
+        """將等不到鎖的 run 標記為失敗；入列失敗的 run 保持原狀。"""
+        await self._update_unless_rejected(
+            run_id,
+            op_name="persist_lock_timeout",
+            status=PipelineRunStatus.FAILED,
+            completed_at=datetime.now(UTC),
+            error_message=message,
+            terminal_reason=PipelineRunTerminalReason.LOCK_TIMEOUT,
+        )
+
+    async def _update_unless_rejected(
+        self, run_id: str, *, op_name: str, **values: object
+    ) -> bool:
+        async def _write() -> bool:
+            async with self._session_factory() as session:
+                updated = await session.scalar(
+                    update(PipelineRun)
+                    .where(
+                        PipelineRun.id == run_id,
+                        or_(
+                            PipelineRun.terminal_reason.is_(None),
+                            PipelineRun.terminal_reason
+                            != PipelineRunTerminalReason.ENQUEUE_FAILURE,
+                        ),
+                    )
+                    .values(**values)
+                    .returning(PipelineRun.id)
+                )
+                await session.commit()
+                return updated is not None
+
+        return await retry_on_sqlite_lock(
+            _write, op_name=op_name, log_extra={"run_id": run_id}
+        )
+
     async def persist_terminal(self, run_id: str, result: LifecycleResult) -> None:
         completed_at = datetime.now(UTC)
 
@@ -307,13 +360,14 @@ async def run_tracked_pipeline(
     notify_job: NotifyJob,
     pipeline_runner: TrackedPipelineRunner | None = None,
     before_start: Callable[[AsyncSession], Awaitable[None]] | None = None,
-    start_lock: asyncio.Lock | None = None,
 ) -> TrackedPipelineResult:
     """Create a ``PipelineRun``, mark it RUNNING, execute, and persist its outcome.
 
-    Holds *start_lock* (when provided) only across pre-flight checks, ``QUEUED``
-    insertion, and the ``RUNNING`` transition so concurrent callers fail fast
-    against the persisted ``RUNNING`` row instead of queueing behind execution.
+    Holds the pipeline lock from the pre-flight check to the terminal status,
+    waiting only :data:`~ccas.pipeline.run_lock.SHORT_WAIT_SECONDS` for it.
+
+    Raises:
+        PipelineAlreadyRunningError: another run holds the lock; no row is created.
     """
     if pipeline_runner is None:
         from ccas.pipeline.orchestrator import run_pipeline
@@ -342,20 +396,19 @@ async def run_tracked_pipeline(
             await session.commit()
         await store.persist_progress(run_id)
 
-    if start_lock is not None:
-        async with start_lock:
-            await _create_and_start()
-    else:
+    async with run_lock.hold_pipeline_lock(
+        session_factory, wait_seconds=run_lock.SHORT_WAIT_SECONDS
+    ) as lease:
         await _create_and_start()
-
-    return await execute_running_pipeline(
-        session_factory,
-        options,
-        run_id=run_id,
-        store=store,
-        pipeline_runner=runner,
-        notify_job=notify_job,
-    )
+        return await execute_running_pipeline(
+            session_factory,
+            options,
+            run_id=run_id,
+            store=store,
+            pipeline_runner=runner,
+            lease=lease,
+            notify_job=notify_job,
+        )
 
 
 async def execute_running_pipeline(
@@ -365,6 +418,7 @@ async def execute_running_pipeline(
     run_id: str,
     store: LifecycleStore,
     pipeline_runner: TrackedPipelineRunner,
+    lease: run_lock.PipelineRunLease,
     notify_job: NotifyJob,
 ) -> TrackedPipelineResult:
     """執行已標記 RUNNING 的單次嘗試。階段失敗仍回傳摘要，例外則原樣拋回。"""
@@ -377,6 +431,7 @@ async def execute_running_pipeline(
                 session,
                 options,
                 progress_reporter=reporter,
+                lease=lease,
                 notify_job=notify_job,
             )
     except BaseException as exc:

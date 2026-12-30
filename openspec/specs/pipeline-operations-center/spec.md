@@ -69,7 +69,7 @@ CCAS 操作中心 capability：在前端提供 `/operations` 頁面讓非工程�
 
 #### Scenario: worker job timeout 時標 failed 而非永久 running
 
-- **WHEN** worker 執行的 pipeline 超過 RQ `job_timeout`（30m）
+- **WHEN** worker job 超過 RQ `job_timeout`（50 分鐘：等待帳單處理執行鎖最多 20 分鐘，加上執行 30 分鐘）
 - **THEN** RQ SHALL 觸發 `on_failure_handler` 將 `pipeline_runs.status` 設為 `failed`、`error_message` 寫入含 `"job timeout"` 字樣（或等價描述讓使用者辨識超時 vs 一般 crash）、設 `completed_at`；status SHALL 不得永久卡 `running` 狀態
 
 ### Requirement: Pipeline Runs 列表與詳情 API
@@ -192,3 +192,32 @@ CCAS 操作中心 capability：在前端提供 `/operations` 頁面讓非工程�
 - **WHEN** 最近一次執行處於失敗且已達重試上限的狀態
 - **THEN** 彙總結果 SHALL 包含足以讓 MCP 工具回應 `isError=true`、`code=needs_human` 與 `needs_human=true` 的欄位或狀態值
 
+### Requirement: 同一時間最多一個帳單處理執行
+
+每個帳單處理執行 SHALL 從開始到寫入終態期間持有 SQLite 檔同目錄的 `flock`（`pipeline-run.lock`）。`run_pipeline()` SHALL 只接受持有鎖時取得的 lease，lease 在鎖釋放後 SHALL 失效。此保證以單一部署為前提（ADR-0008）。
+
+#### Scenario: worker 等待前一個執行結束
+
+- **WHEN** 排程或網頁觸發的 job 開始時，另一個帳單處理執行持有鎖
+- **THEN** worker SHALL 最多等待 20 分鐘，等待期間該 run 維持 `queued`；取得鎖後才以單一條件式更新改為 `running` 並執行
+
+#### Scenario: worker 等待逾時
+
+- **WHEN** worker 等待 20 分鐘仍無法取得鎖
+- **THEN** 系統 SHALL 將該 run 標為 `failed`、`terminal_reason=lock_timeout`，job 正常結束（不觸發 RQ 重試），附件狀態 SHALL 不變
+
+#### Scenario: CLI 與 MCP 立即拒絕
+
+- **WHEN** CLI 或 MCP 觸發時，另一個帳單處理執行持有鎖
+- **THEN** 系統 SHALL 只短暫等待（約 2 秒）後拒絕，指出執行中的 run id（未知時省略），且 SHALL 不建立 `pipeline_runs` row；CLI SHALL 將訊息寫到 stderr 並以 1 結束
+
+#### Scenario: 遺留的執行中紀錄
+
+- **WHEN** 某個執行取得鎖，而 `pipeline_runs` 仍有 `running` row
+- **THEN** 系統 SHALL 在執行前將這些 row 標為 `failed`、`terminal_reason=interrupted`、寫入 `completed_at` 與 `error_message`
+- **AND** 沒有行程持有鎖時，`running` row SHALL 不阻擋單筆附件重試或 MCP 觸發
+
+#### Scenario: 已回報入列失敗的 run
+
+- **WHEN** worker 取得鎖後發現 run 的 `terminal_reason` 為 `enqueue_failure`
+- **THEN** worker SHALL 不執行該 run，也不改動它

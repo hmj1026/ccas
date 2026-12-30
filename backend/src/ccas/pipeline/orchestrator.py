@@ -22,6 +22,7 @@ from ccas.parser.job import ParseSummary, run_parse_job
 from ccas.pipeline.lifecycle import RunLifecycle
 from ccas.pipeline.options import PipelineOptions
 from ccas.pipeline.progress import NoopProgressReporter, ProgressReporter
+from ccas.pipeline.run_lock import PipelineRunLease
 from ccas.pipeline.summary import (
     FailedItem,
     NotifySummary,
@@ -258,6 +259,7 @@ async def run_pipeline(
     options: PipelineOptions | None = None,
     progress_reporter: ProgressReporter | None = None,
     *,
+    lease: PipelineRunLease,
     notify_job: NotifyJob,
 ) -> PipelineSummary:
     """執行 pipeline 並回傳結構化摘要。
@@ -272,13 +274,19 @@ async def run_pipeline(
         progress_reporter: 進度回報實作。``None`` 預設包成
             :class:`NoopProgressReporter`，CLI / scheduler 路徑 stdout
             summary 行為完全不變（pipeline-operations-center §3.6 / D10）。
+        lease: 帳單處理執行鎖的憑證，由
+            :func:`ccas.pipeline.run_lock.hold_pipeline_lock` 取得。
         notify_job: 通知階段實作（:data:`NotifyJob` 介面），必填且 keyword-only。
             由呼叫端注入（worker / CLI 注入 :func:`ccas.bot.job.run_notify_job`）；
             orchestrator 不再 import bot 層（解除反向相依）。
 
     Returns:
         PipelineSummary 包含各階段統計與總耗時。
+
+    Raises:
+        RuntimeError: ``lease`` 的鎖已釋放。
     """
+    lease.require_held()
     reporter: ProgressReporter = progress_reporter or NoopProgressReporter()
 
     from_stage = options.from_stage if options else None

@@ -8,10 +8,14 @@ REST、MCP 與 CLI 回報 Agent 查詢錯誤時都經過本模組：
 - :func:`public_query_error` / :func:`public_unexpected_error` 產生三個 adapter
   共用的公開 envelope ``{code, message, needs_human?}``。
 
-範本唯一允許的參數是呼叫端提供的識別 ``id``，且只在它是 1–12 位數字時才
-顯示；其他值（任意字串、類似卡號的長數字）改用不含識別的範本，確保呼叫端
-輸入與資料庫內容永不回顯（ADR-0001 第 5 點）。12 位數上限刻意低於
+範本唯一允許的參數是識別 ``id``，且只在它是 1–12 位數字時才顯示；其他值
+（任意字串、類似卡號的長數字）改用不含識別的範本，確保呼叫端輸入與資料庫
+內容永不回顯（ADR-0001 第 5 點）。12 位數上限刻意低於
 ``services.identity.PAN_REGEX`` 的 13 位數卡號下限。
+
+唯一例外是 ``PIPELINE_ALREADY_RUNNING``：拒絕時要指出是哪一個帳單處理執行，
+而 run id 是系統產生的 UUID。只顯示標準格式且通過敏感內容檢查的 UUID；沒有
+id 或不符時改用不指名的文字。
 """
 
 from __future__ import annotations
@@ -25,6 +29,8 @@ from pydantic import ValidationError
 from ccas.errors import CcasError
 
 _SAFE_ID = re.compile(r"[0-9]{1,12}")
+_RUN_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_UNNAMED_RUN = "A pipeline run is already in progress; retry after it finishes."
 _FALLBACK_NOT_FOUND = "The requested resource was not found."
 
 
@@ -52,7 +58,7 @@ class QueryErrorKind(Enum):
     )
     PIPELINE_ALREADY_RUNNING = (
         "invalid_argument",
-        "A pipeline run is already in progress; retry after it finishes.",
+        "Pipeline run {id} is already in progress; retry after it finishes.",
     )
     INVESTMENT_STATEMENT_NOT_FOUND = (
         "resource_not_found",
@@ -209,7 +215,8 @@ class AgentQueryError(CcasError):
 
     Args:
         kind: 錯誤種類，決定 ``code``、``needs_human`` 與訊息範本。
-        id: 範本含 ``{id}`` 時必填（呼叫端提供的識別）；其他種類不得提供。
+        id: 範本含 ``{id}`` 時必填（``PIPELINE_ALREADY_RUNNING`` 可省略，代表
+            不知道是哪一個執行）；其他種類不得提供。
 
     Raises:
         TypeError: ``kind`` 不是錯誤種類，或 ``id`` 與範本不符。
@@ -218,12 +225,23 @@ class AgentQueryError(CcasError):
     def __init__(self, kind: QueryErrorKind, *, id: int | str | None = None) -> None:  # noqa: A002
         if not isinstance(kind, QueryErrorKind):
             raise TypeError(f"AgentQueryError requires a QueryErrorKind, got {kind!r}")
-        if kind.takes_id != (id is not None):
+        optional = kind is QueryErrorKind.PIPELINE_ALREADY_RUNNING
+        if kind.takes_id != (id is not None) and not (optional and id is None):
             verb = "requires" if kind.takes_id else "does not accept"
             raise TypeError(f"{kind.name} {verb} an id")
 
         message = kind.template
-        if kind.takes_id:
+        if optional:
+            # identity 匯入本模組，故延後匯入避免循環。
+            from ccas.services.identity import contains_sensitive_data
+
+            run_id = id if isinstance(id, str) else ""
+            message = (
+                kind.template.format(id=run_id)
+                if _RUN_ID.fullmatch(run_id) and not contains_sensitive_data(run_id)
+                else _UNNAMED_RUN
+            )
+        elif kind.takes_id:
             text = str(id) if isinstance(id, str) or type(id) is int else ""
             message = (
                 kind.template.format(id=text)

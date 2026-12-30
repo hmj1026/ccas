@@ -17,8 +17,9 @@ import pytest
 from httpx import AsyncClient
 from redis.exceptions import RedisError
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from ccas.pipeline.run_lock import hold_pipeline_lock
 from ccas.storage.models import BankConfig, PipelineRun, StagedAttachment
 from tests.integration.conftest import auth_headers
 
@@ -380,20 +381,33 @@ async def test_retry_rejects_unsupported_status(client, retry_queue, key):
     retry_queue.enqueue.assert_not_called()
 
 
-async def test_retry_rejects_when_pipeline_active(client, db_session, retry_queue):
-    db_session.add(
-        PipelineRun(
-            id="r",
-            job_id="r",
-            triggered_by="api",
-            status="running",
-            params={},
-            stage_summary=[],
-        )
+def _running_run() -> PipelineRun:
+    return PipelineRun(
+        id="r",
+        job_id="r",
+        triggered_by="api",
+        status="running",
+        params={},
+        stage_summary=[],
     )
-    await db_session.commit()
-    assert (await _retry(client)).status_code == 409
+
+
+async def test_retry_rejects_when_pipeline_active(client, db_session, retry_queue):
+    factory = async_sessionmaker(db_session.bind, expire_on_commit=False)
+    async with hold_pipeline_lock(factory, wait_seconds=0):
+        db_session.add(_running_run())
+        await db_session.commit()
+        assert (await _retry(client)).status_code == 409
     retry_queue.enqueue.assert_not_called()
+
+
+async def test_retry_is_not_blocked_by_a_left_over_running_row(
+    client, db_session, retry_queue
+):
+    db_session.add(_running_run())
+    await db_session.commit()
+    assert (await _retry(client)).status_code == 202
+    retry_queue.enqueue.assert_called_once()
 
 
 async def test_retry_enqueue_failure_returns_503(client, db_session, retry_queue):

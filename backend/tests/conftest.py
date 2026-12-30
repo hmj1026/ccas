@@ -2,13 +2,16 @@
 
 import asyncio
 import os
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from typing import Any
 from unittest.mock import patch
 
 import pytest
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from ccas.config import Settings
+from ccas.pipeline import run_lock
+from ccas.storage.models import Base
 from tests import checkout_guard
 
 checkout_guard.install()
@@ -18,6 +21,39 @@ checkout_guard.install()
 def _no_checkout_access() -> Iterator[None]:
     with checkout_guard.fail_on_checkout_access():
         yield
+
+
+@pytest.fixture(autouse=True)
+def _isolated_pipeline_lock(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Give every test its own pipeline lock file, created only when used."""
+    built: list[Settings] = []
+
+    def _settings() -> Settings:
+        if not built:
+            root = tmp_path_factory.mktemp("pipeline-lock")
+            built.append(
+                build_test_settings(database_url=f"sqlite+aiosqlite:///{root}/ccas.db")
+            )
+        return built[0]
+
+    monkeypatch.setattr(run_lock, "get_settings", _settings)
+
+
+@pytest.fixture
+async def pipeline_lease(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> AsyncIterator[run_lock.PipelineRunLease]:
+    """A real lease, for tests that call ``run_pipeline`` directly."""
+    path = tmp_path_factory.mktemp("pipeline-lease") / "lease.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine)
+    async with run_lock.hold_pipeline_lock(factory, wait_seconds=0) as lease:
+        yield lease
+    await engine.dispose()
 
 
 @pytest.fixture(autouse=True)

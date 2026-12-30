@@ -55,25 +55,31 @@ def _notify_mock() -> AsyncMock:
 
 
 class TestOptionsForwarding:
-    async def test_options_passed_to_ingest_and_parse(self, mock_session):
+    async def test_options_passed_to_ingest_and_parse(
+        self, mock_session, pipeline_lease
+    ):
         options = PipelineOptions(force=True, bank_code="CTBC")
 
         p_ingest, p_decrypt, p_parse, p_classify = _patch_all_stages()
         with p_ingest as m_ingest, p_decrypt, p_parse as m_parse, p_classify:
-            await run_pipeline(mock_session, options, notify_job=_notify_mock())
+            await run_pipeline(
+                mock_session, options, notify_job=_notify_mock(), lease=pipeline_lease
+            )
 
             m_ingest.assert_called_once_with(mock_session, options, reporter=ANY)
             m_parse.assert_called_once_with(mock_session, options, reporter=ANY)
 
-    async def test_none_options_passed_by_default(self, mock_session):
+    async def test_none_options_passed_by_default(self, mock_session, pipeline_lease):
         p_ingest, p_decrypt, p_parse, p_classify = _patch_all_stages()
         with p_ingest as m_ingest, p_decrypt, p_parse as m_parse, p_classify:
-            await run_pipeline(mock_session, notify_job=_notify_mock())
+            await run_pipeline(
+                mock_session, notify_job=_notify_mock(), lease=pipeline_lease
+            )
 
             m_ingest.assert_called_once_with(mock_session, None, reporter=ANY)
             m_parse.assert_called_once_with(mock_session, None, reporter=ANY)
 
-    async def test_decrypt_receives_options(self, mock_session):
+    async def test_decrypt_receives_options(self, mock_session, pipeline_lease):
         """Decrypt should receive options for bank/date filtering."""
         options = PipelineOptions(force=True, bank_code="CTBC")
 
@@ -84,11 +90,13 @@ class TestOptionsForwarding:
             p_parse,
             p_classify,
         ):
-            await run_pipeline(mock_session, options, notify_job=_notify_mock())
+            await run_pipeline(
+                mock_session, options, notify_job=_notify_mock(), lease=pipeline_lease
+            )
 
             m_dec.assert_called_once_with(mock_session, options, reporter=ANY)
 
-    async def test_classify_notify_unaffected(self, mock_session):
+    async def test_classify_notify_unaffected(self, mock_session, pipeline_lease):
         """Classify and notify should NOT receive options."""
         options = PipelineOptions(force=True)
 
@@ -100,7 +108,9 @@ class TestOptionsForwarding:
             p_parse,
             p_classify as m_cls,
         ):
-            await run_pipeline(mock_session, options, notify_job=m_ntf)
+            await run_pipeline(
+                mock_session, options, notify_job=m_ntf, lease=pipeline_lease
+            )
 
             m_cls.assert_called_once_with(mock_session, reporter=ANY)
             m_ntf.assert_called_once_with(mock_session, reporter=ANY)

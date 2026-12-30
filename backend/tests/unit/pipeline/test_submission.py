@@ -110,7 +110,7 @@ def test_rq_adapter_keeps_worker_retry_and_failure_callback_contract() -> None:
     assert call.args == (run_pipeline_sync, {"bank_code": "CTBC"})
     assert call.kwargs["run_id"] == "run-id"
     assert call.kwargs["on_failure"] is on_failure_handler
-    assert call.kwargs["job_timeout"] == "30m"
+    assert call.kwargs["job_timeout"] == 50 * 60
     assert isinstance(call.kwargs["retry"], Retry)
 
 

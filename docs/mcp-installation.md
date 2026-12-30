@@ -60,7 +60,7 @@ HTTP 只聽 loopback，**不是**遠端公開 MCP。Streamable HTTP
      - `from_stage` / `to_stage`（選填）：`ingest`、`decrypt`、`parse`、`classify`、`notify`，順序不可反轉。
      - `force`（選填，預設 `false`）、`year`（`2000..2099`）、`month`（`1..12`）。
      - `confirm`（預設 `false`）：**必須明確傳入 `confirm=true`**，否則回傳 `invalid_argument` 並拒絕執行、不寫入 `pipeline_runs`。
-   - 行為：與 CLI (`python -m ccas.pipeline`) 共用 `ccas.pipeline.lifecycle.run_tracked_pipeline`，同步執行並寫入 `PipelineRun(triggered_by="mcp")`（若已有 `running` run 會回傳 `invalid_argument` 拒絕並發執行），回傳遮罩後的 `data`（`run_id`、`bank_code`、`status`、`terminal_reason`、`total_seconds`、`stages`、`error_message`）。
+   - 行為：與 CLI (`python -m ccas.pipeline`) 共用 `ccas.pipeline.lifecycle.run_tracked_pipeline`，同步執行並寫入 `PipelineRun(triggered_by="mcp")`（同一時間只能有一個帳單處理執行：有執行中或排隊中的執行時回傳 `invalid_argument`，訊息帶該 run id，且不寫入 `pipeline_runs`），回傳遮罩後的 `data`（`run_id`、`bank_code`、`status`、`terminal_reason`、`total_seconds`、`stages`、`error_message`）。
 
 HTTP adapter（`ccas-mcp-http`）維持 loopback-only 且預設唯讀；僅在明確設定 `MCP_ENABLE_OPERATIONS=true` 時才會在本機 loopback 暴露這兩個工具。依 [`ADR-0002`](adr/0002-remote-mcp-exposure.md) 決策 4，遠端暴露不得預設開啟維運工具或放寬 secrets 邊界。
 

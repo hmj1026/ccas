@@ -61,7 +61,7 @@ class TestRunPipelineSync:
         mock_asyncio_run.side_effect = _mock_asyncio_run_returning(summary)
         mock_from_dict.return_value = MagicMock()
 
-        result = run_pipeline_sync({"force": True, "bank_code": "CTBC"})
+        result = run_pipeline_sync({"force": True, "bank_code": "CTBC"}, run_id="run-1")
 
         mock_from_dict.assert_called_once_with({"force": True, "bank_code": "CTBC"})
         assert result["total_seconds"] == 1.5
@@ -84,7 +84,7 @@ class TestRunPipelineSync:
         mock_asyncio_run.side_effect = _mock_asyncio_run_returning(summary)
         mock_from_dict.return_value = MagicMock()
 
-        result = run_pipeline_sync(None)
+        result = run_pipeline_sync(None, run_id="run-1")
 
         mock_from_dict.assert_called_once_with(None)
         assert result["total_seconds"] == 0.1

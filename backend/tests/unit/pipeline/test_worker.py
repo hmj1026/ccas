@@ -98,7 +98,7 @@ class _TerminalStatusView:
 def _patched_pipeline_env(*, result=None, run_pipeline_exc=None, mark_failed_exc=None):
     """Patch run_pipeline_sync 依賴，讓內部 _run 協程可以真實執行。
 
-    Yields a namespace exposing the patched ``DbLifecycleStore`` persist_*
+    Yields a namespace exposing the patched ``DbLifecycleStore`` claim and persist
     AsyncMocks so callers can assert which state-transition path executed.
     ``succeeded`` / ``failed`` are :class:`_TerminalStatusView` filters over
     ``terminal`` calls since both outcomes now funnel through the single
@@ -131,7 +131,15 @@ def _patched_pipeline_env(*, result=None, run_pipeline_exc=None, mark_failed_exc
 
         running = stack.enter_context(
             patch(
-                "ccas.pipeline.lifecycle.DbLifecycleStore.persist_progress",
+                "ccas.pipeline.lifecycle.DbLifecycleStore.claim",
+                new_callable=AsyncMock,
+                return_value=True,
+            )
+        )
+        # The lock is real; only the clean-up needs a database this stub lacks.
+        stack.enter_context(
+            patch(
+                "ccas.pipeline.run_lock._close_interrupted_runs",
                 new_callable=AsyncMock,
             )
         )
@@ -195,20 +203,6 @@ class TestRunPipelineSyncExecution:
         env.failed.assert_awaited_once()
         env.succeeded.assert_not_awaited()
 
-    def test_no_run_id_skips_status_marks(self):
-        summary = PipelineSummary(stages=(), total_seconds=0.5)
-        with _patched_pipeline_env(result=summary) as env:
-            result = run_pipeline_sync(None)
-
-        env.run_pipeline.assert_awaited_once()
-        assert env.run_pipeline.await_args.kwargs["progress_reporter"] is None
-        env.running.assert_not_awaited()
-        env.succeeded.assert_not_awaited()
-        env.failed.assert_not_awaited()
-        assert result["total_seconds"] == 0.5
-        assert result["stages"] == []
-        assert result["failures"] == []
-
     def test_run_pipeline_raises_marks_failed_and_reraises(self):
         with _patched_pipeline_env(run_pipeline_exc=RuntimeError("kaboom")) as env:
             with pytest.raises(RuntimeError, match="kaboom"):
@@ -216,13 +210,6 @@ class TestRunPipelineSyncExecution:
 
         env.failed.assert_awaited_once()
         env.succeeded.assert_not_awaited()
-
-    def test_run_pipeline_raises_no_run_id_reraises(self):
-        with _patched_pipeline_env(run_pipeline_exc=RuntimeError("nope")) as env:
-            with pytest.raises(RuntimeError, match="nope"):
-                run_pipeline_sync(None)
-
-        env.failed.assert_not_awaited()
 
     def test_mark_failed_error_is_logged_and_original_reraised(self):
         # run_pipeline 失敗 + mark_failed 自身亦拋例外 → 記錄 log 並 re-raise 原例外
