@@ -109,6 +109,12 @@ docker compose exec backend tail -f /logs/ccas.log
 - 只支援單一部署：只能有一個 worker、一個 API 行程，Docker 與 host 服務不可同時啟動。
 - 鎖檔是資料庫旁的 `pipeline-run.lock`，行程結束時由作業系統釋放鎖，**不要刪除**這個檔案。
 
+券商對帳單收取採相同規則，但使用另一把鎖 `broker-collection.lock`（同樣**不要刪除**），與帳單處理互不阻擋：
+
+- 排程的收取由 worker 最多等 20 分鐘；逾時記為 `failed`，重新觸發即可。
+- CLI 與 MCP 遇到進行中或剛排隊的收取直接拒絕。
+- 中斷後遺留的 `running` 紀錄，在下一次收取開始時改為 `failed`。
+
 ```bash
 # 確認 worker 是否存活
 docker compose ps worker

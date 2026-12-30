@@ -536,11 +536,10 @@ async def test_retry_refusals_success_terminal_and_concurrency(
             InvestmentRun(
                 id="active-existing",
                 job_id="active-existing",
-                status=PipelineRunStatus.RUNNING,
+                status=PipelineRunStatus.QUEUED,
                 triggered_by="scheduler",
                 params={},
                 source_summary=[],
-                started_at=datetime.now(UTC),
                 created_at=datetime.now(UTC),
             )
         )
