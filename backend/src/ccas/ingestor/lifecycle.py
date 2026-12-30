@@ -118,8 +118,18 @@ def _log_ignored(source: StagedSource) -> None:
     )
 
 
+def _has_staged_file(staging_dir: str, row: StagedAttachment) -> bool:
+    if not row.staged_path:
+        return False
+    try:
+        return resolve_staged_path(staging_dir, row.staged_path).is_file()
+    except ValueError:
+        return False
+
+
 async def _persist_acquisition_failure(
     session: AsyncSession,
+    staging_dir: str,
     source: StagedSource,
     error: Exception,
     *,
@@ -133,7 +143,16 @@ async def _persist_acquisition_failure(
             if current is not None and current.ignored_at is not None:
                 _log_ignored(source)
                 return StagingResult(StagingDisposition.SKIPPED)
-            if current is None:
+            # The link works once, so the file from that one time is all there is.
+            reuses_file = (
+                status == StagedAttachmentStatus.FETCH_EXPIRED
+                and current is not None
+                and _has_staged_file(staging_dir, current)
+            )
+            if current is not None and reuses_file:
+                current.status = StagedAttachmentStatus.STAGED
+                current.error_reason = None
+            elif current is None:
                 await create_staged_record(
                     session,
                     bank_code=source.bank_code,
@@ -161,6 +180,14 @@ async def _persist_acquisition_failure(
         )
         logger.error(combined_message, exc_info=True)
         return StagingResult(StagingDisposition.FAILED, combined_message)
+
+    if reuses_file:
+        logger.info(
+            "下載連結已失效，改用先前下載的檔案：%s/%s",
+            source.bank_code,
+            source.message_id,
+        )
+        return StagingResult(StagingDisposition.STAGED)
 
     if status == StagedAttachmentStatus.FETCH_EXPIRED:
         logger.warning(message)
@@ -284,6 +311,7 @@ async def stage_source(
     except FetchExpiredError as error:
         return await _persist_acquisition_failure(
             session,
+            staging_dir,
             source,
             error,
             status=StagedAttachmentStatus.FETCH_EXPIRED,
@@ -292,6 +320,7 @@ async def stage_source(
     except FetchCredentialsMissingError as error:
         return await _persist_acquisition_failure(
             session,
+            staging_dir,
             source,
             error,
             status=StagedAttachmentStatus.FETCH_CREDENTIALS_MISSING,
@@ -309,6 +338,7 @@ async def stage_source(
     except Exception as error:
         return await _persist_acquisition_failure(
             session,
+            staging_dir,
             source,
             error,
             status=StagedAttachmentStatus.FAILED,
@@ -345,6 +375,8 @@ async def stage_source(
             except Exception as error:
                 write_error = error
             else:
+                # The id stays: a retry of this one attachment finds it by id.
+                record_id = current.id if current is not None else None
                 if current is not None:
                     await delete_staged_record(session, current)
                 await create_staged_record(
@@ -358,6 +390,7 @@ async def stage_source(
                     status=StagedAttachmentStatus.STAGED,
                     source_type=source.source_type,
                     part_id=source.part_id,
+                    record_id=record_id,
                 )
     except Exception as error:
         await _rollback(session, context="committing staged source")
@@ -368,6 +401,7 @@ async def stage_source(
     if write_error is not None:
         return await _persist_acquisition_failure(
             session,
+            staging_dir,
             source,
             write_error,
             status=StagedAttachmentStatus.FAILED,

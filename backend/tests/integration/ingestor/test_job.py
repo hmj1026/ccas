@@ -2,6 +2,7 @@
 
 import os
 from datetime import datetime
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from sqlalchemy import select
@@ -390,3 +391,42 @@ class TestRetryFailureUpdatesErrorReason:
             assert len(all_rows) == 1
 
         await engine.dispose()
+
+
+async def test_downloading_again_keeps_the_attachment_id(tmp_path: Path) -> None:
+    """A retried job looks for its one attachment by id (ADR-0008, #354)."""
+    engine, session_factory = await _create_test_session()
+    async with session_factory() as session:
+        async with write_transaction(session):
+            for number in (1, 2):
+                await create_staged_record(
+                    session,
+                    bank_code="UBOT",
+                    message_id=f"msg-{number}",
+                    attachment_id=f"att-{number}",
+                    message_date=datetime(2026, 3, 10),
+                    original_filename="bill.pdf",
+                    staged_path=None,
+                    status=StagedAttachmentStatus.FAILED,
+                    part_id="1",
+                )
+        attachment = GmailAttachmentMeta(
+            message_id="msg-1",
+            attachment_id="att-new",
+            filename="bill.pdf",
+            message_date=datetime(2026, 3, 10),
+            size=1024,
+            part_id="1",
+        )
+        with patch("ccas.ingestor.job.download_attachment", return_value=b"%PDF"):
+            result = await _process_attachment(
+                session, MagicMock(), "UBOT", attachment, str(tmp_path), force=True
+            )
+
+        assert result.disposition == StagingDisposition.STAGED
+        rows = (await session.scalars(select(StagedAttachment))).all()
+        assert {row.gmail_message_id: (row.id, row.status) for row in rows} == {
+            "msg-1": (1, StagedAttachmentStatus.STAGED),
+            "msg-2": (2, StagedAttachmentStatus.FAILED),
+        }
+    await engine.dispose()

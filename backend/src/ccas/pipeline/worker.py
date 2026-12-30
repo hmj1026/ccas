@@ -8,11 +8,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from time import sleep
 from types import TracebackType
+from typing import TYPE_CHECKING
 
 from redis import Redis
-from rq import Retry
+from rq import Retry, get_current_job
+from rq.exceptions import AbandonedJobError
 from rq.job import Job
+from rq.timeouts import BaseTimeoutException
 
 from ccas.pipeline import run_lock
 from ccas.pipeline.lifecycle import (
@@ -23,9 +27,14 @@ from ccas.pipeline.lifecycle import (
 from ccas.pipeline.summary import PipelineSummary
 from ccas.storage.models import PipelineRunTerminalReason
 
+if TYPE_CHECKING:
+    from ccas.pipeline.options import PipelineOptions
+
 logger = logging.getLogger(__name__)
 
 MAX_RETRIES = 3
+#: ``job.meta`` 中，已由 ``on_failure_handler`` 處理過的失敗次數。
+_HANDLED_FAILURES = "handled_failures"
 _LOCK_TIMEOUT_MESSAGE = "等待前一個帳單處理執行結束逾時，本次沒有執行。"
 
 
@@ -35,8 +44,41 @@ def _calculate_retry_delays() -> list[int]:
 
 
 def get_retry() -> Retry:
-    """建立 RQ Retry 設定：最多 3 次，指數退避。"""
-    return Retry(max=MAX_RETRIES, interval=_calculate_retry_delays())
+    """建立 RQ Retry 設定：最多 3 次，立即排回佇列。
+
+    不設 ``interval``：有間隔的重試只有以 ``--with-scheduler`` 啟動的 worker 會
+    執行，否則 job 永遠停在 scheduled。間隔由 :func:`_prepare_retry` 處理。
+    重試排在佇列最前面，避免 run 在其他 job 執行期間一直顯示失敗。
+    """
+    return Retry(max=MAX_RETRIES, enqueue_at_front=True)
+
+
+def _prepare_retry() -> bool:
+    """目前的 job 是重試時，先等待該次的退避秒數；回傳是否可以執行。
+
+    前一次嘗試被強制終止（逾時後仍不結束、記憶體不足）時不執行：RQ 不會呼叫
+    ``on_failure_handler`` 就直接重排，再跑一次很可能同樣占住鎖直到被終止。
+    """
+    job = get_current_job()
+    if job is None or job.retries_left is None:
+        return True
+    retry_number = MAX_RETRIES - job.retries_left
+    if retry_number > job.meta.get(_HANDLED_FAILURES, 0):
+        logger.error(
+            "The last attempt of pipeline job %s was killed; not retrying it", job.id
+        )
+        return False
+    if retry_number > 0:
+        delay = _calculate_retry_delays()[retry_number - 1]
+        logger.warning(
+            "Retry %d/%d of pipeline job %s starts in %d s",
+            retry_number,
+            MAX_RETRIES,
+            job.id,
+            delay,
+        )
+        sleep(delay)
+    return True
 
 
 def run_pipeline_sync(opts: dict | None, run_id: str) -> dict:
@@ -64,11 +106,15 @@ def run_pipeline_sync(opts: dict | None, run_id: str) -> dict:
     from ccas.storage.database import get_engine, get_session_factory
 
     options = PipelineOptions.from_dict(opts)
+    may_run = _prepare_retry()
 
     async def _run() -> PipelineSummary:
         session_factory = get_session_factory()
         try:
             store = DbLifecycleStore(session_factory)
+            if not may_run:
+                await store.persist_interrupted(run_id)
+                return PipelineSummary(stages=(), total_seconds=0.0)
             try:
                 async with run_lock.hold_pipeline_lock(
                     session_factory, wait_seconds=run_lock.WORKER_WAIT_SECONDS
@@ -113,36 +159,50 @@ def run_pipeline_sync(opts: dict | None, run_id: str) -> dict:
     }
 
 
-async def mark_manual_review(session, bank_code: str | None = None) -> int:
+async def mark_manual_review(session, options: PipelineOptions | None = None) -> int:
     """將進行中的 staging 項目標記為 manual_review_needed。
 
     當 RQ job 重試達上限後呼叫。
 
     Args:
         session: 非同步 DB Session。
-        bank_code: 失敗 run 的目標銀行；有值時僅標記該銀行的項目，
-            避免污染其他 run 正在處理的 staging 記錄。``None`` 表示
-            全銀行 run，維持原行為。
+        options: 失敗 run 的參數；僅標記符合其銀行與月份，且其階段範圍會處理的
+            項目。``None`` 或沒有篩選條件表示全部。使用者已忽略的項目不標記。
 
     Returns:
         受影響的記錄數。
     """
-    from sqlalchemy import update
+    from sqlalchemy import select, update
 
+    from ccas.pipeline.orchestrator import _validate_stage_range
+    from ccas.shared.filters import apply_pipeline_filters
     from ccas.storage.models import StagedAttachment, StagedAttachmentStatus
     from ccas.storage.write_transaction import write_transaction
 
+    stages = _validate_stage_range(
+        options.from_stage if options else None, options.to_stage if options else None
+    )
+    statuses = [
+        status
+        for stage, status in (
+            ("decrypt", StagedAttachmentStatus.STAGED),
+            ("parse", StagedAttachmentStatus.DECRYPTED),
+        )
+        if stage in stages
+    ]
+    in_scope = apply_pipeline_filters(
+        select(StagedAttachment).where(
+            StagedAttachment.status.in_(statuses),
+            StagedAttachment.ignored_at.is_(None),
+        ),
+        options,
+    )
     stmt = (
         update(StagedAttachment)
-        .where(
-            StagedAttachment.status.in_(
-                [StagedAttachmentStatus.STAGED, StagedAttachmentStatus.DECRYPTED]
-            )
-        )
+        .where(StagedAttachment.id.in_(in_scope.with_only_columns(StagedAttachment.id)))
         .values(status=StagedAttachmentStatus.MANUAL_REVIEW_NEEDED)
+        .execution_options(synchronize_session=False)
     )
-    if bank_code is not None:
-        stmt = stmt.where(StagedAttachment.bank_code == bank_code)
     async with write_transaction(session):
         result = await session.execute(stmt)
     return result.rowcount  # type: ignore[return-value]
@@ -155,15 +215,6 @@ def _extract_job_opts(job: Job) -> dict | None:
         args = getattr(job, "args", None) or ()
         opts = args[0] if args else None
     return opts if isinstance(opts, dict) else None
-
-
-def _extract_bank_code(job: Job) -> str | None:
-    """從 RQ job 取出觸發時的 bank_code（opts 以第一個位置參數 enqueue）。"""
-    opts = _extract_job_opts(job)
-    if opts is not None:
-        bank_code = opts.get("bank_code")
-        return bank_code if isinstance(bank_code, str) else None
-    return None
 
 
 def _extract_attachment_id(job: Job) -> int | None:
@@ -187,12 +238,33 @@ def on_failure_handler(
 
     兩個標記步驟各自使用獨立 session 與獨立錯誤處理，
     確保 mark_manual_review 失敗不會阻斷 lifecycle 的 terminal 標記。
-    單筆重試（opts 含 attachment_id）因 ingest 可能已重建列並更換 id，
-    不執行整家銀行的批次標記，只記錄警告並更新 run 終態。
+    單筆重試（opts 含 attachment_id）不執行批次標記，只記錄警告並更新 run 終態。
+
+    標記前先取得帳單處理執行鎖；另一個執行已開始時不標記，附件由它或之後的執行處理。
+
+    逾時不重試，也不標記附件：重跑會再占用鎖最多一個 ``job_timeout``，而未處理的
+    附件留給下一次執行即可。RQ 在本函式之後才決定是否重試，因此歸零 ``retries_left``
+    即可取消。整個 worker 被終止後，RQ 清理遺留的 job 時以 ``AbandonedJobError``
+    呼叫本函式，同樣不重試也不標記。
+    還會重試時只記下這次失敗已處理，供 :func:`_prepare_retry` 判斷。
     """
+    timed_out = issubclass(typ, BaseTimeoutException)
+    abandoned = issubclass(typ, AbandonedJobError)
+    if timed_out or abandoned:
+        job.retries_left = 0
+    if getattr(job, "retries_left", 0):
+        job.meta[_HANDLED_FAILURES] = job.meta.get(_HANDLED_FAILURES, 0) + 1
+        job.save_meta()
     if not hasattr(job, "retries_left") or job.retries_left == 0:
         attachment_id = _extract_attachment_id(job)
-        if attachment_id is not None:
+        marks_attachments = attachment_id is None and not timed_out and not abandoned
+        if timed_out or abandoned:
+            logger.error(
+                "Pipeline job %s %s; not retrying it",
+                job.id,
+                "timed out" if timed_out else "lost its worker",
+            )
+        elif attachment_id is not None:
             logger.warning(
                 "Single attachment retry job %s failed after all retries "
                 "(attachment_id=%d); no attachment status was changed",
@@ -205,18 +277,27 @@ def on_failure_handler(
                 "marking items for manual review",
                 job.id,
             )
+        from ccas.pipeline.options import PipelineOptions
         from ccas.storage.database import get_engine, get_session_factory
 
         async def _mark() -> int:
             session_factory = get_session_factory()
             count = 0
             try:
-                if attachment_id is None:
+                if marks_attachments:
                     try:
-                        async with session_factory() as session:
-                            count = await mark_manual_review(
-                                session, bank_code=_extract_bank_code(job)
-                            )
+                        options = PipelineOptions.from_dict(_extract_job_opts(job))
+                        async with run_lock.hold_pipeline_lock(
+                            session_factory, wait_seconds=run_lock.SHORT_WAIT_SECONDS
+                        ):
+                            async with session_factory() as session:
+                                count = await mark_manual_review(session, options)
+                    except run_lock.PipelineAlreadyRunningError as exc:
+                        logger.warning(
+                            "Pipeline run %s is under way; leaving the attachments "
+                            "to it",
+                            exc.run_id,
+                        )
                     except Exception:
                         logger.error(
                             "Failed to mark staging items for manual review",
@@ -225,12 +306,20 @@ def on_failure_handler(
 
                 run_id = (getattr(job, "kwargs", None) or {}).get("run_id")
                 if run_id:
+                    store = DbLifecycleStore(session_factory)
                     try:
-                        await DbLifecycleStore(session_factory).persist_terminal(
+                        if abandoned:
+                            await store.persist_interrupted(run_id)
+                            return count
+                        await store.persist_terminal(
                             run_id,
                             LifecycleResult.failed(
                                 f"{typ.__name__}: {value}",
-                                terminal_reason=PipelineRunTerminalReason.RETRIES_EXHAUSTED,
+                                terminal_reason=(
+                                    PipelineRunTerminalReason.WORKER_EXCEPTION
+                                    if timed_out
+                                    else PipelineRunTerminalReason.RETRIES_EXHAUSTED
+                                ),
                             ),
                         )
                     except Exception:
@@ -249,7 +338,7 @@ def on_failure_handler(
             # requires reworking this handler first, or the RuntimeError
             # would be swallowed below and the run would stay RUNNING.
             count = asyncio.run(_mark())
-            if attachment_id is None:
+            if marks_attachments:
                 logger.info("Marked %d staging items as manual_review_needed", count)
         except Exception:
             logger.error(

@@ -11,6 +11,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 
+from rq.timeouts import BaseTimeoutException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -157,7 +158,8 @@ async def _run_stage(
     ``reporter.stage_finished`` exactly once with the stage's final stats
     (spec D8 / §3.4 / §3.5). Stage-level exceptions are converted into a
     failed StageSummary so subsequent stages still run, matching the
-    pre-existing CLI / scheduler contract.
+    pre-existing CLI / scheduler contract. A job timeout is the exception: it
+    propagates without ``stage_finished`` and ends the run.
     """
     logger.info("Pipeline stage %d/%d: %s", stage_num, total_stages, stage_name)
 
@@ -166,6 +168,9 @@ async def _run_stage(
         summary = await _dispatch_stage(
             stage_name, session, options, reporter, notify_job
         )
+    except BaseTimeoutException:
+        # The job is out of time; the next stages must not start.
+        raise
     except Exception as exc:
         logger.error("Pipeline stage %s crashed: %s", stage_name, exc, exc_info=True)
         summary = StageSummary(

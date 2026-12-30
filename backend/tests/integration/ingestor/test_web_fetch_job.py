@@ -26,7 +26,13 @@ from ccas.ingestor.lifecycle import StagingDisposition
 from ccas.pipeline.lifecycle import RunLifecycle
 from ccas.pipeline.orchestrator import _ingest_stage_summary
 from ccas.pipeline.summary import PipelineSummary
-from ccas.storage.models import Base, PipelineRunStatus, StagedAttachment
+from ccas.storage.models import (
+    Base,
+    PipelineRunStatus,
+    StagedAttachment,
+    StagedAttachmentStatus,
+)
+from ccas.storage.write_transaction import write_transaction
 
 os.environ.setdefault("TELEGRAM_BOT_TOKEN", "test")
 os.environ.setdefault("TELEGRAM_CHAT_ID", "12345")
@@ -711,6 +717,51 @@ class TestFetchExpiredStatus:
             record = (await session.execute(stmt)).scalar_one()
             assert record.status == "fetch_expired"
             assert "fetch_expired" in (record.error_reason or "")
+
+        await engine.dispose()
+
+    async def test_expired_link_reuses_the_file_already_downloaded(
+        self, tmp_path: Path, ingestion_settings_factory
+    ):
+        """The link works once; a retry must not lose the file it gave (#354)."""
+        engine, session_factory = await _create_test_session()
+        settings = ingestion_settings_factory(
+            ingest_lookback_days=120,
+            staging_dir=str(tmp_path),
+            bank_credential_overrides=_TEST_BANK_CREDENTIALS,
+        )
+        stmt = select(StagedAttachment)
+
+        async def process(session, fetcher):
+            return await _process_web_fetch(
+                session,
+                "MOCKBANK",
+                _web_fetch_message("msg-once"),
+                str(tmp_path),
+                settings,
+                fetcher=fetcher,
+                force=True,
+            )
+
+        async with session_factory() as session:
+            await process(session, _MockFetcher())
+            async with write_transaction(session):
+                record = (await session.execute(stmt)).scalar_one()
+                record.status = StagedAttachmentStatus.MANUAL_REVIEW_NEEDED
+
+            outcome = await process(session, _RecordNotFoundFetcher())
+
+            assert outcome is not None
+            assert outcome.disposition == StagingDisposition.STAGED
+            record = (await session.execute(stmt)).scalar_one()
+            assert (record.status, record.error_reason) == ("staged", None)
+            (pdf,) = tmp_path.rglob("*.pdf")
+            assert pdf.read_bytes() == _FAKE_PDF
+
+            pdf.unlink()
+            await process(session, _RecordNotFoundFetcher())
+            record = (await session.execute(stmt)).scalar_one()
+            assert record.status == "fetch_expired"
 
         await engine.dispose()
 

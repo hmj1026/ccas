@@ -98,6 +98,7 @@ async def create_staged_record(
     error_reason: str | None = None,
     source_type: str = "attachment",
     part_id: str = "",
+    record_id: int | None = None,
 ) -> StagedAttachment:
     """建立並持久化一筆 StagedAttachment 記錄。
 
@@ -113,11 +114,13 @@ async def create_staged_record(
         error_reason: 失敗原因（成功時為 None）。
         source_type: 來源類型（"attachment" 或 "web_fetch"）。
         part_id: Gmail MIME partId（穩定 dedupe 鍵）；空字串會寫入 NULL。
+        record_id: 重新下載時沿用被取代紀錄的 id；``None`` 由資料庫配發。
 
     Returns:
         新建的 StagedAttachment 記錄。
     """
     record = StagedAttachment(
+        id=record_id,
         bank_code=bank_code,
         gmail_message_id=message_id,
         gmail_attachment_id=attachment_id,

@@ -148,6 +148,7 @@ pythonVersion = "3.14"
 
 [dependency-groups]
 dev = [
+    "fakeredis[lua]>=2.42.1",
     "fpdf2>=2.8.7",
     "pymupdf>=1.27.2.2",
     "pyright",

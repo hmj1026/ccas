@@ -58,7 +58,7 @@ PIPELINE_JOB_TIMEOUT_SECONDS = WORKER_WAIT_SECONDS + RUN_LIMIT_SECONDS
 
 _LOCK_FILE_NAME = "pipeline-run.lock"
 _LEASE_TOKEN = object()
-_INTERRUPTED_MESSAGE = "帳單處理執行中斷：執行它的行程未寫入結果就已結束。"
+INTERRUPTED_MESSAGE = "帳單處理執行中斷：執行它的行程未寫入結果就已結束。"
 
 
 class PipelineAlreadyRunningError(CcasError):
@@ -154,7 +154,7 @@ async def _close_interrupted_runs(
                     status=PipelineRunStatus.FAILED,
                     terminal_reason=PipelineRunTerminalReason.INTERRUPTED,
                     completed_at=datetime.now(UTC),
-                    error_message=_INTERRUPTED_MESSAGE,
+                    error_message=INTERRUPTED_MESSAGE,
                 )
                 .returning(PipelineRun.id)
             )

@@ -89,7 +89,7 @@ TBD - created by archiving change pipeline-scheduler. Update Purpose after archi
 
 #### Scenario: Pipeline 異常被 RQ job 捕捉並重試
 - **WHEN** `run_pipeline()` 拋出 `CcasError` （例如資料庫連線失敗）
-- **THEN** RQ job handler 捕捉該例外，檢查重試次數是否 < 3，若是則重試；若否則標記 staging 項目為 `manual_review_needed`
+- **THEN** RQ job handler 捕捉該例外，檢查重試次數是否 < 3，若是則重試；若否則依 `scheduler-jobs` 規格標記範圍內的 staging 項目為 `manual_review_needed`
 
 ### Requirement: 階段順序常數定義
 
