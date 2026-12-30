@@ -12,13 +12,10 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from ccas.config import get_settings
 from ccas.ingestor.auth import (
     GMAIL_SCOPES,
-    clear_gmail_auth_error,
     new_authorization_stamp,
+    save_authorized_token,
 )
-from ccas.storage.oauth_secrets import (
-    read_token_payload,
-    write_encrypted_token_file,
-)
+from ccas.storage.oauth_secrets import read_token_payload
 
 
 class GmailAuthSetupError(ValueError):
@@ -70,8 +67,7 @@ def generate_token(paths: AuthPaths) -> Path:
     # refresh_token must not land as plaintext, matching the web OAuth flow.
     payload = json.loads(creds.to_json())
     payload.update(new_authorization_stamp())
-    write_encrypted_token_file(paths.token_path, json.dumps(payload), manager)
-    clear_gmail_auth_error(paths.token_path)
+    save_authorized_token(paths.token_path, json.dumps(payload), manager)
     return paths.token_path
 
 
