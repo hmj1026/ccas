@@ -2,7 +2,7 @@
 
 ## Purpose
 
-統一新帳單、付款提醒、預算告警與帳單附件解析失敗的 Telegram 投遞規則。
+統一新帳單、付款提醒、預算告警、帳單附件解析失敗與 Gmail 授權通知的 Telegram 投遞規則。
 
 ## Requirements
 
@@ -62,3 +62,17 @@
 
 - **WHEN** Telegram 投遞結果未確認、送達後確認提交失敗，或先前執行留有待確認認領
 - **THEN** 系統 SHALL 保留認領供內部查核且 SHALL NOT 自動重送；notify stage SHALL 將未確認結果計入既有失敗統計，`NotifySummary` SHALL 維持 `sent_count`、`failed_count` 與 `errors` 欄位，不新增未確認狀態欄位
+
+### Requirement: Gmail 授權通知以檔案狀態認領
+
+Gmail 授權告警與到期提醒 SHALL 遵守相同的認領、確認與釋放規則，但認領狀態 SHALL 保存在 token 檔旁的狀態檔並以跨程序檔案鎖保護，不使用資料庫。狀態檔 SHALL NOT 含 token 或其他憑證內容。
+
+#### Scenario: 多個程序同時投遞
+
+- **WHEN** 排程驗證與 pipeline notify stage 同時要投遞同一個授權告警
+- **THEN** 只有取得認領的一方 SHALL 發送
+
+#### Scenario: 授權恢復
+
+- **WHEN** 重新授權或成功更新 token
+- **THEN** 系統 SHALL 清除授權錯誤與告警認領，之後再次失效 SHALL 可重新告警

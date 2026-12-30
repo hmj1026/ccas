@@ -59,12 +59,12 @@
 
 ### Requirement: Gmail 連線狀態查詢與 revoke
 
-系統 SHALL 提供 `GET /api/setup/gmail/status` 回 `{connected: bool, email?: str, granted_scopes?: list[str]}`，與 `POST /api/setup/gmail/revoke` 撤銷 token。`status` SHALL 從 `${CCAS_DATA_LOCATION}/gmail/token.json` 與 Google `tokeninfo` API 推導；`revoke` SHALL 呼叫 Google revoke endpoint、刪除 token.json。
+系統 SHALL 提供 `GET /api/setup/gmail/status` 回傳連線狀態、信箱、授權範圍、授權是否有效與最近一次授權錯誤，`POST /api/setup/gmail/verify` 主動驗證授權，與 `POST /api/setup/gmail/revoke` 撤銷 token。`status` SHALL 只讀取本機 token 檔與狀態檔，SHALL NOT 呼叫 Google；`verify` SHALL 實際更新一次 token。`revoke` SHALL 先刪除本機 token.json，再盡力呼叫 Google revoke endpoint。
 
 #### Scenario: 已授權狀態查詢
 
 - **WHEN** 前端輪詢 `GET /api/setup/gmail/status` 且 token.json 存在
-- **THEN** 系統 SHALL 回 `{connected: true, email: "user@gmail.com", granted_scopes: ["gmail.readonly", ...]}`，email 來自 token 的 `id_token` 解析或 Google userinfo API
+- **THEN** 系統 SHALL 回 `{connected: true, email: "user@gmail.com", granted_scopes: ["gmail.readonly", ...]}`，email 來自授權完成時保存在 token 檔的信箱
 
 #### Scenario: 未授權狀態查詢
 
@@ -74,7 +74,7 @@
 #### Scenario: revoke 撤銷授權
 
 - **WHEN** 使用者點「revoke」按鈕、前端呼叫 `POST /api/setup/gmail/revoke`
-- **THEN** 系統 SHALL 呼叫 Google `https://oauth2.googleapis.com/revoke?token=<refresh_token>`、刪除 `${CCAS_DATA_LOCATION}/gmail/token.json`、回 200；後續 `GET /status` SHALL 回 `connected: false`
+- **THEN** 系統 SHALL 刪除 `${CCAS_DATA_LOCATION}/gmail/token.json`、呼叫 Google revoke endpoint（失敗只記錄，不影響結果）、回 200；後續 `GET /status` SHALL 回 `connected: false`
 
 ### Requirement: redirect URI 與 PUBLIC_BASE_URL 設定可見性
 
@@ -117,3 +117,26 @@
 
 - **WHEN** 使用者偏好 CLI（或在無 GUI 環境部署）
 - **THEN** 文件 SHALL 保留 `python -m ccas.tools.gmail_auth` CLI 章節作為 fallback，註明「Web flow 為推薦路徑、CLI 適用於 headless 環境」
+
+### Requirement: token 更新、重新授權與解除連結互斥
+
+系統 SHALL 以跨程序檔案鎖保護 token 檔的寫入與刪除。更新 token 時 SHALL 在鎖內確認檔案仍是更新前的授權才寫回；呼叫 Google 期間 SHALL NOT 持有鎖。
+
+#### Scenario: 更新期間重新授權
+
+- **WHEN** 背景更新 token 時，使用者完成重新授權
+- **THEN** 系統 SHALL 保留新授權，且 SHALL NOT 以舊 token 覆蓋或記錄舊授權的錯誤
+
+#### Scenario: 更新期間解除連結
+
+- **WHEN** 背景更新 token 時，使用者解除連結
+- **THEN** 更新完成後系統 SHALL NOT 重新建立 token 檔
+
+### Requirement: 授權時間與狀態摘要
+
+系統 SHALL 在授權完成時記錄授權時間，自動更新 token 時 SHALL 保留該時間。需登入的 `GET /api/system/status` SHALL 提供 Gmail 授權摘要，且 SHALL NOT 含信箱或憑證。
+
+#### Scenario: 授權失效時顯示
+
+- **WHEN** 授權告警成立
+- **THEN** Web UI SHALL 顯示全站橫幅並引導重新授權；授權恢復後橫幅 SHALL 消失
