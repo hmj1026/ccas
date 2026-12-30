@@ -187,12 +187,20 @@ async def seed(engine):
     await engine.dispose()
 
 
+class _FrozenDatetime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return NOW.astimezone(tz)
+
+
 def test_check_reports_time_since_last_successful_ingestion(
     settings, monkeypatch, capsys
 ):
     engine = create_async_engine(settings.database_url)
     asyncio.run(seed(engine))
     monkeypatch.setattr(wd, "get_engine", lambda: engine)
+    # NOW is set at import; a slow suite gets here minutes later.
+    monkeypatch.setattr(wd, "datetime", _FrozenDatetime)
     args = ["check", "--checks", "ingestion"]
     assert wd.main(args) == 0
     stamp = (NOW - timedelta(hours=10)).isoformat().replace("+00:00", "Z")
