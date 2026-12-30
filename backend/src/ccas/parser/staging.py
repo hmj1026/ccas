@@ -149,7 +149,8 @@ async def _create_bill_and_transactions(
     """建立帳單，並依帳單順序回傳交易供重解析時配對。
 
     重建時 ``bill_id`` 沿用舊帳單的 id；``after_transaction_id`` 讓新交易的 id
-    全部大於它。SQLite 會重用刪除的 id，舊頁面上的 id 會指到另一筆交易。
+    全部大於它。SQLite 會重用刪除的 id，舊頁面上的 id 會指到另一筆交易。重建結果沒有
+    任何交易時不受此保護：之後新增的交易仍可能重用舊 id（ADR-0008）。
     """
     bill = Bill(
         id=bill_id,

@@ -5,6 +5,13 @@ pipeline and by user actions in different processes. Production code must write
 them inside ``ccas.storage.write_transaction`` (ADR-0008). Tests write set-up
 rows directly, so the writer is the nearest frame that belongs to either
 ``src/ccas`` or ``tests``.
+
+Blind spots, so a green run does not prove these paths:
+
+- code run in a child process (a CLI command started with ``subprocess``);
+- a flush whose nearest frame is a test wrapper around ``session.commit``,
+  which counts as the test's own write;
+- ``backend/scripts``, whose writes are attributed to the calling test.
 """
 
 import re

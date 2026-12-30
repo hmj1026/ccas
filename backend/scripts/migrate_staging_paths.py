@@ -19,6 +19,9 @@ KNOWN_PREFIXES = (
 def migrate(db_path: Path) -> None:
     conn = sqlite3.connect(str(db_path))
     cur = conn.cursor()
+    # Hold the write lock from the read to the commit, so a running service
+    # cannot change a path in between (ADR-0008).
+    cur.execute("BEGIN IMMEDIATE")
 
     cur.execute(
         "SELECT id, staged_path FROM staged_attachments WHERE staged_path IS NOT NULL"

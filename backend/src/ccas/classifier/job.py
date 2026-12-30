@@ -68,7 +68,6 @@ def _seen(txn: Transaction) -> _Seen:
 class _Pending:
     """One category assignment decided outside the write transaction."""
 
-    txn: Transaction
     txn_id: int
     seen: _Seen
     source: DecisionSource
@@ -211,7 +210,7 @@ async def run_classify_job(
             counts[decision.source] += 1
             if decision.category is not None:
                 pending_updates[decision.category].append(
-                    _Pending(txn, txn.id, seen, decision.source)
+                    _Pending(txn.id, seen, decision.source)
                 )
         finally:
             processed += 1
@@ -297,7 +296,7 @@ async def run_reclassify_job(
             unchanged_count += 1
         else:
             pending_updates[decision.category].append(
-                _Pending(txn, txn.id, seen, decision.source)
+                _Pending(txn.id, seen, decision.source)
             )
             classified_count += 1
 

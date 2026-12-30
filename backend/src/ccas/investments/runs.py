@@ -12,7 +12,7 @@ from uuid import uuid4
 import anyio
 from google.auth.exceptions import RefreshError
 from rq.timeouts import BaseTimeoutException
-from sqlalchemy import select, text, update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ccas.config import Settings
@@ -25,6 +25,7 @@ from ccas.investments.collector import (
 )
 from ccas.investments.config import BrokersConfigError, load_brokers_config
 from ccas.storage.models import InvestmentRun, PipelineRunStatus
+from ccas.storage.write_transaction import write_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -80,11 +81,6 @@ async def _shielded[T](operation: Awaitable[T]) -> T:
     raise AssertionError("unreachable: only the outer scope is ever cancelled")
 
 
-async def _begin_immediate(session: AsyncSession) -> None:
-    """Take SQLite's write lock before reading; needs no open transaction."""
-    await session.execute(text("BEGIN IMMEDIATE"))
-
-
 async def create_queued_run(
     session: AsyncSession,
     *,
@@ -97,8 +93,7 @@ async def create_queued_run(
     collection is under way, and a queued job waits for it. *session* must have
     no open transaction.
     """
-    await _begin_immediate(session)
-    try:
+    async with write_transaction(session):
         if await _has_queued_run(session):
             raise InvestmentRunInProgressError(
                 "Another broker collection run is already in progress."
@@ -115,10 +110,6 @@ async def create_queued_run(
             source_summary=[],
         )
         session.add(run)
-        await session.commit()
-    except BaseException:
-        await session.rollback()
-        raise
     return run
 
 

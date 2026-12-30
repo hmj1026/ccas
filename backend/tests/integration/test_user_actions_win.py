@@ -7,19 +7,23 @@ paused for ``_CHANCE_SECONDS`` so the second gets a chance to run.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
+import sqlite3
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException
 from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+import ccas.cli as cli_module
 import ccas.parser.intake as intake_module
 from ccas.api.routers import (
     bills,
@@ -36,7 +40,11 @@ from ccas.api.schemas import (
     TransactionUpdateRequest,
 )
 from ccas.classifier.decision import Classifier
-from ccas.classifier.job import run_classify_job, run_reclassify_job
+from ccas.classifier.job import (
+    ClassifySummary,
+    run_classify_job,
+    run_reclassify_job,
+)
 from ccas.decryptor import job as decrypt_job
 from ccas.decryptor.decrypt import DecryptResult
 from ccas.ingestor.lifecycle import (
@@ -52,6 +60,7 @@ from ccas.parser.result import ParseResult, TransactionItem
 from ccas.pipeline.options import PipelineOptions
 from ccas.scheduler import reminders
 from ccas.services import merchant_corrections, staged_attachments
+from ccas.shared.payment_rows import TransactionKind
 from ccas.shared.schema_literals import ReminderChannelLiteral
 from ccas.storage import bank_credentials
 from ccas.storage.database import _set_sqlite_wal
@@ -77,6 +86,8 @@ from ccas.storage.models import (
     UserClassificationRule,
 )
 from ccas.storage.paths import build_staged_path, staged_path_for_storage
+from ccas.storage.write_transaction import write_transaction
+from scripts import dedupe_staged_attachments, migrate_staging_paths, reimport
 from tests.conftest import build_test_settings
 from tests.hang_guard import HANG_GUARD_SECONDS
 
@@ -812,3 +823,209 @@ async def test_env_import_keeps_an_entry_stored_meanwhile(
             "NATIONAL_ID": "user",
             "ROC_BIRTHDAY": "env",
         }
+
+
+# -- maintenance commands -----------------------------------------------------
+# Run in this process: the write guard does not see a child process, and it
+# attributes what ``backend/scripts`` writes to the test that called it.
+
+
+def _misclassified_row() -> tuple[Bill, Transaction]:
+    return (
+        _bill(bank_code="CATHAY"),
+        _txn(
+            1,
+            "本行自勤扣繳",
+            amount=-30,
+            kind=TransactionKind.INSTALLMENT_PRINCIPAL,
+        ),
+    )
+
+
+async def test_correction_saved_during_cli_reclassify_is_kept(
+    factory: Factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _add(factory, *_misclassified_row())
+    pause = Pause()
+
+    async def reclassify() -> None:
+        async with factory() as session:
+            # Every row is read and the new kind decided, nothing committed.
+            _pause_at_commit(pause, session, monkeypatch)
+            await cli_module._reclassify_transactions(session, apply_changes=True)
+
+    async def correct() -> None:
+        async with factory() as session:
+            await merchant_corrections.create_correction(
+                session,
+                bank_code="CATHAY",
+                parsed_text="本行自勤扣繳",
+                corrected_text="本行自動扣繳",
+            )
+
+    reclassified, corrected = await pause.interleave(reclassify(), correct)
+
+    _ok(reclassified)
+    _ok(corrected)
+    [row] = await _all(factory, Transaction)
+    assert (row.merchant, row.kind) == ("本行自動扣繳", TransactionKind.PAYMENT)
+
+
+async def test_cli_reclassify_preview_takes_no_write_lock(
+    factory: Factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _add(factory, *_misclassified_row())
+
+    def refuse(_session: AsyncSession) -> Any:
+        raise AssertionError("the preview asked for the write lock")
+
+    monkeypatch.setattr(cli_module, "write_transaction", refuse, raising=False)
+
+    async with factory() as session:
+        counts = await cli_module._reclassify_transactions(session, apply_changes=False)
+
+    assert counts == {"installment_principal -> spending": 1}
+    [row] = await _all(factory, Transaction)
+    assert row.kind == TransactionKind.INSTALLMENT_PRINCIPAL
+
+
+def _script_settings(factory: Factory, **values: Any) -> Callable[[], Any]:
+    url = factory.kw["bind"].url.render_as_string(hide_password=False)
+    return lambda: SimpleNamespace(database_url=url, **values)
+
+
+async def test_dedupe_keeps_the_file_of_a_row_stored_meanwhile(
+    factory: Factory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old_file, new_file = tmp_path / "old.pdf", tmp_path / "new.pdf"
+    old_file.write_bytes(b"old")
+    new_file.write_bytes(b"new")
+    await _add(
+        factory,
+        _attachment(id=1, staged_path=str(old_file)),
+        _attachment(
+            id=2, gmail_part_id="2", gmail_attachment_id="a2", staged_path=str(new_file)
+        ),
+    )
+    monkeypatch.setattr(
+        dedupe_staged_attachments, "get_settings", _script_settings(factory)
+    )
+    pause = Pause()
+    # Stop the script once it has decided what to delete.
+    monkeypatch.setattr(
+        dedupe_staged_attachments,
+        "_print_plan",
+        lambda *_args: None,
+    )
+    monkeypatch.setattr(
+        dedupe_staged_attachments,
+        "_collect_duplicate_plan",
+        pause.after(dedupe_staged_attachments._collect_duplicate_plan),
+    )
+
+    async def download_again() -> None:
+        async with factory() as session:
+            async with write_transaction(session):
+                old_file.write_bytes(b"again")
+                session.add(
+                    _attachment(
+                        id=3,
+                        gmail_part_id="3",
+                        gmail_attachment_id="a3",
+                        staged_path=str(old_file),
+                    )
+                )
+
+    args = argparse.Namespace(apply=True, keep_files=False)
+    deduped, downloaded = await pause.interleave(
+        dedupe_staged_attachments.main_async(args), download_again
+    )
+
+    _ok(deduped)
+    _ok(downloaded)
+    assert old_file.exists()
+
+
+async def test_staging_path_migration_loses_no_concurrent_write(
+    factory: Factory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _add(factory, _attachment(staged_path="/data/staging/CTBC/a.pdf"))
+    database = tmp_path / "ccas.db"
+    refused: list[bool] = []
+    connect = sqlite3.connect
+
+    def store_new_path() -> None:
+        other = connect(database, timeout=0)
+        try:
+            other.execute("UPDATE staged_attachments SET staged_path = 'CTBC/new.pdf'")
+            other.commit()
+            refused.append(False)
+        except sqlite3.OperationalError:
+            refused.append(True)
+        finally:
+            other.close()
+
+    def connect_and_watch(path: str) -> sqlite3.Connection:
+        connection = connect(path)
+
+        def before_statement(statement: str) -> None:
+            if statement.startswith("UPDATE") and not refused:
+                store_new_path()
+
+        connection.set_trace_callback(before_statement)
+        return connection
+
+    monkeypatch.setattr(migrate_staging_paths.sqlite3, "connect", connect_and_watch)
+
+    migrate_staging_paths.migrate(database)
+
+    monkeypatch.undo()
+    [row] = await _all(factory, StagedAttachment)
+    # Either the other write waited for the migration, or it has to survive it.
+    assert refused == [True] or row.staged_path == "CTBC/new.pdf"
+
+
+async def test_reimport_keeps_a_bill_stored_after_its_missing_file_check(
+    factory: Factory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "CTBC").mkdir()
+    (tmp_path / "CTBC" / "a.pdf").write_bytes(b"%PDF")
+    await _add(
+        factory,
+        _attachment(staged_path="CTBC/a.pdf", status=StagedAttachmentStatus.PARSED),
+        _bill(),
+    )
+    monkeypatch.setattr(
+        reimport,
+        "get_settings",
+        _script_settings(factory, staging_dir=str(tmp_path)),
+    )
+    monkeypatch.setattr(
+        reimport, "run_parse_job", AsyncMock(return_value=ParseSummary())
+    )
+    monkeypatch.setattr(
+        reimport,
+        "run_classify_job",
+        AsyncMock(
+            return_value=ClassifySummary(
+                classified_count=0, skipped_count=0, total_count=0
+            )
+        ),
+    )
+    pause = Pause()
+    monkeypatch.setattr(
+        reimport,
+        "find_missing_staged_pdfs",
+        pause.after(reimport.find_missing_staged_pdfs),
+    )
+
+    async def parse_another() -> None:
+        async with factory() as session:
+            async with write_transaction(session):
+                session.add(_bill(id=2, billing_month="2026-04"))
+
+    reimported, parsed = await pause.interleave(reimport.main(), parse_another)
+
+    assert _ok(reimported) == 0
+    _ok(parsed)
+    assert [b.billing_month for b in await _all(factory, Bill)] == ["2026-04"]

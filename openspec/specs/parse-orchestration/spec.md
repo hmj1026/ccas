@@ -36,7 +36,7 @@ TBD - created by archiving change parser-engine. Update Purpose after archive.
 - **THEN** 系統 SHALL 將附件標記為 `parse_failed` 並保存錯誤原因，且不得讓 pipeline 因單一附件中斷
 
 ### Requirement: Force 模式繞過 parse 去重
-當 `PipelineOptions.force = True` 時，系統 SHALL 在發現已存在的 `Bill`（以 `bank_code + billing_month` 識別）後，以重新解析的結果重建該帳單與其 `Transaction`。重建 SHALL 在單一寫入交易內完成：帳單沿用原 id，交易取得大於重建前所有交易的新 id。
+當 `PipelineOptions.force = True` 時，系統 SHALL 在發現已存在的 `Bill`（以 `bank_code + billing_month` 識別）後，以重新解析的結果重建該帳單與其 `Transaction`。重建 SHALL 在單一寫入交易內完成：帳單沿用原 id，交易取得大於重建前所有交易的新 id。重建結果沒有任何交易時，之後新增的交易仍可能重用舊 id（ADR-0008）。
 
 #### Scenario: Force 模式重新解析已存在的帳單
 - **WHEN** `force = True` 且某附件解析結果的 `(bank_code, billing_month)` 已存在於 `Bill` 表

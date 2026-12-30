@@ -45,6 +45,7 @@ TBD - created by archiving change bills-management-and-insights. Update Purpose 
 
 - **WHEN** 編輯的交易 id 不存在，但不大於現有最大的交易 id
 - **THEN** 系統 SHALL 回 409「帳單已重新解析，請重新整理後再試」，且不變更任何交易
+- **AND** 此保護不涵蓋重建結果沒有任何交易的情形，之後舊 id 可能被重用（ADR-0008）
 
 #### Scenario: 422 validation 錯誤
 

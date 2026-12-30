@@ -79,7 +79,8 @@ async def _load_for_edit(
     """取出要修改的 Transaction + Bill；在寫入交易內呼叫。
 
     強制重新解析讓新交易的 id 都大於舊的，所以不存在且不大於現有最大 id 的
-    id 視為已被取代（409），其餘為 404。
+    id 視為已被取代（409），其餘為 404。例外：重建結果沒有任何交易時，舊 id
+    之後可能被重用（ADR-0008）。
     """
     found = await _find_with_bill(session, transaction_id)
     if found is not None:
