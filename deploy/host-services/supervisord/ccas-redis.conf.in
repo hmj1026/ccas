@@ -1,0 +1,11 @@
+[program:ccas-redis]
+command=__CCAS_REDIS_COMMAND__
+directory=__CCAS_REDIS_DIR__
+priority=10
+autostart=true
+autorestart=true
+startretries=10
+startsecs=2
+stopsignal=TERM
+stdout_logfile=__CCAS_LOGDIR__/ccas-redis.log
+stderr_logfile=__CCAS_LOGDIR__/ccas-redis.error.log

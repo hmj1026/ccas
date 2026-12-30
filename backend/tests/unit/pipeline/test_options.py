@@ -148,3 +148,13 @@ def test_serialization_round_trip() -> None:
         PipelineOptions(from_stage="parse", to_stage="classify"),
     ]:
         assert PipelineOptions.from_dict(original.to_dict()) == original
+
+
+def test_attachment_id_defaults_to_none_and_round_trips():
+    assert "attachment_id" not in PipelineOptions().to_dict()
+    params = PipelineOptions(attachment_id=7).to_dict()
+    assert params["attachment_id"] == 7
+    assert PipelineOptions.from_dict(params).attachment_id == 7
+    assert PipelineOptions.from_dict({}).attachment_id is None
+    with pytest.raises(ValueError):
+        PipelineOptions(attachment_id=0)

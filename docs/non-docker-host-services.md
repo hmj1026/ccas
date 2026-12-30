@@ -9,8 +9,8 @@
   `api`）。stdio `ccas-mcp` 仍由 Agent host spawn，不在這裡。
 - Redis：由 Linux 發行版、macOS Homebrew，或 systemd-less host 上的
   `redis-server --daemonize` 提供；啟動步驟見
-  [`non-docker-agent-host.md`](non-docker-agent-host.md)。本腳本永不啟動私有
-  Redis（#64）。
+  [`non-docker-agent-host.md`](non-docker-agent-host.md)。預設情況下本腳本不啟動私有
+  Redis（#64）；唯一例外是 `recover --with-redis`（#339）。
 
 Frontend 與 Telegram bot 不由這組 service manager 管理。MCP client 設定見
 [`mcp-installation.md`](mcp-installation.md)；MCP-only 依賴見
@@ -53,8 +53,9 @@ redis-cli ping
 `systemctl` 不存在、或 `enable --now` 被 `policy-rc.d` 擋住時，改用
 [`non-docker-agent-host.md`](non-docker-agent-host.md) 的
 「Linux（無 systemd／policy-rc.d）」`redis-server --daemonize` 步驟；不要把
-`--dir` 設成 `/tmp`。三個路徑的預期輸出都是 PONG。host-services.sh 只做
-health check，不會自行安裝、啟動或監控另一個 Redis instance。
+`--dir` 設成 `/tmp`。三個路徑的預期輸出都是 PONG。預設情況下 `host-services.sh` 只做
+health check，不會自行安裝、啟動或監控另一個 Redis instance；唯一例外是
+`recover --with-redis`（見下方「主機重啟或替換後的恢復（recover）」）。
 
 ## 安裝與操作
 
@@ -197,11 +198,179 @@ tail -f "$HOME/.local/state/supervisord/log/ccas-api.log"
 
 supervisord 會自動重啟它管理的 worker、scheduler、API 與 mcp-http；但它本身不會
 在主機或容器 reboot 後自動重新啟動。systemd-less Redis（`redis-server --daemonize`）
-同樣不會在開機後自己起來。若需要開機恢復，必須由外部 hook 處理，例如 container
-entrypoint、`cron @reboot`（先 daemonize Redis，再 `host-services.sh ... install all`），
-或明確的人工啟動步驟。這不屬於本腳本的自動能力。Redis 指令見
+同樣不會在開機後自己起來。開機恢復仍需由外部 hook 觸發，但 hook 只需要呼叫
+`recover`（見下方章節）。Redis 手動啟動指令見
 [`non-docker-agent-host.md`](non-docker-agent-host.md)。Grok／Cursor 把 MCP host
 指到 `http://127.0.0.1:8001/mcp`，見 [`mcp-installation.md`](mcp-installation.md)。
+
+## 主機重啟或替換後的恢復（recover）
+
+`recover` 僅支援 `supervisord` driver，用來重建重開機或替換主機後遺失的
+supervisord 設定、私有 loopback Redis（選用）與各背景服務：
+
+```bash
+./scripts/host-services.sh --driver=supervisord recover [worker|scheduler|api|mcp-http|all] [--with-redis]
+```
+
+執行順序固定為六個步驟（每步輸出 `==> recover step: <name>`）：
+
+1. `preflight`：確認 `--driver=supervisord`、`backend/`、`ROOT/.env` 存在且
+   已安裝 `supervisor` extra。
+2. `dependencies`：診斷 `redis-cli`、`redis-server`、`tesseract` 是否存在；缺少時
+   只印安裝指令，**永不自動安裝**。
+   ```text
+   dependency redis-cli: ok (/usr/bin/redis-cli)
+   dependency redis-server: MISSING - install: sudo apt-get install -y redis-server redis-tools
+   dependency tesseract: MISSING (optional; merchant OCR is skipped without it) - install: sudo apt-get install -y tesseract-ocr tesseract-ocr-chi-tra
+   ```
+   - Debian/Ubuntu（`apt-get`）：
+     `sudo apt-get install -y redis-server redis-tools`、
+     `sudo apt-get install -y tesseract-ocr tesseract-ocr-chi-tra`
+   - macOS（`brew`）：
+     `brew install redis`、`brew install tesseract tesseract-lang`
+   - 選定服務需要 Redis 且缺少 `redis-cli` 時在此步失敗；缺少 `tesseract` 僅為
+     警告（商家 OCR 會略過）。
+3. `redis`：選定服務需要 Redis 時檢查 `redis-cli -u "$REDIS_URL" ping`。已回應
+   `PONG` 時維持現狀不重啟；未回應且未帶 `--with-redis` 時失敗。
+   帶 `--with-redis` 時，**僅**在 Redis 不通且 `REDIS_URL` 為無密碼 loopback
+   （`redis://localhost:<port>/<db>` 或 `redis://127.0.0.1:<port>/<db>`）時，於
+   supervisord 下啟動 `ccas-redis`（`--bind 127.0.0.1 --protected-mode yes`，
+   資料目錄 `${XDG_STATE_HOME:-$HOME/.local/state}/ccas/redis`，沿用既有 `dump.rdb`）。
+   訊息不會印出 `REDIS_URL`（避免外洩密碼）。
+4. `supervisord`：確保 supervisord daemon 正在執行。
+5. `services`：依序安裝並啟動選定服務。
+6. `smoke`：在逾時窗內重試直到 `smoke` 通過；通過後印 `recover complete`。
+
+失敗時停止在第一個失敗步驟，stderr 印出
+`ERROR: recover step '<name>' failed: <reason>`，結束碼為 `1`；用法錯誤結束碼為
+`2`；全部成功結束碼為 `0`。可透過以下環境變數調整逾時（非負整數秒）：
+
+- `CCAS_RECOVER_SMOKE_TIMEOUT`：預設 `60`。
+- `CCAS_RECOVER_REDIS_TIMEOUT`：預設 `10`。
+
+`recover` **不會**執行的事：不會執行 `sudo`、套件管理器、`uv sync`、`alembic`
+或 seed 工具；不會建立或修改 `.env`、SQLite 資料庫、`data/secrets/` 金鑰或
+Redis 資料目錄內既有的檔案。重複執行是安全的（Redis 已回 `PONG` 時不會再啟動
+`ccas-redis`；supervisord 已在跑時不會啟動第二個 daemon）。
+
+若之後要改回主機管理的 Redis，手動移除 `ccas-redis` 即可：
+
+```bash
+rm -f "${XDG_STATE_HOME:-$HOME/.local/state}/supervisord/conf.d/ccas-redis.conf"
+uv run --directory backend --no-sync supervisorctl \
+  -c "${XDG_STATE_HOME:-$HOME/.local/state}/supervisord/supervisord.conf" reread
+uv run --directory backend --no-sync supervisorctl \
+  -c "${XDG_STATE_HOME:-$HOME/.local/state}/supervisord/supervisord.conf" update
+```
+
+### 啟動 hook 範例
+
+`recover` 不會啟動 watchdog；開機或啟動 hook 請同時安排兩者，並**即使 `recover`
+失敗也要啟動 watchdog**：
+
+- **Container entrypoint**：記錄錯誤到 stderr、啟動 watchdog，然後**永遠 `exec`
+  主程序**（若在 `recover` 失敗後直接 `exit`，容器 PID 1 會結束，watchdog 也會在
+  告警送出前跟著停掉）：
+  ```bash
+  cd /path/to/ccas || exit 1
+  recover_rc=0
+  ./scripts/host-services.sh --driver=supervisord recover all --with-redis || recover_rc=$?
+  ./scripts/host-services.sh watchdog-start || true
+  if [[ "$recover_rc" -ne 0 ]]; then
+    printf 'ERROR: recover failed (exit %s); continuing so watchdog can alert\n' "$recover_rc" >&2
+  fi
+  exec <main-process>
+  ```
+  若該 hook **不是**容器 PID 1（例如獨立的 startup command），可視需要改在啟動
+  watchdog 後回傳 `"$recover_rc"`。
+- **cron**（`cron` 的預設 `PATH` 通常不含 `uv`，請明確設定 `PATH`；`watchdog-notify`
+  將 stdout 導向 `/dev/null`，只把 stderr 附加到 log；將 `/home/<user>` 換成實際家目錄）：
+  ```cron
+  PATH=/home/<user>/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin
+  @reboot cd /path/to/ccas && ./scripts/host-services.sh --driver=supervisord recover all --with-redis >>"$HOME/ccas-recover.log" 2>&1
+  * * * * * cd /path/to/ccas && ./scripts/host-services.sh watchdog-notify >/dev/null 2>>"$HOME/ccas-watchdog.log"
+  ```
+  請在 **cron 的 `watchdog-notify`** 與 **`watchdog-start` 背景迴圈**之間擇一使用，
+  **不要同時啟用兩者**。
+- **平台啟動 hook**（沒有 cron 的精簡環境）：把與 container entrypoint 相同的
+  片段填入平台提供的 startup command（非 PID 1 時可回傳 `"$recover_rc"`）。
+
+### 主機替換時的持久化項目
+
+預設路徑依 `backend/src/ccas/config.py` 相對 `backend/` 解析：
+
+| 路徑 | 主機替換後 | 說明 |
+|---|---|---|
+| repo checkout（含 `backend/.venv`） | 必須保留，否則重新 clone 並 `uv sync --frozen --extra supervisor` | `recover` 不會 clone 或 sync |
+| `.env` | **必須持久保存** | `recover` 不會建立 |
+| SQLite 資料庫（`DATABASE_URL`，預設 `backend/data/ccas.db`） | **必須持久保存** | |
+| `MASTER_KEY_PATH`（預設 `backend/data/secrets/master.key`）與 `API_TOKEN_PATH`（預設 `backend/data/secrets/api-token`）所在的 secrets 目錄 | **必須持久保存**；遺失 master key 等於遺失加密資料 | |
+| Gmail token／credentials（預設 `backend/data/token.json`、`backend/data/credentials.json`）、staging 目錄（預設 `backend/data/staging`） | 必須持久保存 | |
+| `${XDG_STATE_HOME:-$HOME/.local/state}/supervisord/` | 可遺失，`recover` 會重建 | 遺失的只有舊 log |
+| `${XDG_STATE_HOME:-$HOME/.local/state}/ccas/redis/` | 可遺失 | 只影響尚未執行的佇列工作 |
+| `redis-server`、`redis-cli`、`tesseract`、`uv` 執行檔 | 可能遺失 | `recover` 會列出缺少項目與安裝指令 |
+
+## Watchdog
+
+watchdog 是獨立於 API、worker、scheduler、MCP 之外的程序（`ccas.tools.host_watchdog`），
+**不由 supervisord 管理**，避免整個 supervisord 停掉時跟著失效。每次探測涵蓋六項：
+`redis`、`worker`、`api`、`scheduler`、`mcp-http`、`ingestion`（距離上次成功帳單匯入的時間）。
+
+| 指令 | 說明 |
+|---|---|
+| `./scripts/host-services.sh watchdog-check [--json] [options]` | 單次探測、不讀寫狀態檔、不發通知。結束碼 `0` 正常、`1` 異常；供外部監控呼叫。 |
+| `./scripts/host-services.sh watchdog-notify [options]` | 單次探測，並只在狀態改變時發送一則 Telegram 訊息。 |
+| `./scripts/host-services.sh watchdog-start [options]` | 以 `backend/.venv/bin/python` 直接在背景啟動 `watchdog-notify` 迴圈（不經 `uv` 或 supervisord），並在取得 lock 後寫入自身 PID 至 `watchdog.pid`。 |
+| `./scripts/host-services.sh watchdog-stop` | 停止該背景迴圈。 |
+| `./scripts/host-services.sh watchdog-status` | 迴圈執行中回傳 `0`，否則回傳 `1`。 |
+
+常用選項與預設值：
+
+- `--checks a,b,c`：要執行的檢查名稱（預設全部六項）。**systemd／launchd 主機**預設
+  只安裝 `worker` 與 `scheduler`（沒有 `api` 與 `mcp-http`），請改用
+  `--checks redis,worker,scheduler,ingestion`。
+- `--heartbeat-max-age SECONDS`：scheduler heartbeat 最大允許秒數（預設 `120`，≥ 1）。
+- `--ingestion-max-age-hours HOURS`：上次成功帳單匯入最大允許小時數（預設 `36`，> 0）。
+- `--fail-after N`（`notify`／`loop`）：連續失敗幾次後才告警（預設 `2`，≥ 1）。
+- `--interval SECONDS`（`loop`）：兩輪探測間隔秒數（預設 `60`，≥ 10）。
+- `--state-file PATH`（`notify`／`loop`）：覆寫狀態檔路徑（預設為 `SCHEDULER_HEARTBEAT_PATH` 同目錄的 `watchdog-state.json`，即 `backend/data/watchdog-state.json`）。
+
+`loop` 與 cron 的 `watchdog-notify` 請擇一使用，**不要同時啟用**。`loop` 啟動時會
+在狀態檔旁持有獨佔非阻塞 lock 檔（`<state-file>.lock`），同一狀態檔不會重複啟動
+兩個迴圈；此外 `loop` 僅在第一輪以及失敗集合改變時把完整報告印到 stdout（其餘輪次
+不重複輸出，錯誤仍寫入 stderr）。若狀態檔暫時無法寫入，`loop` 會在記憶體保留最新
+狀態並在 stderr 印出一行錯誤類別名稱，避免重複告警或中斷連續失敗計數。
+
+背景迴圈的 PID 檔與 log 位於：
+
+```text
+${XDG_STATE_HOME:-$HOME/.local/state}/ccas/watchdog/watchdog.pid
+${XDG_STATE_HOME:-$HOME/.local/state}/ccas/watchdog/watchdog.log
+```
+
+`watchdog-check --json` 在 stdout 輸出一行 JSON，固定包含以下鍵：
+`status`（`"ok"`／`"failing"`）、`checked_at`、`failing`、`checks`（每項含 `name`、`ok`、`detail`）、
+`last_successful_ingestion_at`、`hours_since_last_successful_ingestion`。
+
+通知行為：只在 `ok → failing` 與 `failing → ok` 各送一次 Telegram 訊息；已在 `failing`
+狀態時，即使新增失敗項目也不會重複告警。告警延遲約為 `--interval` × `--fail-after`
+（預設 60s × 2 = 120s）；若 worker 是被 `SIGKILL` 強制終止，RQ 的註冊要等它的 TTL
+過期後才會消失，偵測時間會因此多出這段延遲。未設定 Telegram 時只在 stderr 記錄
+`Telegram is not configured` 並略過寄送。
+
+### 整台主機停止
+
+整台主機或容器停止時，主機內的 watchdog 也會跟著停掉，因此需要由外部監看心跳
+（dead man's switch）。可用外部排程服務提供心跳 URL，在主機上定期 ping：
+
+```bash
+while sleep 60; do
+  ./scripts/host-services.sh watchdog-check >/dev/null \
+    && curl -fsS -m 10 "$HEARTBEAT_URL" >/dev/null
+done
+```
+
+`$HEARTBEAT_URL` 請填入外部監控服務的心跳接收端點；一段時間未收到 ping 時由外部服務告警。
 
 ## Smoke check 與故障排除
 

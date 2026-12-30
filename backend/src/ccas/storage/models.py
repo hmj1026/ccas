@@ -291,7 +291,8 @@ class StagedAttachmentStatus(StrEnum):
     manual_review_needed: pipeline 偵測到需人工介入（worker bulk update）
     failed: ingest 階段失敗
     fetch_expired: 來源下載連結過期（如 FUBON record_not_found）
-    fetch_credentials_missing: FUBON 登入憑證未設定；補齊後可自動重試
+    fetch_credentials_missing: FUBON 登入憑證未設定；
+        補齊後，匯入回溯期內的信件會自動重試
 
     DB 欄位維持 ``Mapped[str]``（Text），不做 enum migration；
     API Literal（``schemas.StagedAttachmentStatusLiteral``）須與本 enum
@@ -351,6 +352,8 @@ class StagedAttachment(Base):
     failure_delivery_claimed_at: Mapped[datetime | None] = mapped_column(
         DateTime, nullable=True
     )
+    # 有值代表使用者已忽略這份帳單附件；帳單匯入不再重新取得。
+    ignored_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class PaymentReminder(Base):

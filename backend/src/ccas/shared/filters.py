@@ -39,6 +39,9 @@ def apply_pipeline_filters(
     if options.bank_code is not None:
         stmt = stmt.where(StagedAttachment.bank_code == options.bank_code)
 
+    if options.attachment_id is not None:
+        stmt = stmt.where(StagedAttachment.id == options.attachment_id)
+
     dr = options.date_range()
     if dr is not None:
         start, end = dr

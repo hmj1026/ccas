@@ -211,6 +211,12 @@ docker compose -f docker-compose.yaml restart redis
 grep REDIS_URL .env
 ```
 
+### 無 systemd 主機：背景服務全部停止
+
+**症狀：** 無 systemd 主機或容器重啟／替換後，Redis、supervisord 與背景服務皆未啟動。
+執行 `./scripts/host-services.sh --driver=supervisord recover all --with-redis` 依序恢復並驗證（可再接 `watchdog-start`）。
+步驟、持久化項目、依賴診斷與 watchdog 詳見 [`non-docker-host-services.md`](non-docker-host-services.md)。
+
 ### Backend 無法啟動 / Migration 失敗
 
 **症狀：** backend 容器反覆重啟，logs 顯示 migration error
@@ -254,6 +260,11 @@ docker compose exec backend cat /data/secrets/api-token
 ### OCR 功能缺失
 
 **症狀：** logs 顯示 `tesseract OCR 未安裝`，merchant 欄位空白
+
+解析失敗附件的 `error_reason` 會區分三種 OCR 結果：
+- `OCR 不可用：未安裝 tesseract`：環境缺少 tesseract；安裝並確認下方檢查為 `True` 後，可在帳單頁「需要注意的附件」逐筆按「重試」
+- `OCR 執行失敗`：PDF 無法開啟，或至少有一頁 OCR 執行失敗且沒有其他頁面產出文字
+- `OCR 未產出文字`：OCR 正常執行完畢，但未辨識出任何文字
 
 ```bash
 # 確認使用 production image（非 dev）

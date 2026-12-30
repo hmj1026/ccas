@@ -86,6 +86,22 @@ def _validate_stage_order(
         raise AgentQueryError(QueryErrorKind.INVALID_STAGE_RANGE)
 
 
+async def active_pipeline_run_id(session: AsyncSession) -> str | None:
+    return await session.scalar(
+        select(PipelineRun.id)
+        .where(
+            or_(
+                PipelineRun.status == PipelineRunStatus.RUNNING,
+                and_(
+                    PipelineRun.status == PipelineRunStatus.QUEUED,
+                    PipelineRun.created_at >= datetime.now(UTC) - _QUEUED_RUN_MAX_AGE,
+                ),
+            )
+        )
+        .limit(1)
+    )
+
+
 async def trigger_bank_pipeline(
     session_factory: AsyncSessionFactory,
     *,
@@ -137,20 +153,7 @@ async def trigger_bank_pipeline(
         )
         if known_bank is None:
             raise AgentQueryError(QueryErrorKind.INVALID_ARGUMENT)
-        active_id = await session.scalar(
-            select(PipelineRun.id)
-            .where(
-                or_(
-                    PipelineRun.status == PipelineRunStatus.RUNNING,
-                    and_(
-                        PipelineRun.status == PipelineRunStatus.QUEUED,
-                        PipelineRun.created_at
-                        >= datetime.now(UTC) - _QUEUED_RUN_MAX_AGE,
-                    ),
-                )
-            )
-            .limit(1)
-        )
+        active_id = await active_pipeline_run_id(session)
         if active_id is not None:
             raise AgentQueryError(QueryErrorKind.PIPELINE_ALREADY_RUNNING)
 
