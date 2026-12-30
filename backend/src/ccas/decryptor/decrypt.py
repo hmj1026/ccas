@@ -4,6 +4,7 @@ The decrypted PDF exists only in memory; the staged file is atomically replaced
 with Fernet ciphertext before the decrypt stage returns.
 """
 
+import asyncio
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -11,6 +12,7 @@ from pathlib import Path
 import pikepdf
 
 from ccas.errors import DecryptError
+from ccas.shared.isolated import run_isolated
 from ccas.storage.secrets import MasterKeyManager
 from ccas.storage.statement_pdfs import (
     is_statement_pdf_ciphertext_file,
@@ -24,19 +26,6 @@ class DecryptionError(DecryptError):
 
     def __init__(self, reason: str = "", **ctx: object) -> None:
         super().__init__("PDF 解密失敗", reason=reason, **ctx)
-
-
-def _save_decrypted(
-    pdf_path: Path,
-    pdf_source: Path | bytes,
-    password: str | None,
-    master_key_manager: MasterKeyManager,
-) -> None:
-    """Decrypt PDF bytes to memory, then atomically replace staging with ciphertext."""
-    with _open_pdf(pdf_source, password) as pdf:
-        plaintext = BytesIO()
-        pdf.save(plaintext)
-    write_statement_pdf(pdf_path, plaintext.getvalue(), master_key_manager)
 
 
 def _load_pdf_source(
@@ -68,10 +57,35 @@ class DecryptResult:
     needed_decryption: bool
 
 
-def decrypt_pdf_multi(
+def _unlock(
+    pdf_source: Path | bytes, passwords: tuple[str, ...], *, already_stored: bool
+) -> tuple[DecryptResult, bytes | None] | None:
+    """Return the result and the bytes to store, or None if no password fits.
+
+    There are no bytes to store when an ``already_stored`` PDF needs no password.
+    Runs in a child process: it gets no master key and writes no file, so it can
+    be killed at any point.
+    """
+    for password in (None, *passwords):
+        try:
+            with _open_pdf(pdf_source, password) as pdf:
+                result = DecryptResult(needed_decryption=password is not None)
+                if already_stored and not result.needed_decryption:
+                    return result, None
+                plaintext = BytesIO()
+                pdf.save(plaintext)
+                return result, plaintext.getvalue()
+        except pikepdf.PasswordError:
+            continue
+    return None
+
+
+async def decrypt_pdf_multi(
     pdf_path: Path,
     passwords: tuple[str, ...],
     master_key_manager: MasterKeyManager,
+    *,
+    timeout: float,
 ) -> DecryptResult:
     """嘗試以多組候選密碼解密 PDF 檔案。
 
@@ -81,38 +95,38 @@ def decrypt_pdf_multi(
     3. 任一成功即以 master.key 加密並原子覆寫原始檔案
     4. 全失敗或無候選密碼則拋出 DecryptionError
 
+    步驟 1、2 在子行程執行；逾時會終止子行程，原始檔案保持不變。
+
     Args:
         pdf_path: PDF 檔案路徑。
         passwords: 候選密碼 tuple（主密碼優先）。
+        master_key_manager: 讀寫 staging 密文所用的 master.key。
+        timeout: 開啟與解密這份 PDF 的時間上限（秒）。
 
     Returns:
         DecryptResult 描述解密結果。
 
     Raises:
-        DecryptionError: 密碼缺漏或全部錯誤導致無法解密。
+        DecryptionError: 密碼缺漏、全部錯誤，或逾時。
         FileNotFoundError: PDF 檔案不存在。
     """
-    pdf_source, was_ciphertext = _load_pdf_source(pdf_path, master_key_manager)
-
+    pdf_source, was_ciphertext = await asyncio.to_thread(
+        _load_pdf_source, pdf_path, master_key_manager
+    )
     try:
-        with _open_pdf(pdf_source, password=None) as pdf:
-            if was_ciphertext:
-                return DecryptResult(needed_decryption=False)
-            plaintext = BytesIO()
-            pdf.save(plaintext)
-        write_statement_pdf(pdf_path, plaintext.getvalue(), master_key_manager)
-        return DecryptResult(needed_decryption=False)
-    except pikepdf.PasswordError:
-        pass
-
-    if not passwords:
-        raise DecryptionError("Password not found in settings")
-
-    for pw in passwords:
-        try:
-            _save_decrypted(pdf_path, pdf_source, pw, master_key_manager)
-            return DecryptResult(needed_decryption=True)
-        except pikepdf.PasswordError:
-            continue
-
-    raise DecryptionError(f"Invalid password (tried {len(passwords)} candidates)")
+        unlocked = await asyncio.wait_for(
+            run_isolated(_unlock, pdf_source, passwords, already_stored=was_ciphertext),
+            timeout=timeout,
+        )
+    except TimeoutError:
+        raise DecryptionError(f"解密逾時（{timeout:g} 秒）") from None
+    if unlocked is None:
+        if not passwords:
+            raise DecryptionError("Password not found in settings")
+        raise DecryptionError(f"Invalid password (tried {len(passwords)} candidates)")
+    result, plaintext = unlocked
+    if plaintext is not None:
+        await asyncio.to_thread(
+            write_statement_pdf, pdf_path, plaintext, master_key_manager
+        )
+    return result

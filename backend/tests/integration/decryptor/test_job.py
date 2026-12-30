@@ -131,9 +131,9 @@ class TestMixedBatchScenario:
 
         await engine.dispose()
 
-    @patch("ccas.decryptor.job.asyncio.to_thread")
+    @patch("ccas.decryptor.job.decrypt_pdf_multi")
     @patch("ccas.decryptor.job.get_settings")
-    async def test_mixed_batch_summary(self, mock_get_settings, mock_to_thread):
+    async def test_mixed_batch_summary(self, mock_get_settings, mock_decrypt):
         """驗證 batch summary 正確統計成功、透通與失敗。"""
         engine, session_factory = await _create_test_session()
         async with session_factory() as session:
@@ -166,8 +166,7 @@ class TestMixedBatchScenario:
                 pdf_password_overrides={"CTBC": "correct_pw", "ESUN": "wrong_pw"},
             )
 
-            async def fake_to_thread(fn, *args):
-                pdf_path = args[0]
+            async def fake_decrypt(pdf_path, *args, **kwargs):
                 if str(pdf_path) == _resolved_test_path("/tmp/1.pdf"):
                     return DecryptResult(needed_decryption=True)
                 if str(pdf_path) == _resolved_test_path("/tmp/2.pdf"):
@@ -176,7 +175,7 @@ class TestMixedBatchScenario:
                     raise DecryptionError("Invalid password")
                 raise AssertionError(f"Unexpected call: {pdf_path}")
 
-            mock_to_thread.side_effect = fake_to_thread
+            mock_decrypt.side_effect = fake_decrypt
 
             summary = await run_decryption_job(session)
 
@@ -189,10 +188,10 @@ class TestMixedBatchScenario:
 
         await engine.dispose()
 
-    @patch("ccas.decryptor.job.asyncio.to_thread")
+    @patch("ccas.decryptor.job.decrypt_pdf_multi")
     @patch("ccas.decryptor.job.get_settings")
     async def test_failed_attachment_status_persisted(
-        self, mock_get_settings, mock_to_thread
+        self, mock_get_settings, mock_decrypt
     ):
         """解密失敗的附件狀態與 error_reason 被正確持久化。"""
         engine, session_factory = await _create_test_session()
@@ -212,10 +211,10 @@ class TestMixedBatchScenario:
                 pdf_password_overrides={"ESUN": "bad_pw"},
             )
 
-            async def fake_to_thread(fn, *args):
+            async def fake_decrypt(pdf_path, *args, **kwargs):
                 raise DecryptionError("Invalid password")
 
-            mock_to_thread.side_effect = fake_to_thread
+            mock_decrypt.side_effect = fake_decrypt
 
             await run_decryption_job(session)
 
@@ -230,10 +229,10 @@ class TestMixedBatchScenario:
 
         await engine.dispose()
 
-    @patch("ccas.decryptor.job.asyncio.to_thread")
+    @patch("ccas.decryptor.job.decrypt_pdf_multi")
     @patch("ccas.decryptor.job.get_settings")
     async def test_decrypt_oserror_marks_attachment_failed(
-        self, mock_get_settings, mock_to_thread
+        self, mock_get_settings, mock_decrypt
     ):
         """解密期間的 OSError（例如 atomic save/replace 失敗）→ decrypt_failed。
 
@@ -257,10 +256,10 @@ class TestMixedBatchScenario:
                 pdf_password_overrides={"CTBC": "correct_pw"},
             )
 
-            async def fake_to_thread(fn, *args):
+            async def fake_decrypt(pdf_path, *args, **kwargs):
                 raise OSError("disk full during atomic save")
 
-            mock_to_thread.side_effect = fake_to_thread
+            mock_decrypt.side_effect = fake_decrypt
 
             summary = await run_decryption_job(session)
 
@@ -278,10 +277,10 @@ class TestMixedBatchScenario:
 
         await engine.dispose()
 
-    @patch("ccas.decryptor.job.asyncio.to_thread")
+    @patch("ccas.decryptor.job.decrypt_pdf_multi")
     @patch("ccas.decryptor.job.get_settings")
     async def test_single_failure_does_not_abort_batch(
-        self, mock_get_settings, mock_to_thread
+        self, mock_get_settings, mock_decrypt
     ):
         """單筆失敗不中止整批，後續附件仍被處理。"""
         engine, session_factory = await _create_test_session()
@@ -300,14 +299,13 @@ class TestMixedBatchScenario:
 
             call_paths = []
 
-            async def fake_to_thread(fn, *args):
-                pdf_path = args[0]
+            async def fake_decrypt(pdf_path, *args, **kwargs):
                 call_paths.append(str(pdf_path))
                 if str(pdf_path) == _resolved_test_path("/tmp/a.pdf"):
                     raise DecryptionError("Password not found in settings")
                 return DecryptResult(needed_decryption=False)
 
-            mock_to_thread.side_effect = fake_to_thread
+            mock_decrypt.side_effect = fake_decrypt
 
             summary = await run_decryption_job(session)
 
@@ -320,10 +318,10 @@ class TestMixedBatchScenario:
 
         await engine.dispose()
 
-    @patch("ccas.decryptor.job.asyncio.to_thread")
+    @patch("ccas.decryptor.job.decrypt_pdf_multi")
     @patch("ccas.decryptor.job.get_settings")
     async def test_empty_batch_returns_zero_summary(
-        self, mock_get_settings, mock_to_thread
+        self, mock_get_settings, mock_decrypt
     ):
         """沒有待解密附件時回傳全零 summary。"""
         engine, session_factory = await _create_test_session()
@@ -334,7 +332,7 @@ class TestMixedBatchScenario:
             assert summary.passthrough_count == 0
             assert summary.failed_count == 0
             assert summary.skipped_count == 0
-            mock_to_thread.assert_not_called()
+            mock_decrypt.assert_not_called()
 
         await engine.dispose()
 
@@ -342,10 +340,10 @@ class TestMixedBatchScenario:
 class TestCommitFailure:
     """Per-item commit 失敗：計入失敗並寫入 decrypt_failed，不得默默停在 staged。"""
 
-    @patch("ccas.decryptor.job.asyncio.to_thread")
+    @patch("ccas.decryptor.job.decrypt_pdf_multi")
     @patch("ccas.decryptor.job.get_settings")
     async def test_commit_failure_is_counted_and_persisted_as_decrypt_failed(
-        self, mock_get_settings, mock_to_thread, monkeypatch
+        self, mock_get_settings, mock_decrypt, monkeypatch
     ):
         engine, session_factory = await _create_test_session()
         async with session_factory() as session:
@@ -359,10 +357,10 @@ class TestCommitFailure:
                 pdf_password_overrides={"CTBC": "pw"},
             )
 
-            async def fake_to_thread(fn, *args):
+            async def fake_decrypt(pdf_path, *args, **kwargs):
                 return DecryptResult(needed_decryption=True)
 
-            mock_to_thread.side_effect = fake_to_thread
+            mock_decrypt.side_effect = fake_decrypt
 
             fail_first_commit(monkeypatch, session)
             summary = await run_decryption_job(session)
@@ -384,10 +382,10 @@ class TestCommitFailure:
 
         await engine.dispose()
 
-    @patch("ccas.decryptor.job.asyncio.to_thread")
+    @patch("ccas.decryptor.job.decrypt_pdf_multi")
     @patch("ccas.decryptor.job.get_settings")
     async def test_commit_failure_does_not_break_following_attachments(
-        self, mock_get_settings, mock_to_thread, monkeypatch
+        self, mock_get_settings, mock_decrypt, monkeypatch
     ):
         """rollback expires every ORM object; the next attachment must still run."""
         engine, session_factory = await _create_test_session()
@@ -405,10 +403,10 @@ class TestCommitFailure:
                 pdf_password_overrides={"CTBC": "pw"},
             )
 
-            async def fake_to_thread(fn, *args):
+            async def fake_decrypt(pdf_path, *args, **kwargs):
                 return DecryptResult(needed_decryption=True)
 
-            mock_to_thread.side_effect = fake_to_thread
+            mock_decrypt.side_effect = fake_decrypt
 
             fail_first_commit(monkeypatch, session)
             summary = await run_decryption_job(session)
@@ -423,10 +421,10 @@ class TestCommitFailure:
 
         await engine.dispose()
 
-    @patch("ccas.decryptor.job.asyncio.to_thread")
+    @patch("ccas.decryptor.job.decrypt_pdf_multi")
     @patch("ccas.decryptor.job.get_settings")
     async def test_refresh_failure_does_not_break_following_attachments(
-        self, mock_get_settings, mock_to_thread, monkeypatch
+        self, mock_get_settings, mock_decrypt, monkeypatch
     ):
         """rollback expires every ORM object; the next attachment must still run."""
         engine, session_factory = await _create_test_session()
@@ -447,10 +445,10 @@ class TestCommitFailure:
                 pdf_password_overrides={"CTBC": "pw"},
             )
 
-            async def fake_to_thread(fn, *args):
+            async def fake_decrypt(pdf_path, *args, **kwargs):
                 return DecryptResult(needed_decryption=True)
 
-            mock_to_thread.side_effect = fake_to_thread
+            mock_decrypt.side_effect = fake_decrypt
 
             fail_first_commit(monkeypatch, session)
             refresh = session.refresh

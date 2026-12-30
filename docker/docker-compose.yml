@@ -41,6 +41,7 @@ x-shared-env: &shared-env
 services:
   backend:
     image: ghcr.io/${REPO_OWNER}/ccas-backend:${CCAS_VERSION:-release}
+    init: true  # reap processes left by a killed PDF parse (#328)
     volumes:
       - ${CCAS_DATA_LOCATION:-./data}:/data
       - ${CCAS_CONFIG_LOCATION:-./config}:/config
@@ -67,6 +68,7 @@ services:
 
   worker:
     image: ghcr.io/${REPO_OWNER}/ccas-backend:${CCAS_VERSION:-release}
+    init: true  # reap processes left by a killed PDF parse (#328)
     volumes:
       - ${CCAS_DATA_LOCATION:-./data}:/data
       - ${CCAS_CONFIG_LOCATION:-./config}:/config
@@ -98,6 +100,7 @@ services:
 
   scheduler:
     image: ghcr.io/${REPO_OWNER}/ccas-backend:${CCAS_VERSION:-release}
+    init: true  # reap processes left by a killed PDF parse (#328)
     volumes:
       - ${CCAS_DATA_LOCATION:-./data}:/data
       - ${CCAS_CONFIG_LOCATION:-./config}:/config
@@ -126,6 +129,7 @@ services:
 
   bot:
     image: ghcr.io/${REPO_OWNER}/ccas-backend:${CCAS_VERSION:-release}
+    init: true  # reap processes left by a killed PDF parse (#328)
     volumes:
       - ${CCAS_DATA_LOCATION:-./data}:/data
       - ${CCAS_CONFIG_LOCATION:-./config}:/config

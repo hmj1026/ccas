@@ -32,6 +32,7 @@ from ccas.ingestor.gmail_client import (
     search_messages,
 )
 from ccas.investments.config import BrokersConfig, BrokerSource
+from ccas.shared.isolated import run_isolated
 from ccas.shared.pipeline_types import PipelineOptions
 from ccas.storage.bank_credentials import resolve_pdf_passwords
 from ccas.storage.investments import export_statement_text, password_ref_conflicts
@@ -467,7 +468,7 @@ async def _process_work_item(
 
     try:
         extracted = await asyncio.wait_for(
-            asyncio.to_thread(_unlock_and_extract, pdf_bytes, creds.passwords),
+            run_isolated(_unlock_and_extract, pdf_bytes, creds.passwords),
             timeout=settings.pdf_parse_timeout_seconds,
         )
     except _FATAL_RUN_ERRORS:

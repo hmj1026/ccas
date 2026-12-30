@@ -22,7 +22,7 @@ dependencies = [
     "redis",
     "apscheduler",
     "python-dotenv>=1.2.2",
-    "pytesseract>=0.3.13",
+    "pillow",
     "httpx",
     "beautifulsoup4",
     # Fernet 對稱加密：用於 master.key + bank_secrets / Gmail token / token rotate
@@ -75,6 +75,7 @@ markers = [
     "live_fubon: live FUBON web-fetch integration test (opt-in)",
     "captcha_model: real ddddocr/ONNX fixture regression (dedicated CI step)",
     "real_ocr_probe: test exercises ccas.parser.ocr.is_ocr_available probe directly",
+    "real_isolation: test runs PDF work in the real child process (see tests/conftest.py)",
 ]
 addopts = "-m 'not live_fubon'"
 

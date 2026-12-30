@@ -142,6 +142,9 @@ class JsonFormatter(logging.Formatter):
         }
         if record.exc_info and record.exc_info[1] is not None:
             log_entry["exception"] = self.formatException(record.exc_info)
+        elif record.exc_text:
+            # Records from an isolated child carry the traceback as text only.
+            log_entry["exception"] = _redact(record.exc_text)
         return json.dumps(log_entry, ensure_ascii=False)
 
 

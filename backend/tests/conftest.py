@@ -1,5 +1,6 @@
 """Fixtures shared by the unit, integration, and e2e test suites."""
 
+import asyncio
 import os
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -30,6 +31,22 @@ def _pin_ocr_unavailable(
     monkeypatch.setattr(
         "ccas.parser.banks.ctbc_v1.is_ocr_available", lambda: False, raising=True
     )
+
+
+@pytest.fixture(autouse=True)
+def _run_isolated_in_thread(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Run isolated PDF work in a thread, so tests can use local fakes and patches.
+
+    A child process cannot see monkeypatches or classes defined inside a test.
+    Mark a test ``real_isolation`` to run the real child.
+    """
+    if request.node.get_closest_marker("real_isolation") is not None:
+        return
+    monkeypatch.setattr("ccas.decryptor.decrypt.run_isolated", asyncio.to_thread)
+    monkeypatch.setattr("ccas.parser.intake.run_isolated", asyncio.to_thread)
+    monkeypatch.setattr("ccas.investments.collector.run_isolated", asyncio.to_thread)
 
 
 def build_test_settings(

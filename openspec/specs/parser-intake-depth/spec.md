@@ -21,6 +21,12 @@ The Parser intake module SHALL own staged-path validation, bank configuration lo
 
 - **WHEN** a parser exceeds the configured PDF parse timeout
 - **THEN** the Parser intake module SHALL mark only that attachment `parse_failed` with a timeout reason and SHALL continue processing other attachments
+- **AND** the process running the parser, and every process it started, SHALL be terminated before the next attachment is processed
+
+#### Scenario: Statement content stays off disk during isolated parsing
+
+- **WHEN** a PDF is parsed in the isolated process
+- **THEN** its decrypted bytes SHALL be passed only through a pipe, never through the command line, the environment, or a file
 
 ### Requirement: Parser selection preserves active-version fallback
 

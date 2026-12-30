@@ -9,6 +9,15 @@
 
 ## [Unreleased]
 
+## [0.22.1] - 2026-12-30
+
+### 修正
+- PDF 解析逾時後會終止解析程式，不再於背景繼續占用 CPU 與記憶體：信用卡的規則解析與 OCR，以及券商對帳單的解密與文字擷取，改在獨立子行程執行（#328）。
+- 信用卡帳單的 PDF 解密新增逾時：卡住的檔案會標記為 `decrypt_failed`，不再擋住同批其他帳單（#335）。
+
+### 安全性
+- OCR 的帳單頁面影像與辨識文字不再寫入系統暫存目錄，改以 pipe 與 tesseract 交換；不再依賴 `pytesseract`（#328）。
+
 ## [0.22.0] - 2026-12-29
 
 ### 新增
@@ -389,7 +398,8 @@
 ### 新增
 - CCAS 首次正式發布：涵蓋 Gmail 帳單 PDF 抓取、解密、多銀行解析、交易分類、REST API、React 儀表板、Telegram Bot 通知與 Docker Compose 部署流程。
 
-[Unreleased]: https://github.com/hmj1026/ccas/compare/v0.22.0...develop
+[Unreleased]: https://github.com/hmj1026/ccas/compare/v0.22.1...develop
+[0.22.1]: https://github.com/hmj1026/ccas/compare/v0.22.0...v0.22.1
 [0.22.0]: https://github.com/hmj1026/ccas/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/hmj1026/ccas/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/hmj1026/ccas/compare/v0.19.0...v0.20.0

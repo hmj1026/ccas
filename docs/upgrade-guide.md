@@ -14,7 +14,7 @@
 cd ~/ccas    # 你 docker-compose.yml 所在的目錄
 
 # 1) 修改 .env 的版本
-sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.22.0/' .env
+sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.22.1/' .env
 
 # 2) 拉新 image 並重啟
 docker compose -f docker-compose.yml pull
@@ -34,8 +34,8 @@ entrypoint 也會執行 staging PDF converter：未加密且可直接開啟的 P
 at-rest 加密只涵蓋成功通過 decrypt stage 的 PDF。Ingestion 到 decrypt 之前，附件仍在
 staging 以銀行寄來的原貌存放（通常有銀行密碼，有時未加密）；`decrypt_failed` 附件
 亦維持原貌。FUBON manual-staging fallback 移入 `staging/FUBON/` 的檔案，會留在該處
-直到下一次 converter 執行。OCR 期間 pytesseract 會把頁面影像與辨識文字寫入系統 temp，
-正常結束後清除，但程序被強制終止時可能殘留；操作人員可把服務 temp 目錄設在 tmpfs。
+直到下一次 converter 執行。v0.22.0 與更早版本在 OCR 期間會把頁面影像與辨識文字寫入系統
+temp，程序被強制終止時可能殘留 `tess_*` 檔案；之後的版本不再寫入。
 Converter 會列出舊版留下的 dot-prefixed `*.tmp` staging 檔供操作人員檢查，但不會
 自動刪除；它們可能包含舊版解密時產生的明文 PDF。
 因此，沒有 `master.key` 的 data 目錄備份不會讀取已通過 decrypt stage 的 PDF，但仍可能
@@ -79,7 +79,7 @@ if uv run --directory backend --no-sync supervisorctl \
 fi
 
 git fetch --tags
-git checkout v0.22.0    # 改成目標 tag
+git checkout v0.22.1    # 改成目標 tag
 
 cd backend
 uv sync --frozen --extra supervisor
@@ -112,7 +112,7 @@ cd ..
 [`non-docker-agent-host.md`](non-docker-agent-host.md) 與
 [`non-docker-host-services.md`](non-docker-host-services.md)。
 `host-services.sh` 不會跑 alembic；有 schema 變更時先在 `backend/` 執行
-`uv run alembic upgrade head`。v0.22.0 含資料庫 schema 變更（新增 `investment_statements` 與 `investment_runs` 表）；v0.21.0 含資料庫 schema 變更（`budget_alerts` 唯一索引，並合併既有重複告警）；v0.20.0 含資料庫 schema 變更（新增 `bank_secret_candidates` 表與其 `updated_at` trigger）；v0.19.0、v0.18.2 與 v0.18.1 無 schema 變更；v0.18.0 含資料庫 schema 變更（`bills.due_date` 可空、`merchant_corrections` 表、`transactions.parsed_merchant` 與補回的 `updated_at` trigger）；v0.17.0 含資料庫 schema 變更（`transactions.kind` 與 `bill_foreign_balances` 表）；v0.15.0 含資料庫 schema 變更（`bills` 表新增可空的 `min_payment` 與 `closing_date`）；v0.16.0、v0.15.3、v0.15.2、v0.15.1 與 v0.14.1 無 schema 變更。自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表；v0.15.0 新增帳單繳款摘要欄位）。
+`uv run alembic upgrade head`。v0.22.1 無 schema 變更；v0.22.0 含資料庫 schema 變更（新增 `investment_statements` 與 `investment_runs` 表）；v0.21.0 含資料庫 schema 變更（`budget_alerts` 唯一索引，並合併既有重複告警）；v0.20.0 含資料庫 schema 變更（新增 `bank_secret_candidates` 表與其 `updated_at` trigger）；v0.19.0、v0.18.2 與 v0.18.1 無 schema 變更；v0.18.0 含資料庫 schema 變更（`bills.due_date` 可空、`merchant_corrections` 表、`transactions.parsed_merchant` 與補回的 `updated_at` trigger）；v0.17.0 含資料庫 schema 變更（`transactions.kind` 與 `bill_foreign_balances` 表）；v0.15.0 含資料庫 schema 變更（`bills` 表新增可空的 `min_payment` 與 `closing_date`）；v0.16.0、v0.15.3、v0.15.2、v0.15.1 與 v0.14.1 無 schema 變更。自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表；v0.15.0 新增帳單繳款摘要欄位）。
 
 升級後**不必**重跑 seed 命令，但重跑無害：已初始化的資料庫升級時沿用既有資料；只有
 全新資料庫（migration 後資料表為空）必須執行一次 `./scripts/host-services.sh bootstrap`。
@@ -134,6 +134,22 @@ CCAS 採 [SemVer](https://semver.org/)：
 | Major（`v0.x.x` → `v1.0.0`） | 可能 breaking change；release notes 會明示 | 升級前**閱讀 release notes**、備份 |
 
 每次 release 的詳細 changelog 見 [GitHub Releases](https://github.com/<owner>/ccas/releases)。
+
+---
+
+## v0.22.1（Patch）— 2026-12-30 — PDF 解密與解析逾時後真正終止
+
+**適用對象**：v0.22.0 升級至 v0.22.1。無資料庫 schema 變更，不需執行 migration。建議所有 v0.22.0 部署升級；Docker 部署須同時更新 `docker-compose.yml`（見下）。
+
+**PDF 解析改在獨立子行程執行（#328）**：
+- Docker 部署請一併更新 `docker-compose.yml`：backend、worker、scheduler、bot 新增 `init: true`，用來回收被終止的行程。沿用舊檔仍可執行，但每次解析逾時可能留下 zombie 行程，直到容器重啟。
+- OCR 的頁面影像不再寫入系統暫存目錄；舊版若曾被強制終止，請檢查並刪除殘留的 `tess_*` 檔案。
+- 解析逾時會終止子行程與它啟動的 tesseract。逾時設定、錯誤狀態與重試方式不變；逾時的券商對帳單仍會在每次收取時重試。
+- 每份 PDF 會多花約 0.5 秒（28 份真實信用卡帳單實測：中位數 0.43 秒、最多 1.38 秒），解析期間另需約 90 MB 記憶體。
+
+**信用卡帳單解密新增逾時（#335）**：
+- 解密改用同一種子行程，每份 PDF 以 `PDF_PARSE_TIMEOUT_SECONDS`（預設 60 秒）為限。逾時的附件標記為 `decrypt_failed`，原始檔案不變；一般執行不會自動重試，要再試一次請加上 `--force`。
+- 每份 PDF 的解密會再多花約 0.5 秒（35 份真實信用卡帳單實測：中位數 0.54 秒、最多 0.60 秒）。
 
 ---
 

@@ -71,8 +71,8 @@ class Settings(BaseSettings):
         ge=0,
         validation_alias=AliasChoices("INGEST_LOOKBACK_DAYS", "ingest_lookback_days"),
     )
-    # 單筆 PDF 解析逾時（秒）。毒藥 PDF 觸發 pdfplumber 無限阻塞時，
-    # asyncio.wait_for 逾時讓 worker 標記 PARSE_FAILED 並繼續下一筆。
+    # 單筆 PDF 解密與解析各自的逾時（秒）。毒藥 PDF 讓 pikepdf 或 pdfplumber
+    # 無限阻塞時，worker 標記 DECRYPT_FAILED 或 PARSE_FAILED 並繼續下一筆。
     pdf_parse_timeout_seconds: float = 60.0
     log_level: str = "INFO"
     log_format: str = "json"
