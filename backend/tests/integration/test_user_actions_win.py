@@ -894,8 +894,22 @@ def _script_settings(factory: Factory, **values: Any) -> Callable[[], Any]:
     return lambda: SimpleNamespace(database_url=url, **values)
 
 
+@pytest.mark.parametrize(
+    ("paused_planning", "remaining_ids"),
+    [
+        # The printed plan is stale: the store goes first and the script plans again.
+        (1, [3]),
+        # The script holds the write lock: the store waits until the delete is done.
+        (2, [2, 3]),
+    ],
+    ids=["after_printed_plan", "while_deleting"],
+)
 async def test_dedupe_keeps_the_file_of_a_row_stored_meanwhile(
-    factory: Factory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    factory: Factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    paused_planning: int,
+    remaining_ids: list[int],
 ) -> None:
     old_file, new_file = tmp_path / "old.pdf", tmp_path / "new.pdf"
     old_file.write_bytes(b"old")
@@ -911,16 +925,20 @@ async def test_dedupe_keeps_the_file_of_a_row_stored_meanwhile(
         dedupe_staged_attachments, "get_settings", _script_settings(factory)
     )
     pause = Pause()
-    # Stop the script once it has decided what to delete.
+    collect = dedupe_staged_attachments._collect_duplicate_plan
+    plannings = 0
+
+    async def collect_then_maybe_pause(session: AsyncSession) -> Any:
+        nonlocal plannings
+        plan = await collect(session)
+        plannings += 1
+        if plannings == paused_planning:
+            await pause.here()
+        return plan
+
+    monkeypatch.setattr(dedupe_staged_attachments, "_print_plan", lambda *_args: None)
     monkeypatch.setattr(
-        dedupe_staged_attachments,
-        "_print_plan",
-        lambda *_args: None,
-    )
-    monkeypatch.setattr(
-        dedupe_staged_attachments,
-        "_collect_duplicate_plan",
-        pause.after(dedupe_staged_attachments._collect_duplicate_plan),
+        dedupe_staged_attachments, "_collect_duplicate_plan", collect_then_maybe_pause
     )
 
     async def download_again() -> None:
@@ -944,6 +962,8 @@ async def test_dedupe_keeps_the_file_of_a_row_stored_meanwhile(
     _ok(deduped)
     _ok(downloaded)
     assert old_file.exists()
+    stored = await _all(factory, StagedAttachment)
+    assert sorted(row.id for row in stored) == remaining_ids
 
 
 async def test_staging_path_migration_loses_no_concurrent_write(
