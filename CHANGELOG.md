@@ -9,6 +9,11 @@
 
 ## [Unreleased]
 
+## [0.23.1] - 2026-12-30
+
+### 修正
+- 發布版 Docker 部署的 frontend 與 proxy 健康檢查改連 `127.0.0.1`：容器內 `localhost` 先解析成 IPv6 時，frontend 會一直是 unhealthy，proxy 不會啟動，網頁無法開啟。
+
 ## [0.23.0] - 2026-12-30
 
 ### 新增
@@ -438,7 +443,8 @@
 ### 新增
 - CCAS 首次正式發布：涵蓋 Gmail 帳單 PDF 抓取、解密、多銀行解析、交易分類、REST API、React 儀表板、Telegram Bot 通知與 Docker Compose 部署流程。
 
-[Unreleased]: https://github.com/hmj1026/ccas/compare/v0.23.0...develop
+[Unreleased]: https://github.com/hmj1026/ccas/compare/v0.23.1...develop
+[0.23.1]: https://github.com/hmj1026/ccas/compare/v0.23.0...v0.23.1
 [0.23.0]: https://github.com/hmj1026/ccas/compare/v0.22.1...v0.23.0
 [0.22.1]: https://github.com/hmj1026/ccas/compare/v0.22.0...v0.22.1
 [0.22.0]: https://github.com/hmj1026/ccas/compare/v0.21.0...v0.22.0

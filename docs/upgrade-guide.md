@@ -14,7 +14,7 @@
 cd ~/ccas    # 你 docker-compose.yml 所在的目錄
 
 # 1) 修改 .env 的版本
-sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.23.0/' .env
+sed -i 's/^CCAS_VERSION=.*/CCAS_VERSION=v0.23.1/' .env
 
 # 2) 拉新 image 並重啟
 docker compose -f docker-compose.yml pull
@@ -79,7 +79,7 @@ if uv run --directory backend --no-sync supervisorctl \
 fi
 
 git fetch --tags
-git checkout v0.23.0    # 改成目標 tag
+git checkout v0.23.1    # 改成目標 tag
 
 cd backend
 uv sync --frozen --extra supervisor
@@ -115,7 +115,7 @@ cd ..
 範例與 watchdog 設定見 [`non-docker-agent-host.md`](non-docker-agent-host.md) 與
 [`non-docker-host-services.md`](non-docker-host-services.md)。
 `host-services.sh` 不會跑 alembic；有 schema 變更時先在 `backend/` 執行
-`uv run alembic upgrade head`。v0.23.0 含資料庫 schema 變更（`staged_attachments` 新增可空的 `ignored_at`）；v0.22.1 無 schema 變更；v0.22.0 含資料庫 schema 變更（新增 `investment_statements` 與 `investment_runs` 表）；v0.21.0 含資料庫 schema 變更（`budget_alerts` 唯一索引，並合併既有重複告警）；v0.20.0 含資料庫 schema 變更（新增 `bank_secret_candidates` 表與其 `updated_at` trigger）；v0.19.0、v0.18.2 與 v0.18.1 無 schema 變更；v0.18.0 含資料庫 schema 變更（`bills.due_date` 可空、`merchant_corrections` 表、`transactions.parsed_merchant` 與補回的 `updated_at` trigger）；v0.17.0 含資料庫 schema 變更（`transactions.kind` 與 `bill_foreign_balances` 表）；v0.15.0 含資料庫 schema 變更（`bills` 表新增可空的 `min_payment` 與 `closing_date`）；v0.16.0、v0.15.3、v0.15.2、v0.15.1 與 v0.14.1 無 schema 變更。自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表；v0.15.0 新增帳單繳款摘要欄位）。
+`uv run alembic upgrade head`。v0.23.1 無 schema 變更；v0.23.0 含資料庫 schema 變更（`staged_attachments` 新增可空的 `ignored_at`）；v0.22.1 無 schema 變更；v0.22.0 含資料庫 schema 變更（新增 `investment_statements` 與 `investment_runs` 表）；v0.21.0 含資料庫 schema 變更（`budget_alerts` 唯一索引，並合併既有重複告警）；v0.20.0 含資料庫 schema 變更（新增 `bank_secret_candidates` 表與其 `updated_at` trigger）；v0.19.0、v0.18.2 與 v0.18.1 無 schema 變更；v0.18.0 含資料庫 schema 變更（`bills.due_date` 可空、`merchant_corrections` 表、`transactions.parsed_merchant` 與補回的 `updated_at` trigger）；v0.17.0 含資料庫 schema 變更（`transactions.kind` 與 `bill_foreign_balances` 表）；v0.15.0 含資料庫 schema 變更（`bills` 表新增可空的 `min_payment` 與 `closing_date`）；v0.16.0、v0.15.3、v0.15.2、v0.15.1 與 v0.14.1 無 schema 變更。自 v0.13.1 以前版本跨越升級者須依序套用 v0.13.0 起的 migration（v0.14.0 新增通知 delivery claim 欄位與 `reminder_banners` 表；v0.15.0 新增帳單繳款摘要欄位）。
 
 升級後**不必**重跑 seed 命令，但重跑無害：已初始化的資料庫升級時沿用既有資料；只有
 全新資料庫（migration 後資料表為空）必須執行一次 `./scripts/host-services.sh bootstrap`。
@@ -137,6 +137,16 @@ CCAS 採 [SemVer](https://semver.org/)：
 | Major（`v0.x.x` → `v1.0.0`） | 可能 breaking change；release notes 會明示 | 升級前**閱讀 release notes**、備份 |
 
 每次 release 的詳細 changelog 見 [GitHub Releases](https://github.com/<owner>/ccas/releases)。
+
+---
+
+## v0.23.1（Patch）— 2026-12-30 — 修正 Docker 部署網頁無法開啟
+
+**適用對象**：v0.23.0 升級至 v0.23.1。無資料庫 schema 變更，不需執行 migration。使用發布版 `docker-compose.yml` 的部署建議升級，尤其是 frontend 顯示 unhealthy、proxy 未啟動者；非 Docker 部署的執行行為與 v0.23.0 相同。從 v0.22.1 或更早版本升級者，請一併閱讀下方各版本的說明。
+
+**必須更新 `docker-compose.yml`**：健康檢查寫在這個檔案，會蓋過 image 內建的檢查，只更新 image 不會修正問題。請從 [v0.23.1 Release](https://github.com/hmj1026/ccas/releases/tag/v0.23.1) 下載新版 `docker-compose.yml` 取代舊檔（自行修改過的內容請先保留），再執行上方的標準升級流程。
+
+**修正內容**：frontend 與 proxy 的健康檢查原本連 `localhost`，在部分 Docker 環境（實測 29.10）會先解析成 IPv6，而 nginx 只監聽 IPv4；frontend 因此一直是 unhealthy，proxy 不會啟動，網頁無法開啟。現在改連 `127.0.0.1`。
 
 ---
 
