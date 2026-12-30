@@ -6,6 +6,7 @@ every worktree while scheduler tests touched the live ``scheduler-heartbeat``.
 """
 
 import os
+import shutil
 import sqlite3
 from collections.abc import Callable
 from pathlib import Path
@@ -55,3 +56,5 @@ def test_temporary_paths_stay_usable(tmp_path: Path) -> None:
     with fail_on_checkout_access():
         (tmp_path / "data").mkdir()
         (tmp_path / "data" / "file").write_text("x")
+        (tmp_path / ".env").write_text("x")
+        shutil.rmtree(tmp_path)

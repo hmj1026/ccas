@@ -19,6 +19,8 @@ from ccas.ingestor.gmail_client import (
     get_message,
     search_messages,
 )
+from ccas.log import configure_logging
+from tests.conftest import build_test_settings
 
 _FILTER = "SYNTH_SECRET_FILTER"
 _BODY = "SYNTH_PRIVATE_BODY"
@@ -64,3 +66,19 @@ def test_logging_a_gmail_failure_reveals_only_its_status(
     assert f"HTTP {status}" in caplog.text
     assert _FILTER not in caplog.text
     assert _BODY not in caplog.text
+
+
+def test_debug_level_does_not_log_gmail_request_urls() -> None:
+    """The development stack runs at DEBUG, where the client logs each URL."""
+    root = logging.getLogger()
+    client = logging.getLogger("googleapiclient")
+    before = root.level, root.handlers[:], client.level
+    try:
+        configure_logging(build_test_settings(log_level="DEBUG"))
+        discovery = logging.getLogger("googleapiclient.discovery")
+        assert not discovery.isEnabledFor(logging.DEBUG)
+        assert discovery.isEnabledFor(logging.WARNING)
+    finally:
+        root.setLevel(before[0])
+        root.handlers[:] = before[1]
+        client.setLevel(before[2])

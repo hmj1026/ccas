@@ -39,8 +39,17 @@ class CheckoutAccessError(PermissionError):
 def _reject_checkout_access(event: str, args: tuple[object, ...]) -> None:
     if event not in _FILE_EVENTS:
         return
+    # A name relative to a directory descriptor (shutil.rmtree) says nothing about
+    # where it is. os.* events end with that descriptor, -1 when there is none;
+    # os.open does not report it, but unlike open() it passes no mode.
+    if event == "open":
+        relative_to_cwd = args[1] is not None
+    else:
+        relative_to_cwd = event == "sqlite3.connect" or args[-1] == -1
     for arg in args[:2]:
         if not isinstance(arg, (str, bytes, os.PathLike)):
+            continue
+        if not relative_to_cwd and not os.path.isabs(arg):
             continue
         path = os.path.abspath(os.fsdecode(arg))
         if path in _ENV_FILES or f"{path}/".startswith(_DATA_DIRS):
@@ -58,6 +67,8 @@ def install() -> None:
     root = Path(tempfile.mkdtemp(prefix="ccas-test-root-")).resolve()
     config._APP_ROOT = root / "backend"  # its parent holds config/, as in the repo
     config.Settings.model_config["env_file"] = None
+    # Child processes that inherit the environment are outside this guard.
+    os.environ.setdefault("GMAIL_TOKEN_PATH", str(root / "token.json"))
     sys.addaudithook(_reject_checkout_access)
 
 

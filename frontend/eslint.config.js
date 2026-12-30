@@ -44,6 +44,11 @@ export default defineConfig([
         'error',
         ...[
           'CallExpression[callee.name=/^(it|test|(before|after)(Each|All))$/] > Literal[raw=/^[0-9]/]',
+          // it.only(...), it.each(...)(...)
+          'CallExpression[callee.object.name=/^(it|test)$/] > :function ~ Literal[raw=/^[0-9]/]',
+          'CallExpression[callee.callee.object.name=/^(it|test)$/] > Literal[raw=/^[0-9]/]',
+          "CallExpression[callee.object.name='vi'][callee.property.name='waitFor'] > ObjectExpression > Property[key.name='timeout']",
+          "CallExpression[callee.name=/^find(All)?By/] > ObjectExpression > Property[key.name='timeout']",
           "CallExpression[callee.name=/^(it|test|waitFor|waitForElementToBeRemoved)$/] > ObjectExpression > Property[key.name='timeout']",
           "CallExpression[callee.property.name=/^find(All)?By/] > ObjectExpression > Property[key.name='timeout']",
         ].map((selector) => ({

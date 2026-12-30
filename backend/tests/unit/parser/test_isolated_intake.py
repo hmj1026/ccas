@@ -26,7 +26,7 @@ from ccas.parser.result import ParseResult, TransactionItem
 from ccas.shared.isolated import run_isolated
 from ccas.storage.models import StagedAttachment, StagedAttachmentStatus
 from ccas.storage.secrets import MasterKeyManager
-from tests.hang_guard import HANG_GUARD_SECONDS, wait_until
+from tests.hang_guard import HANG_GUARD_SECONDS, time_out_once_started
 
 BACKEND_ROOT = Path(__file__).resolve().parents[3]
 
@@ -122,12 +122,9 @@ async def test_timed_out_parse_stops_and_the_batch_continues(
         *args: Any, pdf_filename: str, **kwargs: Any
     ) -> object:
         """Time out the poison only, and only once its parser is running."""
-        call = asyncio.create_task(
-            run_isolated(*args, pdf_filename=pdf_filename, **kwargs)
-        )
+        call = run_isolated(*args, pdf_filename=pdf_filename, **kwargs)
         if pdf_filename == "poison.pdf":
-            await asyncio.to_thread(wait_until, heartbeat.exists, "poison parse")
-            return await asyncio.wait_for(call, timeout=0.05)
+            return await time_out_once_started(call, heartbeat)
         return await call
 
     monkeypatch.setattr("ccas.parser.intake.run_isolated", run_until_poison_hangs)

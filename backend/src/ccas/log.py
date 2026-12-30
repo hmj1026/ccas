@@ -205,6 +205,8 @@ def configure_logging(settings: Settings | None = None) -> None:
 
     root = logging.getLogger()
     root.setLevel(getattr(logging, level_name, logging.INFO))
+    # 其 DEBUG 輸出含請求 URL，也就是 Gmail 搜尋條件。
+    logging.getLogger("googleapiclient").setLevel(logging.INFO)
 
     # 移除既有 handler 避免重複
     for handler in root.handlers[:]:
