@@ -20,6 +20,9 @@
 - MCP server（stdio 與 loopback HTTP）在磁碟版本與啟動版本不一致時，於成功的工具結果追加重新連線提示並寫入一次 stderr warning，不改動 `structured_content` 與 stdout；`host-services.sh smoke` 另會以 `ps -ww` 列出升級前啟動的 stdio MCP 程序（不停止程序、不改變結束碼；macOS 的 `ps` 無 `etimes` 時會印出略過訊息）（#339）。
 - 帳單頁「需要注意的附件」可單筆或批次忽略與還原、可單筆重試（只重新下載該附件）、被同期帳單取代的網銀項目另列顯示（Alembic `b3d5f7a9c1e2`）（#341）。
 
+### 移除
+- 移除 `backend/scripts/reimport.py`：指定 `--bank` 時仍會清空所有銀行的帳單與交易，使用者的分類、備註與已繳標記也會遺失。請改用 `./scripts/pipeline.sh --from parse --to classify --force --bank <BANK_CODE>`（非 Docker 部署在 `backend/` 執行 `uv run python -m ccas.pipeline`，參數相同）。
+
 ### 修正
 - 超出匯入回溯期的項目改顯示可行的重試方式；OCR 未安裝、執行失敗與無文字記錄為不同原因（#341）。
 - Gmail token 自動更新不再覆蓋同時進行的重新授權，也不會讓已解除的連結恢復（#348）。
@@ -27,7 +30,8 @@
 - 同一時間只執行一個帳單處理：排程與網頁觸發的執行最多等前一個 20 分鐘，CLI 與 MCP 直接拒絕並指出執行中的 run id；行程被強制終止後遺留的 `running` 紀錄改標為失敗，不再擋住單筆重試、MCP 觸發與錯過匯入的補跑（ADR-0008）。
 - 使用者已成功的操作不再被同時進行的帳單處理執行覆蓋：手動改分類、忽略帳單附件、標記已繳、備註，以及刪除中的商家名稱更正（ADR-0008）。
 - 強制重新解析後帳單沿用原本的 id；仍停留在舊畫面編輯交易時回覆「帳單已重新解析，請重新整理後再試」，不會改到別筆交易（重新解析結果沒有任何交易時除外，見 ADR-0008）。
-- `ccas-agent reclassify-transactions --apply` 與 `dedupe_staged_attachments.py`、`migrate_staging_paths.py`、`reimport.py` 維護腳本改在寫入鎖內讀取並寫入，不再覆蓋執行中服務的寫入（ADR-0008）。
+- `ccas-agent reclassify-transactions --apply` 與 `dedupe_staged_attachments.py`、`migrate_staging_paths.py` 維護腳本改在寫入鎖內讀取並寫入，不再覆蓋執行中服務的寫入（ADR-0008）。
+- `dedupe_staged_attachments.py` 改以 staging 目錄解析檔案路徑；先前從其他目錄執行時不會清除重複項目的檔案。帳單仍在使用的檔案不會刪除。
 - 單筆重試連點兩次只排入一次；已繳帳單不再收到排定中的付款提醒；首次同時儲存提醒設定與匯入 `.env` 密碼時不再回應錯誤（ADR-0008）。
 - 同一時間只執行一個券商對帳單收取，避免重複下載：排程的收取最多等前一個 20 分鐘，CLI 與 MCP 直接拒絕；中斷後遺留的 `running` 紀錄在下一次收取時改為失敗，不再等 60 分鐘（ADR-0008）。
 

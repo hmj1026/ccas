@@ -17,7 +17,7 @@ Usage:
 
 安全機制：
 - 預設為 dry-run，需顯式加 ``--apply`` 才真的寫入
-- 檔案刪除僅在該檔案路徑不再被任何保留列引用時執行
+- 檔案刪除僅在該檔案不再被任何保留列或帳單引用時執行
 - 每個銀行的 before/after 統計會列印
 """
 
@@ -31,7 +31,8 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from ccas.config import get_settings
-from ccas.storage.models import StagedAttachment
+from ccas.storage.models import Bill, StagedAttachment
+from ccas.storage.paths import resolve_staged_path
 from ccas.storage.write_transaction import write_transaction
 
 logger = logging.getLogger("dedupe_staged_attachments")
@@ -104,8 +105,20 @@ def _print_plan(
     print(f"Rows to DELETE: {len(to_delete)}")
 
 
+def _staged_file(staging_dir: str, stored_path: str | None) -> Path | None:
+    """The stored file, or None without a path or when it is outside the root."""
+    if not stored_path:
+        return None
+    try:
+        return resolve_staged_path(staging_dir, stored_path)
+    except ValueError as exc:
+        logger.warning("File left alone, unusable path: %s", exc)
+        return None
+
+
 async def _apply_deletions(
     session: AsyncSession,
+    staging_dir: str,
     keep_files: bool,
 ) -> tuple[int, int]:
     """Delete duplicate DB rows and optionally orphaned files.
@@ -118,17 +131,17 @@ async def _apply_deletions(
     """
     async with write_transaction(session):
         to_keep, to_delete, _ = await _collect_duplicate_plan(session)
-        kept_paths = {row.staged_path for row in to_keep if row.staged_path}
+        used_paths = [row.staged_path for row in to_keep]
+        used_paths += await session.scalars(select(Bill.file_path))
+        used_files = {_staged_file(staging_dir, path) for path in used_paths}
         delete_ids = [row.id for row in to_delete]
 
         files_removed = 0
         if not keep_files:
             for row in to_delete:
-                if not row.staged_path:
+                path = _staged_file(staging_dir, row.staged_path)
+                if path is None or path in used_files:
                     continue
-                if row.staged_path in kept_paths:
-                    continue
-                path = Path(row.staged_path)
                 if path.exists():
                     try:
                         path.unlink()
@@ -162,7 +175,7 @@ async def main_async(args: argparse.Namespace) -> None:
             return
 
         deleted, files_removed = await _apply_deletions(
-            session, keep_files=args.keep_files
+            session, settings.staging_dir, keep_files=args.keep_files
         )
         print(
             f"\n[APPLIED] Deleted {deleted} DB rows, "
