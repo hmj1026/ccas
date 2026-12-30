@@ -152,14 +152,10 @@ class ParserIntake:
         raw_path = attachment.staged_path
         pdf_filename = attachment.original_filename or "unknown"
         original_filename = attachment.original_filename
-        # 解析期間使用者可能忽略附件；寫入前與挑選時的狀態比對。
         attachment_id = attachment.id
-        was_ignored = attachment.ignored_at is not None
 
         async def save(status: StagedAttachmentStatus, error_reason: str) -> bool:
-            async with attachment_write(
-                session, attachment_id, was_ignored=was_ignored
-            ) as current:
+            async with attachment_write(session, attachment_id) as current:
                 if current is None:
                     summary.skipped_count += 1
                     return False
@@ -276,9 +272,7 @@ class ParserIntake:
         else:
             assert_never(verdict)
         stored_file_path = staged_path_for_storage(self.staging_root, staged_path)
-        async with attachment_write(
-            session, attachment_id, was_ignored=was_ignored
-        ) as current:
+        async with attachment_write(session, attachment_id) as current:
             if current is None:
                 summary.skipped_count += 1
                 return
@@ -371,11 +365,7 @@ class ParserIntake:
             return item
 
         async def record_failure(attachment: StagedAttachment, message: str) -> None:
-            async with attachment_write(
-                session,
-                attachment.id,
-                was_ignored=attachment.ignored_at is not None,
-            ) as current:
+            async with attachment_write(session, attachment.id) as current:
                 if current is not None:
                     await staging.update_attachment_status(
                         session,
