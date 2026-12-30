@@ -12,9 +12,10 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from ccas.config import Settings
 from ccas.pipeline import run_lock
 from ccas.storage.models import Base
-from tests import checkout_guard, write_guard
+from tests import checkout_guard, redis_guard, write_guard
 
 checkout_guard.install()
+redis_guard.install()
 write_guard.install()
 
 
