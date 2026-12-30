@@ -30,5 +30,9 @@ async def time_out_once_started(call: Coroutine[Any, Any, Any], started: Path) -
     process, which a busy machine can make longer than the limit.
     """
     task = asyncio.create_task(call)
-    await asyncio.to_thread(wait_until, started.exists, "start of the hanging call")
+    await asyncio.to_thread(
+        wait_until,
+        lambda: started.exists() or task.done(),
+        "start of the hanging call",
+    )
     return await asyncio.wait_for(task, timeout=0.05)

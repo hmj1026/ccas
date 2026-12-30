@@ -41,10 +41,25 @@ def test_default_settings_paths_are_outside_the_checkout() -> None:
         lambda: os.utime(_PROBE),
         lambda: sqlite3.connect(_PROBE),
         lambda: (BACKEND_ROOT.parent / ".env").read_text(),
+        lambda: Path("data/guard-probe").write_text("x"),
+        lambda: os.open("data/guard-probe", os.O_WRONLY | os.O_CREAT),
+        lambda: shutil.rmtree("data/guard-probe"),
     ],
-    ids=["write", "mkdir", "touch", "database", "read-env"],
+    ids=[
+        "write",
+        "mkdir",
+        "touch",
+        "database",
+        "read-env",
+        "relative-write",
+        "relative-os-open",
+        "relative-rmtree",
+    ],
 )
-def test_checkout_access_fails_the_test(access: Callable[[], object]) -> None:
+def test_checkout_access_fails_the_test(
+    access: Callable[[], object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(BACKEND_ROOT)
     with pytest.raises(AssertionError, match="build_test_settings"):
         with fail_on_checkout_access():
             with pytest.raises(CheckoutAccessError):

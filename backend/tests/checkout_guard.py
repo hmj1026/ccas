@@ -26,8 +26,11 @@ _FILE_EVENTS = {
     "os.rename",
     "os.rmdir",
     "os.utime",
+    "shutil.rmtree",
     "sqlite3.connect",
 }
+
+_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC
 
 _violations: list[str] = []
 
@@ -39,13 +42,19 @@ class CheckoutAccessError(PermissionError):
 def _reject_checkout_access(event: str, args: tuple[object, ...]) -> None:
     if event not in _FILE_EVENTS:
         return
-    # A name relative to a directory descriptor (shutil.rmtree) says nothing about
-    # where it is. os.* events end with that descriptor, -1 when there is none;
-    # os.open does not report it, but unlike open() it passes no mode.
+    # A name relative to a directory descriptor, as shutil.rmtree uses, says nothing
+    # about where it is. os.* events end with that descriptor, -1 when there is none.
+    # An os.open event has neither mode nor descriptor: take a relative name for one
+    # below a descriptor only when it cannot change the file.
     if event == "open":
-        relative_to_cwd = args[1] is not None
+        _, mode, flags = args
+        relative_to_cwd = mode is not None or bool(
+            isinstance(flags, int) and flags & _WRITE_FLAGS
+        )
+    elif event == "sqlite3.connect":
+        relative_to_cwd = True
     else:
-        relative_to_cwd = event == "sqlite3.connect" or args[-1] == -1
+        relative_to_cwd = args[-1] in (-1, None)
     for arg in args[:2]:
         if not isinstance(arg, (str, bytes, os.PathLike)):
             continue

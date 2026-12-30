@@ -78,6 +78,8 @@ def test_debug_level_does_not_log_gmail_request_urls() -> None:
         discovery = logging.getLogger("googleapiclient.discovery")
         assert not discovery.isEnabledFor(logging.DEBUG)
         assert discovery.isEnabledFor(logging.WARNING)
+        configure_logging(build_test_settings(log_level="ERROR"))
+        assert not discovery.isEnabledFor(logging.WARNING)
     finally:
         root.setLevel(before[0])
         root.handlers[:] = before[1]

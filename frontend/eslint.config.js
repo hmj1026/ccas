@@ -43,14 +43,19 @@ export default defineConfig([
       'no-restricted-syntax': [
         'error',
         ...[
-          'CallExpression[callee.name=/^(it|test|(before|after)(Each|All))$/] > Literal[raw=/^[0-9]/]',
-          // it.only(...), it.each(...)(...)
-          'CallExpression[callee.object.name=/^(it|test)$/] > :function ~ Literal[raw=/^[0-9]/]',
-          'CallExpression[callee.callee.object.name=/^(it|test)$/] > Literal[raw=/^[0-9]/]',
-          "CallExpression[callee.object.name='vi'][callee.property.name='waitFor'] > ObjectExpression > Property[key.name='timeout']",
-          "CallExpression[callee.name=/^find(All)?By/] > ObjectExpression > Property[key.name='timeout']",
-          "CallExpression[callee.name=/^(it|test|waitFor|waitForElementToBeRemoved)$/] > ObjectExpression > Property[key.name='timeout']",
-          "CallExpression[callee.property.name=/^find(All)?By/] > ObjectExpression > Property[key.name='timeout']",
+          // it(), it.only(), it.each([])(), it.each``()
+          ...['callee', 'callee.object', 'callee.callee.object', 'callee.tag.object'].flatMap(
+            (path) => [
+              `CallExpression[${path}.name=/^(it|test|describe)$/] > :function ~ Literal[raw=/^[0-9]/]`,
+              `CallExpression[${path}.name=/^(it|test|describe)$/] > ObjectExpression > Property[key.name='timeout']`,
+            ],
+          ),
+          'CallExpression[callee.name=/^(before|after)(Each|All)$/] > Literal[raw=/^[0-9]/]',
+          // waitFor(), vi.waitFor(), screen.findByRole(), findByRole()
+          ...['callee', 'callee.property'].flatMap((path) => [
+            `CallExpression[${path}.name=/^(waitFor|waitUntil|waitForElementToBeRemoved)$/] > :function ~ Literal[raw=/^[0-9]/]`,
+            `CallExpression[${path}.name=/^(waitFor|waitUntil|waitForElementToBeRemoved|find(All)?By.*)$/] > ObjectExpression > Property[key.name='timeout']`,
+          ]),
         ].map((selector) => ({
           selector,
           message:
