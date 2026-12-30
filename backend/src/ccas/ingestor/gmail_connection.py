@@ -23,9 +23,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ccas.config import Settings
 from ccas.ingestor.auth import (
     GmailAuthError,
-    clear_gmail_auth_error,
+    delete_token,
     new_authorization_stamp,
     read_gmail_auth_alert_state,
+    save_authorized_token,
     verify_credentials,
 )
 from ccas.storage.models import GmailOAuthState
@@ -418,32 +419,31 @@ class GmailConnectionService:
 
         try:
             token_record.update(new_authorization_stamp(self._now()))
-            self._save(self._token_path, token_record)
+            save_authorized_token(
+                self._token_path, json.dumps(token_record, indent=2), self._manager
+            )
         except MasterKeyMismatchError, OSError:
             logger.error("寫入 Gmail token 檔失敗", exc_info=True)
             return CallbackOutcome(kind=CallbackKind.EXCHANGE_FAILED)
 
-        clear_gmail_auth_error(self._token_path)
         return CallbackOutcome(kind=CallbackKind.CONNECTED, email=email)
 
     # -- revoke ---------------------------------------------------------
 
     async def revoke(self) -> ConnectionStatus:
         """Delete local token.json and best-effort revoke it with Google."""
-        if self._token_path.exists():
-            token_data = _read_token(self._token_path, self._manager)
-            if token_data is not None:
-                access_or_refresh = token_data.get("token") or token_data.get(
-                    "refresh_token"
-                )
-                if isinstance(access_or_refresh, str) and access_or_refresh:
-                    await self._google.revoke(access_or_refresh)
-            # Delete is authoritative regardless of readability: a corrupt or
-            # undecryptable token file must not silently persist as if the
-            # account were still connected — "stop using it" wins even when
-            # the best-effort Google revoke above could not run.
-            self._token_path.unlink(missing_ok=True)
-        clear_gmail_auth_error(self._token_path)
+        token_data = _read_token(self._token_path, self._manager)
+        # Delete is authoritative regardless of readability: a corrupt or
+        # undecryptable token file must not silently persist as if the
+        # account were still connected. Delete before the best-effort Google
+        # call, so an authorization completed meanwhile is not removed.
+        delete_token(self._token_path)
+        if token_data is not None:
+            access_or_refresh = token_data.get("token") or token_data.get(
+                "refresh_token"
+            )
+            if isinstance(access_or_refresh, str) and access_or_refresh:
+                await self._google.revoke(access_or_refresh)
 
         return ConnectionStatus(connected=False)
 
