@@ -24,7 +24,8 @@ from ccas.config import Settings
 from ccas.ingestor.auth import (
     GmailAuthError,
     clear_gmail_auth_error,
-    read_gmail_auth_error,
+    new_authorization_stamp,
+    read_gmail_auth_alert_state,
     verify_credentials,
 )
 from ccas.storage.models import GmailOAuthState
@@ -149,6 +150,19 @@ class ConnectionStatus:
     credential_valid: bool = False
     last_auth_error: str | None = None
     last_auth_error_at: datetime | None = None
+    authorized_at: datetime | None = None
+    last_verified_at: datetime | None = None
+
+
+def _token_time(data: dict[str, Any], field_name: str) -> datetime | None:
+    if field_name not in data:
+        return None
+    try:
+        value = datetime.fromisoformat(data[field_name])
+        return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
+    except ValueError, TypeError, OverflowError:
+        logger.warning("Gmail token 的 %s 格式無效；視為未知", field_name)
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -204,14 +218,16 @@ class GmailStatusService:
         email = token_data.get("email")
         if not isinstance(email, str) or not email:
             email = None
-        last_auth_error, last_auth_error_at = read_gmail_auth_error(self._token_path)
+        alert_state = read_gmail_auth_alert_state(self._token_path)
         return ConnectionStatus(
             connected=True,
+            authorized_at=_token_time(token_data, "authorized_at"),
+            last_verified_at=_token_time(token_data, "last_verified_at"),
             email=email,
             granted_scopes=list(scopes),
-            credential_valid=last_auth_error is None,
-            last_auth_error=last_auth_error,
-            last_auth_error_at=last_auth_error_at,
+            credential_valid=not alert_state.alert_active,
+            last_auth_error=alert_state.error_code,
+            last_auth_error_at=alert_state.error_at,
         )
 
     async def verify_status(self) -> ConnectionStatus:
@@ -401,6 +417,7 @@ class GmailConnectionService:
             token_record["email"] = email
 
         try:
+            token_record.update(new_authorization_stamp(self._now()))
             self._save(self._token_path, token_record)
         except MasterKeyMismatchError, OSError:
             logger.error("寫入 Gmail token 檔失敗", exc_info=True)

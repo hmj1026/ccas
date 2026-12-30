@@ -8,6 +8,8 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ccas.config import Settings, get_settings
+from ccas.services.gmail_health import build_gmail_auth_summary
 from ccas.services.identity import contains_sensitive_data, sanitize_text
 from ccas.services.query_errors import AgentQueryError, QueryErrorKind
 from ccas.services.schemas import (
@@ -165,6 +167,8 @@ def _derive_pipeline_error_message(
 
 async def pipeline_status(
     session: AsyncSession,
+    *,
+    settings: Settings | None = None,
 ) -> ServiceProjection[PipelineStatusResult]:
     """Fetch status of the most recent pipeline run."""
     run = await get_latest_pipeline_run(session)
@@ -201,8 +205,10 @@ async def pipeline_status(
         status_val, term_val, bool(run.error_message)
     )
 
+    gmail_auth = await build_gmail_auth_summary(session, settings or get_settings())
     try:
         payload = PipelineStatus(
+            gmail_auth=gmail_auth,
             id=run.id,
             job_id=run.job_id,
             status=status_val,  # type: ignore[arg-type]

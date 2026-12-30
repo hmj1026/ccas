@@ -1,18 +1,23 @@
 """Gmail OAuth 憑證載入與 token 自動刷新。
 
 負責從本地 token 檔案載入已授權的 OAuth 憑證，
-並在 access token 過期時自動刷新。
+自動刷新過期的 access token，並以檔案鎖協調授權告警與到期提醒。
 """
 
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
-from datetime import UTC, datetime
+import os
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
-from google.auth.exceptions import RefreshError
+from google.auth.exceptions import RefreshError, TransportError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 
@@ -58,62 +63,58 @@ def _normalize_auth_error(error: str | BaseException) -> str:
     return "refresh_failed"
 
 
-def record_gmail_auth_error(
-    token_path: Path | str,
-    error: str | BaseException,
-    *,
-    now: datetime | None = None,
-) -> str:
-    """以 0600 原子寫入 non-secret 授權失敗狀態至 sidecar，並回傳正規化代碼。"""
-    code = _normalize_auth_error(error)
-    timestamp = now if now is not None else datetime.now(UTC)
-    if timestamp.tzinfo is None:
-        timestamp = timestamp.replace(tzinfo=UTC)
-    else:
-        timestamp = timestamp.astimezone(UTC)
-
-    payload = json.dumps(
-        {
-            "last_auth_error": code,
-            "last_auth_error_at": timestamp.isoformat(),
-        }
-    )
-    atomic_write_bytes(
-        auth_status_path(Path(token_path)),
-        payload.encode("utf-8"),
-        mode=_AUTH_STATUS_FILE_MODE,
-    )
-    return code
+GMAIL_TESTING_TOKEN_LIFETIME = timedelta(days=7)
+GMAIL_EXPIRY_REMINDER_LEAD = timedelta(days=1)
+GMAIL_TRANSIENT_ALERT_THRESHOLD = 3
+_PERMANENT_AUTH_ERROR_CODES = frozenset({"invalid_grant", "token_invalid"})
+ClaimResult = Literal["acquired", "delivered", "pending", "inactive"]
 
 
-def clear_gmail_auth_error(token_path: Path | str) -> None:
-    """刪除既有的 Gmail auth status sidecar（若不存在則忽略）。"""
-    auth_status_path(Path(token_path)).unlink(missing_ok=True)
+def auth_status_lock_path(token_path: Path) -> Path:
+    """回傳與 *token_path* 相鄰的授權狀態鎖檔路徑。"""
+    return token_path.with_name(f"{token_path.name}.status.lock")
 
 
-def read_gmail_auth_error(
-    token_path: Path | str,
-) -> tuple[str | None, datetime | None]:
-    """讀取 sidecar 中的授權錯誤代碼與時間；缺檔或損毀時回傳 ``(None, None)``。"""
-    status_file = auth_status_path(Path(token_path))
+@contextmanager
+def _auth_state_lock(token_path: Path) -> Iterator[None]:
+    lock_path = auth_status_lock_path(token_path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        raw = status_file.read_text(encoding="utf-8")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)  # 關閉即釋放 flock
+
+
+def _load_state(token_path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(auth_status_path(token_path).read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return None, None
+        return {}
     except OSError:
         logger.warning("讀取 Gmail auth status sidecar 失敗；視為無錯誤")
-        return None, None
-
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError, UnicodeDecodeError:
+        return {}
+    except ValueError, UnicodeDecodeError:
         logger.warning("Gmail auth status sidecar 格式損毀；視為無錯誤")
-        return None, None
-
+        return {}
     if not isinstance(data, dict):
         logger.warning("Gmail auth status sidecar 結構無效；視為無錯誤")
-        return None, None
+        return {}
+    return data
 
+
+def _write_state(token_path: Path, state: dict[str, Any]) -> None:
+    path = auth_status_path(token_path)
+    if not state:
+        path.unlink(missing_ok=True)
+        return
+    atomic_write_bytes(path, json.dumps(state).encode(), mode=_AUTH_STATUS_FILE_MODE)
+
+
+def _parse_error(data: dict[str, Any]) -> tuple[str | None, datetime | None]:
+    if "last_auth_error" not in data:
+        return None, None
     error_code = data.get("last_auth_error")
     if not isinstance(error_code, str) or not error_code.strip():
         logger.warning("Gmail auth status sidecar 缺少有效錯誤代碼；視為無錯誤")
@@ -140,6 +141,201 @@ def read_gmail_auth_error(
     return normalized_code, error_at
 
 
+def read_gmail_auth_error(token_path: Path | str) -> tuple[str | None, datetime | None]:
+    """讀取 sidecar 中的授權錯誤代碼與時間；缺檔或損毀時回傳 ``(None, None)``。"""
+    return _parse_error(_load_state(Path(token_path)))
+
+
+def _utc(value: datetime) -> datetime:
+    return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+@dataclass(frozen=True, slots=True)
+class GmailAuthAlertState:
+    """Gmail 授權錯誤與告警認領狀態快照。"""
+
+    error_code: str | None
+    error_at: datetime | None
+    consecutive_failures: int  # 無錯誤時為 0
+    alert_active: bool  # 永久性錯誤，或 refresh_failed 且次數 >= 門檻
+    alert_claimed: bool
+    alert_notified: bool
+
+
+def _alert_state(data: dict[str, Any]) -> GmailAuthAlertState:
+    code, at = _parse_error(data)
+    count = data.get("consecutive_failures", 1)
+    if not isinstance(count, int) or count < 1:
+        count = 1
+    if not code:
+        count = 0
+    return GmailAuthAlertState(
+        code,
+        at,
+        count,
+        code in _PERMANENT_AUTH_ERROR_CODES or count >= GMAIL_TRANSIENT_ALERT_THRESHOLD,
+        bool(data.get("alert_claimed_at")),
+        bool(data.get("alert_notified_at")),
+    )
+
+
+def read_gmail_auth_alert_state(token_path: Path | str) -> GmailAuthAlertState:
+    """讀取 sidecar 並計算目前授權告警狀態。"""
+    return _alert_state(_load_state(Path(token_path)))
+
+
+def record_gmail_auth_error(
+    token_path: Path | str, error: str | BaseException, *, now: datetime | None = None
+) -> str:
+    """以 0600 原子寫入 non-secret 授權失敗狀態至 sidecar，並回傳正規化代碼。"""
+    now = now or datetime.now(UTC)
+    path = Path(token_path)
+    code = _normalize_auth_error(error)
+    with _auth_state_lock(path):
+        data = _load_state(path)
+        old = _alert_state(data)
+        if old.error_code in _PERMANENT_AUTH_ERROR_CODES and code == "refresh_failed":
+            logger.info("Gmail 授權暫時性錯誤未覆寫既有的 %s 狀態", old.error_code)
+            return code
+        count = old.consecutive_failures + 1
+        if not old.error_code or (
+            old.error_code == "refresh_failed" and code in _PERMANENT_AUTH_ERROR_CODES
+        ):
+            count = 1
+            data.pop("alert_claimed_at", None)
+            data.pop("alert_notified_at", None)
+        data.update(
+            last_auth_error=code,
+            last_auth_error_at=_utc(now).isoformat(),
+            consecutive_failures=count,
+        )
+        _write_state(path, data)
+    return code
+
+
+def clear_gmail_auth_error(token_path: Path | str) -> None:
+    """清除授權錯誤與告警認領欄位（保留到期提醒紀錄）；結果為空時刪除 sidecar。"""
+    path = Path(token_path)
+    with _auth_state_lock(path):
+        data = _load_state(path)
+        reminder = data.get("expiry_reminder")
+        _write_state(
+            path, {"expiry_reminder": reminder} if isinstance(reminder, dict) else {}
+        )
+    if data.get("alert_notified_at"):
+        logger.info("Gmail 授權已恢復，清除授權告警")
+
+
+def new_authorization_stamp(now: datetime | None = None) -> dict[str, str]:
+    """回傳包含 ``authorized_at`` 與 ``last_verified_at`` 的 UTC ISO-8601 戳記。"""
+    now = now or datetime.now(UTC)
+    stamp = _utc(now).isoformat()
+    return {"authorized_at": stamp, "last_verified_at": stamp}
+
+
+def testing_authorization_expires_at(authorized_at: datetime) -> datetime:
+    """計算 Google OAuth Testing 模式的預計到期時間（授權時間加 7 天）。"""
+    return _utc(authorized_at) + GMAIL_TESTING_TOKEN_LIFETIME
+
+
+def expiry_reminder_due(authorized_at: datetime, now: datetime) -> bool:
+    """回傳 *now* 是否落在到期前提醒視窗內（不含預期到期時間之後）。"""
+    expires_at = testing_authorization_expires_at(authorized_at)
+    current = _utc(now)
+    return expires_at - GMAIL_EXPIRY_REMINDER_LEAD <= current < expires_at
+
+
+def _claim(
+    record: dict[str, Any], prefix: str, now: datetime
+) -> tuple[ClaimResult, str | None]:
+    if record.get(prefix + "notified_at"):
+        return "delivered", None
+    if record.get(prefix + "claimed_at"):
+        return "pending", None
+    key = _utc(now).isoformat()
+    record[prefix + "claimed_at"] = key
+    return "acquired", key
+
+
+def claim_auth_alert(
+    token_path: Path | str, *, now: datetime | None = None
+) -> tuple[ClaimResult, str | None]:
+    """在檔案鎖內認領授權告警發送權，回傳認領結果與 claim ID。"""
+    now = now or datetime.now(UTC)
+    path = Path(token_path)
+    with _auth_state_lock(path):
+        data = _load_state(path)
+        if not _alert_state(data).alert_active:
+            return "inactive", None
+        result = _claim(data, "alert_", now)
+        if result[0] == "acquired":
+            _write_state(path, data)
+        return result
+
+
+def claim_expiry_reminder(
+    token_path: Path | str, authorized_at: datetime, *, now: datetime | None = None
+) -> tuple[ClaimResult, str | None]:
+    """在檔案鎖內依 *authorized_at* 認領授權到期提醒發送權。"""
+    now = now or datetime.now(UTC)
+    path = Path(token_path)
+    key = _utc(authorized_at).isoformat()
+    with _auth_state_lock(path):
+        data = _load_state(path)
+        record = data.get("expiry_reminder")
+        if not isinstance(record, dict) or record.get("authorized_at") != key:
+            record = {"authorized_at": key}
+            data["expiry_reminder"] = record
+        result = _claim(record, "", now)
+        if result[0] == "acquired":
+            _write_state(path, data)
+        return result
+
+
+def _finish_claim(
+    path: Path, claim_id: str, *, reminder: bool, confirmed_at: datetime | None = None
+) -> None:
+    with _auth_state_lock(path):
+        data = _load_state(path)
+        record = data.get("expiry_reminder") if reminder else data
+        prefix = "" if reminder else "alert_"
+        if (
+            not isinstance(record, dict)
+            or record.get(prefix + "claimed_at") != claim_id
+        ):
+            return
+        del record[prefix + "claimed_at"]
+        if confirmed_at:
+            record[prefix + "notified_at"] = _utc(confirmed_at).isoformat()
+        _write_state(path, data)
+
+
+def release_auth_alert(token_path: Path | str, claim_id: str) -> None:
+    """釋放與 *claim_id* 相符的授權告警認領，供下次重試。"""
+    _finish_claim(Path(token_path), claim_id, reminder=False)
+
+
+def confirm_auth_alert(
+    token_path: Path | str, claim_id: str, *, now: datetime | None = None
+) -> None:
+    """確認 *claim_id* 對應的授權告警已送達。"""
+    now = now or datetime.now(UTC)
+    _finish_claim(Path(token_path), claim_id, reminder=False, confirmed_at=now)
+
+
+def release_expiry_reminder(token_path: Path | str, claim_id: str) -> None:
+    """釋放與 *claim_id* 相符的授權到期提醒認領，供下次重試。"""
+    _finish_claim(Path(token_path), claim_id, reminder=True)
+
+
+def confirm_expiry_reminder(
+    token_path: Path | str, claim_id: str, *, now: datetime | None = None
+) -> None:
+    """確認 *claim_id* 對應的授權到期提醒已送達。"""
+    now = now or datetime.now(UTC)
+    _finish_claim(Path(token_path), claim_id, reminder=True, confirmed_at=now)
+
+
 def _save_refreshed_credentials(
     token_file: Path,
     creds: Credentials,
@@ -151,6 +347,9 @@ def _save_refreshed_credentials(
     email = original_info.get("email")
     if isinstance(email, str) and email and "email" not in refreshed_payload:
         refreshed_payload["email"] = email
+    if "authorized_at" in original_info:
+        refreshed_payload["authorized_at"] = original_info["authorized_at"]
+    refreshed_payload["last_verified_at"] = datetime.now(UTC).isoformat()
     write_encrypted_token_file(token_file, json.dumps(refreshed_payload), key_manager)
 
 
@@ -209,9 +408,9 @@ def load_credentials(
         raise GmailAuthError(msg) from exc
 
     creds = Credentials.from_authorized_user_info(token_info, list(GMAIL_SCOPES))
+    expected_refresh_token = token_info.get("refresh_token")
 
     if creds.valid:
-        clear_gmail_auth_error(token_file)
         return creds
 
     if not creds.expired or not creds.refresh_token:
@@ -223,18 +422,43 @@ def load_credentials(
         creds.refresh(Request())
         logger.info("Gmail OAuth token 已自動刷新")
     except RefreshError as exc:
-        code = record_gmail_auth_error(token_file, exc)
+        if isinstance(expected_refresh_token, str) and _token_matches_refresh_token(
+            token_file, key_manager, expected_refresh_token
+        ):
+            code = record_gmail_auth_error(token_file, exc)
+        else:
+            code = _normalize_auth_error(exc)
+            logger.debug("Gmail token 在刷新期間已變更或刪除；略過記錄錯誤")
         msg = (
             f"Gmail OAuth token 刷新失敗：{code}。"
             "請刪除 token.json 後重新執行 OAuth 授權流程。"
         )
         raise GmailAuthError(msg) from exc
 
-    # 刷新成功後回寫 **加密** token 檔案，避免下次刷新再度明文化。
-    _save_refreshed_credentials(token_file, creds, key_manager, token_info)
-    clear_gmail_auth_error(token_file)
+    # 刷新成功後回寫 **加密** token 檔案，避免下次刷新再度明文化；
+    # 若刷新期間 token 已被更換或刪除，則不覆寫也不清除狀態。
+    if isinstance(expected_refresh_token, str) and _token_matches_refresh_token(
+        token_file, key_manager, expected_refresh_token
+    ):
+        _save_refreshed_credentials(token_file, creds, key_manager, token_info)
+        clear_gmail_auth_error(token_file)
+    else:
+        logger.debug("Gmail token 在刷新期間已變更或刪除；略過回寫與清除告警")
 
     return creds
+
+
+def _token_matches_refresh_token(
+    token_file: Path,
+    key_manager: MasterKeyManager,
+    expected_refresh_token: str,
+) -> bool:
+    """重新讀取 token 檔，確認未被刪除且 refresh token 與驗證時一致。"""
+    try:
+        current = read_token_payload(token_file, key_manager)
+    except FileNotFoundError, json.JSONDecodeError, OSError:
+        return False
+    return current.get("refresh_token") == expected_refresh_token
 
 
 def verify_credentials(
@@ -246,6 +470,7 @@ def verify_credentials(
 
     即便 ``creds.valid`` 為 True（例如缺少 ``expiry`` 欄位），只要有
     ``refresh_token`` 仍會執行一次 refresh 以偵測 ``invalid_grant``。
+    驗證結束前會重讀 token 檔，避免覆寫或誤記已更換／刪除的憑證。
     """
     del credentials_path  # 保留簽名與 load_credentials 一致。
     token_file = Path(token_path)
@@ -260,15 +485,27 @@ def verify_credentials(
         return False
 
     creds = Credentials.from_authorized_user_info(token_info, list(GMAIL_SCOPES))
-    if not creds.refresh_token:
+    expected_refresh_token = token_info.get("refresh_token")
+    if not creds.refresh_token or not isinstance(expected_refresh_token, str):
         record_gmail_auth_error(token_file, "token_invalid")
         return False
 
     try:
         creds.refresh(Request())
         logger.info("Gmail OAuth token 主動驗證成功")
-    except RefreshError as exc:
+    except (RefreshError, TransportError) as exc:
+        if not _token_matches_refresh_token(
+            token_file, key_manager, expected_refresh_token
+        ):
+            logger.debug("Gmail token 在主動驗證期間已變更或刪除；略過記錄錯誤")
+            return False
         record_gmail_auth_error(token_file, exc)
+        return False
+
+    if not _token_matches_refresh_token(
+        token_file, key_manager, expected_refresh_token
+    ):
+        logger.debug("Gmail token 在主動驗證期間已變更或刪除；略過回寫與清除告警")
         return False
 
     _save_refreshed_credentials(token_file, creds, key_manager, token_info)

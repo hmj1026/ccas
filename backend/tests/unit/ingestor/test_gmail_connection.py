@@ -366,3 +366,53 @@ async def test_callback_handles_missing_or_wrong_key_credentials(
     )
     outcome2 = await service.handle_callback(db_session, "code", second.state, None)
     assert outcome2.kind is CallbackKind.EXCHANGE_FAILED
+
+
+async def test_callback_records_authorized_at_and_last_verified_at(
+    service, authorization, db_session, tmp_path, manager
+):
+    await service.handle_callback(db_session, "code", authorization.state, None)
+    payload = read_token_payload(tmp_path / "token.json", manager)
+    assert payload["authorized_at"] == payload["last_verified_at"]
+    assert datetime.fromisoformat(payload["authorized_at"]).tzinfo == UTC
+
+
+def test_get_status_exposes_authorized_and_last_verified_at(status_service, tmp_path):
+    (tmp_path / "token.json").write_text(
+        json.dumps(
+            {
+                "authorized_at": "2026-01-01T08:00:00+08:00",
+                "last_verified_at": "2026-01-02T00:00:00",
+            }
+        )
+    )
+    status = status_service.get_status()
+    assert status.authorized_at == datetime(2026, 1, 1, tzinfo=UTC)
+    assert status.last_verified_at == datetime(2026, 1, 2, tzinfo=UTC)
+
+
+def test_get_status_invalid_authorized_at_is_unknown_and_logged(
+    status_service, tmp_path, caplog
+):
+    (tmp_path / "token.json").write_text('{"authorized_at":"bad"}')
+    assert status_service.get_status().authorized_at is None
+    assert "authorized_at 格式無效" in caplog.text
+
+
+async def test_get_status_transient_failure_threshold(
+    service, status_service, authorization, db_session, tmp_path
+):
+    await service.handle_callback(db_session, "code", authorization.state, None)
+    token_path = tmp_path / "token.json"
+
+    for attempt in (1, 2):
+        record_gmail_auth_error(token_path, "refresh_failed")
+        status = status_service.get_status()
+        assert status.credential_valid is True, f"attempt {attempt} should stay valid"
+        assert status.last_auth_error == "refresh_failed"
+        assert status.last_auth_error_at is not None
+
+    record_gmail_auth_error(token_path, "refresh_failed")
+    status = status_service.get_status()
+    assert status.credential_valid is False
+    assert status.last_auth_error == "refresh_failed"

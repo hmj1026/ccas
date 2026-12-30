@@ -1,12 +1,14 @@
 """CLI 排程入口：python -m ccas.scheduler
 
-啟動獨立的 APScheduler 行程，定期觸發 pipeline 與付款提醒。
+啟動獨立的 APScheduler 行程，定期觸發 pipeline、券商對帳單收取、
+付款提醒、預算評估與 Gmail 授權驗證。
 與 FastAPI 和 RQ worker 分別運行。
 """
 
 import logging
 import signal
 import sys
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 
@@ -21,11 +23,13 @@ from ccas.config import get_settings
 from ccas.log import configure_logging
 from ccas.scheduler.jobs import (
     run_budget_evaluator_sync,
+    run_gmail_auth_check_sync,
     run_payment_reminders_sync,
     trigger_broker_collection_via_rq,
     trigger_pipeline_via_rq,
 )
 
+_GMAIL_AUTH_CHECK_INTERVAL_HOURS = 6
 logger = logging.getLogger(__name__)
 
 
@@ -68,6 +72,7 @@ def main() -> None:
     - 券商對帳單收取：每日 00:30 執行
     - 付款提醒：每日早上 9 點執行
     - 預算評估：每日 02:00 執行
+    - Gmail 授權驗證：啟動時與每 6 小時
     - heartbeat：每 30 秒寫入
     """
     configure_logging()
@@ -119,6 +124,16 @@ def main() -> None:
         minute=0,
         id="daily_budget_evaluator",
         name="Daily budget evaluator",
+        replace_existing=True,
+    )
+
+    scheduler.add_job(
+        run_gmail_auth_check_sync,
+        "interval",
+        hours=_GMAIL_AUTH_CHECK_INTERVAL_HOURS,
+        next_run_time=datetime.now(UTC),  # 啟動時立即驗證一次
+        id="gmail_auth_check",
+        name="Gmail authorization check",
         replace_existing=True,
     )
 

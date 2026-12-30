@@ -7,6 +7,7 @@ Services own validation, DTO mapping, and identity calculations.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import asc, desc, func, select
@@ -247,6 +248,29 @@ async def list_budgets_query(
         stmt = stmt.where(Budget.scope == scope)
     result = await session.execute(stmt)
     return result.scalars().all()
+
+
+async def get_last_successful_ingest_at(
+    session: AsyncSession, *, scan_limit: int = 50
+) -> datetime | None:
+    """回傳最近一次帳單匯入無失敗且無錯誤的 pipeline 執行時間。"""
+    stmt = (
+        select(
+            PipelineRun.stage_summary, PipelineRun.completed_at, PipelineRun.updated_at
+        )
+        .order_by(PipelineRun.created_at.desc(), PipelineRun.id.desc())
+        .limit(scan_limit)
+    )
+    for stages, completed, updated in await session.execute(stmt):
+        if isinstance(stages, list) and any(
+            isinstance(item, dict)
+            and item.get("stage") == "ingest"
+            and item.get("fail") == 0
+            and not item.get("errors")
+            for item in stages
+        ):
+            return completed or updated
+    return None
 
 
 async def get_latest_pipeline_run(session: AsyncSession) -> PipelineRun | None:
