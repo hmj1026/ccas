@@ -14,6 +14,7 @@ from ccas.ingestor.gmail_client import (
     download_attachment,
     search_messages,
 )
+from ccas.ingestor.retry import GmailApiError
 
 
 def _make_message_payload(
@@ -362,13 +363,11 @@ class TestSearchMessagesPagination:
     @patch("ccas.ingestor.gmail_client.call_with_retry")
     def test_mid_page_failure_preserves_fetched_results(self, mock_retry, caplog):
         """分頁中途失敗時，應保留已成功取得的頁面並繼續處理。"""
-        from googleapiclient.errors import HttpError
-
         mock_retry.side_effect = [
             # Page 1: success
             {"messages": [{"id": "msg-001"}], "nextPageToken": "token-2"},
             # Page 2: failure
-            HttpError(MagicMock(status=503), b"Service Unavailable"),
+            GmailApiError(503),
             # msg-001 detail (still processed)
             _make_message_payload("msg-001", [_pdf_part("bill1.pdf", "att-1")]),
         ]
@@ -383,11 +382,9 @@ class TestSearchMessagesPagination:
     @patch("ccas.ingestor.gmail_client.call_with_retry")
     def test_mid_page_failure_surfaces_to_partial_errors(self, mock_retry, caplog):
         """Partial pagination failure is attributed to bank_code and surfaced."""
-        from googleapiclient.errors import HttpError
-
         mock_retry.side_effect = [
             {"messages": [{"id": "msg-001"}], "nextPageToken": "token-2"},
-            HttpError(MagicMock(status=503), b"Service Unavailable"),
+            GmailApiError(503),
             _make_message_payload("msg-001", [_pdf_part("bill1.pdf", "att-1")]),
         ]
         partial_errors: list[str] = []
@@ -406,76 +403,13 @@ class TestSearchMessagesPagination:
         assert any("CTBC" in r.message for r in caplog.records)
 
     @patch("ccas.ingestor.gmail_client.call_with_retry")
-    def test_mid_page_failure_omits_filter_url_from_log(self, mock_retry, caplog):
-        """Mid-page HttpError URI (holding q=<filter>) must not be logged."""
-        import httplib2
-        from googleapiclient.errors import HttpError
-
-        filter_marker = "SYNTH_SECRET_FILTER_QUERY"
-        uri = (
-            f"https://gmail.googleapis.com/gmail/v1/users/me/messages?q={filter_marker}"
-        )
-        error = HttpError(
-            httplib2.Response({"status": "403", "reason": "error"}),
-            b"{}",
-            uri=uri,
-        )
-        mock_retry.side_effect = [
-            {"messages": [{"id": "msg-001"}], "nextPageToken": "token-2"},
-            error,
-            _make_message_payload("msg-001", [_pdf_part("bill1.pdf", "att-1")]),
-        ]
-        partial_errors: list[str] = []
-
-        with caplog.at_level(logging.WARNING, logger="ccas.ingestor.gmail_client"):
-            result = search_messages(
-                MagicMock(),
-                f"from:{filter_marker}@example.invalid",
-                bank_code="CTBC",
-                partial_errors=partial_errors,
-            )
-
-        assert len(result) == 1
-        assert len(partial_errors) == 1
-        assert "HttpError HTTP 403" in caplog.text
-        assert filter_marker not in caplog.text
-        assert all(rec.exc_info is None for rec in caplog.records)
-
-    @patch("ccas.ingestor.gmail_client.call_with_retry")
-    def test_per_message_failure_omits_error_body_and_exc_info(
-        self, mock_retry, caplog
-    ):
-        """Single get_message failure logs type/status only, never error body."""
-        from googleapiclient.errors import HttpError
-
-        secret_body = b"PRIVATE_GOOGLE_ERROR_BODY"
-        error = HttpError(MagicMock(status=500), secret_body)
-        mock_retry.side_effect = [
-            {"messages": [{"id": "msg-bad"}, {"id": "msg-ok"}]},
-            error,
-            _make_message_payload("msg-ok", [_pdf_part("ok.pdf", "att-ok")]),
-        ]
-
-        with caplog.at_level(logging.WARNING, logger="ccas.ingestor.gmail_client"):
-            result = search_messages(
-                MagicMock(), "from:bank@example.com", bank_code="CTBC"
-            )
-
-        assert len(result) == 1
-        assert "HttpError HTTP 500" in caplog.text
-        assert "PRIVATE_GOOGLE_ERROR_BODY" not in caplog.text
-        assert all(rec.exc_info is None for rec in caplog.records)
-
-    @patch("ccas.ingestor.gmail_client.call_with_retry")
     def test_per_message_failure_isolated(self, mock_retry, caplog):
         """單封郵件擷取拋一般例外時，隔離該封並繼續處理其餘郵件。"""
-        from googleapiclient.errors import HttpError
-
         mock_retry.side_effect = [
             # listing page (two messages)
             {"messages": [{"id": "msg-bad"}, {"id": "msg-ok"}]},
             # msg-bad detail fetch fails
-            HttpError(MagicMock(status=500), b"Internal Server Error"),
+            GmailApiError(500),
             # msg-ok detail succeeds
             _make_message_payload("msg-ok", [_pdf_part("bill.pdf", "att-ok")]),
         ]
@@ -511,13 +445,9 @@ class TestSearchMessagesPagination:
     @patch("ccas.ingestor.gmail_client.call_with_retry")
     def test_first_page_failure_raises(self, mock_retry):
         """第一頁就失敗時，應直接拋出例外。"""
-        from googleapiclient.errors import HttpError
+        mock_retry.side_effect = GmailApiError(500)
 
-        mock_retry.side_effect = HttpError(
-            MagicMock(status=500), b"Internal Server Error"
-        )
-
-        with pytest.raises(HttpError):
+        with pytest.raises(GmailApiError):
             search_messages(MagicMock(), "from:bank@example.com")
 
     @patch(

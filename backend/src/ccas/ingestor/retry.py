@@ -12,6 +12,8 @@ from collections.abc import Callable
 
 from googleapiclient.errors import HttpError
 
+from ccas.errors import CcasError
+
 logger = logging.getLogger(__name__)
 
 _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
@@ -20,6 +22,18 @@ _QUOTA_ERROR_REASONS = frozenset({"rateLimitExceeded", "userRateLimitExceeded"})
 _QUOTA_BACKOFF_BASE_SECONDS = 1.0
 _QUOTA_BACKOFF_CAP_SECONDS = 60.0
 _MAX_QUOTA_ATTEMPTS = 8
+
+
+class GmailApiError(CcasError):
+    """Gmail API 呼叫失敗；只帶 HTTP 狀態碼，可安全寫入日誌與畫面。
+
+    Google 的 ``HttpError`` 帶有請求 URL（含搜尋條件）與回應本文，
+    因此不得離開本模組。
+    """
+
+    def __init__(self, status: int) -> None:
+        self.status = status
+        super().__init__(f"Gmail API HTTP {status}")
 
 
 def _structured_error_reasons(exc: HttpError) -> tuple[str, ...]:
@@ -72,8 +86,17 @@ def call_with_retry[T](fn: Callable[[], T]) -> T:
         fn() 的回傳值。
 
     Raises:
-        HttpError: 超過重試次數或非暫時性錯誤。
+        GmailApiError: 超過重試次數或非暫時性錯誤。
     """
+    try:
+        return _call_with_retry(fn)
+    except HttpError as exc:
+        status = exc.resp.status
+    # Raised outside the handler so the HttpError is not even its __context__.
+    raise GmailApiError(status)
+
+
+def _call_with_retry[T](fn: Callable[[], T]) -> T:
     attempt_count = 0
     quota_retry_count = 0
     server_error_retry_count = 0
@@ -95,7 +118,7 @@ def call_with_retry[T](fn: Callable[[], T]) -> T:
                     raise
                 delay = _quota_backoff_seconds(quota_retry_count)
                 quota_retry_count += 1
-                reason = ",".join(reasons) or exc.reason
+                reason = ",".join(reasons) or "unspecified"
             elif status in _RETRYABLE_STATUS_CODES - {429}:
                 # Preserve the existing 3-attempt short retry behavior for 5xx.
                 if (
@@ -105,7 +128,7 @@ def call_with_retry[T](fn: Callable[[], T]) -> T:
                     raise
                 delay = _BACKOFF_SECONDS[server_error_retry_count]
                 server_error_retry_count += 1
-                reason = ",".join(reasons) or exc.reason
+                reason = ",".join(reasons) or "unspecified"
             else:
                 raise
 
